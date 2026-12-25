@@ -53,6 +53,10 @@ jobs:
       - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
+      - name: Churn the live catalog
+        # The suite reads its own copy (tests/frozen_catalog.py). A test that
+        # reads the live files would fail some later price refresh instead.
+        run: uv run python -m tests.frozen_catalog --churn-live
       - &enclave-source
         name: Check out enclave source for the mandatory Sentry guard
         id: enclave-source
@@ -131,6 +135,10 @@ jobs:
       - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
+      - name: Churn the live catalog
+        # The suite reads its own copy (tests/frozen_catalog.py). A test that
+        # reads the live files would fail some later price refresh instead.
+        run: uv run python -m tests.frozen_catalog --churn-live
       - name: Pin the lifecycle clock past the latest scheduled cutover
         if: matrix.clock == 'post-cutover'
         run: |

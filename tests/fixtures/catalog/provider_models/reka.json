@@ -1,0 +1,93 @@
+{
+  "provider": "reka",
+  "models": [
+    {
+      "display_name": "Reka Edge 2603",
+      "title": "reka-edge-2603",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "reka/reka-edge-2603",
+      "upstream_id": "reka-edge-2603",
+      "context_length": 16384,
+      "created": 1773154800,
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 100000,
+      "max_output_tokens": 16384,
+      "supported_features": [
+        "tools",
+        "json_mode",
+        "structured_outputs",
+        "logprobs",
+        "streaming"
+      ],
+      "supported_sampling_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "max_tokens",
+        "stop",
+        "seed",
+        "frequency_penalty",
+        "presence_penalty"
+      ],
+      "cached_input_token_price_per_m": 0
+    },
+    {
+      "display_name": "Reka Flash 3",
+      "title": "reka-flash-3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "rekaai/reka-flash-3",
+      "upstream_id": "reka-flash-3",
+      "context_length": 65536,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "logprobs",
+        "reasoning",
+        "streaming"
+      ],
+      "supported_sampling_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "max_tokens",
+        "stop",
+        "seed",
+        "frequency_penalty",
+        "presence_penalty"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 200000,
+      "cached_input_token_price_per_m": 0
+    }
+  ],
+  "source": "https://api.reka.ai/v1/models",
+  "pricing_source": "https://api.reka.ai/v1/models",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 2
+}

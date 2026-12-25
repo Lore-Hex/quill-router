@@ -12,6 +12,7 @@ public metadata listed.
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from trusted_router.catalog import MODELS, NAMED_DECISION_MODEL_PROVIDERS, model_to_openrouter_shape
@@ -22,6 +23,7 @@ def _servable(trustedrouter: dict[str, object]) -> bool:
     return bool(trustedrouter.get("prepaid_available") or trustedrouter.get("byok_available"))
 
 
+@pytest.mark.live_catalog
 def test_the_public_list_omits_models_no_route_can_serve(client: TestClient) -> None:
     listed = {row["id"]: row for row in client.get("/v1/models").json()["data"]}
     retired = _models_with_a_retired_route()
@@ -45,6 +47,7 @@ def test_the_public_list_omits_models_no_route_can_serve(client: TestClient) -> 
     assert client.get("/v1/models/count").json()["data"]["count"] == len(listed)
 
 
+@pytest.mark.live_catalog
 def test_rows_served_without_endpoints_of_their_own_stay_listed(client: TestClient) -> None:
     listed = {row["id"] for row in client.get("/v1/models").json()["data"]}
     # Routing pools are served by their members.

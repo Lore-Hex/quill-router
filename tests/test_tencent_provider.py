@@ -97,6 +97,7 @@ def test_tencent_capabilities_do_not_mix_media_or_retiring_models() -> None:
     assert "deepseek/deepseek-flash" not in models
 
 
+@pytest.mark.live_catalog
 def test_tencent_manifest_credits_route_only_priced_canary_successes() -> None:
     from trusted_router.catalog import PROVIDERS
 

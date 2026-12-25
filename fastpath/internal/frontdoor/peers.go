@@ -2,7 +2,9 @@ package frontdoor
 
 import (
 	"context"
+	"log"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
@@ -301,7 +303,7 @@ func (f *FrontDoor) unreachedHere(owner string) {
 		}
 	}
 	if n >= 2 && !f.withdrawn {
-		f.withdrawn, f.want = true, store.Withdrawn
+		f.withdrawn = true
 		f.wake()
 	}
 }
@@ -347,7 +349,48 @@ func (f *FrontDoor) wake() {
 func (f *FrontDoor) Withdrawn() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.withdrawn
+	return f.isWithdrawn()
+}
+
+// isWithdrawn is Withdrawn under the front door's lock.
+func (f *FrontDoor) isWithdrawn() bool { return f.withdrawn || f.unpublished() }
+
+// unpublished reports whether a topic does not take this node's records.
+func (f *FrontDoor) unpublished() bool {
+	return slices.ContainsFunc(f.cfg.Topics, func(t Topic) bool { return t.Lost() != nil })
+}
+
+// probeTopic tries a topic that does not take this node's records every
+// ProbeEvery, until ctx ends, and logs each time it turned meanwhile. A topic
+// that turns wakes Run by itself, which waits for no probe.
+func (f *FrontDoor) probeTopic(ctx context.Context, topic Topic) {
+	t := time.NewTicker(f.cfg.ProbeEvery)
+	defer t.Stop()
+	var said error
+	say := func() {
+		lost := topic.Lost()
+		switch {
+		case lost != nil && said == nil:
+			log.Printf("fastpath front door: withdrawn, since it cannot publish: %v", lost)
+		case lost == nil && said != nil:
+			log.Printf("fastpath front door: it can publish again; it could not: %v", said)
+		}
+		said = lost
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if ctx.Err() != nil { // both were ready
+			return
+		}
+		if say(); said != nil {
+			_ = topic.Probe(ctx)
+			say()
+		}
+	}
 }
 
 // Run does the front door's writes, until ctx ends: it hands the node the
@@ -355,9 +398,14 @@ func (f *FrontDoor) Withdrawn() bool {
 // the owners a withdrawn front door could not reach, and serves again once
 // it reaches each that is still a live member; it forgets what it kept of
 // leases an hour old. Its goroutine alone writes, so the writes are in the
-// order wanted, a revocation is checked against a withdrawal just before
-// it is made, and none outlives Run.
+// order wanted, a revocation is checked against a withdrawal just before it is
+// made, and none outlives Run; nor does a topic's probe (probeTopic).
 func (f *FrontDoor) Run(ctx context.Context) error {
+	var probes sync.WaitGroup
+	defer probes.Wait()
+	for _, topic := range f.cfg.Topics {
+		probes.Go(func() { f.probeTopic(ctx, topic) })
+	}
 	every := f.cfg.ProbeEvery
 	if every <= 0 {
 		every = time.Minute
@@ -386,7 +434,10 @@ func (f *FrontDoor) write(ctx context.Context) {
 	for ctx.Err() == nil {
 		f.mu.Lock()
 		now := f.cfg.Clock()
-		state := f.want
+		state := store.Serving
+		if f.isWithdrawn() {
+			state = store.Withdrawn
+		}
 		hand := f.cfg.Node != nil && state != f.handed
 		var ref store.LeaseRef
 		revoke := false
@@ -430,7 +481,7 @@ func (f *FrontDoor) write(ctx context.Context) {
 // the last revocation's end: Run tries again at its next wake, a failure
 // or a probe's tick.
 func (f *FrontDoor) due(now time.Time) (store.LeaseRef, bool) {
-	if f.cfg.RevokeAfter == 0 || f.withdrawn ||
+	if f.cfg.RevokeAfter == 0 || f.isWithdrawn() ||
 		(!f.lastRevoke.IsZero() && now.Sub(f.lastRevoke) < f.cfg.RevokeEvery) {
 		return store.LeaseRef{}, false
 	}
@@ -496,7 +547,7 @@ func (f *FrontDoor) probe(ctx context.Context) {
 		}
 	}
 	if f.withdrawn && len(f.unreached) == 0 {
-		f.withdrawn, f.want = false, store.Serving
+		f.withdrawn = false
 	}
 }
 

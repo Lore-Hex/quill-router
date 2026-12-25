@@ -269,7 +269,9 @@ async def test_bound_observation_read_once_and_no_request_target(monkeypatch):
     native_read = svc.store.read
     def counted(kind, key, budget):
         readers.put(threading.current_thread())
-        assert budget.remaining(2) == 1
+        # The clock starts at the machine's uptime, and (x + 1) - x is off by one
+        # bit in the last second before x comes to a power of two.
+        assert budget.remaining(2) == pytest.approx(1, abs=1e-9)
         calls.append((kind, key))
         return native_read(kind, key, budget)
     monkeypatch.setattr(svc.store, 'read', counted)

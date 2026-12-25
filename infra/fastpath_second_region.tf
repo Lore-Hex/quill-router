@@ -166,6 +166,15 @@ resource "google_pubsub_subscription_iam_member" "fastpath_second_subscriber" {
   member       = google_service_account.fastpath_node.member
 }
 
+resource "google_pubsub_subscription_iam_member" "fastpath_second_subscription_viewer" {
+  for_each = google_pubsub_subscription.fastpath_second
+
+  project      = local.gcp_project_id
+  subscription = each.value.name
+  role         = "roles/pubsub.viewer"
+  member       = google_service_account.fastpath_node.member
+}
+
 # The releases, so that a node of this region starts without the first one.
 # The release job writes them here once the first region's bucket has them
 # (.github/workflows/fastpath-release.yml).

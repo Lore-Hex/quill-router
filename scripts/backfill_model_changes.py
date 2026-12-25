@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from scripts.update_model_changes import ROOT, read_snapshot, record
+from trusted_router import refreshed_data
 from trusted_router.model_changes import (
     HISTORY_PATH,
     STATE_PATH,
@@ -87,4 +88,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     main()

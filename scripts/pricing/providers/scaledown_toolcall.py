@@ -5,12 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 
 import httpx
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import write_discovered_chat_manifest
+from trusted_router import refreshed_data
 
 MODEL = "scaledown/toolcall"
 SLUG = "scaledown"
@@ -19,7 +19,7 @@ EXPECTED_MODELS = [MODEL]
 UPSTREAM_ID_MAP = {MODEL: "toolcall"}
 INCLUDE_IN_PRICE_INDEX = False
 MANIFEST_STALE_FALLBACK = True
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/scaledown_toolcall.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "scaledown_toolcall.json"
 PRICING_URL = "https://docs.scaledown.ai/api-reference/toolcall-overview.md"
 API_URL = "https://api.scaledown.ai/v1/chat/completions"
 REVIEWED_OVERVIEW = "191a4bfbe6eb7a4e5325bd34697e1710fd5e1bcc02586aba0d5a50dbd5d4a143"

@@ -28,7 +28,6 @@ DEPLOY_DISPATCH = 'gh workflow run deploy.yml --ref main --repo "${GITHUB_REPOSI
 # test/[ /[[, trap, cleanup_branch, etc.) need no executable. The allowlisted
 # PATH also makes a newly introduced, unlisted command fail rather than escape.
 PARSER = "scripts/pricing/parsers/fixture.py"
-VECTORS = "fastpath/testdata/model_alias_vectors_v1.json"
 PUBLICATION_COMMANDS = {
     "bash": "real", "git": "wrapped", "jq": "real", "cat": "real",
     "date": "wrapped", "seq": "real", "mktemp": "real", "grep": "real", "gh": "fake", "sleep": "fake",
@@ -47,20 +46,6 @@ def test_routing_evidence_refresh_uses_catalog_publication_gates():
     assert "src/trusted_router/data/provider_routing_evidence.json" in publication["run"]
     assert any(step.get("if") == "steps.routing_evidence.outcome == 'failure'"
                and "GITHUB_STEP_SUMMARY" in step.get("run", "") for step in steps)
-
-
-def test_catalog_refresh_regenerates_and_publishes_model_alias_vectors():
-    workflow = yaml.safe_load((ROOT / ".github/workflows/refresh-prices.yml").read_text())
-    steps = workflow["jobs"]["refresh"]["steps"]
-    model_changes = next(step for step in steps if step.get("name") == "Record model route changes and upcoming schedules")
-    publication = next(step for step in steps if step.get("name") == "Commit, verify, and push if changed")
-    vector_steps = [step for step in steps if "uv run python scripts/fastpath/model_alias_vectors.py" in step.get("run", "")]
-    assert len(vector_steps) == 1
-    vectors = vector_steps[0]
-    assert steps.index(model_changes) < steps.index(vectors) < steps.index(publication)
-    assert not vectors.get("continue-on-error")
-    assert "if" not in vectors
-    assert "fastpath/testdata/model_alias_vectors_v1.json" in publication["run"]
 
 
 def publication_prerequisites() -> dict[str, str]:
@@ -166,10 +151,6 @@ def remove_publication_guard(script: str, guard: str) -> str:
     elif guard == "accept_parser":
         # Accept a snapshot that changes a self-healed parser.
         before, after = 'if [ -z "${snapshot_data_only}" ]; then', "if false; then"
-    elif guard == "accept_vectors":
-        # Accept alias vectors over a change to their fastpath reader.
-        before = 'if [ -n "${snapshot_vectors}" ] && ! git diff --quiet "${TESTED_BASE}" "${target}" -- fastpath/; then'
-        after = "if false; then"
     elif guard == "no_accepted_ci":
         # Leave the accepted SHA without its own exact-SHA CI run.
         before = ('if timeout -k 10 120 gh workflow run ci.yml --ref "${BRANCH}" --repo "${GITHUB_REPOSITORY}" '
@@ -425,7 +406,6 @@ class PublicationRepo:
         protection_message: str | None = None,
         protection_moves_main: bool = False,
         parser_change: bool = False,
-        vectors_change: bool = False,
         main_ci: list[dict[str, object]] | None = None,
         failed_jobs: list[str] | None = None,
         base_retry: dict[str, object] | None = None,
@@ -459,11 +439,10 @@ class PublicationRepo:
             # The snapshot commit also renames a published file: the old
             # path is one only the published tree has.
             self.git("mv", "--", *snapshot_renames)
-        # A self-healed parser or new alias vectors in the same snapshot.
-        for flag, path in ((parser_change, PARSER), (vectors_change, VECTORS)):
-            if flag:
-                (self.clone / path).write_text('{"healed": true}\n')
-                self.git("add", path)
+        # A self-healed parser in the same snapshot.
+        if parser_change:
+            (self.clone / PARSER).write_text('{"healed": true}\n')
+            self.git("add", PARSER)
         states = run_states if run_states is not None else [("completed", conclusion)]
         # `polls` is the listing at each poll, verbatim; otherwise one run per poll.
         # A third element is the run attempt; gh reports 1 before any rerun.
@@ -552,6 +531,8 @@ class PublicationRepo:
                 self.moved = self.git("rev-parse", "HEAD", cwd=peer)
             if advance_main is not None:
                 scenario["advance_main"] = {"clone": str(peer), **advance_main}
+                if advance_main["path"]:
+                    (peer / str(advance_main["path"])).parent.mkdir(parents=True, exist_ok=True)
         inputs_path = self.root / "refresh-inputs.txt"
         listing = list(QUARANTINE_INPUTS) if quarantined else REFRESH_INPUTS
         inputs_path.write_text("".join(f"{spec}\n" for spec in listing) if inputs else "")
@@ -686,8 +667,6 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
         "src/trusted_router/data/model_changes.jsonl",
         "src/trusted_router/data/model_changes_state.json",
         "src/trusted_router/static/og/providers/fixture.png",
-        "fastpath/testdata/model_alias_vectors_v1.json",
-        "fastpath/internal/gwauth/vectors_test.go",
         "scripts/pricing/parsers/fixture.py",
         "scripts/pricing/providers/fixture.py",
         "src/trusted_router/money.py",
@@ -2405,6 +2384,21 @@ def covered_by_refresh_inputs(path: str) -> bool:
     return any(path == spec or (spec.endswith("/") and path.startswith(spec)) for spec in REFRESH_INPUTS)
 
 
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_new_test_of_todays_catalog_stops_the_carry(publication_repo: PublicationRepo, marked: bool) -> None:
+    # The list of inputs was written before main had the test, so it cannot
+    # name it, and the snapshot's CI run did not run it.
+    path = "tests/test_added_meanwhile.py"
+    assert not covered_by_refresh_inputs(path)
+    result = publication_repo.run(advance_main={
+        "dispatches": 1, "path": path, "text": "@pytest.mark.live_catalog  #" if marked else "# a test"})
+    if marked:
+        assert_snapshot_withheld(publication_repo, result, rounds=1)
+        assert "main gained a test of today's catalog" in result.stdout
+    else:
+        assert_snapshot_accepted(publication_repo, result)
+
+
 def test_snapshot_is_recomputed_without_the_refresh_input_list(publication_repo: PublicationRepo) -> None:
     # No list, no proof that the snapshot is current: recompute as before.
     result = publication_repo.run(premove="docs/unrelated.md", inputs=False)
@@ -3161,30 +3155,6 @@ def test_accepting_a_parser_change_is_detected(publication_repo: PublicationRepo
     assert_snapshot_accepted(publication_repo, result)
     with pytest.raises(AssertionError):
         assert_snapshot_published(publication_repo, result, rounds=2)
-
-
-@pytest.mark.parametrize("path, accepted", [
-    ("fastpath/internal/gwauth/vectors_test.go", False),  # the vectors' reader changed
-    ("docs/unrelated.md", True),
-])
-def test_alias_vectors_are_accepted_only_over_an_unchanged_fastpath(
-    publication_repo: PublicationRepo, path: str, accepted: bool,
-) -> None:
-    assert not covered_by_refresh_inputs(path)
-    result = publication_repo.run(advance_main={"dispatches": 1, "path": path}, vectors_change=True)
-    moved = (publication_repo.root / "main-moved").read_text().strip()
-    if accepted:
-        assert_snapshot_accepted(publication_repo, result)
-    else:
-        assert_snapshot_published(publication_repo, result, rounds=2)
-        assert "the snapshot changes alias vectors and main gained fastpath changes" in result.stdout
-    assert_carried_onto(publication_repo, moved, VECTORS)
-
-
-def test_accepting_vectors_over_a_fastpath_change_is_detected(publication_repo: PublicationRepo) -> None:
-    result = publication_repo.run(advance_main={"dispatches": 1, "path": "fastpath/internal/gwauth/vectors_test.go"},
-                                  vectors_change=True, mutation="accept_vectors")
-    assert_snapshot_accepted(publication_repo, result)
 
 
 def test_an_accepted_snapshot_without_its_own_ci_run_is_detected(publication_repo: PublicationRepo) -> None:

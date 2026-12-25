@@ -47,6 +47,7 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     EU_MODEL_ID,
     FAST_MODEL_ID,
     FREE_MODEL_ID,
+    FRONTIER_MODEL_ID,
     FUSION_CODE_MODEL_ID,
     FUSION_MODEL_ID,
     GATEWAY_PREPAID_PROVIDER_SLUGS,
@@ -2048,7 +2049,8 @@ for _tier_model_id, _grade_members in GRADE_MEMBERS.items():
 for _tier_model_id, _tier_model_order in TIER_MODEL_ORDERS.items():
     MODELS[_tier_model_id] = Model(
         id=_tier_model_id,
-        name=f"TrustedRouter {_tier_model_id.split('/', 1)[1].title()}",
+        # The top grade is called SOTA; its routing id stays trustedrouter/frontier.
+        name=f"TrustedRouter {'SOTA' if _tier_model_id == FRONTIER_MODEL_ID else _tier_model_id.split('/', 1)[1].title()}",
         provider="trustedrouter",
         context_length=min(
             (MODELS[member].context_length for member in _tier_model_order if member in MODELS),

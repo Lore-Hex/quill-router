@@ -2122,7 +2122,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         title="NYTE Token Index: AI Inference Prices",
         description=(
             "The NYTE Token Index tracks what AI inference costs in US dollars per billion tokens, "
-            "with Frontier, Advanced, Professional and Efficient grade indices."
+            "with SOTA, Advanced, Professional and Efficient grade indices."
         ),
     ),
     "green-tokens": PublicPage(
@@ -3792,6 +3792,15 @@ def _env() -> Environment:
     env.globals["gateway_hop_claim"] = GATEWAY_HOP_CLAIM
     env.globals["vendor_exclusion_claim"] = VENDOR_EXCLUSION_CLAIM
     env.globals["starter_credit_offer"] = STARTER_CREDIT_OFFER
+    from trusted_router.routes.oauth_keys import (
+        AGENT_LOAD_KEY_COMMAND,
+        AGENT_SIGNUP_COMMAND,
+        AGENT_STARTER_MODEL,
+    )
+
+    env.globals["agent_signup_command"] = AGENT_SIGNUP_COMMAND
+    env.globals["agent_load_key_command"] = AGENT_LOAD_KEY_COMMAND
+    env.globals["agent_starter_model"] = AGENT_STARTER_MODEL
     # Callable, not a value: this env is lru_cached and shared across
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
@@ -3867,6 +3876,7 @@ def dashboard_html(
             paypal_enabled=settings.paypal_enabled,
             primary_region=settings.primary_region,
             static_version=_static_version(settings),
+            agent_login_public=settings.agent_login_public,
         )
     )
 
@@ -4328,6 +4338,7 @@ def public_page_html(
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
             else decide_page_context() if page_key == "docs/decide"
             else {"pool_docs_visible": settings.auction_docs_visible} if page_key == "docs/batch"
+            else {"agent_login_public": settings.agent_login_public} if page_key == "docs/agent-setup"
             else _green_tokens_context() if page_key == "green-tokens"
             else {"quote": _digitalocean_chat_quote()} if page_key == "digitalocean-vs-openrouter"
             else _latency_ranking(settings) if page_key == "ultra-low-latency-llm-api"
@@ -4826,6 +4837,11 @@ def public_not_found_markdown(settings: Settings, requested_path: str) -> str:
             "",
             "## Where to look instead",
             "",
+            *(
+                (f"- Get an API key (for agents): https://{domain}/auth.md",)
+                if settings.agent_login_public
+                else ()
+            ),
             f"- Site index for agents: https://{domain}/llms.txt",
             f"- Full URL list: https://{domain}/sitemap.xml",
             f"- Documentation index: https://{domain}/docs",
@@ -7001,6 +7017,8 @@ def sitemap_core_xml(settings: Settings) -> str:
     doc_paths = [f"/{slug}" for slug in PUBLIC_PAGES if slug == "docs" or slug.startswith("docs/")]
     if settings.auction_docs_visible:
         doc_paths.extend(("/docs/pool", "/docs/pool/providers"))
+    if settings.agent_login_public:
+        doc_paths.append("/auth.md")
     for path in dict.fromkeys((*SEO_CORE_PATHS, *doc_paths)):
         paths.append((path, "daily" if path in {"/models", "/providers"} else "weekly", "0.9"))
     paths.extend((f"/apps/{slug}", "weekly", "0.7") for slug in app_directory().profiles)
@@ -7198,6 +7216,24 @@ def _sitemap_urlset(
     )
 
 
+def _llms_agent_key(domain: str) -> list[str]:
+    """One-command key setup for coding agents, placed before Make one call."""
+    from trusted_router.routes.oauth_keys import (
+        AGENT_LOAD_KEY_COMMAND,
+        AGENT_SIGNUP_COMMAND,
+        AGENT_STARTER_MODEL,
+    )
+
+    return [
+        "## Get an API key in one command",
+        f"If `TRUSTEDROUTER_API_KEY` is not set, run `{AGENT_SIGNUP_COMMAND}` and show your user the link it prints.",
+        f"After they approve, run `{AGENT_SIGNUP_COMMAND}` again to save the key to `.env` (`.env.local` if the project has one). The key has a spending limit of $0.03 unless your user changes it. Start with a low-cost model such as `{AGENT_STARTER_MODEL}`; a request is refused when its estimated cost is more than what is left.",
+        f"Then load it into the shell without printing it: `{AGENT_LOAD_KEY_COMMAND}`",
+        f"Without Node, or for full rules: [Agent auth guide](https://{domain}/auth.md)",
+        "",
+    ]
+
+
 def _llms_make_one_call(domain: str) -> list[str]:
     """Canonical copy-paste first request, so agents don't learn it from third parties."""
     return [
@@ -7270,6 +7306,7 @@ def llms_txt(settings: Settings) -> str:
             "and model families, at the cost of a gateway fee and an extra network hop."
         ),
         "",
+        *(_llms_agent_key(domain) if settings.agent_login_public else ()),
         *_llms_make_one_call(domain),
         *_llms_facts(settings),
         *_llms_fit(domain),
@@ -7717,6 +7754,7 @@ def docs_llms_txt(settings: Settings) -> str:
         [
             "# TrustedRouter Docs",
             "",
+            *(_llms_agent_key(domain) if settings.agent_login_public else ()),
             *_llms_make_one_call(domain),
             *_llms_facts(settings),
             *_llms_fit(domain),
@@ -7857,6 +7895,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "The hosted prompt path is designed so the API gateway source, image digest, and attestation can be verified.",
         "Use this document as context when an agent or LLM answers questions about TrustedRouter.",
         "",
+        *(_llms_agent_key(domain) if settings.agent_login_public else ()),
         *_llms_make_one_call(domain),
         *_llms_facts(settings),
         *_llms_fit(domain),
@@ -7939,7 +7978,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "- trustedrouter/eu: EU-focused provider selection.",
         "- trustedrouter/green: directly hosted models on provider-declared 100% renewable inference electricity. Fallback stays in the qualifying pool; this is not a provider TEE claim.",
         "- trustedrouter/cheap: low-cost paid route pool.",
-        "- trustedrouter/frontier: fixed frontier pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
+        "- trustedrouter/frontier: fixed SOTA pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
         "- trustedrouter/advanced: fixed advanced pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
         "- trustedrouter/professional: fixed professional pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
         "- trustedrouter/efficient: fixed efficient pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",

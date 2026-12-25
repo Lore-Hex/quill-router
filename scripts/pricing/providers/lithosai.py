@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -12,6 +11,7 @@ from bs4 import BeautifulSoup
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.providers._direct_openai import DirectOpenAIProviderSpec
 from scripts.pricing.providers._reviewed_catalog import ReviewedCatalog, chat_price
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 
 SLUG = "lithosai"
@@ -19,7 +19,7 @@ MANIFEST_STALE_FALLBACK = True
 BASE_URL = "https://api.lithosai.cloud/v1"
 URL = BASE_URL + "/models"
 PRICING_URL = "https://www.lithosai.com/pricing"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/lithosai.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "lithosai.json"
 # The console identifies the rolling Flash IDs as the December 14 release.
 DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash"
 GLM = "zai-org/GLM-5.3"

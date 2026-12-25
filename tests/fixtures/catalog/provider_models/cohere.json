@@ -1,0 +1,189 @@
+{
+  "_about": "Cohere-hosted embedding models. Cohere's public pricing page publishes rates for neither Embed 4 (since 2026-11, when it began listing only Embed 5) nor the Embed v3 models, all of which Cohere still serves. Those rows stay explicitly pinned at their last first-party rates until Cohere publishes a current one; the hourly refresh uses a published Embed 4 rate whenever one returns.",
+  "provider": "cohere",
+  "source": "https://docs.cohere.com/docs/cohere-embed",
+  "pricing_source": "https://cohere.com/pricing",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 10,
+  "models": [
+    {
+      "id": "cohere/embed-v4.0",
+      "upstream_id": "embed-v4.0",
+      "display_name": "Cohere Embed v4.0",
+      "context_length": 128000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "legacy-pinned"
+    },
+    {
+      "id": "cohere/embed-english-v3.0",
+      "upstream_id": "embed-english-v3.0",
+      "display_name": "Cohere Embed English v3.0",
+      "context_length": 512,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "legacy-pinned"
+    },
+    {
+      "id": "cohere/embed-multilingual-v3.0",
+      "upstream_id": "embed-multilingual-v3.0",
+      "display_name": "Cohere Embed Multilingual v3.0",
+      "context_length": 512,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "legacy-pinned"
+    },
+    {
+      "id": "cohere/rerank-5-fast",
+      "upstream_id": "rerank-v5.0-fast",
+      "display_name": "rerank-5-fast",
+      "model_type": "rerank",
+      "endpoints": [
+        "rerank"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "scores"
+      ],
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://cohere.com/pricing",
+      "context_length": 32768
+    },
+    {
+      "id": "cohere/rerank-5-pro",
+      "upstream_id": "rerank-v5.0-pro",
+      "display_name": "rerank-5-pro",
+      "model_type": "rerank",
+      "endpoints": [
+        "rerank"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "scores"
+      ],
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://cohere.com/pricing",
+      "context_length": 32768
+    },
+    {
+      "id": "cohere/embed-5-fast",
+      "upstream_id": "embed-v5.0-fast",
+      "display_name": "Cohere Embed 5 Fast",
+      "context_length": 128000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 80000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://cohere.com/pricing"
+    },
+    {
+      "id": "cohere/embed-5-pro",
+      "upstream_id": "embed-v5.0-pro",
+      "display_name": "Cohere Embed 5 Pro",
+      "context_length": 128000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://cohere.com/pricing"
+    },
+    {
+      "id": "cohere/command-r7b-12-2024",
+      "upstream_id": "command-r7b-12-2024",
+      "display_name": "command-r7b-12-2024",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "context_length": 128000,
+      "max_output_tokens": 4000,
+      "limits_source": "api",
+      "input_token_price_per_m": 37500,
+      "output_token_price_per_m": 150000,
+      "pricing_source": "https://docs.cohere.com/v1/docs/command-r7b"
+    },
+    {
+      "id": "cohere/command-r-08-2024",
+      "upstream_id": "command-r-08-2024",
+      "display_name": "command-r-08-2024",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "context_length": 128000,
+      "max_output_tokens": 4000,
+      "limits_source": "api",
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "pricing_source": "https://docs.cohere.com/v2/docs/command-r"
+    },
+    {
+      "id": "cohere/command-r-plus-08-2024",
+      "upstream_id": "command-r-plus-08-2024",
+      "display_name": "command-r-plus-08-2024",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "context_length": 128000,
+      "max_output_tokens": 4000,
+      "limits_source": "api",
+      "input_token_price_per_m": 2500000,
+      "output_token_price_per_m": 10000000,
+      "pricing_source": "https://docs.cohere.com/v2/docs/command-r-plus"
+    }
+  ]
+}

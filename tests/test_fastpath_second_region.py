@@ -110,8 +110,9 @@ def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
         ("google_storage_bucket_iam_member", "releases_reader"): ("bucket", "google_storage_bucket.fastpath_second_releases.name"),
         ("google_pubsub_topic_iam_member", "publisher"): ("topic", "each.value.name"),
         ("google_pubsub_subscription_iam_member", "subscriber"): ("subscription", "each.value.name"),
+        ("google_pubsub_subscription_iam_member", "subscription_viewer"): ("subscription", "each.value.name"),
     }
-    first_name = {"publisher": "fastpath_node_publisher", "subscriber": "fastpath_node_subscriber"}
+    first_name = {name: f"fastpath_node_{name}" for name in ("publisher", "subscriber", "subscription_viewer")}
     # And nothing else is in the file: no node, and no gateway.
     assert sorted(re.findall(r'^resource "(\w+)" "(\w+)"', SECOND, re.M)) == sorted([
         *((kind, f"fastpath_second_{name}") for kind, name in grants),
@@ -129,7 +130,13 @@ def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
         "archive_writer": ["google_storage_bucket.fastpath_second_archive"],
         "publisher": ["google_pubsub_topic.fastpath_second"],
         "subscriber": ["google_pubsub_subscription.fastpath_second"],
+        "subscription_viewer": ["google_pubsub_subscription.fastpath_second"],
     }
+    # A node with its region's range does not start unless it may ask what each of the two reads (settlelog.Reads).
+    viewer, subscriber = (_block(FIRST, "google_pubsub_subscription_iam_member", f"fastpath_node_{name}").split("{\n", 1)[1]
+                          for name in ("subscription_viewer", "subscriber"))
+    assert viewer.count("roles/pubsub.viewer") == 1
+    assert viewer.replace("roles/pubsub.viewer", "roles/pubsub.subscriber") == subscriber
 
 
 def _cell(region: str) -> tuple[dict[str, str], dict[str, str]]:

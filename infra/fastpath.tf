@@ -1396,6 +1396,20 @@ resource "google_pubsub_subscription_iam_member" "fastpath_node_subscriber" {
   member       = google_service_account.fastpath_node.member
 }
 
+# And may ask which topic each reads, as a node that is given its region's
+# range does before it starts (settlelog.Reads).
+resource "google_pubsub_subscription_iam_member" "fastpath_node_subscription_viewer" {
+  for_each = {
+    "auditor" = google_pubsub_subscription.fastpath_auditor.name
+    "stager"  = google_pubsub_subscription.fastpath_stager.name
+  }
+
+  project      = local.gcp_project_id
+  subscription = each.value
+  role         = "roles/pubsub.viewer"
+  member       = google_service_account.fastpath_node.member
+}
+
 resource "google_spanner_database_iam_member" "fastpath_node_database" {
   project  = local.gcp_project_id
   instance = google_spanner_instance.trusted_router.name
@@ -1663,6 +1677,7 @@ resource "google_compute_instance" "fastpath_node" {
   depends_on = [
     google_spanner_database_iam_member.fastpath_node_data,
     google_pubsub_subscription_iam_member.fastpath_node_subscriber,
+    google_pubsub_subscription_iam_member.fastpath_node_subscription_viewer,
     google_storage_bucket_iam_member.fastpath_releases_reader,
     google_pubsub_subscription_iam_member.fastpath_second_subscriber,
     google_storage_bucket_iam_member.fastpath_second_releases_reader,

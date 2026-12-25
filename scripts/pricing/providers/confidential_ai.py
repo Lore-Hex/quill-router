@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal
-from pathlib import Path
 
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import ModelPrice, fetch_html, fetch_json
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import CONFIDENTIAL_AI_RETIRED_MODEL_IDS
 
 SLUG = "confidential-ai"
@@ -20,10 +20,7 @@ OFFERS_URL = f"{BASE_URL}/provider/models"
 FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
 NATIVE_1214 = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 PRICING_URL = "https://confidential.ai/pricing"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src/trusted_router/data/provider_models/confidential-ai.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "confidential-ai.json"
 MANIFEST_STALE_FALLBACK = True
 EXPLICIT_MODEL_MAP = {
     "MiniMaxAI/MiniMax-M3-MXFP8": "minimax/minimax-m3",

@@ -148,7 +148,7 @@ def needs(outputs: dict[str, str] | None = None, **results: str) -> dict[str, di
     """The summary job's NEEDS. The scope job's flags default to `true`, so
     only the data-only rule can excuse a skip unless a test sets one."""
     base: dict[str, dict[str, object]] = {name: {"result": "success"} for name in
-                                          ("lint", "production-import", "test", "test-post-cutover", "browser", "browser-post-cutover",
+                                          ("lint", "production-import", "live-catalog",
                                            *SKIPPED_FOR_DATA_ONLY)}
     base["scope"] = {"result": "success",
                      "outputs": {"data_only": "false", **dict.fromkeys(PATH_FLAGS, "true"), **(outputs or {})}}
@@ -172,16 +172,21 @@ def test_heavy_jobs_may_skip_only_on_a_data_only_commit() -> None:
     assert summarize(needs(proof_oracle="skipped"), "TRUE") == ["proof-oracle: skipped"]
 
 
-@pytest.mark.parametrize("job", ["lint", "production-import", "test", "browser"])
+@pytest.mark.parametrize("job", ["lint", "production-import", "live-catalog"])
 def test_a_job_that_reads_the_data_may_never_skip(job: str) -> None:
     every_flag_false = dict.fromkeys(PATH_FLAGS, "false")
     assert summarize(needs(every_flag_false, **{job: "skipped"}), "true") == [f"{job}: skipped"]
 
 
-def test_the_post_cutover_suite_reads_the_data_and_skips_only_on_its_flag() -> None:
-    # Not a data-only job: a data-only commit does not excuse its skip.
-    assert "test-post-cutover" not in SKIPPED_FOR_DATA_ONLY
-    assert summarize(needs(test_post_cutover="skipped"), "true") == ["test-post-cutover: skipped"]
+@pytest.mark.parametrize("job", ["test", "test_heavy", "test_post_cutover", "browser", "browser_post_cutover"])
+def test_a_suite_on_the_frozen_catalog_skips_for_a_data_only_commit_alone(job: str) -> None:
+    name = job.replace("_", "-")
+    assert name in SKIPPED_FOR_DATA_ONLY
+    assert summarize(needs(**{job: "skipped"}), "true") == []
+    assert summarize(needs(**{job: "skipped"}), "false") == [f"{name}: skipped"]
+
+
+def test_the_post_cutover_suite_skips_on_its_flag() -> None:
     assert summarize(needs({"run_post_cutover": "false"}, test_post_cutover="skipped"), "false") == []
 
 
@@ -558,7 +563,7 @@ def test_the_model_checks_skip_what_the_manifest_does_not_name(tree: Path, path:
 
 @pytest.mark.parametrize("path", [
     "src/trusted_router/main.py", "src/trusted_router/storage_gcp_settle_outbox.py",
-    "src/trusted_router/data/model_routing_evidence.json", "src/trusted_router/templates/x.html",
+    "src/trusted_router/templates/x.html",
     "src/sibling_package/module.py", "src/README.md", "pytest.ini", "tox.ini", "setup.cfg",
     ORACLE_FILE, GATE_FILE, "tests/conftest.py", "tests/harness_helper.py", "tests/fakes/store.py",
     "tests/fakes/__init__.py", "tests/__init__.py", "tests/oracle_helper.py", "tests/relative_helper.py",

@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_catalog_json, validate
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.provider_contract_catalog import discover_provider_contract_catalog
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import ONTON_INTRO_MODELS, ONTON_NEURAL
 
 SLUG = "onton"
 BASE_URL = "https://2csff3s6ypgymlqa.ontology.onton.com/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/onton.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "onton.json"
 MANIFEST_STALE_FALLBACK = True
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}

@@ -30,7 +30,6 @@ import json
 import os
 import re
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -47,20 +46,14 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "parasail"
 URL = "https://api.parasail.io/v1/models"
 PRICING_URL = "https://www.parasail.io/pricing"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "parasail.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "parasail.json"
 
 # Models we expect on BOTH the pricing page and /v1/models. Drift
 # detector only — a miss lands in notes, it does not fail the run.

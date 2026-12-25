@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/pubsub/v2"
@@ -217,6 +218,7 @@ type Log struct {
 	senders sync.WaitGroup
 
 	calls hedgeBudget
+	reach atomic.Pointer[reach] // while someone watches (Watch)
 }
 
 // Calls are a Log's Publish calls over a period: the batches sent (each
@@ -380,7 +382,12 @@ func (l *Log) send(lease string, k *key) {
 		}
 		batch := takeBatch(&k.queue)
 		l.mu.Unlock()
+		reach := l.reach.Load()
+		began := reach.begin()
 		ids, err := l.sendBatch(batch)
+		if !errors.Is(err, ErrDeadline) { // which made no call
+			reach.ended(lease, began, err)
+		}
 		if err == nil {
 			for i, p := range batch {
 				p.finish(ids[i], nil)
@@ -539,6 +546,7 @@ type Records struct {
 	mu      sync.Mutex
 	stopped bool
 	calls   sync.WaitGroup
+	reach   atomic.Pointer[reach] // while someone watches (Watch)
 }
 
 // OpenRecords opens the record topic for publishing.
@@ -594,10 +602,13 @@ func (r *Records) PublishWithOrigin(authorization, kind, origin string, data []b
 		defer r.calls.Done()
 		ctx, cancel := context.WithDeadline(context.Background(), p.deadline)
 		defer cancel()
+		reach := r.reach.Load()
+		began := reach.begin()
 		resp, err := r.publish(ctx, &pubsubpb.PublishRequest{Topic: r.topic, Messages: []*pubsubpb.PubsubMessage{p.msg}})
 		if err == nil && len(resp.GetMessageIds()) != 1 {
 			err = fmt.Errorf("settlelog: %d message IDs for one record", len(resp.GetMessageIds()))
 		}
+		reach.ended(authorization, began, err)
 		if err != nil {
 			p.finish("", err)
 			return
@@ -801,6 +812,10 @@ func (s *Subscription) Receive(ctx context.Context, handle func(context.Context,
 		if beforeKeeping != nil {
 			beforeKeeping()
 		}
+		if m.Attributes[ProbeAttr] != "" {
+			m.Ack()
+			return
+		}
 		lease := m.OrderingKey
 		s.mu.Lock()
 		if done || ctx.Err() != nil || cctx.Err() != nil || s.active[lease] {
@@ -915,6 +930,10 @@ func (s *RecordSubscription) Receive(ctx context.Context, handle func(context.Co
 	err := s.sub.Receive(ctx, func(cctx context.Context, m *pubsub.Message) {
 		if beforeKeeping != nil {
 			beforeKeeping()
+		}
+		if m.Attributes[ProbeAttr] != "" {
+			m.Ack()
+			return
 		}
 		s.mu.Lock()
 		if done || ctx.Err() != nil || cctx.Err() != nil {

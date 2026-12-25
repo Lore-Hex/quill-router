@@ -247,8 +247,7 @@ def test_archimedes_private_proxy_tracks_mistral_large_without_exposing_it() -> 
     assert "mistral-large-4" not in encoded
 
 
-def test_every_catalog_model_has_integer_prices_and_valid_provider() -> None:
-    assert len(PROVIDERS) >= 8
+def test_kimi_routes_carry_their_manifests_ids_and_prices() -> None:
     assert "kimi" in PROVIDERS
     # Each host that lists Kimi K3 serves it on the exact upstream id its
     # manifest names, and Moonshot's own route at Moonshot's price, marked up.
@@ -287,6 +286,12 @@ def test_every_catalog_model_has_integer_prices_and_valid_provider() -> None:
         }
     if "moonshotai/kimi-k2.6" in MODELS:
         assert "moonshotai/kimi-k2.6" in [model.id for model in auto_candidate_models()]
+
+
+@pytest.mark.live_catalog
+def test_every_catalog_model_has_integer_prices_and_valid_provider() -> None:
+    assert len(PROVIDERS) >= 8
+    assert len(MODELS) >= 100
     for model in MODELS.values():
         assert model.provider in PROVIDERS
         assert isinstance(model.prompt_price_microdollars_per_million_tokens, int)
@@ -326,6 +331,7 @@ def test_parasail_liberty_catalog_publishes_fixed_credits_only_price() -> None:
     ]
 
 
+@pytest.mark.live_catalog
 def test_every_prepaid_endpoint_is_backed_by_attested_gateway_dispatch() -> None:
     # Only the measured local worker has no external provider adapter.
     assert "trustedrouter" not in GATEWAY_PREPAID_PROVIDER_SLUGS
@@ -469,6 +475,7 @@ def test_native_provider_catalogs_still_serve_their_lineups(
         assert_still_served(f"{model_id}@{provider}/byok")
 
 
+@pytest.mark.live_catalog
 def test_novita_native_catalog_preserves_every_eligible_manifest_row() -> None:
     from tests import catalog_vehicles
     from trusted_router.catalog_ingest import (
@@ -526,6 +533,7 @@ def test_cerebras_native_catalog_preserves_every_live_model_id() -> None:
         assert f"{model_id}@cerebras/byok" in MODEL_ENDPOINTS
 
 
+@pytest.mark.live_catalog
 def test_non_chat_deepseek_ocr_is_not_routable_as_chat() -> None:
     assert "deepseek/deepseek-ocr-2@deepseek/prepaid" not in MODEL_ENDPOINTS
     assert "deepseek/deepseek-ocr-2@deepseek/byok" not in MODEL_ENDPOINTS
@@ -693,6 +701,7 @@ def test_novita_hy3_uses_live_provider_id_and_price_floor(
     assert prepaid.price_tiers[0].prompt_cached_price_microdollars_per_million_tokens == 36_925
 
 
+@pytest.mark.live_catalog
 def test_minimax_empty_operator_routes_are_not_prepaid() -> None:
     for model_id in ("minimax/minimax-m2.1", "minimax/minimax-m2.5"):
         assert f"{model_id}@minimax/prepaid" not in MODEL_ENDPOINTS
@@ -774,6 +783,7 @@ def test_minimax_m3_uses_provider_native_context_tiers() -> None:
     ]
 
 
+@pytest.mark.live_catalog
 def test_prompt_price_equals_published_under_uniform_markup() -> None:
     """Under the uniform pricing formula (cost+5.5%, $0.01/M floor), TR no
     longer carries a separate 1¢/M discount. `prompt_price_*` and
@@ -875,6 +885,7 @@ def test_privacy_meta_models_expand_to_expected_provider_pools() -> None:
     assert eu_shape["trustedrouter"]["auto_candidates"]
 
 
+@pytest.mark.live_catalog
 def test_closed_provider_zdr_claims_are_route_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep public ZDR claims fail-closed for major closed providers.
 
@@ -951,6 +962,7 @@ def test_closed_provider_zdr_claims_are_route_scoped(monkeypatch: pytest.MonkeyP
                    if endpoint.model_id == "fixture/openai-chat")
 
 
+@pytest.mark.live_catalog
 def test_provider_deprecated_models_have_no_catalog_endpoints() -> None:
     from tests import catalog_vehicles
 
@@ -1025,6 +1037,7 @@ def test_provider_deprecated_models_have_no_catalog_endpoints() -> None:
     )
 
 
+@pytest.mark.live_catalog
 def test_anthropic_opus_41_is_never_prepaid_during_retirement_transition() -> None:
     endpoints = [
         endpoint
@@ -2014,6 +2027,7 @@ def test_prometheus_versions_are_frozen_and_rolling_alias_uses_4_0() -> None:
     assert "moonshotai/kimi-k3" not in prometheus_4_ids
 
 
+@pytest.mark.live_catalog
 def test_trustedrouter_meta_models_are_credits_only_not_byok() -> None:
     # Every meta model the catalog offers: a proxy whose backing model is gone
     # (Archimedes without Mistral Large) is not offered at all.
@@ -2071,6 +2085,7 @@ def test_trustedrouter_meta_route_expansion_is_credits_only(model_id: str) -> No
     assert "do not support BYOK" in str(exc.value)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize(
     "model_id",
     [
@@ -2269,6 +2284,7 @@ _VENICE_ANONYMIZED_MODELS = frozenset({
 })
 
 
+@pytest.mark.live_catalog
 def test_venice_privacy_is_model_specific_and_never_claims_tee(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2350,6 +2366,7 @@ def test_venice_privacy_is_model_specific_and_never_claims_tee(
     assert all(endpoint["provider_zero_data_retention"] is False for endpoint in anonymized_venice)
 
 
+@pytest.mark.live_catalog
 def test_every_tinfoil_endpoint_is_confidential_and_e2ee(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2580,6 +2597,7 @@ def test_crusoe_provider_models_follow_authoritative_manifest() -> None:
     assert byok == expected
 
 
+@pytest.mark.live_catalog
 def test_makora_provider_models_follow_live_manifest() -> None:
     """Makora routes track its generated catalog without freezing retirements."""
     from tests import catalog_vehicles
@@ -2659,6 +2677,7 @@ def test_makora_provider_models_follow_live_manifest() -> None:
         assert credits[0].prompt_price_microdollars_per_million_tokens > 0
 
 
+@pytest.mark.live_catalog
 def test_makora_provider_prices_follow_published_lineup() -> None:
     """Runtime prices follow Makora's generated authenticated catalog.
 
