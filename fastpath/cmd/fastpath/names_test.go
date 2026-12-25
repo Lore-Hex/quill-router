@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"strings"
 	"testing"
 
@@ -11,19 +12,26 @@ import (
 // the command line names others; us-central1's are the first ones.
 func TestANodeUsesItsRegionsLogs(t *testing.T) {
 	for _, tc := range []struct {
-		region, topics, subs         string
+		region                       string
+		args                         []string
 		settle, record, audit, stage string
 	}{
-		{"us-central1", "", "", "topics/settle-log", "topics/records", "subscriptions/auditor", "subscriptions/stager"},
-		{"us-central1", "settle-log,records", "auditor,stager",
+		{"us-central1", nil, "topics/settle-log", "topics/records", "subscriptions/auditor", "subscriptions/stager"},
+		{"us-central1", []string{"-topics", "settle-log,records", "-subscriptions", "auditor,stager"},
 			"topics/settle-log", "topics/records", "subscriptions/auditor", "subscriptions/stager"},
-		{"us-east4", "", "", "topics/settle-log-us-east4", "topics/records-us-east4",
+		{"us-east4", nil, "topics/settle-log-us-east4", "topics/records-us-east4",
 			"subscriptions/auditor-us-east4", "subscriptions/stager-us-east4"},
-		{"us-east4", "a,b", "", "topics/a", "topics/b", "subscriptions/auditor-us-east4", "subscriptions/stager-us-east4"},
-		{"us-east4", "", "c,d", "topics/settle-log-us-east4", "topics/records-us-east4", "subscriptions/c", "subscriptions/d"},
+		{"us-east4", []string{"-topics", "a,b"}, "topics/a", "topics/b",
+			"subscriptions/auditor-us-east4", "subscriptions/stager-us-east4"},
+		{"us-east4", []string{"-topics", "a,b", "-subscriptions", "c,d"}, "topics/a", "topics/b", "subscriptions/c", "subscriptions/d"},
+		{"us-east4", []string{"-subscriptions", "c,d"}, "topics/settle-log-us-east4", "topics/records-us-east4", "subscriptions/c", "subscriptions/d"},
 	} {
-		cfg := service.Config{Region: tc.region}
-		if err := nameLogs(&cfg, "p", tc.topics, tc.subs); err != nil {
+		cfg, fs := service.Config{Region: tc.region}, flag.NewFlagSet("fastpath", flag.ContinueOnError)
+		name := logFlags(fs)
+		if err := fs.Parse(tc.args); err != nil {
+			t.Fatal(err)
+		}
+		if err := name(&cfg, "p"); err != nil {
 			t.Fatalf("%+v: %v", tc, err)
 		}
 		got := [4]string{cfg.SettleTopic, cfg.RecordTopic, cfg.SettleSubscription, cfg.RecordSubscription}
