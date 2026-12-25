@@ -1425,7 +1425,8 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
 
             # Where .env cannot keep the key, the approval is not used up.
             blocked_cmd = "answer='{\"key\":\"sk-tr-old\"}'\n" + finish_cmd.replace("$(pwd | cksum", f"$(echo '{work.resolve()}' | cksum")
-            for kind in ("folder", "device", "read-only"):
+            # root may write a read-only file, so for root there is no such case
+            for kind in ("folder", "device", "read-only") if os.geteuid() else ("folder", "device"):
                 blocked = tmp_path / f"{kind}_{idx}"
                 blocked.mkdir()
                 if kind == "folder":
