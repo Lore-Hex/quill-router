@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException
 from google.api_core.exceptions import AlreadyExists, DeadlineExceeded
 from pydantic import ValidationError
 
-from tests.patience import HANG, HOLD
+from tests.patience import HANG, HOLD, no_waiting
 from tests.test_async_settle_drain import healthy
 from tests.test_async_settle_handler import (
     NOW,
@@ -830,7 +830,8 @@ def test_shutdown_bound_logs_remaining_once(env, ram, monkeypatch, caplog):
     monkeypatch.setattr(writer.thread, "join", join)
     try:
         with caplog.at_level(logging.INFO):
-            writer.close()
+            with no_waiting():  # for anything but its thread, which join() above sees
+                writer.close()
             assert waits == [.02]
             assert writer.thread.is_alive(), "close() waited for the stalled write"
             assert writer.lost == 1 and not writer.index

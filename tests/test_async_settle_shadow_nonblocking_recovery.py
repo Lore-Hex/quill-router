@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, no_waiting
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
 from tests.test_async_settle_shadow_release_accounting import BASE, CollisionGuard
@@ -189,8 +189,9 @@ def test_port_wait_is_explicit_and_bounded(worker):
         event = event_for(reservation)
         service.lock = probe
         def call():
-            return (service.port.finalize(reservation, event, worker=True) if worker else
-                    service.port.finalize(reservation, event))
+            with no_waiting():  # for anything but the lock, which the probe sees
+                return (service.port.finalize(reservation, event, worker=True) if worker else
+                        service.port.finalize(reservation, event))
         with ThreadPoolExecutor(max_workers=1) as pool:
             with real:
                 # Still held: timeout never invents a receipt.

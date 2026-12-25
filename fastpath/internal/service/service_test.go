@@ -1226,15 +1226,14 @@ func TestALeaseIsRenewedWhileItsOwnerRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, 3*cfg.Store.Window, "the lease renewed past its first expiry", func() (bool, error) {
+	// Three renewals at least: after a stop of the machine a single one moves the
+	// expiry as far.
+	eventually(t, 3*cfg.Store.Window, "the lease renewed three times and past its first expiry", func() (bool, error) {
 		l, _, err := s.ReadLease(ctx, ref)
-		return err == nil && l.State == "open" && l.Expiry.After(first.Expiry.Add(cfg.Store.Window)), err
+		asked, _ := gaps.seen()
+		return err == nil && asked > 3 && l.State == "open" && l.Expiry.After(first.Expiry.Add(cfg.Store.Window)), err
 	})
-	asked, longest := gaps.seen()
-	if asked < 2 {
-		t.Fatalf("the lease was renewed, and %d renewals were seen: is their transaction still tagged so?", asked)
-	}
-	if longest > cfg.Store.Window {
+	if _, longest := gaps.seen(); longest > cfg.Store.Window {
 		t.Errorf("%v went by before the owner asked for a renewal, and the lease's window is %v", longest, cfg.Store.Window)
 	}
 }
