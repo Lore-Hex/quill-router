@@ -238,55 +238,127 @@ async def test_async_resolve_runs_off_the_event_loop(
     every other request on the worker: the lookup runs in a thread and the
     loop keeps turning while it blocks."""
     import asyncio
-    import time
+    import contextlib
+    import threading
 
-    def slow_getaddrinfo(*_args: Any, **_kwargs: Any) -> list[Any]:
-        time.sleep(0.4)  # blocking on purpose: this is what a stuck resolver does
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.current_thread()
+    in_worker = asyncio.Event()
+    release = threading.Event()
+    loop_turned = False
+
+    def blocking_getaddrinfo(*_args: Any, **_kwargs: Any) -> list[Any]:
+        if threading.current_thread() is loop_thread:
+            # Would block the event loop; return fast so `loop_turned` fails.
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
+        loop.call_soon_threadsafe(in_worker.set)
+        release.wait()
         return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
 
-    monkeypatch.setattr(socket, "getaddrinfo", slow_getaddrinfo)
-    ticks = 0
+    monkeypatch.setattr(socket, "getaddrinfo", blocking_getaddrinfo)
 
-    async def heartbeat() -> None:
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.02)
-            ticks += 1
+    async def unblock_from_loop() -> None:
+        nonlocal loop_turned
+        await in_worker.wait()
+        loop_turned = True
+        release.set()
 
-    beat = asyncio.create_task(heartbeat())
+    unblocker = asyncio.create_task(unblock_from_loop())
     try:
         await aresolve_public_or_reject("slow.example")
     finally:
-        beat.cancel()
-    # ~20 ticks fit in 0.4s if the loop is free; a blocked loop yields ~0.
-    assert ticks >= 5, ticks
+        release.set()
+        unblocker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await unblocker
+    assert loop_turned is True
 
 
 @pytest.mark.asyncio
 async def test_async_resolve_is_bounded_by_a_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A lookup that never finishes is refused with 'URL host resolve failed'
+    under `RESOLVE_TIMEOUT_SECONDS`, driven by a deadline signal rather than
+    real seconds."""
+    import asyncio
+    import contextlib
     import threading
-    import time
+    from types import SimpleNamespace
 
     from trusted_router.services import safe_egress
 
-    monkeypatch.setattr(safe_egress, "RESOLVE_TIMEOUT_SECONDS", 0.2)
+    assert safe_egress.RESOLVE_TIMEOUT_SECONDS > 0
+    monkeypatch.setattr(safe_egress, "RESOLVE_TIMEOUT_SECONDS", 12.5)
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.current_thread()
+    entered = threading.Event()
+    exited = threading.Event()
     release = threading.Event()
+    lookup_started = asyncio.Event()
+    expire = asyncio.Event()
+    seen_timeouts: list[float | None] = []
 
     def blackholed(*_args: Any, **_kwargs: Any) -> list[Any]:
-        release.wait(5.0)
-        return []
+        assert threading.current_thread() is not loop_thread, "the lookup blocks the event loop"
+        entered.set()
+        loop.call_soon_threadsafe(lookup_started.set)
+        try:
+            release.wait()
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
+        finally:
+            exited.set()
+
+    async def signal_wait_for(aw: Any, timeout: float | None) -> Any:
+        seen_timeouts.append(timeout)
+        task = asyncio.create_task(aw)
+        expiry = asyncio.create_task(expire.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {task, expiry}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if task in done:
+                return task.result()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            raise TimeoutError
+        finally:
+            expiry.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await expiry
 
     monkeypatch.setattr(socket, "getaddrinfo", blackholed)
-    started = time.monotonic()
+    monkeypatch.setattr(
+        safe_egress,
+        "asyncio",
+        SimpleNamespace(to_thread=asyncio.to_thread, wait_for=signal_wait_for),
+    )
+
+    lookup = asyncio.create_task(aresolve_public_or_reject("blackhole.example"))
+    started = asyncio.create_task(lookup_started.wait())
     try:
+        # Whichever is first, so that a lookup that fails to start cannot hang.
+        await asyncio.wait({started, lookup}, return_when=asyncio.FIRST_COMPLETED)
+        assert not lookup.done()
+        assert seen_timeouts == [12.5]
+        assert not exited.is_set()
+        expire.set()
         with pytest.raises(HTTPException) as captured:
-            await aresolve_public_or_reject("blackhole.example")
+            await lookup
         assert captured.value.status_code == 400
-        assert time.monotonic() - started < 2.0
+        assert captured.value.detail["error"]["message"] == "URL host resolve failed"
+        assert not exited.is_set()
     finally:
-        release.set()  # let the worker thread finish so the run stays clean
+        release.set()
+        started.cancel()
+        if not lookup.done():
+            lookup.cancel()
+            with contextlib.suppress(asyncio.CancelledError, HTTPException):
+                await lookup
+        if entered.is_set():
+            exited.wait()
 
 
 @pytest.mark.parametrize(
