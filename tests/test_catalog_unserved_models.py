@@ -47,6 +47,7 @@ def test_the_public_list_omits_models_no_route_can_serve(client: TestClient) -> 
     assert client.get("/v1/models/count").json()["data"]["count"] == len(listed)
 
 
+@pytest.mark.live_catalog
 def test_rows_served_without_endpoints_of_their_own_stay_listed(client: TestClient) -> None:
     listed = {row["id"] for row in client.get("/v1/models").json()["data"]}
     # Routing pools are served by their members.

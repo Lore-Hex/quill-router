@@ -154,6 +154,7 @@ def test_catalog_has_no_unauthorized_closed_weight_route() -> None:
     assert offenders == []
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("endpoint_id", [
     "google/gemini-4-argon@gmi/byok",
     "google/gemini-3.8-flash@atlas-cloud/prepaid",

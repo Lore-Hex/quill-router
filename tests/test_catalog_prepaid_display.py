@@ -214,6 +214,7 @@ def test_dark_authoritative_manifest_rows_cannot_return_through_shared_snapshot(
         }
 
 
+@pytest.mark.live_catalog
 def test_dark_manifest_rows_cannot_return_as_prepaid_snapshot_routes() -> None:
     dark = _provider_manifest_dark_model_ids()
     endpoint_pairs = {
@@ -457,6 +458,7 @@ def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_53() -> None:
         assert endpoint_id in built or _delisted(endpoint_id), endpoint_id
 
 
+@pytest.mark.live_catalog
 def test_route_health_first_sweep_dead_routes_are_not_routable() -> None:
     flagged_routes = {
         ("openai/gpt-5.6-sol", "lightning"),

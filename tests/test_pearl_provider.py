@@ -162,6 +162,7 @@ def test_pearl_fetch_discovers_models_and_fails_one_bad_canary_closed(
     )
 
 
+@pytest.mark.live_catalog
 def test_pearl_catalog_is_prepaid_only_and_standard_privacy() -> None:
     provider = PROVIDERS["pearl"]
     assert provider.name == "Pearl Research Labs"

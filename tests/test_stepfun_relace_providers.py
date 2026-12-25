@@ -247,6 +247,7 @@ def test_relace_apply_probe_sends_its_documented_task_input() -> None:
     assert "relace/relace-apply-3" not in rotation_candidates(include_task_input=False).get("relace", [])
 
 
+@pytest.mark.live_catalog
 def test_every_probed_task_input_route_documents_its_input() -> None:
     """A task-input route the rotation probes must have the input its probe sends."""
     from trusted_router.catalog import MODELS

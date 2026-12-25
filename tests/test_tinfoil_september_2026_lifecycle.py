@@ -35,6 +35,7 @@ def test_retired_deepseek_route_cannot_be_restored(monkeypatch: pytest.MonkeyPat
     assert not provider_lifecycle.provider_model_retired("siliconflow", old, at=cutoff)
 
 
+@pytest.mark.live_catalog
 def test_deepseek_tinfoil_retirement_removes_both_usage_routes() -> None:
     if not catalog_predates(provider_lifecycle.TINFOIL_DEEPSEEK_V4_FLASH_RETIREMENT_AT):
         assert "deepseek/deepseek-v4-flash@tinfoil/prepaid" not in MODEL_ENDPOINTS

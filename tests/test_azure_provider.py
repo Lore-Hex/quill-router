@@ -1934,6 +1934,7 @@ def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
         assert (f"{model_id}@azure/byok" in built) == (model_id not in azure.DECISION_DEPLOYMENTS)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize(
     "model_id",
     [

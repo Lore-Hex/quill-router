@@ -25,6 +25,7 @@ def _serve_on_parasail(monkeypatch: pytest.MonkeyPatch, model_id: str, author: s
     serve_on_fixture_route(monkeypatch, model_id, "parasail", author=author, upstream_id=model_id)
 
 
+@pytest.mark.live_catalog
 def test_parasail_serverless_and_dedicated_routes_are_zdr(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

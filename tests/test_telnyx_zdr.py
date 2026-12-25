@@ -46,6 +46,7 @@ def test_telnyx_serves_glm_5_3() -> None:
     } == {"Credits", "BYOK"}
 
 
+@pytest.mark.live_catalog
 @pytest.mark.usefixtures("telnyx_glm_5_2")
 def test_telnyx_hosted_chat_routes_are_zdr_not_confidential() -> None:
     provider = PROVIDERS["telnyx"]

@@ -163,6 +163,7 @@ def test_the_settle_body_counts_are_the_ones_compared() -> None:
     assert gateway.normalized_prompt_accounting("amazon-bedrock", real, model_id="openai/gpt-x") == (4, 10, 4, 2)
 
 
+@pytest.mark.live_catalog
 def test_frozen_price_is_the_settle_price_for_every_credits_endpoint() -> None:
     credits = _credits()
     compared = Counter()

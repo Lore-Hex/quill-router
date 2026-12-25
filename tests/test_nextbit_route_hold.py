@@ -13,6 +13,7 @@ MODEL = "thedrummer/unslopnemo-12b-v4.1"
 NATIVE_ID = "unslopnemo:12b"
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("model", [MODEL, "undi95/remm-slerp-l2-13b", "sao10k/l3.3-70b-euryale-v2.3"])
 def test_unavailable_nextbit_alias_is_not_routable(model: str) -> None:
     assert not any(

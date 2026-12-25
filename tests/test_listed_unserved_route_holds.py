@@ -65,13 +65,17 @@ def test_stale_positive_catalog_cannot_restore_the_route(
     assert [endpoint.provider for endpoint in filtered.values()] == [other]
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize(("provider", "model", "native", "other", "other_native"), HELD)
 def test_held_route_is_not_public_or_a_synthetic_candidate(
     provider: str, model: str, native: str, other: str, other_native: str,
 ) -> None:
     assert not any(endpoint.provider == provider for endpoint in catalog.endpoints_for_model(model))
     assert model not in rotation_candidates().get(provider, [])
-    # A model hold leaves sibling probes running; a key hold stops all of them.
+
+
+@pytest.mark.parametrize("provider", [held[0] for held in HELD])
+def test_a_model_hold_leaves_sibling_probes_running_and_a_key_hold_stops_all(provider: str) -> None:
     if provider in PREPAID_PROVIDER_HOLD_REASONS:
         assert provider not in rotation_candidates()
     else:

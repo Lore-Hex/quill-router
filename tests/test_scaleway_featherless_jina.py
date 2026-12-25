@@ -396,6 +396,7 @@ def test_each_unproven_jina_model_must_answer_for_itself(
     assert set(refresh().values()) == {works}
 
 
+@pytest.mark.live_catalog
 def test_blocked_providers_remain_public_but_have_no_routes(client: TestClient) -> None:
     displayed = {provider.slug for provider in providers_for_display()}
     assert {"ovhcloud", "vultr"} <= displayed

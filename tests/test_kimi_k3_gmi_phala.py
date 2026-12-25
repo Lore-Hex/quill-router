@@ -365,6 +365,7 @@ def test_phala_glm_52_pass_through_is_standard_not_confidential() -> None:
     assert endpoint_e2ee(endpoint) is False
 
 
+@pytest.mark.live_catalog
 def test_phala_glm_53_pass_through_is_standard_not_confidential() -> None:
     # Privacy classification stays correct even while the dispatch route is held.
     assert "z-ai/glm-5.3-flash@phala/prepaid" not in MODEL_ENDPOINTS
