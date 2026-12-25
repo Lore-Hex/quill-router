@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,7 +59,7 @@ def test_it_runs_the_changed_files_that_were_not_excused_before(repo, monkeypatc
     commit(repo, {"tests/test_new.py": "2", "tests/test_café.py": "2", "tests/test_old.py": "2",
                   "tests/helper.py": "2"}, {"tests/test_old.py": 1})
     status, files = main(monkeypatch)
-    assert (status, files) == (0, ["tests/test_café.py", "tests/test_new.py", "tests/test_no_real_time.py"])
+    assert (status, sorted(files)) == (0, ["tests/test_café.py", "tests/test_new.py", "tests/test_no_real_time.py"])
     assert "still wait in real time: tests/test_old.py" in capsys.readouterr().out
 
 
@@ -83,6 +85,45 @@ def test_pytest_itself_says_what_passes(repo, monkeypatch, capfd, test: str, sta
     monkeypatch.setattr("sys.argv", ["stalls.py", "--every", "1000000", "--seed", "1", "--changed-since", "HEAD^"])
     assert stalls.main() == status
     assert ("every test was skipped or deselected here: tests/test_new.py\n" in capfd.readouterr().out) is said
+
+
+@pytest.mark.parametrize(("before", "status"), [("assert True", 0), ("assert False", 1)])
+def test_a_round_out_of_time_fails_only_for_what_failed(repo, monkeypatch, capfd, before: str, status: int) -> None:
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    commit(repo, {"tests/test_new.py": f"""
+import pathlib, time
+
+def test_first() -> None:
+    {before}
+
+def test_too_long() -> None:
+    pathlib.Path("reached").touch()
+    while True:
+        time.sleep(0.01)
+"""}, {"tests/test_old.py": 2})
+    monkeypatch.chdir(repo)
+    # Its hour is over when the second test runs.
+    clock = SimpleNamespace(monotonic=lambda: 3600.0 * (repo / "reached").exists(), sleep=time.sleep)
+    monkeypatch.setattr(stalls, "time", clock)
+    monkeypatch.setattr("sys.argv", ["stalls.py", "--every", "0.2", "--stall", "0", "--minutes", "60",
+                                     "--seed", "1", "--changed-since", "HEAD^"])
+    assert stalls.main() == status
+    assert "::notice::stopped after 60 minutes" in capfd.readouterr().out
+
+
+def test_a_round_that_ends_before_pytest_began_is_no_failure(repo, monkeypatch, capsys) -> None:
+    commit(repo, {"tests/test_new.py": "2"}, {"tests/test_old.py": 2})
+    monkeypatch.setattr(stalls, "run", lambda *_args, **_options: stalls.OUT_OF_TIME)
+    monkeypatch.setattr("sys.argv", ["stalls.py", "--minutes", "0", "--changed-since", "HEAD^"])
+    assert stalls.main() == 0
+    assert "0 tests tried" in capsys.readouterr().out
+
+
+def test_another_seed_begins_with_another_file(repo) -> None:
+    commit(repo, {f"tests/test_{n}.py": "2" for n in range(20)}, {"tests/test_old.py": 2})
+    orders = [stalls.changed_tests("HEAD^", seed, {}) for seed in range(8)]
+    assert orders[0] == stalls.changed_tests("HEAD^", 0, {})
+    assert len({order[0] for order in orders}) > 1 and {len(set(order)) for order in orders} == {stalls.MOST}
 
 
 @pytest.mark.parametrize("allowed", [{"tests/test_old.py": 3}, {"tests/test_old.py": 2, "tests/test_new.py": 1}])

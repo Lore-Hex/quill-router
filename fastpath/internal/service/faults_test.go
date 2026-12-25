@@ -2025,7 +2025,7 @@ const fastpathModulePrefix = "github.com/Lore-Hex/quill-router/fastpath/"
 type txTrace struct {
 	prevTxID string
 	node     string // whose transaction it is, where its statements say
-	canceled bool   // one of its calls was canceled
+	canceled bool   // one of its calls was canceled after its node was stopped
 	writes   []string
 	markPack string
 }
@@ -2176,8 +2176,17 @@ func (a *abortFirstCommitInterceptor) recordTxFailed(txID string, err error) {
 		return
 	}
 	a.mu.Lock()
-	a.txLocked(txID).canceled = true
+	a.canceledLocked(txID)
 	a.mu.Unlock()
+}
+
+// canceledLocked: only a cancellation that finds the node stopped can be the
+// work of that stop, which is announced before it is made. An earlier one is a
+// fault, however late the rollback comes.
+func (a *abortFirstCommitInterceptor) canceledLocked(txID string) {
+	if tr := a.txLocked(txID); a.stopped[tr.node] {
+		tr.canceled = true
+	}
 }
 
 // goroutineID names the calling goroutine. No other one ever gets the same id.
@@ -2197,7 +2206,7 @@ func (a *abortFirstCommitInterceptor) recordReadFailed(err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if txID, ok := a.renewing[goroutineID()]; ok {
-		a.txLocked(txID).canceled = true
+		a.canceledLocked(txID)
 	}
 }
 
@@ -2215,12 +2224,6 @@ func (a *abortFirstCommitInterceptor) checkRenewing(txID string) {
 	} else if renewing {
 		a.misattributed = append(a.misattributed, fmt.Sprintf("a read of %s, which is no renewal, during %s", txID, at))
 	}
-}
-
-// renewalCanceledLocked reports whether the stop of its node canceled a renewal
-// that is now rolled back.
-func (a *abortFirstCommitInterceptor) renewalCanceledLocked(tr *txTrace) bool {
-	return tr != nil && a.stopped[tr.node] && tr.canceled
 }
 
 func (a *abortFirstCommitInterceptor) recordTxWrite(txID, op, markPack string) {
@@ -2404,7 +2407,7 @@ func TestOnlyACanceledRenewalOfAStoppedNodeIsExcused(t *testing.T) {
 		}
 	}
 	for name, c := range map[string]struct {
-		running bool // nobody has stopped the node
+		running bool // the node is not stopped at first
 		do      func(a *abortFirstCommitInterceptor)
 		want    bool
 	}{
@@ -2412,6 +2415,14 @@ func TestOnlyACanceledRenewalOfAStoppedNodeIsExcused(t *testing.T) {
 		"in the context's own words":  {false, func(a *abortFirstCommitInterceptor) { read(a, context.Canceled) }, true},
 		"another of its calls":        {false, func(a *abortFirstCommitInterceptor) { a.recordTxFailed("aa", canceled) }, true},
 		"but nobody stopped the node": {true, func(a *abortFirstCommitInterceptor) { read(a, canceled) }, false},
+		"its read is canceled before the stop": {true, func(a *abortFirstCommitInterceptor) {
+			read(a, canceled)
+			a.stopping("node")
+		}, false},
+		"another of its calls is canceled before the stop": {true, func(a *abortFirstCommitInterceptor) {
+			a.recordTxFailed("aa", canceled)
+			a.stopping("node")
+		}, false},
 		"its read breaks":             {false, func(a *abortFirstCommitInterceptor) { read(a, internal) }, false},
 		"another of its calls breaks": {false, func(a *abortFirstCommitInterceptor) { a.recordTxFailed("aa", internal) }, false},
 		"its read is late":            {false, func(a *abortFirstCommitInterceptor) { read(a, status.Error(codes.DeadlineExceeded, "")) }, false},
@@ -2442,7 +2453,7 @@ func TestOnlyACanceledRenewalOfAStoppedNodeIsExcused(t *testing.T) {
 			c.do(a)
 			a.mu.Lock()
 			defer a.mu.Unlock()
-			if got := a.renewalCanceledLocked(a.txs["aa"]); got != c.want {
+			if got := a.txs["aa"].canceled; got != c.want {
 				t.Errorf("excused = %v, want %v", got, c.want)
 			}
 		})
@@ -2709,7 +2720,7 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 		tr := a.txs[txID]
 		if site == "internal/store:(*Store).markOpenPack" && tr != nil && tr.markPack != "" {
 			a.legalRollbacks = append(a.legalRollbacks, tr.markPack)
-		} else if site != "internal/store:(*Store).Renew" || !a.renewalCanceledLocked(tr) {
+		} else if site != "internal/store:(*Store).Renew" || (tr == nil || !tr.canceled) {
 			a.unexpectedRollbacks = append(a.unexpectedRollbacks, fmt.Sprintf("%s (tx=%s)", site, txID))
 		}
 		a.mu.Unlock()

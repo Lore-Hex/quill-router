@@ -47,13 +47,16 @@ async def async_until(condition: Callable[[], object], never: str = "it never be
 @contextmanager
 def no_waiting() -> Iterator[None]:
     """Fail if this thread sleeps or waits: for an event, a queue, a condition or
-    another thread. (A plain lock is out of reach: give the code one that looks
-    at how it is acquired.)"""
+    another thread, also when the code under test swallows the error. (A plain
+    lock is out of reach: give the code one that looks at how it is acquired.)"""
     here = threading.get_ident()
+    waited: list[str] = []
 
     def refusing(name: str, wait: Callable[..., Any]) -> Callable[..., Any]:
         def called(*args: Any, **kwargs: Any) -> Any:
-            assert threading.get_ident() != here, f"it waited: {name}{args[1:]}{kwargs or ''}"
+            if threading.get_ident() == here:
+                waited.append(f"{name}{args[args[:1] != () and name != 'sleep':]}{kwargs or ''}")
+                raise AssertionError(f"it waited: {waited[-1]}")
             return wait(*args, **kwargs)
 
         return called
@@ -67,3 +70,4 @@ def no_waiting() -> Iterator[None]:
     finally:
         for owner, name, original in originals:
             setattr(owner, name, original)
+    assert not waited, f"it waited: {', '.join(waited)}"

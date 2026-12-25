@@ -1928,7 +1928,20 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
         # zero lazy imports and completes cleanly within the shutdown wait.
         written: list[str] = []
         monkeypatch.setattr(shape_counts, "emit", lambda text: (written.append(text), len(text))[1])
+        passes, caller = shape_counts.FLUSHER._passes, threading.current_thread()
+        assert passes is not None
+        real_wait = passes.cond.wait
+        asked: list[float | None] = []
+
+        def wait(timeout: float | None = None) -> bool:
+            if threading.current_thread() is caller:
+                asked.append(timeout)
+                timeout = HANG  # a busy machine may take longer than the caller gives it
+            return real_wait(timeout)
+
+        monkeypatch.setattr(passes.cond, "wait", wait)
         assert shape_counts.FLUSHER.ask(shape_counts.SHUTDOWN_SECONDS) is True
+        assert all(timeout is not None and timeout <= shape_counts.SHUTDOWN_SECONDS for timeout in asked)
         assert _lines(written, "settle_shapes") == [{shape_counts.OLDER_NOT_ADMITTED: 1}]
         assert _lines(written, "heartbeat_verdicts") == [{"accepted": 1}]
         assert _lines(written, "leased_wire") == [{"authorize async=ticket": 1}]

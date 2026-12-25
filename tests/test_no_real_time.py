@@ -38,7 +38,7 @@ POSITIONS = {"wait": 0, "join": 0, "result": 0, "settimeout": 0, "timeout": 0, "
 HAND_OVER = frozenset({"to_thread", "submit", "partial", "run_in_executor", "run_sync"})
 WAITER = re.compile(r"(?:^|_)wait(?:_|$)|^_\w*_timeout$")
 LIMIT = re.compile(r"^timeout(?:_s|_seconds)?$")
-WAITING = re.compile(r"\b(?:monotonic|perf_counter|select|wait|join|acquire|sleep)\(")
+WAITING = re.compile(r"\b(?:monotonic|perf_counter|select|wait|join|acquire|sleep|result)\(|\bget\([^)]*timeout")
 CLOCK = re.compile(r"(?<![\w.])(?:time\.)?(?:monotonic|perf_counter|time\.time)\(\)")
 DURATION = re.compile(r"\b(?:elapsed|took)\b|(?<![.\w])waited\b")
 
@@ -201,6 +201,7 @@ def test_no_test_gains_a_real_time_limit() -> None:
     ("_read_line_timeout(reader, 5.0)", "short limit"),
     ("def look(timeout=5.0): return time.monotonic() + timeout", "short limit"),
     ("def look(*, timeout_seconds: float = 5): done.wait(timeout_seconds)", "short limit"),
+    ("def look(timeout=5.0): return queue.get(timeout=timeout)", "short limit"),
     ("assert time.monotonic() - started < 0.5", "stopwatch"),
     ("assert 0.1 <= elapsed < 2", "stopwatch"),
     ("assert waited < 2.5, waited", "stopwatch"),

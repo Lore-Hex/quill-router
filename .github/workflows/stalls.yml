@@ -31,10 +31,11 @@ jobs:
       - name: Sync
         run: uv sync --frozen
       # One round freezes a test that waits two seconds about twice in three
-      # times. When many files changed, each round takes another twelve.
+      # times. When many files changed, each round takes another twelve. A round
+      # ends after 12 minutes: the slowest files would take hours like this.
       - name: Run the changed tests three times, freezing them often
         run: |
           for round in 1 2 3; do
             uv run python scripts/ci/stalls.py --every 2 --seed "${{ github.run_number }}${round}" \
-              --changed-since HEAD^1
+              --minutes 12 --changed-since HEAD^1
           done

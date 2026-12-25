@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, no_waiting
 from trusted_router import workspace_billing_gate as gate_module
 from trusted_router.config import Settings
 from trusted_router.workspace_billing_gate import (
@@ -79,6 +79,12 @@ def _acquire(gate: FifoKeyedGate, subject: str = WS, **overrides: Any) -> tuple[
     options: dict[str, Any] = {"width": 1, "max_waiters": 8, "wait_seconds": LONG}
     options.update(overrides)
     return gate.acquire(subject, **options)
+
+
+def _refused_at_once(gate: FifoKeyedGate, subject: str = WS, **overrides: Any) -> tuple[int | None, Any]:
+    """The refusals report no wait whatever they did, so this looks for one."""
+    with no_waiting():
+        return _acquire(gate, subject, **overrides)
 
 
 def _pass_through(gate: FifoKeyedGate, subject: str = WS, **overrides: Any) -> threading.Thread:
@@ -176,7 +182,7 @@ def test_a_first_caller_counts_toward_the_same_waiter_cap() -> None:
     parked = [_pass_through(gate, max_waiters=2) for _ in range(2)]
     _until(lambda: gate.waiting(WS) == 2)
     # Going first is an order, not extra room: the cap is the workspace's.
-    token, passed = _acquire(gate, max_waiters=2, first=True)
+    token, passed = _refused_at_once(gate, max_waiters=2, first=True)
     assert token is None and passed.outcome == WAITERS_FULL and passed.queued == 2
     gate.release(WS, holder, width=1)
     for thread in parked:
@@ -234,7 +240,7 @@ def test_no_wait_budget_means_no_wait() -> None:
     gate = FifoKeyedGate()
     holder, _ = _acquire(gate)
     assert holder is not None
-    token, passed = _acquire(gate, wait_seconds=0.0)
+    token, passed = _refused_at_once(gate, wait_seconds=0.0)
     assert token is None and passed.outcome == NO_BUDGET and not passed.held
     assert passed.wait_seconds == 0.0
     assert gate.waiting(WS) == 0
@@ -247,7 +253,7 @@ def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once() 
     assert holder is not None
     waiters = [_pass_through(gate, max_waiters=2) for _ in range(2)]
     _until(lambda: gate.waiting(WS) == 2)
-    token, passed = _acquire(gate, max_waiters=2)
+    token, passed = _refused_at_once(gate, max_waiters=2)
     assert token is None
     assert (passed.outcome, passed.held, passed.queued) == (WAITERS_FULL, False, 2)
     assert passed.wait_seconds == 0.0
@@ -268,7 +274,7 @@ def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocke
         holders[subject] = token
     parked = [_pass_through(gate, subject) for subject in ("ws-a", "ws-b")]
     _until(lambda: gate.total_waiting() == 2)
-    token, passed = _acquire(gate, "ws-c")
+    token, passed = _refused_at_once(gate, "ws-c")
     assert token is None and passed.outcome == WAITERS_FULL
     assert gate.waiting("ws-c") == 0
     for subject, held in holders.items():
@@ -283,7 +289,7 @@ def test_the_map_is_bounded_and_a_caller_past_it_runs_ungated() -> None:
     first, _ = _acquire(gate, "ws-a")
     second, _ = _acquire(gate, "ws-b")
     assert first is not None and second is not None
-    token, passed = _acquire(gate, "ws-c")
+    token, passed = _refused_at_once(gate, "ws-c")
     assert token is None and passed.outcome == SUBJECTS_FULL and not passed.held
     assert gate.subjects() == 2
     gate.release("ws-a", first, width=1)
@@ -297,7 +303,7 @@ def test_a_leaked_slot_stops_counting_and_its_late_release_is_ignored() -> None:
     leaked, _ = _acquire(gate)
     assert leaked is not None
     now[0] += 59.0
-    token, passed = _acquire(gate, wait_seconds=0.0)
+    token, passed = _refused_at_once(gate, wait_seconds=0.0)
     assert token is None and passed.outcome == NO_BUDGET
     now[0] += 1.0
     token, passed = _acquire(gate)
@@ -315,7 +321,7 @@ def test_a_full_map_forgets_subjects_whose_only_holders_leaked() -> None:
     gate = FifoKeyedGate(max_subjects=1, abandoned_hold_seconds=60.0, clock=lambda: now[0])
     leaked, _ = _acquire(gate, "ws-a")
     assert leaked is not None
-    token, passed = _acquire(gate, "ws-b")
+    token, passed = _refused_at_once(gate, "ws-b")
     assert token is None and passed.outcome == SUBJECTS_FULL
     now[0] = 61.0
     token, passed = _acquire(gate, "ws-b")
@@ -427,7 +433,7 @@ def test_a_nested_transaction_of_the_same_workspace_does_not_wait_for_itself() -
     gate = FifoKeyedGate()
     with _gated(gate) as outer:
         assert outer.outcome == FREE
-        with _gated(gate) as inner:
+        with no_waiting(), _gated(gate) as inner:
             assert (inner.outcome, inner.held, inner.wait_seconds) == (REENTRANT, False, 0.0)
             assert gate.holders(WS) == 1
         # The inner exit must not give the outer slot back.

@@ -16,7 +16,9 @@ With --changed-since REF it runs the test files that differ from REF, as
 none of those that test_no_real_time.ALLOWED excused at REF. It fails if the
 change excuses more than REF did, and names the files whose tests were all
 skipped here, for want of a database say, or left out by the default markers:
-those it has not tried.
+those it has not tried. The seed also says which file goes first, and with
+--minutes N it stops after N: what was not reached is no failure, and the next
+round starts with another file.
 """
 
 from __future__ import annotations
@@ -39,6 +41,8 @@ MOST = 12
 # pytest's exit status when it collected without an error and ran no test: the
 # default markers leave out every test of the changed files.
 NOTHING_RAN = 5
+# run() stopped the command because its time was up.
+OUT_OF_TIME = -1
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -68,25 +72,40 @@ def changed_tests(ref: str, seed: int, excused: dict[str, int]) -> list[str]:
         print(f"stalls: not run, they still wait in real time: {' '.join(left)}")
     if len(files) > MOST:
         print(f"stalls: {MOST} of the {len(files)} changed test files, chosen by the seed")
-        files = sorted(random.Random(seed).sample(files, MOST))  # noqa: S311
-    return files
+    return random.Random(seed).sample(files, min(MOST, len(files)))  # noqa: S311 - which to try, not a secret
+
+
+def _cases(report: Path) -> list[ET.Element]:
+    if not report.exists():  # stopped before pytest had begun
+        return []
+    return list(ET.parse(report).iter("testcase"))  # noqa: S314 - written by the pytest run of main()
+
+
+def failed(report: Path) -> bool:
+    return any(case.find("failure") is not None or case.find("error") is not None for case in _cases(report))
 
 
 def never_ran(report: Path, files: list[str]) -> list[str]:
     """The files of which pytest's JUnit report has no test that was not skipped."""
-    cases = ET.parse(report).iter("testcase")  # noqa: S314 - written by the pytest run above
+    cases = _cases(report)
     ran = {f"{case.get('classname')}." for case in cases if case.find("skipped") is None}
     modules = {file: file.removesuffix(".py").replace("/", ".") + "." for file in files}
     return [file for file, module in modules.items() if not any(name.startswith(module) for name in ran)]
 
 
-def run(command: list[str], *, stall: float, every: float, seed: int) -> int:
+def run(command: list[str], *, stall: float, every: float, seed: int, seconds: float = float("inf")) -> int:
     chance = random.Random(seed)  # noqa: S311 - when to freeze a test run, not a secret
+    end = time.monotonic() + seconds
     child = subprocess.Popen(command, start_new_session=True)  # noqa: S603 - the caller's own command
     try:
         while True:
+            if (left := end - time.monotonic()) <= 0:
+                # As Ctrl-C does: pytest stops its workers and writes its report.
+                child.send_signal(signal.SIGINT)
+                child.wait()
+                return OUT_OF_TIME
             try:
-                return child.wait(timeout=chance.uniform(0.2, 2 * every))
+                return child.wait(timeout=min(left, chance.uniform(0.2, 2 * every)))
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGSTOP)
                 time.sleep(stall)
@@ -102,6 +121,7 @@ def main() -> int:
     parser.add_argument("--stall", type=float, default=7.0, help="seconds of each freeze")
     parser.add_argument("--every", type=float, default=7.0, help="mean seconds between freezes")
     parser.add_argument("--seed", type=int, default=random.randrange(1_000_000))  # noqa: S311
+    parser.add_argument("--minutes", type=float, default=float("inf"), help="stop after so many")
     parser.add_argument("--changed-since", metavar="REF", help="run the test files changed since REF")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -123,7 +143,10 @@ def main() -> int:
             command = [sys.executable, "-m", "pytest", "-q", "-n", "4", "--dist", "loadgroup", "-rf",
                        f"--junitxml={report}", *files]
             print(f"stalls: {args.stall:g} s about every {args.every:g} s, --seed {args.seed}", flush=True)
-            status = run(command, stall=args.stall, every=args.every, seed=args.seed)
+            status = run(command, stall=args.stall, every=args.every, seed=args.seed, seconds=60 * args.minutes)
+            if status == OUT_OF_TIME:
+                print(f"::notice::stopped after {args.minutes:g} minutes, {len(_cases(report))} tests tried")
+                return int(failed(report))
             if status == NOTHING_RAN:
                 status = 0
             if status == 0 and (skipped := never_ran(report, files)):
@@ -132,7 +155,7 @@ def main() -> int:
     if not command:
         parser.error("no command")
     print(f"stalls: {args.stall:g} s about every {args.every:g} s, --seed {args.seed}", flush=True)
-    return run(command, stall=args.stall, every=args.every, seed=args.seed)
+    return run(command, stall=args.stall, every=args.every, seed=args.seed, seconds=60 * args.minutes)
 
 
 if __name__ == "__main__":
