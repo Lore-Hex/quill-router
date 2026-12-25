@@ -7,6 +7,48 @@
 # the one account.
 locals {
   fastpath_second_region = "us-east4"
+  # Whether the first region's nodes are told their range (-region-range), and
+  # so count no other region's nodes among their own
+  # (docs/runbooks/fastpath-deploy.md, "The range of a region's nodes"). It is
+  # true, and each of them runs with it, before a node of the second is made.
+  fastpath_first_region_range = false
+  # What a node is given by its region and by nothing else. Its range is its
+  # region's subnet (vpc_flow_logs.tf), and the metadata here takes the place of
+  # the fleet's own (google_compute_instance.fastpath_node).
+  fastpath_cells = {
+    (local.fastpath_region) = {
+      release_bucket = google_storage_bucket.fastpath_releases.name
+      topics         = [google_pubsub_topic.fastpath_settle_log.name, google_pubsub_topic.fastpath_records.name]
+      subscriptions  = [google_pubsub_subscription.fastpath_auditor.name, google_pubsub_subscription.fastpath_stager.name]
+      metadata = {
+        for name, value in { fastpath-region-range = local.flow_log_subnets[local.fastpath_region] } : name => value
+        if local.fastpath_first_region_range
+      }
+    }
+    (local.fastpath_second_region) = {
+      release_bucket = google_storage_bucket.fastpath_second_releases.name
+      topics         = [for topic in ["settle-log", "records"] : google_pubsub_topic.fastpath_second[topic].name]
+      subscriptions  = [for reader in ["auditor", "stager"] : google_pubsub_subscription.fastpath_second[reader].name]
+      # The region's own control plane, and what that publishes for its edge.
+      # The two audits of the whole database are the first region's alone.
+      metadata = {
+        fastpath-fleet-audit         = "false"
+        fastpath-compare-records     = "false"
+        fastpath-region-range        = local.flow_log_subnets[local.fastpath_second_region]
+        fastpath-edge-upstream       = local.fastpath_second_edge_upstream
+        fastpath-edge-snapshot-url   = "${local.fastpath_second_edge_upstream}/internal/fastpath/routing-snapshot"
+        fastpath-edge-snapshot-plane = "gcp/${local.fastpath_second_region}"
+        fastpath-edge-policy-url     = "${local.fastpath_second_edge_upstream}/internal/fastpath/edge-policy"
+      }
+    }
+  }
+  fastpath_second_edge_upstream = "https://trusted-router-vsjf6qu4la-uk.a.run.app"
+  # A node's region is its zone's.
+  fastpath_zones = merge([
+    for region, cell in local.fastpath_cells : {
+      for zone in ["a", "b", "c"] : "${region}-${zone}" => merge(cell, { region = region })
+    }
+  ]...)
 }
 
 resource "google_pubsub_topic" "fastpath_second" {

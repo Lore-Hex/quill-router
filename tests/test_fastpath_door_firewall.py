@@ -44,7 +44,8 @@ def test_the_rules_cover_every_node_before_it_starts() -> None:
     us-central1's, and us-east4's before the second region's first node."""
     assert re.search(rf"^  fastpath_door_port +(= {PORT})$", TF, re.M)
     assert re.search(rf'^  fastpath_door_client_tag += "{TAG}"$', TF, re.M)
-    assert re.search(r'^  fastpath_door_ranges += \["10\.128\.0\.0/20", "10\.150\.0\.0/20"\]$', TF, re.M)
+    assert ("  fastpath_door_ranges = [for region in [local.fastpath_region, local.fastpath_second_region] : "
+            "local.flow_log_subnets[region]]\n") in TF
     nodes = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
     zones = re.findall(r'^    "tr-fastpath-\d+" += \{ zone = "([a-z0-9-]+)"', nodes, re.M)
     assert zones and {zone[:-2] for zone in zones} == {"us-central1"}

@@ -20,7 +20,7 @@ locals {
   fastpath_door_client_tag = "tr-fastpath-client"
   # The default network's subnet in us-central1, where each node is, and in
   # us-east4, where the second region's will be.
-  fastpath_door_ranges = ["10.128.0.0/20", "10.150.0.0/20"]
+  fastpath_door_ranges = [for region in [local.fastpath_region, local.fastpath_second_region] : local.flow_log_subnets[region]]
   # Whether the rule that refuses everyone else is on. Off, the two allow rules
   # change nothing: a network without an egress rule allows everything out.
   # docs/runbooks/fastpath-deploy.md, "The nodes' internal port", has what must

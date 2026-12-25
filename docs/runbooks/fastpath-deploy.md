@@ -2278,6 +2278,10 @@ the binary published is the one its `SHA256SUMS` names. The entry:
 }
 ```
 
+The same files are in `gs://tr-fp-releases-us-east4-quill-cloud-proxy`, for the
+second region's nodes. The workflow writes that bucket after this one, so before
+a pin that a node there is to take, the three commands print the same of it.
+
 An entry stays while a rollback may return to its release. A pin whose
 release has no entry, or a digest that is not 64 lowercase hex characters,
 fails the plan (the precondition on the nodes and the load generator) and
@@ -3694,6 +3698,42 @@ A node keeps the script it was created with (`ignore_changes =
 `fastpath-starved-leases` never passes the flag and runs the release's
 default, `log`: it takes `close` only once replaced ("For each node
 replaced").
+
+## The range of a region's nodes
+
+The member table says nothing of a node's region
+(`docs/design/fast-admission-regions.md`, section 5). A node that is given
+`-region-range`, its region's subnet, counts another as its own cell's only if
+its address is in it. Without the flag it counts them all, which is right while
+one region has nodes.
+
+So `fastpath_first_region_range` (`infra/fastpath_second_region.tf`) is true,
+and every node of us-central1 runs with it, before a node of us-east4 is made.
+The unit passes it only on a node made from the script that reads
+`fastpath-region-range`, and the pinned release has to take the flag:
+
+1. A release that takes `-region-range` is pinned ("Pinning a release"), and
+   `fastpath_first_region_range` is set to `true`, in one change or in this
+   order. Nothing that runs changes.
+2. New nodes take the places of those that run ("A flag the unit passes", with
+   its order). One node with the flag beside one without it is harmless: both
+   addresses are in the range.
+3. **Gate:** on every node this prints `10.128.0.0/20`:
+
+   ```bash
+   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | grep -x -A1 -e -region-range | tail -1
+   ```
+
+The way back is `false` and new nodes again, and only while us-east4 has no
+node.
+
+A node of us-east4 is given its range from the first, with what else its region
+decides (`local.fastpath_cells`): the topics and subscriptions, the bucket that
+it installs from, the control plane behind its edge, and `false` for the two
+audits that look at the whole database (`-fleet-audit`, `-compare-records`),
+which us-central1's nodes run. It is behind no balancer until
+`fastpath_edge_regions` (`infra/fastpath_edge_backend.tf`) names its region.
+What else has to be true before the first is made is in the design's section 9.
 
 ## The decide cache's wait
 
