@@ -879,9 +879,9 @@ class Settings(BaseSettings):
     wallet_signup_enabled: bool = False
 
     # Advertise the one-command coding-agent login flow (/auth.md, /llms.txt,
-    # homepage block, /docs/agent-setup panel). Off by default until the CLI
-    # command is published; the /auth/agent endpoints themselves stay on.
-    agent_login_public: bool = False
+    # homepage block, /docs/agent-setup panel). The command is in the npm package
+    # since 0.14.0. Off hides the texts; the /auth/agent endpoints stay on.
+    agent_login_public: bool = True
 
     # Hourly abuse tripwires (services/abuse_tripwires.py): shared client
     # sessions across workspaces and first-week single-model spend. Alert

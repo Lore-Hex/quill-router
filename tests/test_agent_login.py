@@ -1165,10 +1165,9 @@ def test_agent_login_public_flag_gates_all_discovery_but_endpoints_stay_on(
     request.addfinalizer(brand_theme.brand_theme.cache_clear)
     monkeypatch.delenv("TR_AGENT_LOGIN_PUBLIC", raising=False)
 
-    # Default (off): all discovery surfaces hidden, /auth/agent endpoints still work.
-    default_settings = Settings(environment="test", storage_backend="memory")
-    assert default_settings.agent_login_public is False
-    with TestClient(create_app(default_settings, init_observability=False)) as off_client:
+    # Off: all discovery surfaces hidden, /auth/agent endpoints still work.
+    off_settings = Settings(environment="test", storage_backend="memory", agent_login_public=False)
+    with TestClient(create_app(off_settings, init_observability=False)) as off_client:
         assert off_client.get("/auth.md").status_code == 404
         for path in ("/llms.txt", "/docs/llms.txt", "/docs/llms-full.txt"):
             assert "## Get an API key in one command" not in off_client.get(path).text, path
@@ -1183,8 +1182,9 @@ def test_agent_login_public_flag_gates_all_discovery_but_endpoints_stay_on(
         assert off_client.post("/v1/auth/keys", json={"code_verifier": v}).status_code == 202
         assert off_client.get("/auth/agent", params={"code_challenge": _pkce_challenge(v)}).status_code == 401
 
-    # Public (on): /auth.md, /llms.txt, homepage block, /docs/agent-setup panel all visible.
-    pub_settings = Settings(environment="test", storage_backend="memory", agent_login_public=True)
+    # On, the default: /auth.md, /llms.txt, homepage block, /docs/agent-setup panel all visible.
+    pub_settings = Settings(environment="test", storage_backend="memory")
+    assert pub_settings.agent_login_public is True
     with TestClient(create_app(pub_settings, init_observability=False)) as on_client:
         auth_resp = on_client.get("/auth.md")
         assert auth_resp.status_code == 200
