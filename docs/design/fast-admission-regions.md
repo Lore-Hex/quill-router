@@ -127,14 +127,19 @@ refuses it too**, in its own transaction. An owner decides only while its lease
 stands. One that was cut off, and is back after weeks, would otherwise renew
 it, and decide open holds without the settle that was lost.
 
-A lease whose end is stored goes on as today, whatever its age. Its owner's
-records were all applied when the end was set, and what is left, the drain log
-and its holds, is in Spanner.
+**The auditor is done with a refused lease, as it is with one stopped at a
+gap.** It neither reads it again and again nor keeps its deliveries, which would
+fill the slots that other leases need.
 
-The refused lease stays reserved until an operator has looked. Its records are
-in the archive, which deletes nothing. A refill asks for a gap, though, and for
-a lease younger than 31 days. What to do with an older one is a person's
-decision, as the design has it.
+A lease whose end is stored goes on as today, whatever its age. Every record of
+its owner up to that end was applied when the end was set, a later one does not
+count, and what is left, the drain log and its holds, is in Spanner.
+
+The refused lease stays reserved until an operator has looked. The archive
+deletes nothing that it has. But its own subscription keeps a message for 31
+days too, so what it could not take in that time is not there either. A refill
+asks for a gap, and for a lease younger than 31 days. What to do with an older
+one is a person's decision, as the design has it.
 
 - An owner admits on a lease for an hour at most, and a lease is closed some
   hours after its grant. One that is 25 days old is always a fault.
