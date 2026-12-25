@@ -41,8 +41,10 @@ These need no run to be seen.
   | `tr_lease_winners_by_work` | when a pack was finished | about 470 |
 
   The first index has two such places, one for the open reservations and one for
-  the settled. Stage 1 shows whether any of these places fills its server by 5,000
-  a second. If none does, all four hold at least that. If one does, it can be that
+  the settled. Stage 1 shows whether any of these places fills its server on the
+  way to 5,000 a second. One that does not holds at least the writes that it got in
+  the run, which is what is written down: fewer than in the table if the run fell
+  short, and refunds have no rows anyway. If one does, it can be that
   no single index is to blame: Spanner's statistics are of splits, with the names
   of the indexes in each, and one split can hold parts of several. Then the run
   names those that it can be and those that it cannot, and what would tell them
@@ -60,8 +62,10 @@ These need no run to be seen.
 - **Every auditor does the whole fleet's work.** Each node sweeps all packs whose
   work is not done, ticks all leases that drain and retires all that closed. With
   two nodes that costs at most double. With forty, a node added adds nothing. The
-  work is being divided by lease. Correctness does not rest on the division, since
-  the work can be done twice without harm.
+  packs' work, which grows with the requests, is being divided by lease.
+  Correctness does not rest on the division, since the work can be done twice
+  without harm. Ticks and retirement grow with the leases only and stay with every
+  auditor. What they cost in ten nodes shows in the processor time by statement.
 - **Two workers a node are too few.** In run 20 a transaction that writes a pack's
   records took 23 to 35 ms and one that marks it done 23 to 24 ms. A worker does
   them one after the other, so at best about 20 packs a second, and fewer with a
@@ -70,15 +74,17 @@ These need no run to be seen.
   for the database, so more workers cost the node little, but eight on each of two
   nodes once pushed the database's processor time from 33% to 47% while they
   cleared a backlog. The number becomes a flag.
-- **A subscriber has at most 1,000 messages out, and commits its leases one after
-  another.** An auditor gives a message back when the commit that has it is done.
-  It commits all leases with something new in rounds, a second apart when they are
-  short, and each lease takes about five calls to the database in turn. In run 20
-  there was one workspace, so a round had few leases. With 50 to an auditor and
-  some 7 ms a call a round is near two seconds, and 1,000 messages out are then
-  about 500 a second for the node. That is what run 1 asks of it, and half of what
-  run 2 does. A longer round does no harm by itself, since a pack then holds more.
-  So the limit becomes a flag as well, and the round's time is measured.
+- **An auditor commits its leases one after another, with a fixed number of
+  messages out.** It gives a message back when the commit that has it is done. It
+  commits all leases with something new in rounds, and each lease takes several
+  calls to the database in turn. A lease without a request has something new as
+  well: its owner sends a checkpoint of it at each renewal, about every five
+  seconds, and in run 20 one workspace had 13 leases open at the end. So with many
+  workspaces a round can take seconds, and 1,000 messages out can then hold a node
+  back. An owner that renews its leases reads the drain log of each in turn too. How
+  many leases there are at this load nobody has measured, and the plan does not
+  guess. The limit becomes a flag, the test's nodes get much room, and the rounds,
+  the renewals and the leases in them are measured.
 - **One workspace has one owner.** The number of shards is one flag for all
   workspaces, and production leaves it at one. An owner takes as many leases as
   it needs, so the limit is what one node carries, and not one lease (section 7).
@@ -136,24 +142,23 @@ is not here, and an open row keeps its lease from retiring.
 | 1 | 5,000 | 500 | 3 | 10 | 20 min from 1,000 up, 10 min at 5,000, full | 10 min, full |
 | 2 | 5,000 | 500 | 3 | 5 | 5 min from 1,000 up, 5 min at 5,000, full | 10 min, full |
 
-- Run 0a repeats run 20. The release is not run 20's, which still wrote empty
-  packs and did the auditors' work twice, so its cost is written beside run 20's
-  and explained, and no fixed distance between them passes or fails. Run 0b shows
-  what a marked request's rows add. **Its measured bytes give the price of runs 1
+- Runs 0a and 0b differ in the rows alone, so 0b shows what a marked request's rows
+  add. Run 0a is close to run 20 and not a repeat of it: the release no longer
+  writes empty packs or does the auditors' work twice, and each request holds its
+  money two seconds longer (section 5). Run 20's cost is written beside it, and no
+  distance between them passes or fails. **Its measured bytes give the price of runs 1
   and 2 before they start, and its processor time the number of Spanner nodes they
   need**: above 28% on its one node, three would be over 45% at 5,000 a second. If
   either comes to more than was agreed, they are asked for again.
-- Run 1 has 500 a second for each node, which is what run 20 had. Run 0b's times
-  say what the nodes need: as many workers as packs a second for a node times the
-  time that one takes, and as many messages out as the node's rate times the
-  length of a commit round with its share of the leases. Each gets twice that,
-  since both only wait for the database. By run 20's times that is about 6
-  workers, more with a full settle's rows, and about 2,000 messages. The ten
-  minutes at the full rate before the count show whether it is enough. If the
-  unfinished packs or a subscription still grow at their end, the run stops there,
-  says which, and is asked for again with other numbers and its price (section 8).
+- Run 1 has 500 a second for each node, which is what run 20 had. In runs 1 and 2 a
+  node has 16 workers and 10,000 messages out, the most that its flag takes, so
+  that these two settings are not what stops it. What production's should be comes
+  out of what is measured. The ten minutes at the full rate before the count show
+  whether it is enough. If the unfinished packs or a subscription still grow at
+  their end, the run stops there, says which, and is asked for again with other
+  numbers and its price (section 8).
 - Run 2 has 1,000 a second for each node, which no run had with every node in
-  every role, and its settings by the same rule from run 1's times. It shows how
+  every role. It shows how
   many nodes stage 2 needs, but only if the nodes were the limit: a run in which
   the database was full first, or in which the commit rounds grew longer than the
   messages out allow, says that instead.
@@ -178,9 +183,12 @@ with its cause, and is not run again until something was changed.
 
 - **Everything has its time in the plan.** Before a run each generation is given
   the moment at which it starts, and the moment at which its terminal is due: its
-  start, the length that the mix gives it, and at least two seconds. Nothing that
-  happens in the run moves either. So a generation that waits for a grant, for its
-  rows or for the generator itself is late, and is counted as late.
+  start, the length that the mix gives it, and two seconds, the same two for every
+  one from the first to the last. The plan is checked before the run starts: in
+  each counted minute at least 99.5% of the rate starts and at least 99.5% of it
+  falls due. Nothing that happens in the run moves either moment. So a generation
+  that waits for a grant, for its rows or for the generator itself is late, and is
+  counted as late.
 - **The rate was carried, in every minute.** In each counted minute at least 99.9%
   of the generations planned for it were started in it, and at least 99% of them
   admitted. The plan is the measure and not what the generators that reported had
@@ -203,8 +211,9 @@ with its cause, and is not run again until something was changed.
   terminal until each has its final answer: `recorded` is not one, and one left
   without fails the run. Then, for the whole run and not only the counted time, each
   admitted authorization is compared by its id with the winner that the database
-  holds, both ways. The kind and the charge are the ones that the generator sent,
-  without an exception. None is missing, none is there twice, and none is there
+  holds, both ways. What the generator sent, what its final answer said and what the
+  database holds are the same kind and the same charge, without an exception. None is
+  missing, none is there twice, and none is there
   that no generator had. Counts by workspace would let one lost decision and one
   unexpected one hide each other. The booked charges are the sum of the winners',
   to the microdollar, and the audit has no problem and no fault usage.
@@ -220,10 +229,11 @@ with its cause, and is not run again until something was changed.
   front door's part of the design's target (section 3 there), which counts the
   gateway's too. How long the rows take is written beside it.
 - **What held it, if something did.** The age and number of undelivered messages
-  of both subscriptions, the messages out, the time of a commit round and the
-  number of unfinished packs say where work waited. They pass or fail nothing by
-  themselves. A subscriber that is full can mean too low a limit or a slow
-  database, and the round's time tells which.
+  of both subscriptions, the messages out, the number of unfinished packs and the
+  times of section 6 say where work waited. They pass or fail nothing by themselves.
+  A long round alone does not say why: it can have many leases, a slow database or
+  commits that were tried again, and the records are staged by another subscriber
+  with transactions of its own. A cause is named only when these numbers show it.
 - **The database has room.** High-priority processor time is under 45%, and no
   split is hot in Spanner's split statistics for more than one of their intervals.
   An average hides one full split. The ranges that the four indexes write to are
@@ -236,7 +246,7 @@ with its cause, and is not run again until something was changed.
 
 ## 6. What has to be written first
 
-1. **The auditors' work divided by lease**, and their number of workers and the
+1. **The packs' work divided by lease**, and the auditors' number of workers and the
    messages a subscriber has out as flags (section 2).
 2. **The generator.** It takes a share of the rate and of the workspaces, so that
    several machines can work together, gives some workspaces more than others, and
@@ -253,10 +263,12 @@ with its cause, and is not run again until something was changed.
    both sides, and each pack's time.
 4. **The measurements**, one reading a minute, kept with the run: both topics and
    both subscriptions (messages, bytes, age, undelivered, given back, messages out
-   for each node), the time
-   that a round of commits takes, packs written and finished, the database's
-   processor time by priority and by statement tag, its bytes replicated to other
-   regions, and its split statistics.
+   for each node). Of the rounds of commits: their time, leases and batches, and how
+   many leases had only a checkpoint. The time of an owner's renewal with the drain
+   logs that it reads, of the staging, and of each kind of transaction. Packs
+   written and finished, and leases open. The database's processor time by priority
+   and by statement tag, its bytes replicated to other regions, and its split
+   statistics.
 5. **One command** that joins the reports, the comparison and the measurements and
    gives the verdict of section 5, line by line.
 6. **The workspaces.** A command that writes funded ones and their keys into the
