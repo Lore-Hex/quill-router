@@ -310,13 +310,16 @@ def test_a_metric_is_read_only_after_whole_answers(tmp_path: Path, reader: str, 
 
 def test_the_sizes_are_a_tenth_and_then_all_as_the_design_has_them() -> None:
     text = " ".join(SECTION.split())
-    assert "**Then the sizes**: a tenth (`10`), and then all (`100`)" in text
-    assert "all is answered only after the tenth's window is closed off" in text
+    assert "**Then the sizes**: a tenth (`10`), and then all (`100`), with a half (`50`) between them when" in text
+    assert "no size begins before the window of the one before it is closed off" in text
+    assert "has had a day or more is then read with `--size --tenth` in 2 below" in text
+    assert "The next size is a half, and not all, and is read without `--tenth`" in text
     assert "E is a tenth minute four hours or more after S" in text
     assert "`--size-end` with E in place of `--day-end`" in text
     design = " ".join((ROOT / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8").split())
     assert "Go answers settles, 10%, then all (§8: step 11 has no size of one workspace)" in design
-    assert "Steps 8 and 11 are the exceptions" in design
+    assert "Steps 8, 11, 12 and 14 each have two sizes, a tenth and then all, with a half between them when" in design
+    assert "The size after it is then a half and not all, and the half needs the numbers of a size" in design
 
 
 def test_the_policies_that_stop_a_size_are_deployed() -> None:
