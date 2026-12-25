@@ -1297,7 +1297,8 @@ func TestTheTickerDrainsAndTicks(t *testing.T) {
 
 // TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone: a ticker neither drains
 // an expired one nor ticks a draining one, and a runtime that gets its
-// records books none, tells a person once and acknowledges them.
+// records books none, acknowledges none and tells a person once, so that the
+// lease's own region's runtime books them.
 func TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone(t *testing.T) {
 	f := newRuntimeFixture(t)
 	ctx := context.Background()
@@ -1321,8 +1322,8 @@ func TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone(t *testing.T) {
 	first, second := on(t, f.ref, settle(1, "a", 40, 0)), on(t, f.ref, settle(2, "b", 7, 0))
 	handleAll(elsewhere, first, second)
 	round(elsewhere)
-	if got := acks(first, second); !slices.Equal(got, []int{1, 1}) {
-		t.Fatalf("acknowledged: %v, want [1 1]", got)
+	if got := acks(first, second); !slices.Equal(got, []int{0, 0}) || elsewhere.pendingCount.Load() != 0 || elsewhere.pendingBytes.Load() != 0 {
+		t.Fatalf("acknowledged: %v, want none; kept %d records, %d bytes", got, elsewhere.pendingCount.Load(), elsewhere.pendingBytes.Load())
 	}
 	if got := f.alerted(); !slices.Equal(got, []string{AlertOtherRegion}) {
 		t.Fatalf("alerts = %v, want %q once", got, AlertOtherRegion)
@@ -1331,10 +1332,11 @@ func TestALeaseOfAnotherRegionIsItsOwnAuditorsAlone(t *testing.T) {
 		t.Fatalf("the lease after another region's runtime: %+v %v", row, err)
 	}
 	own := f.runtime()
-	handleAll(own, on(t, f.ref, settle(1, "a", 40, 0)))
+	handleAll(own, first, second)
 	round(own)
-	if row, _, err := f.s.ReadLease(ctx, f.ref); err != nil || row.CommitVersion != 1 {
-		t.Fatalf("the lease after its own region's runtime: %+v %v", row, err)
+	if row, _, err := f.s.ReadLease(ctx, f.ref); err != nil || row.CommitVersion != 1 || row.Consumed != 47 ||
+		!slices.Equal(acks(first, second), []int{1, 1}) {
+		t.Fatalf("the lease after its own region's runtime: %+v %v, acknowledged %v", row, err, acks(first, second))
 	}
 	tk.cfg.Region = "us-central1"
 	tk.round(ctx)

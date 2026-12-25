@@ -88,8 +88,8 @@ func (d delivered) Ack()                 { d.d.Ack() }
 type Config struct {
 	Store Store
 	// Region is the settle log's region. A lease of another region is its
-	// own auditors' alone: the runtime refuses its records and tells a person
-	// (AlertOtherRegion).
+	// own auditors' alone: the runtime books none of its records, leaves each
+	// in the log, and tells a person (AlertOtherRegion).
 	Region string
 	// Skew is the skew allowance: a tick at or past a lease's fence F plus
 	// it is the fence tick (§4.8).
@@ -251,9 +251,11 @@ type Runtime struct {
 // After a refused or failed write the member is read again and they are
 // applied to it again, as Pub/Sub would deliver them again from the first
 // not acknowledged (AuditorCommit's Reread), so the runtime never asks for
-// a record again itself. A lease that is done (closed, stopped at a gap, of
-// another region, or none) has its records acknowledged as they come: none
-// is booked.
+// a record again itself. A lease that is done (closed, stopped at a gap, or
+// none) has its records acknowledged as they come: none is booked. One of
+// another region is done too, and none of its records is acknowledged: which
+// of the two regions is wrong the runtime cannot tell, and if it is its own,
+// another member books them.
 type held struct {
 	mu         sync.Mutex
 	id         string
@@ -261,6 +263,7 @@ type held struct {
 	lease      *Lease
 	pending    []*handled
 	done       bool
+	elsewhere  bool
 	doneAt     time.Time
 	recovering bool
 	// A draining lease's drain log is read past cursor, the timestamp of
@@ -490,7 +493,9 @@ func (rt *Runtime) handle(ctx context.Context, d Delivery) {
 	}
 	defer h.mu.Unlock()
 	if h.done {
-		d.Ack()
+		if !h.elsewhere {
+			d.Ack()
+		}
 		return
 	}
 	r, err := record.Decode(d.Data())
@@ -639,9 +644,9 @@ func (rt *Runtime) load(ctx context.Context, h *held) bool {
 			rt.finish(h)
 			return false
 		case err == nil && loaded.Lease.Region != rt.cfg.Region:
-			// No node publishes one here, so it is a fault: nothing of it is
-			// booked, and the archive keeps the record.
+			// The node that granted it or this one has a wrong region.
 			rt.cfg.Alert(h.id, AlertOtherRegion)
+			h.elsewhere = true
 			rt.finish(h)
 			return false
 		case err == nil && (loaded.Lease.State == "closed" || loaded.Lease.GapSeq.Valid):
@@ -1224,7 +1229,7 @@ func (rt *Runtime) stopAtGap(ctx context.Context, h *held, i int) bool {
 }
 
 // finish marks a lease done: none of its records is booked, so each is
-// acknowledged, those kept and those to come.
+// acknowledged, those kept and those to come, unless it is another region's.
 func (rt *Runtime) finish(h *held) {
 	h.done, h.lease, h.doneAt = true, nil, time.Now()
 	h.applied = 0
@@ -1236,7 +1241,8 @@ func (rt *Runtime) finish(h *held) {
 	rt.ack(h, len(h.pending))
 }
 
-// ack acknowledges the first n records kept.
+// ack acknowledges the first n records kept, and keeps them no more. Another
+// region's lease has its records left to the log, which delivers each again.
 func (rt *Runtime) ack(h *held, n int) {
 	if n <= 0 {
 		return
@@ -1244,7 +1250,9 @@ func (rt *Runtime) ack(h *held, n int) {
 	var removedBytes int64
 	for _, x := range h.pending[:n] {
 		removedBytes += int64(len(x.d.Data()))
-		x.d.Ack()
+		if !h.elsewhere {
+			x.d.Ack()
+		}
 	}
 	h.pending = slices.Delete(h.pending, 0, n)
 	h.applied = max(0, h.applied-n)

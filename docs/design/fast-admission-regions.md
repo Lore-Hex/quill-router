@@ -173,8 +173,8 @@ has it.
 3. **A lease is fenced, audited, drained and closed in its own region.** The
    scan for expired leases takes the region into its statement, as the scan for
    draining ones has it, so that neither cell fences the other's leases or
-   fills the other's page. An auditor refuses a lease of another region, and
-   pages. A read of one lease by its key is not bound by this: a front door
+   fills the other's page. An auditor books nothing of a lease of another
+   region, leaves its records in the log, and pages. A read of one lease by its key is not bound by this: a front door
    that takes a terminal, the drain log's append and the stager of records all
    read leases of either region. What a person does about that page with two
    cells is written, and reviewed as this is, before the second cell's first
