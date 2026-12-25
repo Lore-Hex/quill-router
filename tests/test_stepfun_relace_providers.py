@@ -8,6 +8,7 @@ import pytest
 
 from scripts.pricing import refresh
 from scripts.pricing.providers import relace, stepfun
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog_data import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
     PROVIDER_JURISDICTION_CN,
@@ -206,7 +207,7 @@ def test_stepfun_and_relace_serve_their_routes(model_id: str, provider) -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
     _models, endpoints = _supplemental_provider_models_and_endpoints()
-    assert f"{model_id}@{provider.SLUG}/prepaid" in endpoints
+    assert_still_served(f"{model_id}@{provider.SLUG}/prepaid", endpoints)
 
 
 def test_stepfun_and_relace_refresh_credentials_are_narrowly_wired() -> None:

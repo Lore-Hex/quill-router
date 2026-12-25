@@ -21,6 +21,7 @@ from tests.pinned_manifests import (
     PARASAIL_QWEN_3_5_397B,
     build_manifest_rows,
 )
+from tests.provider_holds import assert_still_served
 from trusted_router import catalog_ingest, provider_lifecycle
 from trusted_router.catalog import (
     ADVISOR_CATALOG_MODEL_ORDERS,
@@ -464,8 +465,8 @@ def test_native_provider_catalogs_still_serve_their_lineups(
 
     assert len(provider_model_ids) >= min_model_count
     for model_id in sample_ids:
-        assert f"{model_id}@{provider}/prepaid" in MODEL_ENDPOINTS
-        assert f"{model_id}@{provider}/byok" in MODEL_ENDPOINTS
+        assert_still_served(f"{model_id}@{provider}/prepaid")
+        assert_still_served(f"{model_id}@{provider}/byok")
 
 
 def test_novita_native_catalog_preserves_every_eligible_manifest_row() -> None:
@@ -3073,7 +3074,7 @@ def test_model_shape_without_routes_uses_its_own_cache_rate(monkeypatch, model_c
     ],
 )
 def test_the_routes_these_rules_were_written_against_are_still_served(endpoint_id: str) -> None:
-    assert endpoint_id in MODEL_ENDPOINTS, f"{endpoint_id} is no longer served"
+    assert_still_served(endpoint_id)
 
 
 @pytest.mark.provider_health
