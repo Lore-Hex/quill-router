@@ -417,8 +417,8 @@ def test_unknown_host_is_never_reflected_into_absolute_urls() -> None:
         _request("attacker.example"),
         settings,
     )
-    assert body.success_url == "https://trustedrouter.com/billing/success"
-    assert body.cancel_url == "https://trustedrouter.com/billing"
+    assert body.success_url == "https://trustedrouter.com/console/credits?checkout=success"
+    assert body.cancel_url == "https://trustedrouter.com/console/credits?checkout=cancel"
 
 
 def test_checkout_defaults_follow_allowed_alias() -> None:
@@ -434,10 +434,10 @@ def test_checkout_defaults_follow_allowed_alias() -> None:
         settings,
     )
 
-    assert stripe_body.success_url == "https://allyrouter.com/billing/success"
-    assert stripe_body.cancel_url == "https://allyrouter.com/billing"
-    assert paypal_body.success_url == "https://allyrouter.com/billing/paypal/success"
-    assert paypal_body.cancel_url == "https://allyrouter.com/billing/paypal/cancel"
+    assert stripe_body.success_url == "https://allyrouter.com/console/credits?checkout=success"
+    assert stripe_body.cancel_url == "https://allyrouter.com/console/credits?checkout=cancel"
+    assert paypal_body.success_url == "https://allyrouter.com/console/credits/paypal/capture"
+    assert paypal_body.cancel_url == "https://allyrouter.com/console/credits?checkout=cancel"
 
 
 def test_wallet_challenge_uses_alias_siwe_domain(client: TestClient) -> None:
@@ -797,3 +797,30 @@ def test_console_uses_attested_api_alias(client: TestClient) -> None:
 
     assert response.status_code == 200
     assert "https://api.allyrouter.com/v1" in response.text
+
+
+@pytest.mark.parametrize("payment_method", ["auto", "paypal", "adyen", "stablecoin", "ach"])
+def test_checkout_defaults_are_pages_this_app_serves(client: TestClient, payment_method: str) -> None:
+    """A buyer who pays, or backs out, must land on a page that exists. The
+    defaults were /billing/... addresses that nothing served (404 after paying)."""
+    body = _checkout_body_with_first_party_returns(
+        CheckoutRequest(amount="20", payment_method=payment_method),
+        _request("trustedrouter.com"),
+        Settings(environment="test"),
+    )
+    for url in (body.success_url, body.cancel_url):
+        assert url is not None
+        target = urlsplit(url)
+        assert target.netloc == "trustedrouter.com"
+        response = client.get(f"{target.path}?{target.query}", follow_redirects=False)
+        # The console asks a signed-out buyer to sign in; it never answers 404.
+        assert (response.status_code, response.headers["location"]) == (302, "/?reason=signin"), url
+
+
+def test_paypal_default_return_is_the_page_that_captures_the_order() -> None:
+    body = _checkout_body_with_first_party_returns(
+        CheckoutRequest(amount="20", payment_method="paypal"),
+        _request("trustedrouter.com"),
+        Settings(environment="test"),
+    )
+    assert body.success_url == "https://trustedrouter.com/console/credits/paypal/capture"

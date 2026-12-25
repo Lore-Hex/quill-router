@@ -137,8 +137,8 @@ def create_paypal_checkout_session(
         raise api_error(400, "PayPal checkout is not configured", ErrorType.BAD_REQUEST)
 
     order_request_id = f"tr-paypal-order-{uuid.uuid4().hex}"
-    success_url = body.success_url or f"https://{settings.trusted_domain}/billing/paypal/success"
-    cancel_url = body.cancel_url or f"https://{settings.trusted_domain}/billing/paypal/cancel"
+    success_url = body.success_url or f"https://{settings.trusted_domain}/console/credits/paypal/capture"
+    cancel_url = body.cancel_url or f"https://{settings.trusted_domain}/console/credits?checkout=cancel"
     order = _paypal_post(
         settings,
         "/v2/checkout/orders",

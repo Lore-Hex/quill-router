@@ -273,7 +273,7 @@ def register_billing_routes(router: APIRouter) -> None:
         body = await json_body(request)
         try:
             return_url = validate_billing_return_url(
-                str(body.get("return_url") or f"{request_control_origin(request, settings)}/billing")
+                str(body.get("return_url") or f"{request_control_origin(request, settings)}/console/credits")
             )
         except ValueError as exc:
             raise api_error(400, "return_url must be a valid absolute HTTP(S) URL", ErrorType.BAD_REQUEST) from exc
@@ -353,16 +353,16 @@ def _checkout_body_with_first_party_returns(
     request: Request,
     settings: Settings,
 ) -> CheckoutRequest:
-    origin = request_control_origin(request, settings)
+    # The console's own return pages. PayPal's is the one that captures the
+    # approved order: without it the buyer is never charged or credited.
+    credits_page = f"{request_control_origin(request, settings)}/console/credits"
+    default_cancel = f"{credits_page}?checkout=cancel"
     if body.payment_method == "paypal":
-        default_success = f"{origin}/billing/paypal/success"
-        default_cancel = f"{origin}/billing/paypal/cancel"
+        default_success = f"{credits_page}/paypal/capture"
     elif body.payment_method == "adyen":
-        default_success = f"{origin}/billing/adyen/return"
-        default_cancel = f"{origin}/billing"
+        default_success = f"{credits_page}?checkout=processing"
     else:
-        default_success = f"{origin}/billing/success"
-        default_cancel = f"{origin}/billing"
+        default_success = f"{credits_page}?checkout=success"
     return body.model_copy(
         update={
             "success_url": body.success_url or default_success,

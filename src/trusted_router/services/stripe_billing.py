@@ -127,8 +127,8 @@ def create_checkout_session(
         raise api_error(404, "Workspace not found", ErrorType.NOT_FOUND)
     refuse_topup_if_abuse_paused(workspace)
 
-    success_url = body.success_url or f"https://{settings.trusted_domain}/billing/success"
-    cancel_url = body.cancel_url or f"https://{settings.trusted_domain}/billing"
+    success_url = body.success_url or f"https://{settings.trusted_domain}/console/credits?checkout=success"
+    cancel_url = body.cancel_url or f"https://{settings.trusted_domain}/console/credits?checkout=cancel"
     amount_cents = dollars_to_cents(body.amount)
     amount_microdollars = amount_cents * 10_000
     stablecoin_requested = body.payment_method in {"stablecoin", "crypto", "usdc"}
