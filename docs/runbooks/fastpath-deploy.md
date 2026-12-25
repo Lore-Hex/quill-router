@@ -682,7 +682,11 @@ Raise `fastpath_edge_settle_weight` (`infra/fastpath_edge_backend.tf`) one
 step at a time: `0 -> 1 -> 5 -> 50 -> 100`. Each step is a one-line change
 merged and applied through `.github/workflows/infra-apply.yml`, whose plan is
 `0 to add, 1 to change, 0 to destroy` on `google_compute_url_map.control`
-with the 24 s route timeout untouched.
+with the 24 s route timeout untouched. A step to 100, or away from it, changes
+one more thing in place: it switches the policy **TR Fast path: no settle
+compared** on or off (`infra/fastpath_alerts.tf`). After a step to 100, confirm
+that `logging.googleapis.com/user/fastpath_settle_compared` has a point later
+than the apply: until then the policy watches nothing.
 
 Before each step:
 
@@ -1733,7 +1737,9 @@ To stop routing settles through the edge at any point:
    deploy through `.github/workflows/deploy-production.yml`.
 2. Set `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`,
    merge, and let `.github/workflows/infra-apply.yml` apply (`0 to add, 1 to
-   change, 0 to destroy` on `google_compute_url_map.control`). Because
+   change, 0 to destroy` on `google_compute_url_map.control`; from 100 it is `2
+   to change`, the second being the policy **TR Fast path: no settle compared**,
+   which it switches off). Because
    `trusted-router-control-terminal-c1-backend` remains in the weighted rule
    at weight `0` even when the edge is at `100`, setting
    `fastpath_edge_settle_weight = 0` sends 100% of `/internal/gateway/settle`
@@ -1841,7 +1847,11 @@ That is all that is done in a hurry, and it leaves two things as they were:
   watchdog and the URL map script read as they do today's map. Removing the
   weighted settle rule in `infra/control_lb_url_map.tf` (and
   `fastpath_edge_settle_weight` in `infra/fastpath_edge_backend.tf`) must be
-  accompanied in the same change by reversing the route assertions that pin
+  accompanied in the same change by `on = false` for `settle` in
+  `fastpath_compared` (`infra/fastpath_alerts.tf`), which reads the weight and
+  keeps its entry, as the apply refuses to delete a policy, and in its test
+  (`tests/test_fastpath_standing_comparison.py`,
+  `test_a_minute_in_which_one_was_compared_is_counted`); and by reversing the route assertions that pin
   that weighted rule: `tests/test_control_lb_deadlines.py`
   (`test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices`,
   `test_each_weight_accepts_every_runbook_step_and_rejects_other_weights`),
@@ -2121,7 +2131,9 @@ What is left out of it, for this route:
   ([fastpath-terminal-counts.md](fastpath-terminal-counts.md), "`edge_heartbeats`").
 - **The route's 24 s at weight 0.** It stays, as the settle route's does, and
   goes only with the weighted rule, whose assertions are in the same four test
-  files.
+  files, and whose weight `fastpath_compared`'s `heartbeat` reads
+  (`infra/fastpath_alerts.tf`): `on = false` in its place, there and in
+  `tests/test_fastpath_standing_comparison.py`.
 - **A release from before step 12's readers** (`f2d71bb2e`) is not given to a
   node by the way back alone: "Stopping heartbeat marks, and going back" comes
   first.
