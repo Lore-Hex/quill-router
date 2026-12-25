@@ -12,8 +12,9 @@ import (
 // heartbeatAt sends a heartbeat to its owner, and if this front door cannot
 // reach it, through a peer within PeerWait; one this node owns goes through
 // none (peer). Both calls end with hops, the request's answer budget
-// (budget), which New fits both full waits in. It reports whether an owner
-// answered. A request that ended is no evidence that its owner is
+// (budget), which New fits both full waits in. An owner of another region is
+// asked once alone, and is evidence of nothing (Config.Elsewhere). It reports
+// whether an owner answered. A request that ended is no evidence that its owner is
 // unreachable, nor is a call the budget left less than its wait (hop): the
 // budget ran out, not the owner's wait or the peer's.
 func (f *FrontDoor) heartbeatAt(ctx, hops context.Context, env Envelope, req OwnerHeartbeat) (HeartbeatAnswer, bool) {
@@ -29,6 +30,9 @@ func (f *FrontDoor) heartbeatAt(ctx, hops context.Context, env Envelope, req Own
 	}
 	if !full {
 		f.tally.short()
+		return HeartbeatAnswer{}, false
+	}
+	if f.elsewhere(env.Owner) {
 		return HeartbeatAnswer{}, false
 	}
 	f.failedHere(env.Owner)
@@ -71,7 +75,9 @@ func (f *FrontDoor) checkAt(_, hops context.Context, env Envelope, req OwnerHear
 // this front door cannot reach it, through a peer within PeerWait; one this
 // node owns goes through none (peer). With allowPeer false (SettleByOwner),
 // no peer is asked and no lease revocation evidence is recorded, since no peer
-// checked the owner. Both calls end with hops, as a heartbeat's do (heartbeatAt).
+// checked the owner. An owner of another region is asked once alone, and is
+// evidence of nothing (Config.Elsewhere). Both calls end with hops, as a
+// heartbeat's do (heartbeatAt).
 // It answers the owner's answer, or why there is none, the drain log row's
 // cause: unreachable, when no owner answered within its wait, or budget,
 // when the answer budget left a call that did not answer less than its
@@ -102,6 +108,9 @@ func (f *FrontDoor) terminalAt(ctx, hops context.Context, env Envelope, req Owne
 		f.tally.short()
 		return OwnerTerminalAnswer{}, budget
 	}
+	if f.elsewhere(env.Owner) {
+		return OwnerTerminalAnswer{}, unreachable
+	}
 	f.failedHere(env.Owner)
 	if !allowPeer {
 		return OwnerTerminalAnswer{}, unreachable
@@ -128,6 +137,11 @@ func (f *FrontDoor) terminalAt(ctx, hops context.Context, env Envelope, req Owne
 	}
 	f.unreachedAnywhere(env)
 	return OwnerTerminalAnswer{}, unreachable
+}
+
+// elsewhere says whether the owner is another region's.
+func (f *FrontDoor) elsewhere(owner string) bool {
+	return f.cfg.Elsewhere != nil && f.cfg.Elsewhere(owner)
 }
 
 // peer is the front door a request whose owner this one cannot reach is
@@ -186,12 +200,13 @@ func (f *FrontDoor) RelayTerminal(ctx context.Context, owner string, req OwnerTe
 }
 
 // relayed keeps what a relay's call to the owner showed: a reach, or a
-// call that failed here, unless the relay's request ended first.
+// call that failed here, unless the relay's request ended first or the owner
+// is another region's.
 func (f *FrontDoor) relayed(ctx context.Context, owner string, err error) {
 	switch {
 	case err == nil:
 		f.reached(owner)
-	case ctx.Err() == nil:
+	case ctx.Err() == nil && !f.elsewhere(owner):
 		f.failedHere(owner)
 	}
 }
