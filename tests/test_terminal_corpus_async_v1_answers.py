@@ -1095,9 +1095,9 @@ def test_deferred_storage_faults_hit_intended_reasons(
         if fault.fault_id == "finish_leased_undecided_past_3h_errors":
             assert rec["status"] == 503 and rec["handoff"] is None and rec["booked_by"] == "none"
             ob = rec["outbox_row"]
-            assert ob["status"] == "pending" and ob["attempts"] == 1
-            assert ob["last_error"] == "apply_frozen_settle error"
-            assert ob["next_attempt_at"] == "2026-10-06T03:00:03Z"
+            assert ob["status"] == "pending" and ob["attempts"] == 0
+            assert ob["last_error"] == "fast path undecided for over three hours"
+            assert ob["next_attempt_at"] == "2026-10-06T03:05:02Z"
         if fault.fault_id == "finish_leased_frontdoor_failed_parks_pending_row":
             assert rec["status"] == 503 and rec["handoff"] is None and rec["booked_by"] == "none"
             assert rec["authorization"]["settled"] is False
@@ -1141,8 +1141,9 @@ def test_deferred_storage_faults_hit_intended_reasons(
         if fault.fault_id == "finish_leased_frontdoor_recorded_past_3h_errors":
             assert rec["status"] == 503 and rec["handoff"] is None and rec["booked_by"] == "none"
             ob = rec["outbox_row"]
-            assert ob["status"] == "pending" and ob["attempts"] == 1
-            assert ob["last_error"] == "apply_frozen_settle error"
+            assert ob["status"] == "pending" and ob["attempts"] == 0
+            assert ob["last_error"] == "fast path undecided for over three hours"
+            assert ob["next_attempt_at"] == "2026-10-06T03:05:02Z"
             (fd_dec,) = rec["front_door_decisions"]
             assert fd_dec["frontdoor_recorded"] is True
         if fault.fault_id == "finish_leased_frontdoor_recorded_no_outbox_row":

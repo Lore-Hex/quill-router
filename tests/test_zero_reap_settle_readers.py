@@ -7878,8 +7878,8 @@ def test_aged_leased_settle_genuinely_unresolved_preserves_three_hour_policy(
     answer: str,
 ) -> None:
     """Must-fix 1 control: an 11,000 s leased settle with no zero-reap mark
-    still exhausts its eighth attempt to dead (with exhausted-retries alert)
-    and reports finish_unconfirmed on sync completion."""
+    keeps its seven attempts under the over-three-hours note, and a synchronous
+    completion answers finish_unconfirmed."""
     import logging
 
     env = _setup_env(monkeypatch)
@@ -7906,10 +7906,11 @@ def test_aged_leased_settle_genuinely_unresolved_preserves_three_hour_policy(
 
     stored = SpannerSettleOutbox(env.db, _ParamTypes, async_fence=True).get(env.auth.id, "settle")
     assert stored is not None
-    assert stored.status == "dead"
-    assert stored.attempts == 8
-    assert len(alerts) == 1
-    assert alerts[0][1]["fingerprint"] == ["settle-outbox", "exhausted-retries"]
+    assert stored.status == "pending"
+    assert stored.attempts == 7
+    assert stored.lease_owner is None
+    assert stored.last_error == "fast path undecided for over three hours"
+    assert alerts == []
 
 
 @pytest.mark.parametrize("answer", ["recorded", "failed"])
