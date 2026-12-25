@@ -2458,6 +2458,29 @@ func TestOnlyACanceledRenewalOfAStoppedNodeIsExcused(t *testing.T) {
 			}
 		})
 	}
+	t.Run("the first call of a second try, begun on its own, is canceled", func(t *testing.T) {
+		a := newAbortFirstCommitInterceptor(false)
+		a.stopping("node")
+		id := []byte{0xcc}
+		if err := a.unary(t.Context(), "", &sppb.BeginTransactionRequest{}, &sppb.Transaction{Id: id}, nil,
+			func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		renewal := &sppb.ExecuteBatchDmlRequest{
+			Transaction: &sppb.TransactionSelector{Selector: &sppb.TransactionSelector_Id{Id: id}},
+			Statements: []*sppb.ExecuteBatchDmlRequest_Statement{{Params: &structpb.Struct{
+				Fields: map[string]*structpb.Value{"node": structpb.NewStringValue("node")}}}},
+		}
+		if err := a.unary(t.Context(), "", renewal, &sppb.ExecuteBatchDmlResponse{}, nil,
+			func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error { return canceled }); err != canceled {
+			t.Fatalf("unary returned %v, want %v", err, canceled)
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if !a.txs["cc"].canceled {
+			t.Error("the stop canceled the renewal, and its rollback is not excused")
+		}
+	})
 }
 
 func formatProtoValue(v *structpb.Value) string {
@@ -2688,6 +2711,11 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 	case *sppb.ExecuteBatchDmlRequest:
 		txID := hex.EncodeToString(r.GetTransaction().GetId())
 		prev := txSelectorPrevID(r.GetTransaction())
+		// Begun on its own, as a second try is, the transaction has an id
+		// before this call, which may be the one that is canceled.
+		for _, stmt := range r.GetStatements() {
+			a.recordTxNode(txID, stmt.GetParams().GetFields()["node"].GetStringValue())
+		}
 		err := invoker(ctx, method, req, reply, cc, opts...)
 		if err == nil {
 			if resp, ok := reply.(*sppb.ExecuteBatchDmlResponse); ok {

@@ -1193,39 +1193,18 @@ func admitted(t *testing.T, gw frontdoor.Gateway, ws, request string, owner net.
 	return sealed, e
 }
 
-// TestALeaseIsRenewedWhileItsOwnerRuns: the owner asks for its lease's first
-// renewal within the lease's window, and renews it a window ahead, so it stays
-// open past its first expiry. How often it asks is TestRunRenewsEveryRenewEvery's.
+// TestALeaseIsRenewedWhileItsOwnerRuns: the owner renews its lease a window
+// ahead, again and again, so it stays open past its first expiry, and never
+// lets a window go by before it asks for the next renewal. How often it asks
+// is TestRunRenewsEveryRenewEvery's.
 func TestALeaseIsRenewedWhileItsOwnerRuns(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
 	}
 	ctx := context.Background()
-	// The time this process ran, in steps: a ticker drops what a stop of the
-	// machine left unread, so a stop, however long, is one step.
-	const step = 100 * time.Millisecond
-	var ran, asked atomic.Int64
-	ticker := time.NewTicker(step)
-	defer ticker.Stop()
-	go func() {
-		for {
-			select {
-			case <-ticker.C:
-				ran.Add(1)
-			case <-t.Context().Done():
-				return
-			}
-		}
-	}()
-	asked.Store(-1)
-	db, err := emulator.Client(ctx, "spike", option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(
-		func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker,
-			opts ...grpc.CallOption) error {
-			if r, ok := req.(*sppb.ExecuteBatchDmlRequest); ok && strings.Contains(r.GetRequestOptions().GetTransactionTag(), "renew") {
-				asked.CompareAndSwap(-1, ran.Load())
-			}
-			return invoker(ctx, method, req, reply, cc, opts...)
-		})))
+	var gaps renewalGaps
+	go gaps.run(t.Context())
+	db, err := emulator.Client(ctx, "spike", option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(gaps.unary)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1237,7 +1216,7 @@ func TestALeaseIsRenewedWhileItsOwnerRuns(t *testing.T) {
 	start(t, cfg, Clients{Spanner: db, PubSub: pubSub(t)})
 	gw := frontdoor.Gateway{Client: &http.Client{Timeout: 10 * time.Second}, Base: "http://" + ln.Addr().String()}
 	_, e := admitted(t, gw, ws, "r1", ln)
-	since := ran.Load()
+	gaps.begin()
 	s, err := store.New(shared, cfg.Store)
 	if err != nil {
 		t.Fatal(err)
@@ -1251,12 +1230,83 @@ func TestALeaseIsRenewedWhileItsOwnerRuns(t *testing.T) {
 		l, _, err := s.ReadLease(ctx, ref)
 		return err == nil && l.State == "open" && l.Expiry.After(first.Expiry.Add(cfg.Store.Window)), err
 	})
-	if asked.Load() < 0 {
-		t.Fatal("the lease was renewed, and no renewal was seen: is its transaction still tagged so?")
+	asked, longest := gaps.seen()
+	if asked < 2 {
+		t.Fatalf("the lease was renewed, and %d renewals were seen: is their transaction still tagged so?", asked)
 	}
-	if took := time.Duration(asked.Load()-since) * step; took > cfg.Store.Window {
-		t.Errorf("the first renewal was asked for %v after the lease was there, and its window is %v", took, cfg.Store.Window)
+	if longest > cfg.Store.Window {
+		t.Errorf("%v went by before the owner asked for a renewal, and the lease's window is %v", longest, cfg.Store.Window)
 	}
+}
+
+// renewalGaps measures how long an owner leaves its leases alone: from when one
+// renewal is answered, or begin, until it asks for the next. How long Spanner
+// takes is not in it, and neither is a stop of the machine: the time is counted
+// in steps of a ticker of this process, which drops those that a stop, however
+// long, left unread.
+type renewalGaps struct {
+	mu       sync.Mutex
+	ran      int // steps so far
+	since    int // the step at which the gap under way began
+	begun    bool
+	longest  int
+	renewals int
+}
+
+const renewalGapStep = 100 * time.Millisecond
+
+func (g *renewalGaps) run(ctx context.Context) {
+	ticker := time.NewTicker(renewalGapStep)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			g.mu.Lock()
+			g.ran++
+			g.mu.Unlock()
+		}
+	}
+}
+
+// begin starts the first gap, unless a renewal was asked for already.
+func (g *renewalGaps) begin() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.begun {
+		g.since, g.begun = g.ran, true
+	}
+}
+
+func (g *renewalGaps) seen() (renewals int, longest time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.begun { // the one under way
+		g.longest = max(g.longest, g.ran-g.since)
+	}
+	return g.renewals, time.Duration(g.longest) * renewalGapStep
+}
+
+func (g *renewalGaps) unary(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker,
+	opts ...grpc.CallOption) error {
+	tagged, ok := req.(interface{ GetRequestOptions() *sppb.RequestOptions })
+	if !ok || !strings.Contains(tagged.GetRequestOptions().GetTransactionTag(), "renew") {
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+	g.mu.Lock()
+	if _, asks := req.(*sppb.ExecuteBatchDmlRequest); asks {
+		g.renewals++
+		if g.begun {
+			g.longest = max(g.longest, g.ran-g.since)
+		}
+	}
+	g.mu.Unlock()
+	err := invoker(ctx, method, req, reply, cc, opts...)
+	g.mu.Lock()
+	g.since, g.begun = g.ran, true
+	g.mu.Unlock()
+	return err
 }
 
 // TestAnUnreachableOwnersLeaseIsRevoked: three nodes, and a lease whose

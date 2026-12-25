@@ -122,6 +122,8 @@ def _short_limit(call: ast.Call, name: str) -> bool:
     # queue.get(True, 5), and not mapping.get(key, 5).
     if limit is None and name == "get" and len(call.args) == 2 and _is_true(call.args[0]):
         limit = call.args[1]
+    if limit is None and name == "put" and len(call.args) == 3 and _is_true(call.args[1]):
+        limit = call.args[2]
     # real_wait(5), _read_line_timeout(fd, 5), _wait_until(ready, timeout=2): a wait under another name.
     helper = name not in WAITS and WAITER.search(name) is not None
     limits = call.args if helper and limit is None else [limit]
@@ -234,6 +236,7 @@ def test_no_test_gains_a_real_time_limit() -> None:
     ("assert time.monotonic() < started + 5", "stopwatch"),
     ("item = answers.get(True, 5)", "short limit"),
     ("answers.put(item, timeout=2)", "short limit"),
+    ("answers.put(item, True, 2)", "short limit"),
     ("assert release.wait(HANG)", "hold with HOLD"),
     ("self._resume.wait(timeout=HANG)", "hold with HOLD"),
 ])

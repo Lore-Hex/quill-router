@@ -359,7 +359,8 @@ test("a stalled Turnstile script holds a sign-in for at most ten seconds", async
   await metamask.click();
   // Its wait starts with the script's request; from here only this test moves the clock.
   await expect.poll(() => seen.scriptLoads.length).toBe(1);
-  await page.clock.runFor(60_000);
+  // Ten seconds, and no more after them: what is left of the sign-in waits for nothing.
+  await page.clock.runFor(10_000);
 
   await expect(page).toHaveURL(/\/signed-in$/);
   expect(await page.evaluate(() => sessionStorage.getItem("signature asked at"))).toBe("2026-01-01T01:00:10.000Z");
