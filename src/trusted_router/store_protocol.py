@@ -1612,6 +1612,7 @@ class TypedBillingStore(Protocol):
         pricing_snapshot: str | None = ...,
         stage_d_reason: str | None = ...,
         stage_d_prompt_tokens: int | None = ...,
+        peanut_open_ms: int | None = ...,
         stage_d_max_output_tokens: int | None = ...,
         stage_d_boot_kid: str | None = ...,
         invocation_nonce: str | None = ...,

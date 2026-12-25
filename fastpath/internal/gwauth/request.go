@@ -11,6 +11,7 @@ package gwauth
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"math/big"
 	"regexp"
 	"strings"
@@ -34,8 +35,8 @@ type Request struct {
 	// Dump is §7 step 1: the declared fields present and not null, with
 	// their defaults, strings stripped, then the extras whose value is not
 	// null; body order, defaults last. cache_affinity_key,
-	// cache_affinity_explicit, idempotency_key_source and gateway_request_id
-	// are excluded, as the schema excludes them.
+	// cache_affinity_explicit, idempotency_key_source, gateway_request_id
+	// and peanut_open_ms are excluded, as the schema excludes them.
 	Dump    pyjson.Object
 	Routing routingsnapshot.Request
 	// Model is body.model stripped (identity under
@@ -270,6 +271,7 @@ var requestLogID = regexp.MustCompile(`^rlog_[0-9a-f]{32}$`)
 
 // declared is every field of schemas.GatewayAuthorizeRequest.
 var declared = map[string]field{
+	"peanut_open_ms":            {kind: kindInt, optional: true, bounded: true, min: 1, max: math.MaxInt64, strict: true, exclude: true},
 	"speech_input_characters":   {kind: kindInt, optional: true, bounded: true, min: 1, max: 60_000},
 	"speech_input_bytes":        {kind: kindInt, optional: true, bounded: true, min: 1, max: 1024, strict: true},
 	"transcription_duration_ms": {kind: kindInt, optional: true, bounded: true, min: 1, max: 600_000, strict: true},
