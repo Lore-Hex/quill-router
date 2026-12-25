@@ -279,9 +279,10 @@ async def test_async_resolve_runs_off_the_event_loop(
     assert loop_turned is True
 
 
+@pytest.mark.parametrize("bound", [0.25, 12.5])
 @pytest.mark.asyncio
 async def test_async_resolve_is_bounded_by_a_timeout(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, bound: float
 ) -> None:
     """A lookup that never finishes is refused with 'URL host resolve failed'
     under `RESOLVE_TIMEOUT_SECONDS`, driven by a deadline signal rather than
@@ -295,7 +296,7 @@ async def test_async_resolve_is_bounded_by_a_timeout(
 
     # Long enough for a slow nameserver, short enough for a request that waits.
     assert 1 <= safe_egress.RESOLVE_TIMEOUT_SECONDS <= 15
-    monkeypatch.setattr(safe_egress, "RESOLVE_TIMEOUT_SECONDS", 12.5)
+    monkeypatch.setattr(safe_egress, "RESOLVE_TIMEOUT_SECONDS", bound)
 
     loop = asyncio.get_running_loop()
     loop_thread = threading.current_thread()
@@ -348,14 +349,14 @@ async def test_async_resolve_is_bounded_by_a_timeout(
         # Whichever is first, so that a lookup that fails to start cannot hang.
         await asyncio.wait({started, lookup}, return_when=asyncio.FIRST_COMPLETED)
         assert not lookup.done()
-        assert seen_timeouts == [12.5]
+        assert seen_timeouts == [bound]
         assert not exited.is_set()
         expire.set()
         with pytest.raises(HTTPException) as captured:
             await lookup
         assert captured.value.status_code == 400
         assert captured.value.detail["error"]["message"] == "URL host resolve failed"
-        assert seen_timeouts == [12.5], "the lookup was tried again"
+        assert seen_timeouts == [bound], "the lookup was tried again"
         assert not exited.is_set()
     finally:
         release.set()
