@@ -98,7 +98,7 @@ from google.api_core.exceptions import (  # noqa: E402
 )
 from pydantic import ValidationError  # noqa: E402
 
-from scripts.fastpath import affinity_rule  # noqa: E402
+from scripts.fastpath import affinity_rule, vector_files  # noqa: E402
 from tests.fakes.spanner import _FakeTransaction, _SpannerModule, make_fake_store  # noqa: E402
 from tests.test_fastpath_frontdoor import _Door, _transport  # noqa: E402
 from trusted_router import (  # noqa: E402
@@ -3127,10 +3127,15 @@ def internal_models() -> list[str]:
     return sorted({MONITOR_MODEL_ID, *(m.id for m in MODELS.values() if m.internal_only)})
 
 
-def render_cases() -> str:
+def render_cases(part: int = 1, parts: int = 1) -> str:
+    """The file, or with `parts` what it would be with every parts-th case only."""
     header_policy = edge_policy_body(DEFAULT_POLICY, DEFAULT_KEY, ROUTING._instant(INSTANTS["peak"]))
     rows = []
-    for case in sorted(cases(), key=lambda c: c["name"]):
+    selected = sorted(cases(), key=lambda c: c["name"])
+    names = [case["name"] for case in selected]
+    if len(set(names)) != len(names):
+        raise AssertionError("case names must be unique")
+    for case in selected[part - 1::parts]:
         at = ROUTING._instant(case["_at"])
         policy = edge_policy_body(case["_policy"], case["_world"]["key"], at)
         result = run_case(case)
@@ -3140,9 +3145,6 @@ def render_cases() -> str:
         row["policy_patch"] = {k: v for k, v in policy.items() if k not in header_policy or v != header_policy[k]}
         row["labels"] = case_labels(case, result["expect"])
         rows.append(row)
-    names = [row["name"] for row in rows]
-    if len(set(names)) != len(names):
-        raise AssertionError("case names must be unique")
     snapshot = (ROOT / SNAPSHOT).read_bytes()
     return _lines({
         "generator": GENERATOR, "snapshot": SNAPSHOT, "snapshot_sha256": hashlib.sha256(snapshot).hexdigest(),
@@ -3234,13 +3236,4 @@ RENDERS = {"cases": (CASES_OUTPUT, render_cases), "fingerprints": (FINGERPRINT_O
            "async": (ASYNC_OUTPUT, render_async), "hosted": (HOSTED_OUTPUT, render_hosted)}
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
-    if args[:1] == ["--print"]:
-        sys.stdout.write(RENDERS[args[1]][1]())
-    else:
-        out_dir = Path(args[args.index("--out") + 1]) if "--out" in args else ROOT
-        for relative, render in RENDERS.values():
-            target = out_dir / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(render(), encoding="utf-8")
-            print(f"wrote {target}")
+    vector_files.write(sys.argv[1:], RENDERS, ROOT)

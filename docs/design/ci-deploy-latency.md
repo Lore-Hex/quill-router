@@ -459,3 +459,69 @@ wait, primary, secondary ramps, retained minutes per region and final gates.
 Overlapping three 15-minute waits should remove roughly two waits, less the
 additional handoff canaries. This is an estimate, not a measured production
 improvement. Shortening retention or skipping checks is not an optimization.
+
+### Shards by file, and the long jobs divided (2026-12-25)
+
+A full CI run took 29 minutes (the median of recent green runs), and seven of
+its jobs took more than 14. These changes bring every job to about the same
+length. No test, model check or gate is dropped, and each part's coverage is
+held by a test.
+
+* The default and post-cutover suites are divided by file before pytest starts
+  (`scripts/ci/shard_files.py`). pytest-split divided them after collection,
+  so every worker imported all 1,500 test files to run its few: four of a
+  shard's 17 to 25 minutes. A file too heavy for one shard is divided by test.
+  The default suite has 44 shards, the heavy lane 8 and the whole post-cutover
+  suite 44; a selection of post-cutover files gets as many as its weight needs.
+* Each shard that has a part of a file divides that file for itself, so it may
+  look at nothing but the file's own tests and their recorded weights. A test
+  without a record once counted for the usual test of the whole shard. Two
+  shards then divided a file differently, and some of its tests ran in neither.
+  A shard whose files hold tests, but none for it, passes; one that collects
+  nothing fails, and so does the only shard of a run.
+* A shard gives pytest the directory and names its files in options
+  (`--ci-file`). For a file given as an argument, pytest lists the file's
+  directory again, a third of a second for `tests/` and 20 seconds in every
+  worker of a shard of 64 files.
+* The tests of an xdist group run on one worker, so the planner counts each of
+  their seconds four times. The conformance tests of the resale ledger, 495
+  seconds that four workers cannot share, had made one shard take 17 minutes.
+  The proof oracle is divided the same way: one of its groups is 615 seconds.
+* The jobs that ran one thing after another run its parts side by side: the
+  Spanner emulator conformance suite, the Go tests with and without the race
+  detector, the store's Go clients, the service's Go tests
+  (`scripts/ci/go_test_part.sh`), the fault tests, the browser suites and the
+  model checks (`proofs/check.sh --shard K/N`).
+* The model checks are placed by their recorded seconds (`proofs/shards.py`):
+  one configuration takes 206 seconds and the median check 1.3. The tests of
+  the two runners themselves, 80 to 130 seconds that every shard repeated, are
+  one job of their own.
+* Playwright divides a suite by its number of tests and keeps a file whole
+  unless the file allows otherwise. One file was 5 of a shard's 6.5 minutes;
+  it and two others whose tests share nothing now allow it.
+* A checkout below 500 KB a second for 30 seconds gives up and is tried again,
+  at last by a second step that has no limit. A checkout of 128 MB takes 5 to
+  10 seconds, but 8 of 4,633 ran at 200 to 300 KB a second and took 6 to 10
+  minutes. The run waits for its slowest job, so one full run in four lost that
+  time. The limit is on that one step: as a setting of the whole workflow it
+  also failed jobs, because the second transfer of a sparse checkout is not
+  tried again.
+* These jobs take this repository's own actions from their checkout
+  (`uses: ./.github/actions/setup-uv`). Named by commit, an action makes the
+  runner download the whole repository, 137 MB, before the first step. In one
+  run of 198 jobs two of those transfers hung, for 2 and 4 minutes. The other
+  workflows still name the commit.
+* A shard cannot be shorter than its longest test. Six tests of two to five
+  minutes, each a loop over thousands of independent cases, are now several
+  tests that share out the same cases, or no longer repeat a page or a lookup
+  for each of them.
+* The recorded weights had kept tests that moved to another job. One file
+  weighed 20,000 seconds for the 95 that ran. `merge_shard_durations.py` now
+  drops the weight of a test that its file ran without.
+
+More shards cost little queue time: over a day with up to 166 jobs at once, a
+job waited 2 to 6 seconds for its runner, 9 at most. The shadow test map still
+uses pytest-split.
+
+When a job becomes the slowest, refresh its weights first (the timing
+artifacts of three green runs), and add shards after that.

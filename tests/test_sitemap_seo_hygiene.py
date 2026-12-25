@@ -4,6 +4,7 @@ from collections import defaultdict
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
+import pytest
 from defusedxml import ElementTree
 from fastapi.testclient import TestClient
 
@@ -79,7 +80,9 @@ def _sitemap_urls(client: TestClient) -> list[str]:
     return urls
 
 
-def test_every_sitemap_page_has_clean_search_metadata(test_settings: Settings) -> None:
+# Each part reads every fourth page of the sitemap, and follows their links.
+@pytest.mark.parametrize("part", range(4))
+def test_every_sitemap_page_has_clean_search_metadata(test_settings: Settings, part: int) -> None:
     settings = test_settings.model_copy(update={"rate_limit_enabled": False})
     client = TestClient(create_app(settings, init_observability=False))
     urls = _sitemap_urls(client)
@@ -89,7 +92,7 @@ def test_every_sitemap_page_has_clean_search_metadata(test_settings: Settings) -
 
     issues: list[str] = []
     link_sources: dict[str, set[str]] = defaultdict(set)
-    for url in urls:
+    for url in urls[part::4]:
         split = urlsplit(url)
         path = split.path + (f"?{split.query}" if split.query else "")
         response = client.get(path, follow_redirects=False)

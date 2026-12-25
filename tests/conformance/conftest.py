@@ -386,6 +386,15 @@ def pytest_nyte_emulator_selection(config, items):
         config.hook.pytest_deselected(items=omitted)
 
 
+@pytest.hookimpl(specname="pytest_collection_modifyitems")
+def pytest_native_tests_have_a_job(items):
+    # The native jobs choose their tests by this word; the SQL acceptance has a
+    # job of its own. Every other job skips them for want of an emulator.
+    unnamed = [item.nodeid for item in items if "native_emulator_resources" in getattr(item, "fixturenames", ())
+               and "spanner-emulator" not in item.name and item.path.name != "test_spanner_sql_acceptance.py"]
+    assert not unnamed, f"No CI job would run these: name their backend spanner-emulator: {unnamed}"
+
+
 def pytest_collection_modifyitems(items):
     validate_gap_registrations(items, require_all=False)
     for item in items:
