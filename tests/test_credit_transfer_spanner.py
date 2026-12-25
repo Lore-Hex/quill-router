@@ -38,18 +38,13 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
-from tests.spanner_races import freeze_spanner_clock, run_threads
+from tests.spanner_races import run_threads
 from trusted_router import credit_transfer
 from trusted_router.credit_transfer import DestinationMismatch, TransferIdReused
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_models import CreditAccount
 
 WORKSPACE_ID = "ws-xfer"
-
-
-@pytest.fixture(autouse=True)
-def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
-    freeze_spanner_clock(monkeypatch)
 
 
 def _seed(
@@ -347,7 +342,7 @@ def test_concurrent_resolvers_refund_exactly_once() -> None:
             transfer_id="t-race", outcome=credit_transfer.REJECTED
         )
 
-    run_threads([resolve for _ in range(workers)], within=10, db=database)
+    run_threads([resolve for _ in range(workers)], db=database)
     # ANTI-VACUITY: without a conflict this test asserts nothing about
     # concurrency, and a green run would be meaningless. Every loser must have
     # been aborted and re-run at least once.

@@ -25,7 +25,6 @@ from scripts import stripe_webhook_events
 from tests.fakes.spanner import make_fake_store
 from tests.spanner_races import (
     StartBarrier,
-    freeze_spanner_clock,
     run_threads,
 )
 from trusted_router import acquisition
@@ -75,11 +74,6 @@ from trusted_router.views import render_template
 _WS_1 = "11111111-1111-4111-8111-111111111111"
 _USR_1 = "22222222-2222-4222-8222-222222222222"
 _WS_D = "33333333-3333-4333-8333-333333333333"
-
-
-@pytest.fixture(autouse=True)
-def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
-    freeze_spanner_clock(monkeypatch)
 
 
 def _mem_store() -> InMemoryStore:
@@ -3340,18 +3334,8 @@ def test_topup_failure_out_of_order_and_stale_deliveries(
 
 
 def _claim_both(first: Callable[[], bool], second: Callable[[], bool], db: Any | None = None) -> list[bool]:
-    """Runs two claims at once and returns their answers, sorted. Each claim's
-    timed waits stay within the 5 s its answer used to be waited for."""
-    answers: list[bool] = []
-    lock = threading.Lock()
-
-    def keep(claim: Callable[[], bool]) -> None:
-        answer = claim()
-        with lock:
-            answers.append(answer)
-
-    run_threads([lambda: keep(first), lambda: keep(second)], within=5, db=db)
-    return sorted(answers)
+    """Runs two claims at once and returns their answers, sorted."""
+    return sorted(run_threads([first, second], db=db))
 
 
 def test_claim_topup_failure_email_atomic_concurrency() -> None:

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -18,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
-from tests.spanner_races import freeze_spanner_clock, ready_barrier
+from tests.spanner_races import run_threads
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.signup_gate import (
@@ -28,11 +27,6 @@ from trusted_router.signup_gate import (
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_postgres import PostgresStore
 from trusted_router.typed_balance import live_credit_summary
-
-
-@pytest.fixture(autouse=True)
-def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
-    freeze_spanner_clock(monkeypatch)
 
 CREDIT = 30_000
 
@@ -188,11 +182,8 @@ def test_concurrent_first_signups_on_a_domain_grant_at_most_the_limit_spanner() 
     store's commit validation must abort and retry the losers."""
     racers = 6
     store, db = make_fake_store()
-    with ready_barrier(db, racers) as tripped, ThreadPoolExecutor(racers) as pool:
-        credits = list(pool.map(
-            lambda i: _credit_for(store, f"r{i}@race.example", limit=3), range(racers)
-        ))
-    assert tripped.is_set()
+    credits = run_threads(
+        [lambda i=i: _credit_for(store, f"r{i}@race.example", limit=3) for i in range(racers)], db=db)
     assert sorted(credits) == [0, 0, 0, CREDIT, CREDIT, CREDIT]
     assert db.aborts > 0
 

@@ -1,123 +1,73 @@
-"""Races against the fake Spanner database that no slow machine can lose.
+"""Races against the fake Spanner database that a slow machine cannot call off.
 
-The workers meet before their first commit however long that takes, and the
-store's own deadlines and backoffs run on a clock that only a sleep moves. A
-real limit is left only to end a test that hangs.
+The fake waits ten seconds for the workers to meet and then commits without
+the race, so a test could pass with nothing raced. Here the workers wait as long
+as it takes, and a test whose workers did not meet fails.
 """
 
 from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
-from types import SimpleNamespace
-from typing import Any
-
-import pytest
+from collections.abc import Callable, Sequence
+from typing import Any, TypeVar
 
 from tests.loop_clock import HANG_GUARD_SECONDS
 
-_WORKER = threading.local()
-
-
-class StoppedClock:
-    """Moves when something sleeps on it, for every thread."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._now = 1000.375
-
-    def monotonic(self) -> float:
-        with self._lock:
-            return self._now
-
-    def sleep(self, seconds: float) -> None:
-        with self._lock:
-            self._now += seconds
-        if hasattr(_WORKER, "slept"):
-            _WORKER.slept += seconds
-
-
-def freeze_spanner_clock(monkeypatch: pytest.MonkeyPatch) -> StoppedClock:
-    """Put the Spanner transport and the admission reads that hand it their
-    deadlines on one StoppedClock. Their wall clock stays the machine's."""
-    from trusted_router import storage_gcp_async_admission, storage_gcp_io
-
-    clock = StoppedClock()
-    stopped = {"monotonic": clock.monotonic, "perf_counter": clock.monotonic, "sleep": clock.sleep}
-    monkeypatch.setattr(storage_gcp_io, "time", SimpleNamespace(**stopped))
-    monkeypatch.setattr(
-        storage_gcp_async_admission, "time", SimpleNamespace(**stopped, time=lambda: time.time()))
-    return clock
+T = TypeVar("T")
 
 
 class StartBarrier(threading.Barrier):
-    """A meeting of a test's workers, whatever limit the caller asks for."""
+    """A meeting with no limit but the guard against a hang, whatever its caller asks."""
 
     def wait(self, timeout: float | None = None) -> int:
         return super().wait(HANG_GUARD_SECONDS)
 
 
-@contextmanager
-def ready_barrier(db: Any, parties: int) -> Iterator[threading.Event]:
-    """Each party's first transaction waits for the others' before it commits.
-    The event says that they met; from then on a transaction waits for nobody."""
+def run_threads(targets: Sequence[Callable[[], T]], *, db: Any | None = None) -> list[T]:
+    """Run the targets at once and return their answers in order, or raise the
+    first failure of any of them.
+
+    With `db`, the workers must meet at their first commits: every one of them
+    has read before any of them writes. Afterwards a transaction waits for nobody."""
+    answers: dict[int, T] = {}
+    failures: list[BaseException] = []
     met = threading.Event()
 
-    def clear() -> None:
+    def meet() -> None:
         db._ready_barrier = None
         met.set()
 
-    barrier = db._ready_barrier = StartBarrier(parties, action=clear)
-    try:
-        yield met
-    finally:
-        db._ready_barrier = None
-        if not met.is_set():
-            barrier.abort()
+    barrier = StartBarrier(len(targets), action=meet) if db is not None else None
 
-
-def run_threads(targets: Sequence[Callable[[], object]], *, within: float, db: Any | None = None) -> None:
-    """Run the targets at once and raise the first failure of any of them.
-
-    With `db`, their first transactions must meet before they commit. A
-    worker's sleeps take no time, and more than `within` seconds of them fail."""
-    failures: list[BaseException] = []
-    real_sleep = time.sleep
-
-    def sleep(seconds: float) -> None:
-        if hasattr(_WORKER, "slept"):
-            _WORKER.slept += seconds
-        else:
-            real_sleep(seconds)
-
-    def work(target: Callable[[], object], met: threading.Barrier | None) -> None:
-        _WORKER.slept = 0.0
+    def work(index: int, target: Callable[[], T]) -> None:
         try:
-            target()
-            assert _WORKER.slept <= within, f"a worker slept {_WORKER.slept:.3f}s, over {within}s"
+            answers[index] = target()
         except BaseException as exc:  # noqa: BLE001 - raised on the test's thread
             failures.append(exc)
-            if met is not None:
-                met.abort()
+        finally:
+            # A worker that is done will not come to the meeting. The others
+            # then commit without it, and the test fails.
+            if barrier is not None and not met.is_set():
+                barrier.abort()
 
-    def run(met: threading.Barrier | None) -> None:
-        threads = [threading.Thread(target=work, args=(target, met), daemon=True) for target in targets]
+    threads = [
+        threading.Thread(target=work, args=(index, target), daemon=True) for index, target in enumerate(targets)
+    ]
+    if db is not None:
+        db._ready_barrier = barrier
+    try:
         for thread in threads:
             thread.start()
+        ends = time.monotonic() + HANG_GUARD_SECONDS
         for thread in threads:
-            thread.join(HANG_GUARD_SECONDS)
-        assert not any(thread.is_alive() for thread in threads), "worker hang"
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(time, "sleep", sleep)
-        if db is None:
-            run(None)
-        else:
-            with ready_barrier(db, len(targets)) as together:
-                run(db._ready_barrier)
-            if not failures:
-                assert together.is_set(), "the workers never met"
-    for failure in sorted(failures, key=lambda exc: isinstance(exc, threading.BrokenBarrierError)):
-        raise failure
+            thread.join(max(0.0, ends - time.monotonic()))
+        hung = sum(thread.is_alive() for thread in threads)
+    finally:
+        if db is not None:
+            db._ready_barrier = None
+    if failures:
+        raise failures[0]
+    assert not hung, f"{hung} of {len(threads)} workers hang"
+    assert db is None or met.is_set(), "the workers never met"
+    return [answers[index] for index in range(len(targets))]

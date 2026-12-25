@@ -16,15 +16,10 @@ from google.rpc.status_pb2 import Status
 from tests.fakes import authorize_sequential as frozen
 from tests.fakes.spanner import _FakeTransaction
 from tests.fakes.spanner_order import RESERVE_CREDIT, RESERVE_KEY, record_statements
-from tests.spanner_races import freeze_spanner_clock, ready_barrier
+from tests.spanner_races import run_threads
 from tests.test_spanner_batch_dml import NOW, _authorization, _database, _state
 from trusted_router import storage_gcp_authorize as current
 from trusted_router.storage_gcp_codec import json_body
-
-
-@pytest.fixture(autouse=True)
-def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
-    freeze_spanner_clock(monkeypatch)
 
 
 @pytest.fixture
@@ -242,8 +237,6 @@ def test_sequential_fallback_shares_authorize_deadline(
 
 
 def test_concurrent_authorizes_same_key_never_overreserve() -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     db = _database()
     db.typed['tr_credit_balance'][('workspace', 0)]['total_credits'] = 2000
 
@@ -252,9 +245,7 @@ def test_concurrent_authorizes_same_key_never_overreserve() -> None:
             **_options(), 'estimate': 700, 'idempotency_scope': f'scope-{index}',
         })
 
-    with ready_barrier(db, 2) as tripped, ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(authorize, range(2)))
-    assert tripped.is_set()
+    results = run_threads([lambda i=i: authorize(i) for i in range(2)], db=db)
     assert sorted(r['outcome'] for r in results) == ['accepted', 'key_limit_exceeded']
     assert db.typed['tr_credit_balance'][('workspace', 0)]['reserved'] == 700
     assert db.typed['tr_key_limit'][('key', 0)]['reserved'] == 700
@@ -309,7 +300,7 @@ def configured_sdk(
     from contextlib import nullcontext
     from unittest.mock import Mock
 
-    from google.cloud.spanner_v1 import _helpers, session, snapshot, transaction
+    from google.cloud.spanner_v1 import session, snapshot, transaction
     from google.cloud.spanner_v1.types import (
         CommitResponse,
         ExecuteBatchDmlResponse,
@@ -322,9 +313,6 @@ def configured_sdk(
 
     clock = [100.0]
     monkeypatch.setattr(io.time, 'monotonic', lambda: clock[0])
-    # The SDK counts its own retries' deadline on the wall clock.
-    for module in (session, _helpers):
-        monkeypatch.setattr(module, 'time', SimpleNamespace(**{**vars(module.time), 'time': lambda: clock[0]}))
     for module in (session, snapshot, transaction):
         monkeypatch.setattr(module, 'trace_call', lambda *a, **kw: nullcontext(Mock()))
         monkeypatch.setattr(module, 'MetricsCapture', lambda *a, **kw: nullcontext())

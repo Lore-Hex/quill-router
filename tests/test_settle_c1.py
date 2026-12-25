@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -14,18 +13,13 @@ from google.rpc.status_pb2 import Status
 
 from tests.fakes import settle_c1_main as main
 from tests.fakes.spanner import _FakeTransaction, _Row
-from tests.spanner_races import freeze_spanner_clock, ready_barrier
+from tests.spanner_races import run_threads
 from tests.test_settle_speculative_batch import clone, fixture, invoke, state
 from tests.test_spanner_batch_dml import NOW
 from trusted_router import storage_gcp_authorize as current
 from trusted_router import storage_gcp_settle_outbox as outbox
 from trusted_router.storage_gcp_codec import json_body
 from trusted_router.storage_models import CreditAccount, TrustEvent
-
-
-@pytest.fixture(autouse=True)
-def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
-    freeze_spanner_clock(monkeypatch)
 
 SCENARIOS = [
     'ordinary', 'equal', 'overrun', 'refund', 'replay_settled', 'replay_refunded',
@@ -183,8 +177,8 @@ def test_main_money_differential(scenario: str, capped: bool, intent: bool) -> N
         db = clone(initial)
         try:
             if scenario == 'concurrent':
-                with ready_barrier(db, 2) as met, ThreadPoolExecutor(max_workers=2) as pool:
-                    outcomes = list(pool.map(lambda _, db=db, impl=impl: invoke(db, copy.deepcopy(options), impl), range(2)))
+                outcomes = run_threads(
+                    [lambda db=db, impl=impl: invoke(db, copy.deepcopy(options), impl)] * 2, db=db)
                 result = sorted(item['outcome'] for item in outcomes)
             else:
                 result = invoke(db, copy.deepcopy(options), impl)
@@ -194,7 +188,7 @@ def test_main_money_differential(scenario: str, capped: bool, intent: bool) -> N
         if scenario == 'concurrent':
             # Out of the try: there a failed check would be compared as a result.
             assert result == ['already_settled', 'settled']
-            assert met.is_set() and db.aborts > 0
+            assert db.aborts > 0
         else:
             if scenario == 'deleted_key' and not capped:
                 if impl is main.typed_finalize_atomic:

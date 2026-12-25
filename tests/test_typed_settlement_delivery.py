@@ -20,7 +20,7 @@ from tests.prepaid_records import (
     with_changed_copy_dict,
     with_renamed_model_key,
 )
-from tests.spanner_races import freeze_spanner_clock, run_threads
+from tests.spanner_races import run_threads
 from trusted_router import storage_gcp_generations
 from trusted_router.operational_analytics import _generation as _generation_from_row
 from trusted_router.operational_analytics_direct import DirectOperationalAnalyticsSink
@@ -35,11 +35,6 @@ from trusted_router.storage_gcp_operational_analytics_outbox import (
 from trusted_router.storage_models import Generation
 from trusted_router.storage_operational_analytics import activity_payload
 from trusted_router.types import UsageType
-
-
-@pytest.fixture(autouse=True)
-def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
-    freeze_spanner_clock(monkeypatch)
 
 
 def _seed_credit(store: Any, workspace_id: str, total: int = 5_000_000) -> None:
@@ -448,7 +443,7 @@ def test_spanner_prepaid_generation_concurrent_first_calls_queue_one_row(
         with lock:
             results.append((cost, recorded))
 
-    run_threads([lambda: worker(10_000), lambda: worker(20_000)], within=120, db=database)
+    run_threads([lambda: worker(10_000), lambda: worker(20_000)], db=database)
     assert sorted(recorded for _cost, recorded in results) == [False, True]
     assert database.aborts >= 1
     # The stored record and the one queued Activity row are those of the

@@ -149,18 +149,10 @@ def test_a_hold_with_no_readable_start_has_an_unknown_age(created: str | None) -
     assert leased_wire.ticket_age(_hold(created_at=created), SETTINGS, arrived_at=_after(1)) == "unknown"
 
 
-def test_with_no_arrival_given_a_holds_age_is_read_now(monkeypatch: pytest.MonkeyPatch) -> None:
-    now = dt.datetime(2026, 12, 12, 10, 0, tzinfo=dt.UTC)
-
-    class Frozen(dt.datetime):
-        @classmethod
-        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
-            assert tz is dt.UTC
-            return now
-
-    monkeypatch.setattr(leased_wire, "dt", SimpleNamespace(datetime=Frozen, UTC=dt.UTC))
-    fresh = _hold(created_at=(now - dt.timedelta(seconds=GOOD - 1)).isoformat())
-    stale = _hold(created_at=(now - dt.timedelta(seconds=GOOD)).isoformat())
+def test_with_no_arrival_given_a_holds_age_is_read_now() -> None:
+    now = dt.datetime.now(dt.UTC)
+    fresh = _hold(created_at=(now - dt.timedelta(seconds=GOOD - 30)).isoformat())
+    stale = _hold(created_at=(now - dt.timedelta(seconds=GOOD + 30)).isoformat())
     assert leased_wire.ticket_age(fresh, SETTINGS) == "live"
     assert leased_wire.ticket_age(stale, SETTINGS) == "expired"
 

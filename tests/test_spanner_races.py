@@ -2,57 +2,71 @@
 
 from __future__ import annotations
 
-import threading
-import time
+from typing import Any
 
 import pytest
 
+from tests import spanner_races
 from tests.fakes.spanner import make_fake_store
-from tests.spanner_races import freeze_spanner_clock, run_threads
-from trusted_router import storage_gcp_io
+from tests.spanner_races import run_threads
+
+
+def _fail() -> None:
+    raise ValueError("lost")
+
+
+def test_answers_come_back_in_the_order_of_the_targets() -> None:
+    assert run_threads([lambda i=i: i for i in range(5)]) == [0, 1, 2, 3, 4]
 
 
 def test_a_failure_in_any_worker_is_the_tests() -> None:
-    ran = threading.Event()
-
-    def fail() -> None:
-        raise ValueError("lost")
-
     with pytest.raises(ValueError, match="lost"):
-        run_threads([ran.set, fail], within=1)
-    assert ran.is_set()
+        run_threads([lambda: None, _fail])
 
 
-@pytest.mark.parametrize("through_the_transport", [False, True])
-def test_a_workers_sleeps_take_no_time_and_are_held_to_its_limit(
-    monkeypatch: pytest.MonkeyPatch, through_the_transport: bool,
+def test_the_workers_have_all_read_before_any_of_them_writes() -> None:
+    _store, db = make_fake_store()
+    read: list[int] = []
+    seen: list[int] = []
+
+    def race(index: int) -> None:
+        def body(_transaction: Any) -> None:
+            read.append(index)
+
+        db.run_in_transaction(body)
+        seen.append(len(read))
+
+    run_threads([lambda i=i: race(i) for i in range(4)], db=db)
+    assert seen == [4, 4, 4, 4]
+
+
+@pytest.mark.parametrize(("other", "error", "said"), [
+    (lambda: None, AssertionError, "never met"), (_fail, ValueError, "lost")])
+def test_a_worker_that_does_not_come_fails_the_race_and_holds_nobody_up(
+    other: Any, error: type[Exception], said: str,
 ) -> None:
-    clock = freeze_spanner_clock(monkeypatch)
-    started = clock.monotonic()
-
-    def backoff() -> None:
-        for _ in range(3):
-            (storage_gcp_io.time if through_the_transport else time).sleep(1_000_000)
-
-    run_threads([backoff, backoff], within=3_000_000)
-    with pytest.raises(AssertionError, match="a worker slept 3000000.000s, over 2999999s"):
-        run_threads([backoff], within=2_999_999)
-    assert clock.monotonic() - started == (9_000_000 if through_the_transport else 0)
-
-
-def test_a_race_whose_workers_never_meet_fails() -> None:
     _store, db = make_fake_store()
-    with pytest.raises(AssertionError, match="never met"):
-        run_threads([lambda: None, lambda: None], within=1, db=db)
+    with pytest.raises(error, match=said):
+        run_threads([lambda: db.run_in_transaction(lambda _transaction: None), other], db=db)
     assert db._ready_barrier is None
 
 
-def test_a_worker_that_fails_before_the_meeting_does_not_hold_up_the_others() -> None:
-    _store, db = make_fake_store()
+def test_workers_that_hang_share_one_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    now, given = [50.0], []
 
-    def fail() -> None:
-        raise ValueError("before it commits")
+    class Hung:
+        def __init__(self, **_options: Any) -> None: ...
+        def start(self) -> None: ...
+        def is_alive(self) -> bool:
+            return True
 
-    with pytest.raises(ValueError, match="before it commits"):
-        run_threads([lambda: db.run_in_transaction(lambda _transaction: None), fail], within=1, db=db)
-    assert db._ready_barrier is None
+        def join(self, timeout: float) -> None:
+            given.append(timeout)
+            now[0] += timeout
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spanner_races.threading, "Thread", Hung)
+        patch.setattr(spanner_races.time, "monotonic", lambda: now[0])
+        with pytest.raises(AssertionError, match="3 of 3 workers hang"):
+            run_threads([lambda: None] * 3)
+    assert given == [spanner_races.HANG_GUARD_SECONDS, 0, 0]

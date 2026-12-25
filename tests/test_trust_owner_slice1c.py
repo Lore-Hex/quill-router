@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
-from tests.spanner_races import freeze_spanner_clock, run_threads
+from tests.spanner_races import run_threads
 from trusted_router.config import (
     SERVICE_SURFACE_SECRET_OWNERS,
     Settings,
@@ -38,11 +38,6 @@ from trusted_router.trust_reconciliation import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-@pytest.fixture(autouse=True)
-def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
-    freeze_spanner_clock(monkeypatch)
 
 
 def _create_columns(ddl: str, table: str) -> tuple[str, ...]:
@@ -260,7 +255,7 @@ def test_spanner_creation_inventory_and_concurrent_owner_limit() -> None:
         with results_lock:
             results.append(outcome)
 
-    run_threads([lambda name=name: create(name) for name in ("a", "b")], within=10, db=database)
+    run_threads([lambda name=name: create(name) for name in ("a", "b")], db=database)
     assert sorted(results) == ["created", "limited"]
     assert len(database.typed["tr_owner_workspace"]) == 1
     persisted = store.get_user(owner.id)
