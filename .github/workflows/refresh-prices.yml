@@ -103,6 +103,16 @@ jobs:
           # Need full history so the auto-commit can push.
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
+        # Without a floor git waits for a silent server as long as it takes: on
+        # 2026-12-25 between 06:00Z and 10:00Z, 11 ci.yml checkouts took 8 to 19
+        # minutes. With this it gives up after a minute under 1,000 bytes a
+        # second, and actions/checkout, which passes its environment to git,
+        # fetches again (three attempts; this checkout takes 15 to 24 seconds).
+        # Only here: the pushes below have timeouts of their own, and a push can
+        # be silent while GitHub checks it.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
 
       - name: Start from main's head
         # The checkout above is the commit main had when this run was created.
