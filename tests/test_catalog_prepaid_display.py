@@ -185,6 +185,7 @@ def test_together_credits_follow_started_serverless_manifest() -> None:
     assert "meta-llama/llama-3.1-70b-instruct" not in together_credits
 
 
+@pytest.mark.live_catalog
 def test_dark_authoritative_manifest_rows_cannot_return_through_shared_snapshot() -> None:
     endpoint_pairs = {
         (endpoint.provider, endpoint.model_id)

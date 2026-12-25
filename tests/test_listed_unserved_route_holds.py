@@ -109,6 +109,7 @@ def test_makora_refresh_keeps_the_hold_while_the_feed_lists_the_model(
     assert rows["moonshotai/kimi-k3"].get("routable", True) is True
 
 
+@pytest.mark.live_catalog
 def test_committed_makora_manifest_carries_the_hold() -> None:
     import json
 

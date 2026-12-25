@@ -458,6 +458,7 @@ def test_operator_held_prices_cannot_reappear_in_the_shared_snapshot(
     assert set(_index_provider_prices({"chutes": result})) == {"z-ai/glm-5.2"}
 
 
+@pytest.mark.live_catalog
 def test_committed_chutes_snapshot_routes_match_their_manifest_model_and_price() -> None:
     rows = _manifest_rows(chutes.MANIFEST_PATH)
     snapshot_path = chutes.MANIFEST_PATH.parent.parent / "openrouter_snapshot.json"
@@ -485,6 +486,7 @@ def test_committed_chutes_snapshot_routes_match_their_manifest_model_and_price()
     assert not seen.intersection(chutes._OPERATOR_HOLD_REASONS)
 
 
+@pytest.mark.live_catalog
 def test_committed_chutes_catalog_excludes_holds_for_credits_and_byok() -> None:
     from tests import catalog_vehicles
 

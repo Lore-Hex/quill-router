@@ -135,6 +135,7 @@ def test_wave3_ready_and_pending_providers_are_fail_closed() -> None:
         assert PROVIDERS[slug].supports_byok is False
 
 
+@pytest.mark.live_catalog
 def test_wave3_manifests_publish_only_canaried_priced_chat_routes() -> None:
     endpoint_providers = {
         endpoint.provider for endpoint in catalog_vehicles.registry_endpoints().values()
@@ -655,6 +656,7 @@ def test_direct_provider_operator_hold_survives_canary_and_relist(
     assert probed == ["vendor/live"] * 4
 
 
+@pytest.mark.live_catalog
 def test_arcee_operator_holds_match_manifest_and_leave_other_routes_available() -> None:
     holds = arcee.CATALOG.spec.operator_hold_reasons
     assert holds == {

@@ -45,6 +45,7 @@ def test_google_endpoint_ingest_keeps_one_standard_route_per_product() -> None:
     }
 
 
+@pytest.mark.live_catalog
 def test_committed_snapshot_has_at_most_one_route_per_google_product() -> None:
     snapshot_path = (
         refreshed_data.DIRECTORY / "openrouter_snapshot.json"

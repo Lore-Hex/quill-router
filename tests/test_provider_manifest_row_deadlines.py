@@ -170,6 +170,7 @@ def test_the_routing_snapshot_honours_a_row_deadline(monkeypatch, tmp_path):
         assert entry.catalog_valid_until == int(PROVIDER_DEADLINE.timestamp())
 
 
+@pytest.mark.live_catalog
 def test_the_committed_decision_models_manifests_carry_no_provider_wide_deadline() -> None:
     # The s1-pro promotion ends per model. A top-level pricing_valid_until
     # (for instance restored by a rebase over an older price-bot commit) would

@@ -110,6 +110,7 @@ def test_registration_privacy_and_secret_wiring():
     assert 'ensure_secret_from_env_file "GREENFERENCE_API_KEY" "trustedrouter-greenference-api-key"' in (root / "scripts/deploy/secrets.sh").read_text()
 
 
+@pytest.mark.live_catalog
 def test_published_manifest_redacts_contacts_and_preserves_native_routes():
     from trusted_router.catalog import MODEL_ENDPOINTS
 

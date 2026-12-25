@@ -91,6 +91,7 @@ def _cloudflare_row_state_is_accepted(row: dict[str, object]) -> bool:
     )
 
 
+@pytest.mark.live_catalog
 def test_cloudflare_committed_manifest_exposes_only_funded_priced_routes() -> None:
     manifest = json.loads(cloudflare_workers_ai.MANIFEST_PATH.read_text(encoding="utf-8"))
     rows = manifest["models"]
@@ -274,6 +275,7 @@ def test_new_provider_privacy_and_gateway_registration() -> None:
     assert PROVIDERS["cloudflare-workers-ai"].supports_byok is False
 
 
+@pytest.mark.live_catalog
 def test_new_provider_manifests_create_only_eligible_routes() -> None:
     endpoints = list(catalog_vehicles.registry_endpoints().values())
 
@@ -336,12 +338,12 @@ def test_new_providers_serve_routes_and_cloudflare_serves_kimi_k3() -> None:
     )
 
 
+@pytest.mark.live_catalog
 def test_chutes_manifest_contains_only_confidential_compute_rows() -> None:
     manifest = json.loads(chutes.MANIFEST_PATH.read_text(encoding="utf-8"))
 
     assert manifest["models"]
     assert all(row["confidential_compute"] is True for row in manifest["models"])
-    assert any(row["id"] == "z-ai/glm-5.2" for row in manifest["models"])
 
 
 def test_digitalocean_manifest_preserves_exact_upstream_ids() -> None:

@@ -80,6 +80,7 @@ def test_discovery_rejects_credential_redirect(monkeypatch, httpx_mock):
     assert len(httpx_mock.get_requests()) == 1
 
 
+@pytest.mark.live_catalog
 def test_confidential_privatemode_has_only_reviewed_priced_credits_routes():
     from trusted_router import catalog
 

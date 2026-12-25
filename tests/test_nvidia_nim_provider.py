@@ -453,6 +453,7 @@ def test_nvidia_nim_is_a_standard_prepaid_provider() -> None:
     assert provider.provider_zero_data_retention is False
 
 
+@pytest.mark.live_catalog
 def test_routable_nvidia_manifest_rows_create_prepaid_endpoints() -> None:
     # Each routable chat row is routed once, at its exact upstream id. What a
     # route bills is test_an_nvidia_route_bills_its_row_price_plus_markup, on a
@@ -522,6 +523,7 @@ def test_an_nvidia_route_bills_its_row_price_plus_markup(monkeypatch, tmp_path) 
     assert endpoint.completion_price_microdollars_per_million_tokens == 10_550_000
 
 
+@pytest.mark.live_catalog
 @pytest.mark.provider_health
 def test_routable_nvidia_routes_bill_the_conservative_price() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and

@@ -304,6 +304,7 @@ def test_gmi_serves_its_verified_kimi_k3_and_hy4_preview() -> None:
     assert f"{HY4_PREVIEW}@gmi/prepaid" in MODEL_ENDPOINTS
 
 
+@pytest.mark.live_catalog
 def test_every_gmi_prepaid_route_is_billed_from_provider_list_price() -> None:
     manifest_path = (
         refreshed_data.PROVIDER_MODELS / "gmi.json"

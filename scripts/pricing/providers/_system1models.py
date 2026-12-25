@@ -373,6 +373,7 @@ class System1Catalog:
         # its own pricing_valid_until, which ends only that model's routes.
         # A manifest-level deadline would end every route of the provider.
         raw = json.loads(self.manifest_path.read_text())
-        if raw.pop("pricing_valid_until", None) is not None:
+        if "pricing_valid_until" in raw:
+            del raw["pricing_valid_until"]
             self.manifest_path.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n")
         return notes
