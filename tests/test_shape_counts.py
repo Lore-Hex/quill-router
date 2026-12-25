@@ -1244,9 +1244,9 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
             waited_timeouts.append(timeout)
             daemon_waiting.release()
             return real_wait(None)
-        # Keep the waiting caller on a five-second synchronization guard rather
-        # than the real 0.5 s timeout; separate deadline tests check the bound.
-        return real_wait(5.0)
+        # The waiting caller does not give up after the real 0.5 s; separate
+        # deadline tests check the bound.
+        return real_wait(HANG)
 
     passes.cond.wait = tracked_wait  # type: ignore[method-assign]
     install_done.set()
@@ -3130,7 +3130,7 @@ def test_shutdown_waiting_calls_share_one_absolute_deadline_and_no_atexit_hook(
         def call1_finishes(_timeout: float | None) -> bool:
             counts.gate.release()
             clock.at = 200.3
-            return real_wait(10)
+            return real_wait(HANG)
 
         def call2_early_wakeup(_timeout: float | None) -> bool:
             clock.at = 200.4
@@ -3228,7 +3228,7 @@ def test_flusher_start_failure_ask_and_timeout_boundary(
             return True
         counts.gate.release()
         while passes3.done < 1:
-            assert real_wait(10.0)
+            assert real_wait(HANG)
         return False
 
     passes3.cond.wait = fake_wait  # type: ignore[method-assign]

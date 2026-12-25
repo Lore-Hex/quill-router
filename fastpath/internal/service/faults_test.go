@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -2022,11 +2023,13 @@ func TestAuditorStoppedThenStarted(t *testing.T) {
 const fastpathModulePrefix = "github.com/Lore-Hex/quill-router/fastpath/"
 
 type txTrace struct {
-	prevTxID string
-	node     string // whose transaction it is, where its statements say
-	canceled bool   // one of its calls failed because its context had ended
-	writes   []string
-	markPack string
+	prevTxID  string
+	node      string    // whose transaction it is, where its statements say
+	contexts  []uintptr // of the call that said so, innermost first
+	canceled  bool      // one of its calls was canceled
+	committed bool
+	writes    []string
+	markPack  string
 }
 
 type abortedCommit struct {
@@ -2061,7 +2064,8 @@ type abortFirstCommitInterceptor struct {
 	legalRollbacks      []string
 	unexpectedRollbacks []string
 	stopped             map[string]bool // nodes the test has stopped
-	canceledRenewals    int             // reads of a renewal that never began: its context had ended
+	attributed          int             // reads of renewals that checkAttempts looked at
+	misattributed       []string
 	closedPackCommitted map[string]bool
 	commitGate          *leaseGate
 	markDoneGate        *leaseGate
@@ -2149,19 +2153,25 @@ func (a *abortFirstCommitInterceptor) recordTxStart(txID, prevTxID string) {
 	a.mu.Unlock()
 }
 
-func (a *abortFirstCommitInterceptor) recordTxNode(txID, node string) {
+func (a *abortFirstCommitInterceptor) recordTxNode(ctx context.Context, txID, node string) {
 	if txID == "" || node == "" {
 		return
 	}
 	a.mu.Lock()
-	a.txLocked(txID).node = node
+	tr := a.txLocked(txID)
+	tr.node, tr.contexts = node, cancelContexts(ctx)
 	a.mu.Unlock()
 }
 
-// recordTxFailed notes that a call of a transaction failed, if that was because
-// its context had ended.
-func (a *abortFirstCommitInterceptor) recordTxFailed(ctx context.Context, txID string) {
-	if txID == "" || ctx.Err() == nil {
+// isCanceled reports whether a call failed because it was canceled. That its
+// context has ended by now does not say so: it may have failed before.
+func isCanceled(err error) bool {
+	return errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
+}
+
+// recordTxFailed notes that a call of a transaction was canceled.
+func (a *abortFirstCommitInterceptor) recordTxFailed(txID string, err error) {
+	if txID == "" || !isCanceled(err) {
 		return
 	}
 	a.mu.Lock()
@@ -2169,17 +2179,63 @@ func (a *abortFirstCommitInterceptor) recordTxFailed(ctx context.Context, txID s
 	a.mu.Unlock()
 }
 
+// attemptsLocked gives the transactions of the renewal that a read is made for,
+// by its context: the innermost one that it shares with the update of a renewal
+// is the one the client made for that renewal and its retries.
+func (a *abortFirstCommitInterceptor) attemptsLocked(ctx context.Context) map[string]*txTrace {
+	attempts := map[string]*txTrace{}
+	for _, shared := range cancelContexts(ctx) {
+		for txID, tr := range a.txs {
+			if slices.Contains(tr.contexts, shared) {
+				attempts[txID] = tr
+			}
+		}
+		if len(attempts) > 0 {
+			break
+		}
+	}
+	return attempts
+}
+
+// recordReadFailed notes that a read was canceled before it could say which
+// transaction it was for.
+func (a *abortFirstCommitInterceptor) recordReadFailed(ctx context.Context, err error) {
+	if !isCanceled(err) {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, tr := range a.attemptsLocked(ctx) {
+		tr.canceled = true
+	}
+}
+
+// checkAttempts checks attemptsLocked on a read that does say which transaction
+// it is for: it gives that one, and none that was done before, as a renewal that
+// has committed is not tried again.
+func (a *abortFirstCommitInterceptor) checkAttempts(ctx context.Context, txID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	tr := a.txs[txID]
+	if tr == nil || len(tr.contexts) == 0 {
+		return
+	}
+	attempts := a.attemptsLocked(ctx)
+	a.attributed++
+	if attempts[txID] != tr {
+		a.misattributed = append(a.misattributed, fmt.Sprintf("the read of %s is not its own", txID))
+	}
+	for other, done := range attempts {
+		if done.committed || done.node != tr.node {
+			a.misattributed = append(a.misattributed, fmt.Sprintf("the read of %s is taken for one of %s", txID, other))
+		}
+	}
+}
+
 // renewalCanceledLocked reports whether the stop of its node canceled a renewal
 // that is now rolled back.
 func (a *abortFirstCommitInterceptor) renewalCanceledLocked(tr *txTrace) bool {
-	if tr == nil || !a.stopped[tr.node] {
-		return false
-	}
-	if !tr.canceled && a.canceledRenewals > 0 {
-		a.canceledRenewals--
-		return true
-	}
-	return tr.canceled
+	return tr != nil && a.stopped[tr.node] && tr.canceled
 }
 
 func (a *abortFirstCommitInterceptor) recordTxWrite(txID, op, markPack string) {
@@ -2320,6 +2376,114 @@ func callContextID(ctx context.Context) uintptr {
 		v = parent
 	}
 	return 0
+}
+
+// cancelContexts gives the address of every context under ctx that can be
+// canceled, innermost first.
+func cancelContexts(ctx context.Context) []uintptr {
+	var found []uintptr
+	for v := reflect.ValueOf(ctx); v.IsValid(); {
+		if v.Kind() == reflect.Interface {
+			v = v.Elem()
+			continue
+		}
+		if v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				break
+			}
+			if name := v.Type().Elem().Name(); name == "cancelCtx" || name == "timerCtx" {
+				found = append(found, v.Pointer())
+			}
+			v = v.Elem()
+		}
+		if v.Kind() != reflect.Struct {
+			break
+		}
+		// A timerCtx holds its cancelCtx by value.
+		if inner := v.FieldByName("cancelCtx"); inner.IsValid() {
+			v = inner
+		}
+		v = v.FieldByName("Context")
+	}
+	return found
+}
+
+// TestOnlyACanceledRenewalOfAStoppedNodeIsExcused: the interceptor above lets a
+// renewal be rolled back when the stop of its node canceled it, and for no other
+// reason.
+func TestOnlyACanceledRenewalOfAStoppedNodeIsExcused(t *testing.T) {
+	canceled, internal := status.Error(codes.Canceled, "context canceled"), status.Error(codes.Internal, "broken")
+	// What the client makes of the context of a call: a node's, then one for the
+	// transaction, then one with a deadline or a cancel of its own for each request.
+	type key struct{}
+	type renewal struct {
+		ctx  context.Context
+		txID string
+	}
+	setUp := func(t *testing.T) (*abortFirstCommitInterceptor, func(node string) renewal) {
+		a := newAbortFirstCommitInterceptor(false)
+		root, stop := context.WithCancel(context.WithValue(t.Context(), key{}, "metadata"))
+		t.Cleanup(stop)
+		return a, func(node string) renewal {
+			ctx, cancel := context.WithCancel(root)
+			t.Cleanup(cancel)
+			update, done := context.WithTimeout(ctx, time.Hour)
+			t.Cleanup(done)
+			r := renewal{context.WithValue(ctx, key{}, "more metadata"), node + strconv.Itoa(len(a.txs))}
+			a.recordTxStart(r.txID, "")
+			a.recordTxNode(update, r.txID, node)
+			return r
+		}
+	}
+	// The read of the new expiry fails before there is a request.
+	read := func(t *testing.T, a *abortFirstCommitInterceptor, r renewal, err error) {
+		ctx, cancel := context.WithCancel(r.ctx)
+		defer cancel()
+		_, got := a.stream(ctx, nil, nil, "", func(context.Context, *grpc.StreamDesc, *grpc.ClientConn, string,
+			...grpc.CallOption) (grpc.ClientStream, error) {
+			return nil, err
+		})
+		if got != err {
+			t.Fatalf("stream returned %v, want %v", got, err)
+		}
+	}
+	excused := func(a *abortFirstCommitInterceptor, r renewal) bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.renewalCanceledLocked(a.txs[r.txID])
+	}
+	for name, c := range map[string]struct {
+		err     error
+		stopped bool
+		want    bool
+	}{
+		"canceled by the stop":              {canceled, true, true},
+		"its own error, then canceled":      {internal, true, false},
+		"canceled, but nobody stopped it":   {canceled, false, false},
+		"the context's error, not gRPC's":   {context.Canceled, true, true},
+		"its deadline, which is no cancel":  {status.Error(codes.DeadlineExceeded, "late"), true, false},
+		"the end of the stream is no error": {io.EOF, true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, renew := setUp(t)
+			first, other := renew("node"), renew("node")
+			if c.stopped {
+				a.stopping("node")
+			}
+			read(t, a, first, c.err)
+			if got := excused(a, first); got != c.want {
+				t.Errorf("renewal excused = %v, want %v", got, c.want)
+			}
+			// One canceled read never excuses another renewal of the same node.
+			if excused(a, other) {
+				t.Error("a renewal that was not canceled is excused")
+			}
+			a.recordTxFailed(other.txID, c.err)
+			if got := excused(a, other); got != c.want {
+				t.Errorf("after a call with its transaction: excused = %v, want %v", got, c.want)
+			}
+		})
+	}
 }
 
 func formatProtoValue(v *structpb.Value) string {
@@ -2561,7 +2725,7 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 				}
 				a.recordTxStart(txID, prev)
 				for i, stmt := range r.GetStatements() {
-					a.recordTxNode(txID, stmt.GetParams().GetFields()["node"].GetStringValue())
+					a.recordTxNode(ctx, txID, stmt.GetParams().GetFields()["node"].GetStringValue())
 					if i < len(resp.GetResultSets()) && resp.GetResultSets()[i].GetStats().GetRowCountExact() > 0 {
 						if op, markPack, isWrite := dmlWriteOp(stmt.GetSql(), stmt.GetParams()); isWrite {
 							a.recordTxWrite(txID, op, markPack)
@@ -2570,7 +2734,7 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 				}
 			}
 		} else {
-			a.recordTxFailed(ctx, txID)
+			a.recordTxFailed(txID, err)
 		}
 		return err
 
@@ -2648,6 +2812,9 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 			if resp, ok := reply.(*sppb.CommitResponse); ok && resp.GetMultiplexedSessionRetry() == nil {
 				a.mu.Lock()
 				a.committed[site]++
+				if tr != nil {
+					tr.committed = true
+				}
 				if mutating {
 					a.mutatingCommitted[site]++
 				}
@@ -2713,6 +2880,7 @@ func (s *interceptedStream) SendMsg(m any) error {
 		}
 		if id := r.GetTransaction().GetId(); len(id) > 0 {
 			s.txID = hex.EncodeToString(id)
+			s.ic.checkAttempts(s.ctx, s.txID)
 		}
 		s.prevTxID = txSelectorPrevID(r.GetTransaction())
 
@@ -2725,7 +2893,7 @@ func (s *interceptedStream) SendMsg(m any) error {
 	}
 	err := s.ClientStream.SendMsg(m)
 	if err != nil {
-		s.ic.recordTxFailed(s.ctx, s.txID)
+		s.ic.recordTxFailed(s.txID, err)
 	}
 	return err
 }
@@ -2733,9 +2901,7 @@ func (s *interceptedStream) SendMsg(m any) error {
 func (s *interceptedStream) RecvMsg(m any) error {
 	err := s.ClientStream.RecvMsg(m)
 	if err != nil {
-		if err != io.EOF {
-			s.ic.recordTxFailed(s.ctx, s.txID)
-		}
+		s.ic.recordTxFailed(s.txID, err)
 		return err
 	}
 	if prs, ok := m.(*sppb.PartialResultSet); ok {
@@ -2757,12 +2923,7 @@ func (a *abortFirstCommitInterceptor) stream(ctx context.Context, desc *grpc.Str
 	method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	cs, err := streamer(ctx, desc, cc, method, opts...)
 	if err != nil {
-		// There is no request yet to say which transaction this was for.
-		if ctx.Err() != nil && commitSiteFromStack() == "internal/store:(*Store).Renew" {
-			a.mu.Lock()
-			a.canceledRenewals++
-			a.mu.Unlock()
-		}
+		a.recordReadFailed(ctx, err)
 		return nil, err
 	}
 	return &interceptedStream{ClientStream: cs, ctx: ctx, ic: a}, nil
@@ -4708,6 +4869,7 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 		ic.mu.Lock()
 		untagged := ic.untagged
 		unexpected := slices.Clone(ic.unexpectedRollbacks)
+		attributed, misattributed := ic.attributed, slices.Clone(ic.misattributed)
 		legal := slices.Clone(ic.legalRollbacks)
 		closedPacks := map[string]bool{}
 		for k, v := range ic.closedPackCommitted {
@@ -4732,6 +4894,10 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 		}
 		if len(unexpected) != 0 {
 			t.Fatalf("%s run saw unexpected Spanner rollbacks: %v", run.label, unexpected)
+		}
+		// A canceled read is matched to its renewal by its context alone.
+		if attributed == 0 || len(misattributed) != 0 {
+			t.Fatalf("%s run matched %d reads to their renewals, and wrongly: %v", run.label, attributed, misattributed)
 		}
 		for _, pack := range legal {
 			if !closedPacks[pack] {

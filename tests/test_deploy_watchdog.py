@@ -42,10 +42,11 @@ def test_final_baseline_credits_only_elapsed_settling_time(monkeypatch, start, e
     sleeps: list[float] = []
     monkeypatch.setattr(watchdog.time, "monotonic_ns", lambda: 100_000_000_000)
     monkeypatch.setattr(watchdog.time, "sleep", sleeps.append)
-    watchdog.wait_baseline_grace(30, start)
+    grace = 30
+    watchdog.wait_baseline_grace(grace, start)
     assert sleeps == expected
     with pytest.raises(ValueError):
-        watchdog.wait_baseline_grace(30, 101_000_000_000)
+        watchdog.wait_baseline_grace(grace, 101_000_000_000)
 
 
 PROBE_PATHS = {"gateway_authorize": "authorize", "gateway_settle": "settle",

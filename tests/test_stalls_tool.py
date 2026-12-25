@@ -64,7 +64,25 @@ def test_it_runs_the_changed_files_that_were_not_excused_before(repo, monkeypatc
 def test_it_names_the_files_that_were_skipped_whole(repo, monkeypatch, capsys) -> None:
     commit(repo, {"tests/test_new.py": "2", "tests/test_new_too.py": "2"}, {"tests/test_old.py": 2})
     assert main(monkeypatch)[0] == 0
-    assert "every test was skipped here: tests/test_new_too.py\n" in capsys.readouterr().out
+    assert "every test was skipped or deselected here: tests/test_new_too.py\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("test", "status", "said"), [
+    # Left out by the default markers: nothing to try, and it says so.
+    ("import pytest\n\n@pytest.mark.live\ndef test_it() -> None:\n    raise AssertionError\n", 0, True),
+    ("def test_it() -> None:\n    raise AssertionError\n", 1, False),
+    # A file that cannot be read is a failure, not a file without tests.
+    ("import no_such_module\n", 1, False),
+])
+def test_pytest_itself_says_what_passes(repo, monkeypatch, capfd, test: str, status: int, said: bool) -> None:
+    (repo / "pytest.ini").write_text('[pytest]\nmarkers = live\naddopts = -m "not live"\n')
+    commit(repo, {"tests/test_new.py": test}, {"tests/test_old.py": 2, "tests/test_no_real_time.py": 1})
+    commit(repo, {"tests/test_new.py": test + "# changed\n"}, {"tests/test_old.py": 2, "tests/test_no_real_time.py": 1})
+    monkeypatch.chdir(repo)
+    # No freeze: what is asked here is how the outcome is read.
+    monkeypatch.setattr("sys.argv", ["stalls.py", "--every", "1000000", "--seed", "1", "--changed-since", "HEAD^"])
+    assert stalls.main() == status
+    assert ("every test was skipped or deselected here: tests/test_new.py\n" in capfd.readouterr().out) is said
 
 
 @pytest.mark.parametrize("allowed", [{"tests/test_old.py": 3}, {"tests/test_old.py": 2, "tests/test_new.py": 1}])

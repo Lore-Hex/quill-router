@@ -14,7 +14,9 @@ waits still count in full, because the ticker runs while other threads wait.
 Every clock that measures how long something takes leaves out the same stops, so
 their readings still compare. time.time is untouched. A test that wants a budget
 to run out moves a clock of its own, as before; one that compares these clocks
-with time.time or with another process runs under every_second_counts().
+with time.time or with another process runs under every_second_counts(). No test
+may ask for a least duration either: a stop right after a short wait can hide
+part of the wait too. How a lock or a socket was asked says how long it waits.
 
 Importing this module installs it; tests/conftest.py does so before it imports
 anything that reads a clock.

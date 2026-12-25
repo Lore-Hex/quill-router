@@ -574,7 +574,7 @@ def _settle_route(
 
 def _run_background(tasks: BackgroundTasks) -> None:
     anyio.run(tasks)
-    assert POST_COMMIT.wait_idle(10)
+    assert POST_COMMIT.wait_idle(HANG)
 
 
 def _money(db: FakeSpannerDatabase, ws: str, key_hash: str) -> tuple[int, int, int, int]:

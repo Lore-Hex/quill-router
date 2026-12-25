@@ -50,7 +50,11 @@ jobs:
           cache-dependency-path: fastpath/go.sum
       - name: Fetch the Go modules
         working-directory: fastpath
-        run: ../scripts/ci/fetch.sh go mod download
+        # A run of an older commit has no fetch.sh.
+        run: |
+          fetch=../scripts/ci/fetch.sh
+          [ -e "$fetch" ] || fetch=
+          $fetch go mod download
       # The binaries are written outside the checkout: a file written into
       # it makes git report the tree modified, and every binary built after
       # it would carry vcs.modified=true. Each binary must name this commit,

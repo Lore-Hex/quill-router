@@ -36,6 +36,7 @@ WAITS = frozenset({
 POSITIONS = {"wait": 0, "join": 0, "result": 0, "settimeout": 0, "timeout": 0, "wait_for": 1}
 # These hand a function, and its limit, to somebody else who calls it.
 HAND_OVER = frozenset({"to_thread", "submit", "partial", "run_in_executor", "run_sync"})
+WAITER = re.compile(r"(?:^|_)wait(?:_|$)")
 CLOCK = re.compile(r"(?<![\w.])(?:time\.)?(?:monotonic|perf_counter|time\.time)\(\)")
 DURATION = re.compile(r"\b(?:elapsed|took)\b|(?<![.\w])waited\b")
 
@@ -51,7 +52,7 @@ ALLOWED: dict[str, int] = {
     "tests/test_async_settle_drain.py": 1,
     "tests/test_async_settle_handler.py": 1,
     "tests/test_async_settle_memory.py": 1,
-    "tests/test_async_settle_shadow_nonblocking_recovery.py": 7,
+    "tests/test_async_settle_shadow_nonblocking_recovery.py": 4,
     "tests/test_async_settle_shadow_observation_owner_r6.py": 1,
     "tests/test_async_settle_shadow_observation_r11.py": 1,
     "tests/test_async_settle_shadow_owner_stall.py": 4,
@@ -112,8 +113,10 @@ def _short_limit(call: ast.Call, name: str) -> bool:
     limit = next((keyword.value for keyword in call.keywords if keyword.arg == "timeout"), None)
     if limit is None and name in POSITIONS and len(call.args) > POSITIONS[name]:
         limit = call.args[POSITIONS[name]]
-    value = _number(limit)
-    return name in WAITS and value is not None and 0 < value < MINUTE
+    # real_wait(5), _wait_for_idle(timeout=2): a wait under another name.
+    helper = name not in WAITS and WAITER.search(name) is not None
+    limits = [*call.args, limit] if helper else [limit]
+    return (helper or name in WAITS) and any(0 < (_number(value) or 0) < MINUTE for value in limits)
 
 
 def _handed_over(call: ast.Call) -> bool:
@@ -178,6 +181,9 @@ def test_no_test_gains_a_real_time_limit() -> None:
     ("await asyncio.sleep(delay=0.1)", "sleep"),
     ("subprocess.run(command, timeout=30)", "short limit"),
     ("thread.join(10)", "short limit"),
+    ("assert cache._wait_for_idle_reads(2)", "short limit"),
+    ("return real_wait(5.0)", "short limit"),
+    ("wait_until(ready, timeout=3)", "short limit"),
     ("assert time.monotonic() - started < 0.5", "stopwatch"),
     ("assert 0.1 <= elapsed < 2", "stopwatch"),
     ("assert waited < 2.5, waited", "stopwatch"),
@@ -195,6 +201,9 @@ def test_it_recognizes_real_time(line: str, kind: str) -> None:
     "assert clock.now - started == 5",
     "assert clock.monotonic() - started <= 0.5",
     "assert process.waited == 1",
+    "assert cache._wait_for_idle_reads(HANG)",
+    "assert not cache._wait_for_idle_reads(0)",
+    "real_wait(timeout)",
     "assert ', '.join(names)",
     "assert time.monotonic() >= deadline",
     "subprocess.run(command, timeout=600)",

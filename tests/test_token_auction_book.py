@@ -14041,11 +14041,14 @@ def test_fill_instant_lock_timeout_raises_conflict_leaves_order_untouched_and_is
                 "SELECT 1 FROM auction_offers WHERE offer_id = 'off-locked' FOR NO KEY UPDATE"
             )
             try:
+                observed_timeouts.clear()
                 with monkeypatch.context() as mp:
                     mp.setattr(book_mod, "INSTANT_LOCK_TIMEOUT_MS", 100)
+                    mp.setattr(book_mod, "_lock_live_offers", _spy_lock_live_offers)
                     # The lock is held until this returns, so the timeout ended it.
                     with pytest.raises(ConflictError, match="timed out waiting for locks"):
                         same_conn_book.fill_instant("ord-blocked")
+                assert observed_timeouts == [("pro", "100ms")]
             finally:
                 holder.rollback()
 

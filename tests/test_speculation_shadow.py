@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
-from tests.patience import HANG
+from tests.patience import HANG, no_waiting
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import BootAuthHeader, boot_auth_digest
 from trusted_router.services import speculation_shadow as shadow
@@ -189,7 +189,8 @@ def test_submit_does_not_wait_for_worker_io():
     dispatcher.start()
     try:
         assert entered.wait(HANG)
-        dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
+        with no_waiting():
+            dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
         assert not gave_up, "the submit waited for the worker"
     finally:
         release.set()

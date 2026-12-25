@@ -15,7 +15,8 @@ With --changed-since REF it runs the test files that differ from REF, as
 .github/workflows/stalls.yml does for a pull request: at most MOST of them, and
 none of those that test_no_real_time.ALLOWED excused at REF. It fails if the
 change excuses more than REF did, and names the files whose tests were all
-skipped here, for want of a database say: those it has not tried.
+skipped here, for want of a database say, or left out by the default markers:
+those it has not tried.
 """
 
 from __future__ import annotations
@@ -35,6 +36,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 MOST = 12
+# pytest's exit status when it collected without an error and ran no test: the
+# default markers leave out every test of the changed files.
+NOTHING_RAN = 5
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -120,8 +124,10 @@ def main() -> int:
                        f"--junitxml={report}", *files]
             print(f"stalls: {args.stall:g} s about every {args.every:g} s, --seed {args.seed}", flush=True)
             status = run(command, stall=args.stall, every=args.every, seed=args.seed)
+            if status == NOTHING_RAN:
+                status = 0
             if status == 0 and (skipped := never_ran(report, files)):
-                print(f"::warning::not tried under stalls, every test was skipped here: {' '.join(skipped)}")
+                print(f"::warning::not tried under stalls, every test was skipped or deselected here: {' '.join(skipped)}")
             return status
     if not command:
         parser.error("no command")

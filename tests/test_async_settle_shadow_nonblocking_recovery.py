@@ -189,21 +189,14 @@ def test_port_wait_is_explicit_and_bounded(worker):
         event = event_for(reservation)
         service.lock = probe
         def call():
-            started = time.perf_counter()
-            result = (service.port.finalize(reservation, event, worker=True) if worker else
-                      service.port.finalize(reservation, event))
-            return result, time.perf_counter()-started
+            return (service.port.finalize(reservation, event, worker=True) if worker else
+                    service.port.finalize(reservation, event))
         with ThreadPoolExecutor(max_workers=1) as pool:
             with real:
-                result, elapsed = pool.submit(call).result(timeout=HANG)
-                assert result is None  # Still held: timeout never invents a receipt.
-        assert elapsed < .75
-        if worker:
-            assert elapsed >= .2
-            assert probe.calls == [((), {'timeout': .25})]
-        else:
-            assert elapsed < .1
-            assert probe.calls == [((), {'blocking': False})]
+                # Still held: timeout never invents a receipt.
+                assert pool.submit(call).result(timeout=HANG) is None
+        # How the lock was asked for says how long that can take.
+        assert probe.calls == [((), {'timeout': .25} if worker else {'blocking': False})]
         assert service.journal.slot(reservation).body is None
     finally:
         service.lock = real

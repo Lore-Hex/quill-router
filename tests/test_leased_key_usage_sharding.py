@@ -312,7 +312,7 @@ def test_worker_scheduled_after_600_ms_still_fills_cache(monkeypatch: pytest.Mon
         assert db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]['usage'] == 700
     finally:
         release.set()
-        assert cache_module._wait_for_idle_reads(2)
+        assert cache_module._wait_for_idle_reads(HANG)
     _settle(store, workspace, key, 'auth-leased-1')
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 12)]['usage'] == 700
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]['usage'] == 700
@@ -381,17 +381,17 @@ def test_idle_read_wait_covers_late_worker_and_patched_methods(
     try:
         _settle(store, workspace, key, 'idle-wait')
         assert db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]['usage'] == 700
-        assert not cache_module._wait_for_idle_reads(0.001)
+        assert not cache_module._wait_for_idle_reads(0)
         # Teardown may restore this global while the original worker exists.
         monkeypatch.setattr(cache_module, '_READ_SLOTS', replacement)
         release.set()
         if wrapped_load:
             assert wrapper_finished.wait(HANG)
-            assert not cache_module._wait_for_idle_reads(0.001)
+            assert not cache_module._wait_for_idle_reads(0)
     finally:
         release.set()
         release_wrapper.set()
-        assert cache_module._wait_for_idle_reads(2)
+        assert cache_module._wait_for_idle_reads(HANG)
     # Public semaphore operations prove the correct slot was released exactly
     # once, without inspecting semaphore internals or assuming its identity.
     for semaphore in (slots, replacement):

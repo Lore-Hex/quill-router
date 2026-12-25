@@ -19,7 +19,7 @@ import pytest
 
 from clickhouse.ingest_operational_outbox import OperationalOutboxRow, drain_once
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
-from tests.patience import HANG
+from tests.patience import HANG, no_waiting
 from tests.test_operational_analytics import _Source, _Writer
 from tests.test_settle_outbox_drain import (
     _make_key,
@@ -502,16 +502,11 @@ def test_full_executor_submission_does_not_wait_for_a_slot(
     try:
         for _ in range(post_commit.MAX_IN_FLIGHT):
             optional_executor.submit(stalled)
-        with ThreadPoolExecutor(max_workers=1) as reply_thread:
-            future = reply_thread.submit(optional_executor.submit, stalled)
-            try:
-                future.result(timeout=HANG)
-                for _ in range(10):
-                    optional_executor.submit(stalled)
-                assert optional_executor.drops == {"stalled": 11}
-                assert caplog.text.count("post_commit_dropped kind=stalled") == 1
-            finally:
-                release.set()
+        with no_waiting():
+            for _ in range(11):
+                optional_executor.submit(stalled)
+        assert optional_executor.drops == {"stalled": 11}
+        assert caplog.text.count("post_commit_dropped kind=stalled") == 1
     finally:
         release.set()
 

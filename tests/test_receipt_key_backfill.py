@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import signal
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -166,15 +167,17 @@ def test_backfill_rejects_unbounded_or_oversized_deadlines() -> None:
             run(_PagedStore([]), deadline_seconds=bad)
 
 
-def test_hard_deadline_interrupts_a_call_that_never_returns() -> None:
+def test_hard_deadline_interrupts_a_call_that_never_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    alarms = []
+    real_alarm = signal.alarm
+    monkeypatch.setattr(signal, "alarm", lambda seconds: alarms.append(seconds) or real_alarm(seconds))
     with pytest.raises(BackfillDeadlineExceeded):
         with receipt_key_backfill_cli._hard_deadline(1):
             time.sleep(HANG)
+    assert alarms == [1, 0]
 
 
 def test_main_exits_with_deadline_code_and_restores_alarm(monkeypatch) -> None:
-    import signal
-
     class _HangingStore:
         def backfill_receipt_key_versions_page(
             self, *, after: str | None = None, limit: int = 100
