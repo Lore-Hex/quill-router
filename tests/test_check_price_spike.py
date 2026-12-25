@@ -2631,3 +2631,49 @@ def test_the_cli_fails_a_large_drop_and_rejects_a_bad_drop_ratio(tmp_path, capsy
     assert check_price_spike.main([str(before), str(after), "--drop-ratio", "1"]) == 2
     for ratio in ("inf", "1e309", "nan"):
         assert check_price_spike.main([str(before), str(after), "--drop-ratio", ratio]) == 2
+
+
+@pytest.mark.parametrize(("field", "before", "after", "said"), [
+    # A misread 1080p rate; the headline is the 720p one and stays.
+    ("output_token_price_per_m_by_resolution", {"720p": 10_700_000, "1080p": 11_700_000},
+     {"720p": 10_700_000, "1080p": 117_000_000},
+     "output_token_price_per_m_by_resolution.1080p prompt: 0.0000117 → 0.000117 (×10.00 ≥ ×2.0)"),
+    ("fixed_output_price_microdollars", {"1k": 24_000}, {"1k": 240},
+     "fixed_output_price_microdollars.1k prompt: 0.024 → 0.00024 (÷100.00 ≥ ÷100.0)"),
+    ("audio_minute_price_microdollars", 3_000, 6_000,
+     "audio_minute_price_microdollars prompt: 0.003 → 0.006 (×2.00 ≥ ×2.0)"),
+    ("settlement_prices", {"input_token_price_per_m": 38_000}, {"input_token_price_per_m": 80_000},
+     "settlement_prices.input_token_price_per_m prompt: 3.8E-8 → 8E-8 (×2.11 ≥ ×2.0)"),
+    # No list names it: a kind of price nobody has thought of yet.
+    ("sound_price_by_channel", [{"microdollars": 5}], [{"microdollars": 50}],
+     "sound_price_by_channel[0].microdollars prompt: 0.000005 → 0.00005 (×10.00 ≥ ×2.0)"),
+])
+def test_every_price_a_row_states_is_compared(tmp_path, monkeypatch, field, before, after, said) -> None:
+    route = "acme/clip [acme:acme:clip-1]"
+
+    def rates(name: str, value: object) -> dict[str, dict[str, str]]:
+        directory = tmp_path / name
+        directory.mkdir(exist_ok=True)
+        (directory / "acme.json").write_text(json.dumps({"provider": "acme", "models": [
+            {"id": "acme/clip", "upstream_id": "clip-1", "input_token_price_per_m": 0,
+             "output_token_price_per_m": 10_700_000, "context_length": 5, field: value}]}))
+        return check_price_spike._load_provider_manifests(directory)
+
+    old, new = rates("before", before), rates("after", after)
+    failures, _changes, removed = check_price_spike.check(old, new)
+    assert failures == [f"{route} {said}"] and removed == []
+    assert check_price_spike.check(old, old) == ([], [], [])
+    assert check_price_spike.failing_routes(old, new) == {f"{route} {said.split(' ')[0]}"}
+    assert check_price_spike.route_provider(f"{route} {said.split(' ')[0]}") == "acme"
+    # An exact approval clears it, as for any other price.
+    name, price_before, _, price_after, *_ = said.replace(" prompt:", "").split(" ")
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset(
+        {(f"{route} {name}", "prompt", Decimal(price_before), Decimal(price_after))}))
+    assert check_price_spike.check(old, new)[0] == []
+
+
+def test_a_number_without_price_in_its_name_is_no_price(tmp_path) -> None:
+    (tmp_path / "acme.json").write_text(json.dumps({"provider": "acme", "models": [
+        {"id": "acme/clip", "input_token_price_per_m": 1, "output_token_price_per_m": 2, "context_length": 9,
+         "pricing_source": "https://acme.test", "fixed_output_price_microdollars": {"1k": None, "2k": True}}]}))
+    assert list(check_price_spike._load_provider_manifests(tmp_path)) == ["acme/clip [acme:acme:acme/clip]"]

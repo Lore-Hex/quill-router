@@ -15,7 +15,8 @@ no continuing provider endpoint changed price.
 It compares what the same tokens cost: a rate of a prompt-length tier with
 every rate that prompts of those lengths have now, whether tiers came, went or
 moved, and cached input that no longer has a price of its own with what it is
-then charged.
+then charged. Every other price a provider manifest states (per image, second,
+minute or request, by size or resolution) is compared with itself.
 
 Fails (exit 1) when, at the same stable provider endpoint:
   * prompt, completion OR cached-input cost rises by ≥ 2×; OR
@@ -1084,6 +1085,9 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
 RoutePrices = dict[str, dict[str, str]]
 PricePair = tuple[RoutePrices, RoutePrices]
 CACHED_SUFFIX = " cached-input"
+# A manifest row's token prices, each compared with its own side or tier.
+TOKEN_PRICES = frozenset(
+    {"input_token_price_per_m", "output_token_price_per_m", "cached_input_token_price_per_m", "price_tiers"})
 MICRODOLLARS_PER_M = Decimal(10**12)  # in dollars per token
 # Two lengths this close are one length, written "up to" or "under", in
 # thousands or in 1,024s, in millions or in 1,048,576s.
@@ -1268,6 +1272,37 @@ def _manifest_tier_label(value: object, *, location: str) -> str:
     return f"max={int(threshold)}"
 
 
+def _add_other_prices(
+    out: dict[str, dict[str, str]],
+    *,
+    key: str,
+    row: dict[str, object],
+    scale: Decimal,
+    location: str,
+) -> None:
+    """Every number a row states under a name with "price" in it, besides the
+    token prices and tiers above: per image, second, minute or request, by size
+    or resolution, or for a settlement. Found by name and not from a list, so
+    the first refresh that carries a new kind of price has it compared from the
+    next one on. In dollars per token where the field is per million tokens,
+    and in dollars otherwise."""
+    def prices(value: object, at: str) -> Iterator[tuple[str, object]]:
+        if isinstance(value, dict):
+            for name, inner in value.items():
+                yield from prices(inner, f"{at}.{name}" if at else str(name))
+        elif isinstance(value, list):
+            for index, inner in enumerate(value):
+                yield from prices(inner, f"{at}[{index}]")
+        elif "price" in at and isinstance(value, (int, float)) and not isinstance(value, bool):
+            yield at, value
+
+    rest = {name: value for name, value in row.items() if name not in TOKEN_PRICES}
+    for at, value in prices(rest, ""):
+        unit = scale if "per_m" in at else Decimal(10**6)
+        out[f"{key} {at}"] = {"prompt": _manifest_price(value, scale=unit, location=f"{location}.{at}"),
+                              "completion": "0"}
+
+
 def _load_provider_manifests(directory: Path) -> dict[str, dict[str, str]]:
     """Return every explicit rate from all supplemental provider manifests.
 
@@ -1325,6 +1360,8 @@ def _load_provider_manifests(directory: Path) -> dict[str, dict[str, str]]:
                 location=location,
                 required=False,
             )
+
+            _add_other_prices(out, key=key, row=row, scale=scale, location=location)
 
             raw_tiers = row.get("price_tiers")
             if raw_tiers is None:
