@@ -8,7 +8,8 @@ own per-workload rules.
 _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
 PROVIDER_REGIONS = dict.fromkeys(
     ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research",
-     "hetzner", "lithosai", "onton", "stealth", "general-reasoning"), _GCP,
+     "hetzner", "lithosai", "onton", "stealth", "general-reasoning",
+     "river", "subquadratic"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
 CREDENTIAL_REGIONS = {
@@ -132,6 +133,7 @@ _GCP_ROUTES = {
     ("regolo", "cloudflare/clef-flash"),
     ("scaledown", "scaledown/toolcall"),
     ("siliconflow", "jaredpalmer/kev-4b"),
+    ("subquadratic", "subquadratic/subq-snap-1.3"),
     ("tencent", "tencent/hy-image-v3.5-preview"),
     ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
     ("tinfoil", "thinkingmachines/inkling-2-small"),

@@ -1,0 +1,117 @@
+{
+  "provider": "subquadratic",
+  "models": [
+    {
+      "display_name": "SubQ Savant 1.4",
+      "title": "subq-savant-1.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "subquadratic/subq-savant-1.4",
+      "upstream_id": "subq-savant-1.4",
+      "context_length": 4000000,
+      "routable": true,
+      "supported_parameters": [
+        "tools",
+        "tool_choice",
+        "max_tokens",
+        "max_completion_tokens",
+        "reasoning",
+        "reasoning_effort",
+        "include_reasoning",
+        "structured_outputs",
+        "response_format"
+      ],
+      "supported_features": [
+        "function-calling",
+        "reasoning",
+        "reasoning-effort",
+        "structured-outputs",
+        "response-format"
+      ],
+      "supports_reasoning": true,
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 250000,
+      "cached_input_token_price_per_m": 5000
+    },
+    {
+      "display_name": "SubQ Savant 1.5",
+      "title": "subq-savant-1.5",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "subquadratic/subq-savant-1.5",
+      "upstream_id": "subq-savant-1.5",
+      "context_length": 4000000,
+      "routable": true,
+      "supported_parameters": [
+        "tools",
+        "tool_choice",
+        "max_tokens",
+        "max_completion_tokens",
+        "reasoning",
+        "reasoning_effort",
+        "include_reasoning",
+        "structured_outputs",
+        "response_format"
+      ],
+      "supported_features": [
+        "function-calling",
+        "reasoning",
+        "reasoning-effort",
+        "structured-outputs",
+        "response-format"
+      ],
+      "supports_reasoning": true,
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 250000,
+      "cached_input_token_price_per_m": 5000
+    },
+    {
+      "display_name": "SubQ Snap 1.3",
+      "title": "subq-snap-1.3",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "subquadratic/subq-snap-1.3",
+      "upstream_id": "subq-snap-1.3",
+      "context_length": 393216,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://docs.subq.ai/markdown/using-the-api/models.md",
+      "routable": true,
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 0
+    }
+  ],
+  "source": "https://api.subq.ai/v1/models",
+  "pricing_source": "https://docs.subq.ai/markdown/using-the-api/models.md",
+  "generated_at": "2026-12-25T21:10:48Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 3,
+  "pricing_valid_until": "2026-12-28T07:59:00+00:00"
+}

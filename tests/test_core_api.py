@@ -1285,6 +1285,15 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
         == "trustedrouter_prepaid"
     )
     assert provider_flags["google-vertex"]["supports_byok"] is True
+    assert provider_flags["subquadratic"]["provider_zero_data_retention"] is False
+    assert provider_flags["subquadratic"]["prepaid_zero_data_retention"] is True
+    assert provider_flags["subquadratic"]["prepaid_zero_data_retention_effective_on"] == "2026-12-25"
+    assert provider_flags["subquadratic"]["zero_data_retention_scope"] == "trustedrouter_prepaid"
+    assert provider_flags["subquadratic"]["supports_byok"] is False
+    assert provider_flags["river"]["provider_zero_data_retention"] is False
+    assert provider_flags["river"]["prepaid_zero_data_retention"] is False
+    assert provider_flags["river"]["zero_data_retention_scope"] is None
+    assert provider_flags["river"]["supports_byok"] is False
     assert "Not currently marked ZDR" in provider_flags["anthropic"]["provider_policy"]
     assert "Contracted Zero Data Retention" in provider_flags["openai"]["provider_policy"]
     assert "July 28, 2026" in provider_flags["openai"]["provider_policy"]
@@ -1347,8 +1356,17 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
     assert "google-ai-studio" not in zdr_providers
     assert "google-vertex" in zdr_providers
     assert "openai" in zdr_providers
+    assert "subquadratic" in zdr_providers
+    assert "river" not in zdr_providers
     assert "deepseek" not in zdr_providers
     assert "gmi" not in zdr_providers
+    subq_zdr = [item for item in zdr if item["provider"] == "subquadratic"]
+    assert subq_zdr
+    assert all(item["prepaid_zero_data_retention"] is True for item in subq_zdr)
+    assert all(
+        item["zero_data_retention_scope"] == "trustedrouter_prepaid"
+        for item in subq_zdr
+    )
     vertex_zdr = [item for item in zdr if item["provider"] == "google-vertex"]
     assert vertex_zdr
     assert all(item["prepaid_zero_data_retention"] is True for item in vertex_zdr)

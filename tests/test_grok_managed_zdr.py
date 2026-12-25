@@ -98,7 +98,7 @@ def test_grok_provider_page_describes_the_managed_scope(client):
     assert "not confidential compute" in response.text
 
 
-@pytest.mark.parametrize("provider", ["grok", "openai", "google-vertex", "coralbricks"])
+@pytest.mark.parametrize("provider", ["grok", "openai", "google-vertex", "coralbricks", "subquadratic"])
 def test_managed_zdr_social_cards_do_not_claim_byok_coverage(provider):
     assert provider_og_facts(provider).privacy == "TR-funded ZDR"
 

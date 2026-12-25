@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 
 from trusted_router.doubleword import REVIEWED_MODELS as DOUBLEWORD_MODELS
-from trusted_router.provider_contracts import BEDROCK_RUNTIME_PROFILES
+from trusted_router.provider_contracts import BEDROCK_RUNTIME_PROFILES, SUBQ_MODELS
 
 RetentionMode = Literal[
     "zero_retention", "private_safety_processing", "safety_retention",
@@ -31,6 +31,7 @@ BEDROCK_RETENTION_URL = "https://docs.aws.amazon.com/bedrock/latest/userguide/da
 AZURE_DATA_URL = "https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/openai/data-privacy"
 COHERE_DATA_URL = "https://cohere.com/security"
 DOUBLEWORD_DATA_URL = "https://doubleword.ai/zdr-dpa/"
+SUBQ_DATA_URL = "https://docs.subq.ai/using-the-api/data-retention/"
 
 
 @dataclass(frozen=True)
@@ -182,6 +183,15 @@ REVIEWED_ROUTES: dict[tuple[str, str, str], RetentionPolicy] = {
         "Transient memory caches and operational metadata are permitted; batch is excluded.",
         DOUBLEWORD_DATA_URL, reviewed_on="2026-12-09",
     ) for native, model in DOUBLEWORD_MODELS.items()},
+    **{("subquadratic", model, native): RetentionPolicy(
+        "zero_retention", "ZDR - TR-funded",
+        "Zero data retention is enabled on TrustedRouter's managed Subquadratic organization "
+        "since 2026-12-25, covering our managed Chat Completions and Decisions routes, not "
+        "other accounts. SubQ always records model, token counts and timing; content flagged "
+        "for a possible violation of its terms may be kept while it investigates, or longer "
+        "when the law requires.",
+        SUBQ_DATA_URL, reviewed_on="2026-12-25",
+    ) for native, model in SUBQ_MODELS.items()},
     **{("cohere", f"cohere/{name}", upstream): COHERE_ZDR
        for name, upstream in _COHERE_REVIEWED_ROUTES.items()},
     **{("azure", model, upstream): AZURE_FOUNDRY_ZDR
@@ -213,11 +223,12 @@ _VERTEX_DURABLE_MODELS = frozenset({
 def managed_retention_policy(
     provider: str, model_id: str, upstream_id: str | None, usage_type: str,
 ) -> RetentionPolicy | None:
-    if provider not in {"openai", "google-vertex", "amazon-bedrock", "azure", "cohere", "doubleword"}:
+    if provider not in {"openai", "google-vertex", "amazon-bedrock", "azure", "cohere", "doubleword", "subquadratic"}:
         return None
     source = {"openai": OPENAI_DATA_URL, "google-vertex": VERTEX_DATA_URL,
               "amazon-bedrock": BEDROCK_RETENTION_URL, "azure": AZURE_DATA_URL,
-              "cohere": COHERE_DATA_URL, "doubleword": DOUBLEWORD_DATA_URL}[provider]
+              "cohere": COHERE_DATA_URL, "doubleword": DOUBLEWORD_DATA_URL,
+              "subquadratic": SUBQ_DATA_URL}[provider]
     if usage_type != "Credits":
         return RetentionPolicy(
             "unverified", "Customer account retention - unverified",

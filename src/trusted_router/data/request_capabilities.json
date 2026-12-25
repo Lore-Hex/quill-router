@@ -1028,6 +1028,126 @@
       ],
       "source": "https://console.upstage.ai/docs/models/solar-pro-2, /solar-pro-3 and /solar-pro-4 (Tool calling: Supported); checked 2026-10-07",
       "tools": true
+    },
+    {
+      "providers": [
+        "river"
+      ],
+      "models": [
+        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "deepseek/deepseek-v4.1-flash-1214",
+        "moonshotai/kimi-k3",
+        "moonshotai/kimi-k3.1-pro"
+      ],
+      "reasoning_effort": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "River AI inference-controls, inference-models, inference-tools and inference-images docs; checked 2026-12-25",
+      "tools": true,
+      "vision": true
+    },
+    {
+      "providers": [
+        "river"
+      ],
+      "models": [
+        "nvidia/nemotron-3.5-super-vl"
+      ],
+      "reasoning_effort": [
+        "none",
+        "medium",
+        "high"
+      ],
+      "source": "River AI inference-controls, inference-models, inference-tools and inference-images docs; checked 2026-12-25",
+      "tools": true,
+      "vision": true
+    },
+    {
+      "providers": [
+        "river"
+      ],
+      "models": [
+        "qwen/qwen3.8-27b"
+      ],
+      "reasoning_effort": [
+        "none",
+        "low",
+        "medium",
+        "xhigh"
+      ],
+      "source": "River AI inference-controls, inference-models, inference-tools and inference-images docs; checked 2026-12-25",
+      "tools": true,
+      "vision": true
+    },
+    {
+      "providers": [
+        "river"
+      ],
+      "models": [
+        "qwen/qwen4-35b-a3b"
+      ],
+      "source": "River AI models, inference-tools and inference-images docs (effort enum not listed on inference-controls); checked 2026-12-25",
+      "tools": true,
+      "vision": true
+    },
+    {
+      "providers": [
+        "river"
+      ],
+      "models": [
+        "z-ai/glm-5.3"
+      ],
+      "reasoning_effort": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "River AI inference-controls, inference-models, inference-tools docs and direct check (GLM-5.3 text only, images return 400); checked 2026-12-25",
+      "tools": true,
+      "vision": false
+    },
+    {
+      "providers": [
+        "river"
+      ],
+      "models": [
+        "z-ai/glm-5.3-flash"
+      ],
+      "reasoning_effort": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "River AI inference-controls, inference-models, inference-tools and inference-images docs; checked 2026-12-25",
+      "tools": true,
+      "vision": true
+    },
+    {
+      "providers": [
+        "subquadratic"
+      ],
+      "models": [
+        "subquadratic/subq-savant-1.4",
+        "subquadratic/subq-savant-1.5"
+      ],
+      "reasoning_effort": [
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "https://docs.subq.ai/markdown/using-the-api/models.md (reasoning always on, none returns 400; text input only through TrustedRouter); checked 2026-12-25",
+      "tools": true,
+      "vision": false
     }
   ]
 }

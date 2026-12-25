@@ -35,6 +35,10 @@ from trusted_router.routing import chat_route_endpoint_candidates
 @pytest.mark.parametrize("provider,model,upstream,mode", [
     ("cohere", "cohere/embed-5-fast", "embed-v5.0-fast", "zero_retention"),
     ("cohere", "cohere/rerank-5-pro", "rerank-v5.0-pro", "zero_retention"),
+    ("subquadratic", "subquadratic/subq-savant-1.4", "subq-savant-1.4", "zero_retention"),
+    ("subquadratic", "subquadratic/subq-savant-1.5", "subq-savant-1.5", "zero_retention"),
+    ("subquadratic", "subquadratic/subq-snap-1.3", "subq-snap-1.3", "zero_retention"),
+    ("subquadratic", "subquadratic/subq-savant-2.0", "subq-savant-2.0", "unverified"),
     ("openai", "openai/gpt-4.1", "gpt-4.1", "zero_retention"),
     ("openai", "openai/gpt-5.5", "gpt-5.5", "durable_cache"),
     ("openai", "openai/gpt-6.1-sol", "gpt-6.1-sol", "durable_cache"),

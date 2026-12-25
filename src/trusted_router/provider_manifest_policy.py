@@ -16,6 +16,8 @@ from trusted_router.provider_contracts import (
     NEMOTRON_DECISION,
     ONTON_NEURAL,
     SOLAR_DECISIONS,
+    SUBQ_SNAP_1_3,
+    SUBQ_SNAP_NATIVE,
     TINFOIL_DECISIONS,
     baseten_systemone_model_reviewed,
 )
@@ -67,6 +69,8 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "doubleword",
         "hetzner",
         "lithosai",
+        "river",
+        "subquadratic",
         "coralbricks",
         "boundless",
         "zro",
@@ -172,6 +176,11 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
             or (model_id == KEV_DECISION and row.get("upstream_id") == KEV_NATIVE
                 and isinstance(row.get("pricing_valid_until"), str)
                 and row.get("pricing_source") == "https://www.siliconflow.com/models/kev-4b")
+            or (model_id == SUBQ_SNAP_1_3 and row.get("upstream_id") == SUBQ_SNAP_NATIVE
+                and row.get("input_modalities") == ["text"] and row.get("output_modalities") == ["decision"]
+                and row.get("context_length") == 393_216
+                and row.get("pricing_source") == "https://docs.subq.ai/markdown/using-the-api/models.md"
+                and prompt in {20_000, 40_000})
         )
         and (
             hold is None
