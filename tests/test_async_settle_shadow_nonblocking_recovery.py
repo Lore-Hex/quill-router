@@ -56,11 +56,16 @@ def test_refund_returns_while_guard_held_and_next_admission_recovers_capacity():
     real = shell.guard
     probe = CollisionGuard(real)
     shell.guard = probe
+
+    def release():
+        with no_waiting():
+            shell.release(128 * 1024)
+
     try:
         assert shell.admit(128 * 1024) is None
         with ThreadPoolExecutor(max_workers=1) as pool:
             with real:
-                future = pool.submit(shell.release, 128 * 1024)
+                future = pool.submit(release)
                 assert probe.collided.wait(HANG)
                 # Evaluate while held, but always unlock before joining the
                 # executor so the round-1 blocking implementation fails cleanly.

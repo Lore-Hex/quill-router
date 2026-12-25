@@ -1303,7 +1303,8 @@ func (g *renewalGaps) unary(ctx context.Context, method string, req, reply any, 
 	err := invoker(ctx, method, req, reply, cc, opts...)
 	g.mu.Lock()
 	g.since, g.begun = g.ran, true
-	if _, commits := req.(*sppb.CommitRequest); commits && err == nil {
+	// An answer without a time asks for the commit once more.
+	if answer, commits := reply.(*sppb.CommitResponse); commits && err == nil && answer.GetCommitTimestamp() != nil {
 		g.commits++
 	}
 	g.mu.Unlock()

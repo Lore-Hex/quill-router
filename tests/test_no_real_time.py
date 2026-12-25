@@ -86,7 +86,7 @@ ALLOWED: dict[str, int] = {
     "tests/test_shadow_attachment_deadline.py": 2,
     "tests/test_shadow_health_cold_start_simulation.py": 6,
     "tests/test_shadow_observation_harness_r12.py": 3,
-    "tests/test_shadow_owner_resources.py": 2,
+    "tests/test_shadow_owner_resources.py": 1,
     "tests/test_speculation_shadow.py": 2,
     "tests/test_storage_gcp_transport_watch.py": 2,
     "tests/test_synthetic_monitoring.py": 7,

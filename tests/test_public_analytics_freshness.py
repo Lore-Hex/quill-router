@@ -549,6 +549,8 @@ def test_a_backend_that_answers_slowly_does_not_hold_the_status_build_open(
 
     monkeypatch.setattr(threading.Condition, "wait", noted(threading.Condition.wait))
     monkeypatch.setattr(threading.Thread, "join", noted(threading.Thread.join))
+    pausing = time.sleep
+    monkeypatch.setattr(time, "sleep", lambda seconds: noted(lambda _, pause: pausing(pause))(None, seconds))
 
     def build_status() -> None:
         try:

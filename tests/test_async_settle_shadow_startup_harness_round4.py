@@ -170,12 +170,20 @@ async def test_stalled_original_read_is_bounded(monkeypatch):
 
     monkeypatch.setattr(module, "read_original", blocked)
     monkeypatch.setattr(module, "ORIGINAL_READ_SECONDS", 0.05)
+    limits, startup_call = [], module.startup_call
+
+    def noted(operation, seconds):
+        if getattr(operation, "func", None) is blocked:
+            limits.append(seconds)
+        return startup_call(operation, seconds)
+
+    monkeypatch.setattr(module, "startup_call", noted)
     task = asyncio.create_task(h.run(descriptor(), manifest()))
     try:
         assert await asyncio.to_thread(entered.wait, HANG)
         await asyncio.wait_for(asyncio.shield(task), HANG)
         assert not h.admission.ready and not h.ready_raw
-        assert len(calls) == 1
+        assert len(calls) == 1 and set(limits) == {0.05}
         assert any(name.startswith("ReleaseArtifactOriginals:") for name in h.missing)
         other, _, _ = fake_harness()
         await asyncio.wait_for(other.run(descriptor(), manifest()), HANG)
