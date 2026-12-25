@@ -812,8 +812,8 @@ locals {
   # rejection before admission. Includes #3895's Messages capability bit.
   # No flag or traffic weights change; drain and verify one node at a time.
   # The way back is 867e92209, one node at a time in either order.
-  # 1c3331c58 (#3911): a commit that no settle won in stores no pack, where it
-  #   stored an empty one. The nodes take it as 21 and 22 take the places of 19
+  # 1c3331c58 (#3911): a lease's commit that has no winner stores no pack, where
+  #   it stored an empty one. The nodes take it as 21 and 22 take the places of 19
   #   and 20 (below); then the load generator. No flag, policy member,
   #   permission or table is new. The way back is ca3bb5398, on any node.
   fastpath_release        = "1c3331c58eef0111d8deb654e00b7c40e96c1ff8"
