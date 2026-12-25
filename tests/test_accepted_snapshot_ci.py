@@ -111,9 +111,12 @@ def test_a_red_run_fails_loudly_with_the_revert(gh, capsys: pytest.CaptureFixtur
     assert verbs(fake).count("run rerun") == 1
 
 
-def test_a_conclusion_no_rerun_can_mend_ends_the_wait(gh) -> None:
+def test_a_conclusion_no_rerun_can_mend_fails_at_once(gh, capsys: pytest.CaptureFixture[str]) -> None:
     fake = gh([run("completed", "startup_failure")])
     assert check.wait(REPO, SHA, BRANCH) == 1
+    out = capsys.readouterr().out
+    assert "::error title=Accepted snapshot CI::" in out
+    assert f"git revert --no-edit {SHA}" in out
     assert "run rerun" not in verbs(fake)
 
 
