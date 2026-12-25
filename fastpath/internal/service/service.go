@@ -1275,6 +1275,17 @@ func (p *parts) watchMembers(cfg Config, s *store.Store) (*ring.Watcher, error) 
 	})
 }
 
+// frontDoor is the front door's settings, with what the node's own address
+// and its region's range say: an owner outside the range is another region's.
+func (c Config) frontDoor() frontdoor.Config {
+	fc := c.FrontDoor
+	fc.Self = c.Address
+	if c.RegionRange != (netip.Prefix{}) {
+		fc.Elsewhere = func(owner string) bool { return !ring.Within(c.RegionRange, owner) }
+	}
+	return fc
+}
+
 // membership is the ring's store: the process's, unless a test gives its
 // own.
 func (c Config) membership(s *store.Store) ring.Membership {
@@ -1456,13 +1467,13 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	client := &http.Client{Transport: rt}
 	// Once every caller has stopped, its idle connections close.
 	p.stop(transport.CloseIdleConnections)
-	fc := cfg.FrontDoor
+	fc := cfg.frontDoor()
 	fc.Enabled = sw.Enabled
 	fc.Owners = owners{self: cfg.Address, local: local, remote: frontdoor.HTTPOwners{Client: client, Scheme: "http"}}
 	fc.Store, fc.Records, fc.Members, fc.Key, fc.Accept = s, frontdoor.FromRecords(records), members, cfg.Key,
 		cfg.AcceptKeys
 	fc.Shards = func(string) int64 { return cfg.Shards }
-	fc.Self, fc.Peers, fc.Node = cfg.Address, frontdoor.HTTPPeers{Client: client, Scheme: "http"}, node
+	fc.Peers, fc.Node = frontdoor.HTTPPeers{Client: client, Scheme: "http"}, node
 	fc.Clock = orNow(cfg.frontDoorClock)
 	door, err := frontdoor.New(fc)
 	if err != nil {
