@@ -133,10 +133,11 @@ type debtLease struct {
 	order      []string // the drain rows' record IDs, in the order appended
 	// req is the lease's grant and expiry its answer's; boundary is the S
 	// its commit stored, or 0; closedAt is when the close's statement ran.
-	req      GrantRequest
-	expiry   time.Time
-	boundary int64
-	closedAt within
+	req       GrantRequest
+	expiry    time.Time
+	grantedAt within
+	boundary  int64
+	closedAt  within
 	// holds is the lease's open holds, which S's commit listed, by
 	// authorization: each its row as the commit put it, until a release
 	// winner ends it.
@@ -844,7 +845,7 @@ func (d *debtWalk) leaseWant(l *debtLease) leaseWant {
 		"audit_fault_seq": spanner.NullInt64{}, "gap_seq": spanner.NullInt64{}, "fence_time": spanner.NullTime{},
 		"boundary_seq": listed, "boundary_publish_time": spanner.NullTime{Time: walkTick, Valid: l.stored},
 		"drained_by": spanner.NullString{}, "closed_at": spanner.NullTime{}, "close_kind": spanner.NullString{},
-		"retire_at": spanner.NullTime{}, "admit_floor": spanner.NullTime{},
+		"retire_at": spanner.NullTime{}, "admit_floor": spanner.NullTime{}, "granted_at": l.grantedAt,
 	}
 	if !l.stored {
 		want["boundary_publish_time"] = spanner.NullTime{}
@@ -983,7 +984,8 @@ func (d *debtWalk) grantAmount(ctx context.Context, amount int64) bool {
 	// A grant reserves L on donor shards in ascending order, each up to its
 	// headroom.
 	l := &debtLease{ref: ref, state: "open", granted: req.Amount, req: req, expiry: got.Expiry,
-		rows: map[string]DrainTerminal{}, raises: map[string]int64{}, stamped: map[string]time.Time{},
+		grantedAt: within{start, got.CommitTS},
+		rows:      map[string]DrainTerminal{}, raises: map[string]int64{}, stamped: map[string]time.Time{},
 		committed: map[string]bool{}}
 	left := req.Amount
 	for shard, h := range headrooms(rows) {
