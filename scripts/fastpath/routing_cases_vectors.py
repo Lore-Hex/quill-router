@@ -478,7 +478,10 @@ def _max_price_cases(add: Any) -> None:
     repr: 0.0000005 is 5e-07 there, as Python's str() hands it to Decimal.
     Go reads a limit written with at most nine digits before the point and
     six after it, and passes any other spelling (the Go test lists each with
-    its reason); Python answers some of those and refuses the rest."""
+    its reason); Python answers some of those and refuses the rest.
+
+    GLM's cases name a Google region, the only ones where Chutes is sold."""
+    google = {"region": "us-central1"}
     for name, limits in (
         ("prompt_at_a_price", {"prompt": 0.95}),
         ("prompt_a_microdollar_below", {"prompt": 0.949999}),
@@ -507,39 +510,39 @@ def _max_price_cases(add: Any) -> None:
         ("list", {"prompt": [1]}),
         ("other_member", {"prompt": 1, "image": 1}),
     ):
-        add(f"max_price:{name}", {"model": GLM, "provider": {"max_price": limits}})
+        add(f"max_price:{name}", {"model": GLM, "provider": {"max_price": limits}, **google})
     for name, max_price in (("number", 1), ("list", [1]), ("string", "1")):
-        add(f"max_price:not_object:{name}", {"model": GLM, "provider": {"max_price": max_price}})
-    add("max_price:null", {"model": GLM, "provider": {"max_price": None}})
+        add(f"max_price:not_object:{name}", {"model": GLM, "provider": {"max_price": max_price}, **google})
+    add("max_price:null", {"model": GLM, "provider": {"max_price": None}, **google})
     # The price at the instant: Flash's is over the limit at peak, under it
     # off peak.
     for at in INSTANTS:
         add(f"max_price:flash@{at}", {"model": FLASH, "provider": {"max_price": {"prompt": 0.2}}}, at=at)
     # Beside the other filters, the order and the refusals.
     add("max_price:fallback_models", {"model": FLASH, "models": [GLM, GEMINI],
-                                      "provider": {"max_price": {"completion": 3}}})
-    add("max_price:no_fallbacks", {"model": GLM, "provider": {"max_price": {"prompt": 0.9}, "allow_fallbacks": False}})
-    add("max_price:sort_price", {"model": GLM, "provider": {"max_price": {"completion": 3}, "sort": "price"}})
-    add("max_price:order", {"model": GLM, "provider": {"max_price": {"prompt": 0.95}, "order": ["together"]}})
-    add("max_price:privacy", {"model": GLM, "provider": {"max_price": {"prompt": 0.95}, "min_privacy": "zdr"}})
+                                      "provider": {"max_price": {"completion": 3}}, **google})
+    add("max_price:no_fallbacks", {"model": GLM, "provider": {"max_price": {"prompt": 0.9}, "allow_fallbacks": False}, **google})
+    add("max_price:sort_price", {"model": GLM, "provider": {"max_price": {"completion": 3}, "sort": "price"}, **google})
+    add("max_price:order", {"model": GLM, "provider": {"max_price": {"prompt": 0.95}, "order": ["together"]}, **google})
+    add("max_price:privacy", {"model": GLM, "provider": {"max_price": {"prompt": 0.95}, "min_privacy": "zdr"}, **google})
     add("max_price:deny_relaxed", {"model": FLASH, "provider": {"max_price": {"prompt": 0.5}, "data_collection": "deny"}})
     add("max_price:deny_and_price_empty", {"model": FLASH,
                                            "provider": {"max_price": {"prompt": 0.1}, "data_collection": "deny"}})
     add("max_price:gemini_tiers", {"model": GEMINI, "provider": {"max_price": {"prompt": 2.11, "completion": 12.66}}})
     add("max_price:gemini_a_microdollar_below", {"model": GEMINI, "provider": {"max_price": {"completion": 12.659999}}})
     add("max_price:capability_parameter", {"model": GLM, "requested_parameters": ["tools"],
-                                           "provider": {"max_price": {"prompt": 0.95}, "only": ["together"]}})
+                                           "provider": {"max_price": {"prompt": 0.95}, "only": ["together"]}, **google})
     add("max_price:empties_before_capability", {"model": GLM, "requested_parameters": ["tools"],
-                                                "provider": {"max_price": {"prompt": 0.9}, "only": ["together"]}})
+                                                "provider": {"max_price": {"prompt": 0.9}, "only": ["together"]}, **google})
     add("max_price:context", {"model": GLM, "models": [FLASH], "estimated_input_tokens": 70_000,
-                              "provider": {"max_price": {"prompt": 0.9}}})
+                              "provider": {"max_price": {"prompt": 0.9}}, **google})
     # Python reads max_price after these refusals, and a performance
     # preference, which Go passes first, after max_price.
-    add("max_price:router_name_first", {"model": GLM, "provider": {"only": ["openrouter"], "max_price": {"prompt": "x"}}})
-    add("max_price:min_privacy_first", {"model": GLM, "provider": {"min_privacy": "secret", "max_price": 1}})
+    add("max_price:router_name_first", {"model": GLM, "provider": {"only": ["openrouter"], "max_price": {"prompt": "x"}}, **google})
+    add("max_price:min_privacy_first", {"model": GLM, "provider": {"min_privacy": "secret", "max_price": 1}, **google})
     add("max_price:require_parameters_first", {"model": GLM, "provider": {"require_parameters": "yes",
-                                                                          "max_price": {"prompt": -1}}})
-    add("max_price:before_perf", {"model": GLM, "provider": {"max_price": {"prompt": -1}, "preferred_max_latency": 2}})
+                                                                          "max_price": {"prompt": -1}}, **google})
+    add("max_price:before_perf", {"model": GLM, "provider": {"max_price": {"prompt": -1}, "preferred_max_latency": 2}, **google})
 
 
 def render() -> str:
