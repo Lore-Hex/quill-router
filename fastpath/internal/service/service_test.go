@@ -188,8 +188,16 @@ func config(ln net.Listener) Config {
 		"projects/spike/subscriptions/stager"
 	cfg.Store.RequiredTier = 3
 	cfg.CompareRecords = false // its own tests turn it on
+	// A test that stopped a process mid-call can leave a transaction open in
+	// the emulator, which runs one at a time and lets go of that one only
+	// after some refusals.
+	cfg.startDeadline, cfg.startStall = hang, 4*hang
 	return cfg
 }
+
+// hang is how long a test waits for what is sure to come. It only ends a run
+// that hangs, so it is long enough for the slowest machine.
+const hang = 2 * time.Minute
 
 // start runs a process until stop is called or the test ends, and fails
 // the test if it ends with an error.
@@ -207,7 +215,7 @@ func start(t *testing.T, cfg Config, c Clients) (stop func()) {
 				if err != nil {
 					t.Errorf("the process ended with %v", err)
 				}
-			case <-time.After(30 * time.Second):
+			case <-time.After(hang):
 				t.Error("the process did not stop")
 			}
 		})
@@ -217,9 +225,10 @@ func start(t *testing.T, cfg Config, c Clients) (stop func()) {
 }
 
 // eventually retries f until it reports done, or fails the test after
-// within.
+// within, or after hang if that is longer.
 func eventually(t *testing.T, within time.Duration, what string, f func() (bool, error)) {
 	t.Helper()
+	within = max(within, hang)
 	deadline := time.Now().Add(within)
 	for {
 		done, err := f()

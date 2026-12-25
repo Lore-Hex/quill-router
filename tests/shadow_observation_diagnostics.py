@@ -5,8 +5,6 @@ import json
 from contextlib import contextmanager
 from unittest.mock import patch
 
-from tests.patience import HANG
-
 STATUS_CODES = frozenset({"OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED",
     "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION",
     "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED"})
@@ -136,7 +134,7 @@ def hold_boundary(svc, history, label, stream, seen, release):
         except BaseException as error:
             delivered.set_exception(error)
     svc.loop.call_soon_threadsafe(announce)
-    delivered.result(timeout=HANG)
+    delivered.result(timeout=2)
     if not release.wait(25):
         raise TimeoutError("native boundary release deadline")
 

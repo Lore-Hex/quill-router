@@ -2022,6 +2022,7 @@ const fastpathModulePrefix = "github.com/Lore-Hex/quill-router/fastpath/"
 
 type txTrace struct {
 	prevTxID string
+	node     string // whose transaction it is, where its statements say
 	writes   []string
 	markPack string
 }
@@ -2057,6 +2058,7 @@ type abortFirstCommitInterceptor struct {
 	untagged            int
 	legalRollbacks      []string
 	unexpectedRollbacks []string
+	stopped             map[string]bool // nodes the test has stopped
 	closedPackCommitted map[string]bool
 	commitGate          *leaseGate
 	markDoneGate        *leaseGate
@@ -2069,8 +2071,17 @@ func newAbortFirstCommitInterceptor(injectAbort bool) *abortFirstCommitIntercept
 		aborted:             map[string]*abortedCommit{},
 		committed:           map[string]int{},
 		mutatingCommitted:   map[string]int{},
+		stopped:             map[string]bool{},
 		closedPackCommitted: map[string]bool{},
 	}
+}
+
+// stopping says the test is about to stop node: a renewal of its leases that
+// the stop interrupts is rolled back.
+func (a *abortFirstCommitInterceptor) stopping(node string) {
+	a.mu.Lock()
+	a.stopped[node] = true
+	a.mu.Unlock()
 }
 
 func (a *abortFirstCommitInterceptor) holdCommit(ref store.LeaseRef) {
@@ -2123,6 +2134,15 @@ func (a *abortFirstCommitInterceptor) recordTxStart(txID, prevTxID string) {
 	if prevTxID != "" && tr.prevTxID == "" {
 		tr.prevTxID = prevTxID
 	}
+	a.mu.Unlock()
+}
+
+func (a *abortFirstCommitInterceptor) recordTxNode(txID, node string) {
+	if txID == "" || node == "" {
+		return
+	}
+	a.mu.Lock()
+	a.txLocked(txID).node = node
 	a.mu.Unlock()
 }
 
@@ -2505,6 +2525,7 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 				}
 				a.recordTxStart(txID, prev)
 				for i, stmt := range r.GetStatements() {
+					a.recordTxNode(txID, stmt.GetParams().GetFields()["node"].GetStringValue())
 					if i < len(resp.GetResultSets()) && resp.GetResultSets()[i].GetStats().GetRowCountExact() > 0 {
 						if op, markPack, isWrite := dmlWriteOp(stmt.GetSql(), stmt.GetParams()); isWrite {
 							a.recordTxWrite(txID, op, markPack)
@@ -2522,7 +2543,7 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 		tr := a.txs[txID]
 		if site == "internal/store:(*Store).markOpenPack" && tr != nil && tr.markPack != "" {
 			a.legalRollbacks = append(a.legalRollbacks, tr.markPack)
-		} else {
+		} else if site != "internal/store:(*Store).Renew" || tr == nil || !a.stopped[tr.node] {
 			a.unexpectedRollbacks = append(a.unexpectedRollbacks, fmt.Sprintf("%s (tx=%s)", site, txID))
 		}
 		a.mu.Unlock()
@@ -4387,6 +4408,7 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 
 		// Stop c without handoff (calls Heartbeat leaving; refRevoke stays open),
 		// send two refunds spanning RevokeAfter on frontDoorClock, and wait for Revoke.
+		ic.stopping(c.Addr().String())
 		stopC()
 		refundMoney := []byte(`{"cost":0,"boot":"Ym9vdC12ZWMtMQ=="}`)
 		revAns1, err := cluster.gw.Refund(ctx, frontdoor.RefundOf{Envelope: gotRev1.Envelope, Money: refundMoney})
@@ -4408,6 +4430,7 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 		ic.holdMarkPackDone(ref)
 
 		// Stop owner b so it hands off the open stream hold req4 and calls OwnerMarkDraining.
+		ic.stopping(b.Addr().String())
 		cluster.stops[b]()
 
 		// Settle req2 and refund req3 through node a into the drain log.
@@ -4550,6 +4573,7 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 		})
 
 		// Stop remaining processes before checking books and snapshotting.
+		ic.stopping(a.Addr().String())
 		cluster.stops[a]()
 		cluster.stopAuditor()
 

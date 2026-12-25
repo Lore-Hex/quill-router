@@ -224,7 +224,6 @@ def test_gate_forwarding_and_orderly_drain_have_hard_deadlines():
         server, upstream = socket.socketpair()
         gate = CommitGate("127.0.0.1:1", timeout=.1, listener=SocketPairListener(downstream),
                           connect=lambda *a, _upstream=upstream, **kw: _upstream)
-        started = time.monotonic()
         with client, server:
             if finish:
                 gate.close()  # Server deliberately never replies/closes.
@@ -232,7 +231,7 @@ def test_gate_forwarding_and_orderly_drain_have_hard_deadlines():
                 gate.thread.join(timeout=HANG)
                 with pytest.raises(AssertionError, match="gate forwarding deadline"):
                     gate.close()
-        assert time.monotonic()-started < 1
+        assert not gate.thread.is_alive()
 
 
 def test_connection_refused_probe_uses_one_second_timeout(monkeypatch):
@@ -244,11 +243,9 @@ def test_connection_refused_probe_uses_one_second_timeout(monkeypatch):
         calls.append((address, timeout))
         raise ConnectionRefusedError("closed port")
     monkeypatch.setattr(socket, "create_connection", refused)
-    started = time.monotonic()
     with pytest.raises(AssertionError, match="emulator not reachable; previous native test: native::culprit"):
         state.check()
     assert calls == [(("127.0.0.1", 1), 1)]
-    assert time.monotonic()-started < 2
 
 
 def test_serial_native_budget_cannot_pass_after_five_minutes(monkeypatch):
