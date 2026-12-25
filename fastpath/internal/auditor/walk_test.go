@@ -646,7 +646,7 @@ func (w *memberWalk) step(tr ac.Transition) bool {
 		w.seen[name]++
 	case "Commit":
 		if w.real != nil && !w.aged && from.S == ac.NoS && !from.Gap {
-			if ok, _, err := w.real.StopForAge(ctx, w.ref, l.version); err != nil || ok {
+			if ok, _, err := w.real.StopForAge(ctx, w.ref, l.version, 0); err != nil || ok {
 				w.fatalf("StopForAge on young lease: ok=%v err=%v", ok, err)
 			}
 			w.seen["StopForAge refused young"]++
@@ -849,7 +849,7 @@ func (w *memberWalk) refillRead(r int8, from ac.State) {
 		w.aged = true
 		// While gap_seq stands on an aged lease, StopForAge still refuses and an
 		// ordinary commit answers RefusedGap before RefusedTooOld.
-		if ok, _, err := w.real.StopForAge(ctx, w.ref, int64(from.Ver)); err != nil || ok {
+		if ok, _, err := w.real.StopForAge(ctx, w.ref, int64(from.Ver), 0); err != nil || ok {
 			w.fatalf("StopForAge with existing gap on aged lease: ok=%v err=%v", ok, err)
 		}
 		res, _, err := w.real.Commit(ctx, []store.CommitRequest{{
@@ -973,7 +973,7 @@ func (w *memberWalk) refillFinish(r int8, from, to ac.State) {
 	w.seen["RefillFinish"]++
 	if w.aged && w.real != nil {
 		w.seen["aged lease refilled"]++
-		if ok, _, err := w.real.StopForAge(context.Background(), w.ref, int64(to.Ver)); err != nil || ok {
+		if ok, _, err := w.real.StopForAge(context.Background(), w.ref, int64(to.Ver), 0); err != nil || ok {
 			w.fatalf("StopForAge on aged lease with stored S: ok=%v err=%v", ok, err)
 		}
 		w.seen["StopForAge refused with S"]++

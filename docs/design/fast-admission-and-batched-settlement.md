@@ -1385,12 +1385,16 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
     So that this need not be remembered, a lease without a stored S is stopped
     once it was granted 25 days ago or more by Spanner's clock, or when it has
     no `granted_at`: before a record of it can expire unread, at 31 days. An
-    ordinary commit of it is refused. The auditor then stores a gap at
+    ordinary commit of it is refused. The auditor then stores a gap at the
+    highest owner sequence number of the lease that it holds, and at least
     `applied_seq + 1`, raises the gap alert, and only after that acknowledges
     its deliveries. `Renew` refuses it too, and its owner drops it. A lease
-    with S stored goes on as before. So does a refill's commit, and the six
-    days are for that. A lease that is served lives hours, so this meets only
-    one that no auditor finished for weeks.
+    with S stored goes on as before. So does a refill's commit. The six days
+    are there only when the stop is found soon after day 25, since a lease that
+    nobody looked at until day 31 has lost its records in the subscription, and
+    the archive, which keeps them 35 days, is then the only source. A lease
+    that is served lives hours, so this meets only one that no auditor finished
+    for weeks.
   - The second kind is why a new field takes two releases
     (`docs/runbooks/fastpath-deploy.md`).
 

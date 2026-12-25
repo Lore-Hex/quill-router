@@ -266,9 +266,9 @@ func (s boundStore) StopForGap(ctx context.Context, ref store.LeaseRef, readVers
 	})
 }
 
-func (s boundStore) StopForAge(ctx context.Context, ref store.LeaseRef, readVersion int64) (bool, time.Time, error) {
+func (s boundStore) StopForAge(ctx context.Context, ref store.LeaseRef, readVersion, seen int64) (bool, time.Time, error) {
 	return call2(s.bound, ctx, "stop for age", ref.LeaseID, func(ctx context.Context) (bool, time.Time, error) {
-		return s.s.StopForAge(ctx, ref, readVersion)
+		return s.s.StopForAge(ctx, ref, readVersion, seen)
 	})
 }
 

@@ -122,7 +122,7 @@ page names does not change.
 
 | Kind | What happened | What to do |
 |---|---|---|
-| `gap` | A gap in a lease's records stopped it. | Turn the workspace off. Then [refill the lease from the archive](#refilling-a-lease-that-stopped-at-a-gap). |
+| `gap` | A gap in a lease's records stopped it, or its age did though no record is missing. | Turn the workspace off. Then [refill the lease from the archive](#refilling-a-lease-that-stopped-at-a-gap). |
 | `audit_fault` | An owner's checkpoint disagrees with its records. | Turn the workspace off and run the audit. |
 | `fault_usage` | A charge went past its lease's allocation. | Turn the workspace off and run the audit. |
 | `unreadable_record` | The auditor cannot read a record. | Turn the workspace off. Keep the archive's copy of the message for the fix. |
@@ -984,10 +984,9 @@ applies them by the auditor's own rules, and stores the lease's end
 auditors then close the lease as any other.
 
 An auditor also stops a lease that was granted 25 days ago or more and has no
-end stored, or that has no `granted_at`, at the number after the last one it
-applied. Nothing may be missing from such a lease. Where `fastpathctl refill`
-then says that the archive ends below the gap, a person decides what becomes of
-it.
+end stored, or that has no `granted_at`, though no record is missing. It stores
+the gap at the highest owner sequence number it holds for the lease, and at
+least the number after the last one applied.
 
 **Who runs it.** A person, with a login that may read the archive's bucket and
 the subscription's metric in Cloud Monitoring, and read and write the database
@@ -1088,7 +1087,8 @@ nodes run.
    |---|---|
    | not stopped at a gap, or already has a stored boundary | An earlier run may have finished it, with its answer lost. Read the row, below. |
    | not draining | Step 1. |
-   | no qualifying fence tick, has not caught up, or below the gap | Wait some minutes and run it again. If it stays, see [Subscription lag](#subscription-lag). |
+   | no qualifying fence tick, or has not caught up | Wait some minutes and run it again. If it stays, see [Subscription lag](#subscription-lag). |
+   | below the gap | If `covered through` is past the fence tick, waiting does not help: the lease stays as it is, its holds stay reserved, and it goes to the engineer on call for the fast path with the output of the refill's dry run. |
    | the archive is missing a number | A publish that timed out can be stored later. Run it again after an hour. If the record is still missing, stop: a person decides what the lease is charged. |
    | a message cannot be decoded, is another lease's, or two copies of one number differ | Stop, and keep the files. This is a fault in the code or in the log. |
    | no `granted_at`, or not within 31 days of it | Stop. The log may no longer have all of it. |

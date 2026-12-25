@@ -985,24 +985,39 @@ func (s *Store) StopForGap(ctx context.Context, ref LeaseRef, readVersion, seq i
 	})
 }
 
-// StopForAge stores a gap at applied_seq + 1 to stop a lease that is too old
-// to commit without a stored boundary S (§4.8). It is conditional on the
-// version the member read, the lease not being closed, no gap stored, no
+// StopForAge stores a gap at GREATEST(applied_seq + 1, seen) to stop a lease
+// that is too old to commit without a stored boundary S (§4.8). A negative
+// seen is refused with an error before any write. The write is conditional on
+// the version the member read, the lease not being closed, no gap stored, no
 // boundary S stored, and granted_at being NULL or at least MaxLeaseAge before
 // Spanner's clock. It does not advance the version. It reports whether the
 // lease took it, and the commit timestamp.
-func (s *Store) StopForAge(ctx context.Context, ref LeaseRef, readVersion int64) (bool, time.Time, error) {
-	params := ref.params()
-	params["read"] = readVersion
-	params["max_age"] = MaxLeaseAge.Microseconds()
-	params["age_now"] = s.ageNowParam()
-	return s.conditional(ctx, "stop-for-age", spanner.Statement{
-		SQL: `UPDATE tr_lease SET gap_seq = applied_seq + 1
-		       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read
-		         AND gap_seq IS NULL AND boundary_seq IS NULL AND state != 'closed'
-		         AND (granted_at IS NULL OR granted_at <= TIMESTAMP_SUB(COALESCE(@age_now, CURRENT_TIMESTAMP()), INTERVAL @max_age MICROSECOND))`,
-		Params: params,
-	})
+func (s *Store) StopForAge(ctx context.Context, ref LeaseRef, readVersion, seen int64) (bool, time.Time, error) {
+	if seen < 0 {
+		return false, time.Time{}, fmt.Errorf("store: a gap seen sequence number %d", seen)
+	}
+	var n int64
+	resp, err := s.client.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		n = 0
+		params := ref.params()
+		params["read"] = readVersion
+		params["seen"] = seen
+		params["max_age"] = MaxLeaseAge.Microseconds()
+		params["age_now"] = s.ageNowParam()
+		var err error
+		n, err = txn.UpdateWithOptions(ctx, spanner.Statement{
+			SQL: `UPDATE tr_lease SET gap_seq = GREATEST(applied_seq + 1, @seen)
+			       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read
+			         AND gap_seq IS NULL AND boundary_seq IS NULL AND state != 'closed'
+			         AND (granted_at IS NULL OR granted_at <= TIMESTAMP_SUB(COALESCE(@age_now, CURRENT_TIMESTAMP()), INTERVAL @max_age MICROSECOND))`,
+			Params: params,
+		}, spanner.QueryOptions{RequestTag: tag("stop-for-age")})
+		return err
+	}, spanner.TransactionOptions{TransactionTag: tag("stop-for-age")})
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	return n == 1, resp.CommitTs.UTC(), nil
 }
 
 // GrantedAt reads a lease's granted_at timestamp by primary key. It returns

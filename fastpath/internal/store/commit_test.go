@@ -3302,7 +3302,7 @@ func TestCommitRefusesTooOldLeaseWithoutBoundary(t *testing.T) {
 				t.Fatalf("drain: %v %v", ok, err)
 			}
 			setGrantedAt(t, ref, g)
-			if ok, _, err := s.StopForAge(ctx, ref, 0); err != nil || !ok {
+			if ok, _, err := s.StopForAge(ctx, ref, 0, 0); err != nil || !ok {
 				t.Fatalf("StopForAge: %v %v", ok, err)
 			}
 			gap := int64(1)
@@ -3356,7 +3356,7 @@ func TestStopForAgeGuardsAndBehavior(t *testing.T) {
 	// Stops a lease at MaxLeaseAge with applied_seq == 0 at gap_seq = 1 without advancing version.
 	atZero := grantLease(t, s, 30, 100)
 	setGrantedAt(t, atZero, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
-	if ok, ts, err := s.StopForAge(ctx, atZero, 0); err != nil || !ok || ts.IsZero() {
+	if ok, ts, err := s.StopForAge(ctx, atZero, 0, 0); err != nil || !ok || ts.IsZero() {
 		t.Fatalf("StopForAge at applied_seq 0: ok=%v ts=%v err=%v", ok, ts, err)
 	}
 	if l := readLease(t, s, atZero); l.CommitVersion != 0 || l.AppliedSeq != 0 || l.GapSeq != (spanner.NullInt64{Int64: 1, Valid: true}) {
@@ -3372,7 +3372,7 @@ func TestStopForAgeGuardsAndBehavior(t *testing.T) {
 		t.Fatalf("drain: %v %v", ok, err)
 	}
 	setGrantedAt(t, atFour, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
-	if ok, ts, err := s.StopForAge(ctx, atFour, 1); err != nil || !ok || ts.IsZero() {
+	if ok, ts, err := s.StopForAge(ctx, atFour, 1, 0); err != nil || !ok || ts.IsZero() {
 		t.Fatalf("StopForAge at applied_seq 4: ok=%v ts=%v err=%v", ok, ts, err)
 	}
 	if l := readLease(t, s, atFour); l.CommitVersion != 1 || l.AppliedSeq != 4 || l.GapSeq != (spanner.NullInt64{Int64: 5, Valid: true}) {
@@ -3385,7 +3385,7 @@ func TestStopForAgeGuardsAndBehavior(t *testing.T) {
 		t.Fatalf("seed commit: %+v", got)
 	}
 	setGrantedAt(t, nullGranted, spanner.NullTime{})
-	if ok, _, err := s.StopForAge(ctx, nullGranted, 1); err != nil || !ok {
+	if ok, _, err := s.StopForAge(ctx, nullGranted, 1, 0); err != nil || !ok {
 		t.Fatalf("StopForAge for NULL granted_at: ok=%v err=%v", ok, err)
 	}
 	if l := readLease(t, s, nullGranted); l.CommitVersion != 1 || l.GapSeq != (spanner.NullInt64{Int64: 3, Valid: true}) {
@@ -3454,7 +3454,7 @@ func TestStopForAgeGuardsAndBehavior(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ok, _, err := s.StopForAge(ctx, ref, ver); err != nil || ok {
+			if ok, _, err := s.StopForAge(ctx, ref, ver, 0); err != nil || ok {
 				t.Fatalf("StopForAge(%s): ok=%v err=%v, want false nil", tc.name, ok, err)
 			}
 			if after, err := everyRow(ref); err != nil || after != before {
@@ -3468,15 +3468,134 @@ func TestStopForAgeGuardsAndBehavior(t *testing.T) {
 	now := spannerNow(t)
 	realYoung := grantLease(t, s, 30, 100)
 	setGrantedAt(t, realYoung, spanner.NullTime{Time: now.Add(-MaxLeaseAge + time.Hour), Valid: true})
-	if ok, _, err := s.StopForAge(ctx, realYoung, 0); err != nil || ok {
+	if ok, _, err := s.StopForAge(ctx, realYoung, 0, 0); err != nil || ok {
 		t.Fatalf("StopForAge on 24-day-old lease: ok=%v err=%v", ok, err)
 	}
 	realOld := grantLease(t, s, 30, 100)
 	setGrantedAt(t, realOld, spanner.NullTime{Time: now.Add(-MaxLeaseAge - time.Hour), Valid: true})
-	if ok, _, err := s.StopForAge(ctx, realOld, 0); err != nil || !ok {
+	if ok, _, err := s.StopForAge(ctx, realOld, 0, 0); err != nil || !ok {
 		t.Fatalf("StopForAge on 26-day-old lease: ok=%v err=%v", ok, err)
 	}
 	if l := readLease(t, s, realOld); l.GapSeq != (spanner.NullInt64{Int64: 1, Valid: true}) {
 		t.Fatalf("26-day-old lease gap = %v, want 1", l.GapSeq)
+	}
+}
+
+func TestStopForAgeSeenAndRetry(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+
+	fixedNow := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	s.ageNow = func() time.Time { return fixedNow }
+
+	// Negative seen is refused with an error before any write.
+	negRef := grantLease(t, s, 30, 100)
+	setGrantedAt(t, negRef, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
+	beforeNeg, err := everyRow(negRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, ts, err := s.StopForAge(ctx, negRef, 0, -1); err == nil || ok || !ts.IsZero() {
+		t.Fatalf("StopForAge negative seen: ok=%v ts=%v err=%v, want error", ok, ts, err)
+	}
+	if after, err := everyRow(negRef); err != nil || after != beforeNeg {
+		t.Fatalf("negative seen StopForAge changed rows: %v", err)
+	}
+
+	// Stops draining leases at applied_seq == 4 with seen below, at, and above applied_seq + 1.
+	for _, tc := range []struct {
+		name    string
+		seen    int64
+		wantGap int64
+	}{
+		{"seen zero below applied+1", 0, 5},
+		{"seen positive below applied+1", 3, 5},
+		{"seen at applied+1", 5, 5},
+		{"seen above applied+1", 8, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := grantLease(t, s, 30, 100)
+			if got := commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 4}); got.Refused != "" || got.NewVersion != 1 {
+				t.Fatalf("seed commit: %+v", got)
+			}
+			if ok, _, err := s.OwnerMarkDraining(ctx, owner, ref); err != nil || !ok {
+				t.Fatalf("drain: %v %v", ok, err)
+			}
+			setGrantedAt(t, ref, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
+			if ok, ts, err := s.StopForAge(ctx, ref, 1, tc.seen); err != nil || !ok || ts.IsZero() {
+				t.Fatalf("StopForAge(%s): ok=%v ts=%v err=%v", tc.name, ok, ts, err)
+			}
+			if l := readLease(t, s, ref); l.CommitVersion != 1 || l.AppliedSeq != 4 ||
+				l.GapSeq != (spanner.NullInt64{Int64: tc.wantGap, Valid: true}) {
+				t.Fatalf("lease after StopForAge(%s): %+v, want gap %d", tc.name, l, tc.wantGap)
+			}
+		})
+	}
+
+	// An aborted first attempt of StopForAge reads ageNow again on retry.
+	t.Run("aborted attempt rereads ageNow", func(t *testing.T) {
+		ref := grantLease(t, s, 30, 100)
+		setGrantedAt(t, ref, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge + time.Microsecond), Valid: true})
+		var nowMicro atomic.Int64
+		nowMicro.Store(fixedNow.UnixMicro())
+		var ageReads atomic.Int32
+		rs, commits := abortedOnce(t, func(context.Context) {
+			nowMicro.Store(fixedNow.Add(time.Microsecond).UnixMicro())
+		})
+		rs.ageNow = func() time.Time {
+			ageReads.Add(1)
+			return time.UnixMicro(nowMicro.Load()).UTC()
+		}
+		ok, ts, err := rs.StopForAge(ctx, ref, 0, 3)
+		if err != nil || !ok || ts.IsZero() {
+			t.Fatalf("StopForAge after aborted young attempt: ok=%v ts=%v err=%v", ok, ts, err)
+		}
+		if commits.Load() < 2 || ageReads.Load() < 2 {
+			t.Fatalf("StopForAge retry counts: commits=%d ageReads=%d, want at least 2 each",
+				commits.Load(), ageReads.Load())
+		}
+		if l := readLease(t, s, ref); l.GapSeq != (spanner.NullInt64{Int64: 3, Valid: true}) || l.CommitVersion != 0 {
+			t.Fatalf("lease after StopForAge retry: %+v", l)
+		}
+	})
+}
+
+func TestCommitAbortedAttemptRefusesWhenRetryReachesMaxLeaseAge(t *testing.T) {
+	base := spikeStore(t)
+	ctx := context.Background()
+
+	fixedNow := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	ref := grantLease(t, base, 30, 100)
+	setGrantedAt(t, ref, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge + time.Microsecond), Valid: true})
+	before, err := everyRow(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var nowMicro atomic.Int64
+	nowMicro.Store(fixedNow.UnixMicro())
+	var ageReads atomic.Int32
+	s, commits := abortedOnce(t, func(context.Context) {
+		nowMicro.Store(fixedNow.Add(time.Microsecond).UnixMicro())
+	})
+	s.ageNow = func() time.Time {
+		ageReads.Add(1)
+		return time.UnixMicro(nowMicro.Load()).UTC()
+	}
+
+	got, _, err := s.Commit(ctx, []CommitRequest{{Ref: ref, AppliedSeq: 1, Money: []MoneyOp{Book(5, 0)}}})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("Commit: %+v %v", got, err)
+	}
+	if commits.Load() < 2 || ageReads.Load() < 2 {
+		t.Fatalf("Commit retry counts: commits=%d ageReads=%d, want at least 2 each",
+			commits.Load(), ageReads.Load())
+	}
+	if got[0].Refused != RefusedTooOld || got[0].NewVersion != 0 || got[0].State != "" ||
+		len(got[0].Faults) != 0 || got[0].AuditFault != nil {
+		t.Fatalf("Commit after crossing MaxLeaseAge = %+v, want RefusedTooOld", got[0])
+	}
+	if after, err := everyRow(ref); err != nil || after != before {
+		t.Fatalf("refused retry commit changed rows: %v", err)
 	}
 }

@@ -8728,7 +8728,7 @@ def test_heartbeat_apart_refuses_undecided_drain_auth_missing_boundary_or_gap_on
     assert code == 2 and "every drain authorization" in err
 
     # 5. Open lease cannot carry boundary_seq, and owner sequence cannot exceed
-    # boundary_seq or reach gap_seq - 1.
+    # boundary_seq or reach gap_seq.
     auth_open = _auth_row("row-1", "ws-cls8", lease, env, eol, "open", None, expiry, None, "1")
     win_o2 = {"a": la, "kind": "settle", "charge": 10, "record_id": "o2", "work": _settle_work()}
     code, _, err = run_case(
@@ -8739,13 +8739,13 @@ def test_heartbeat_apart_refuses_undecided_drain_auth_missing_boundary_or_gap_on
 
     code, _, err = run_case(
         auth_open,
-        [_pack_row("ws-cls8", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([win_o2]), "2026-12-28T09:50:00Z", gap_seq="3")],
+        [_pack_row("ws-cls8", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([win_o2]), "2026-12-28T09:50:00Z", gap_seq="2")],
     )
     assert code == 2 and "reaches gap_seq" in err
 
     code, out_text, err = run_case(
         auth_open,
-        [_pack_row("ws-cls8", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([win_o2]), "2026-12-28T09:50:00Z", gap_seq="4")],
+        [_pack_row("ws-cls8", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([win_o2]), "2026-12-28T09:50:00Z", gap_seq="3")],
     )
     assert code == 0 and err == "" and json.loads(out_text)["winners"] == 1
 
@@ -8926,3 +8926,168 @@ def test_all_boundary_commands_share_exact_rfc3339_grammar(
         "--comparison", str(comp_file), "--apart", str(apart_file),
     ]) == 0
     capsys.readouterr()
+
+
+def test_heartbeat_apart_age_stop_gap_seq_bounds(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An age-stopped lease has applied everything up to gap_seq - 1 and can
+    store gap_seq == 1. Sequences and holds_listed_seq below gap_seq pass;
+    gap_seq below 1 and sequences or holds_listed_seq at or past gap_seq are
+    refused."""
+    lease = _make_b64_id(b"lease-gap1-00001")
+    la = "gwa-" + lease + _make_b64_id(b"rand-gap1-000001")
+    eol = "2026-12-28T12:00:00Z"
+    expiry = "2026-12-28T10:00:00Z"
+    env = _make_envelope(la, "ws-gap1", lease, eol, admission=_row_admission("row-1", "ws-gap1"))
+    comp_file = tmp_path / "comp.json"
+    comp_file.write_text(_comparison_json(["row-1"]), encoding="utf-8")
+    apart_file = tmp_path / "apart.txt"
+    apart_file.write_text("row-1\n", encoding="utf-8")
+    a_file = tmp_path / "auths.json"
+    w_file = tmp_path / "winners.json"
+
+    def run_case(auth_row: list[Any], win_rows: list[list[Any]]) -> tuple[int, str, str]:
+        a_file.write_text(_result_set(close_off.APART_AUTH_COLUMNS, [auth_row]), encoding="utf-8")
+        w_file.write_text(_result_set(close_off.APART_WINNER_COLUMNS, win_rows), encoding="utf-8")
+        code = close_off.main([
+            "heartbeat-apart",
+            "--start", _DEFAULT_COMP_START,
+            "--end", _DEFAULT_COMP_END,
+            "--comparison", str(comp_file),
+            "--apart", str(apart_file),
+            "--auths", str(a_file),
+            "--winners", str(w_file),
+        ])
+        cap = capsys.readouterr()
+        return code, cap.out, cap.err
+
+    # 1. gap_seq == 1 is accepted when nothing has been committed yet; 0 and -1
+    # are refused at both read_apart_winners and close_heartbeat_apart.
+    auth_v0 = _auth_row("row-1", "ws-gap1", lease, env, eol, "open", None, expiry, None, "0")
+    code, out_text, err = run_case(
+        auth_v0,
+        [_pack_row("ws-gap1", lease, "open", None, expiry, None, "0", "0", gap_seq="1")],
+    )
+    assert code == 1 and err == "" and json.loads(out_text)["still_open"] == 1
+
+    for bad_gap in ("0", "-1"):
+        code, _, err = run_case(
+            auth_v0,
+            [_pack_row("ws-gap1", lease, "open", None, expiry, None, "0", "0", gap_seq=bad_gap)],
+        )
+        assert code == 2 and "valid canonical INT64 gap_seq" in err, (bad_gap, code, err)
+
+    auths_v0 = close_off.read_apart_auths([("auths", _result_set(close_off.APART_AUTH_COLUMNS, [auth_v0]))])
+    snaps_v0, winners_v0, drains_v0 = close_off.read_apart_winners([(
+        "winners",
+        _result_set(
+            close_off.APART_WINNER_COLUMNS,
+            [_pack_row("ws-gap1", lease, "open", None, expiry, None, "0", "0", gap_seq="1")],
+        ),
+    )])
+    for bad_int in (0, -1):
+        bad_snaps = {k: {**v, "gap_seq": bad_int} for k, v in snaps_v0.items()}
+        with pytest.raises(close_off.Refused, match="invalid gap_seq"):
+            close_off.close_heartbeat_apart(["row-1"], auths_v0, bad_snaps, winners_v0, drains_v0)
+
+    # 2. Owner terminal at seq 1 is refused at gap_seq == 1 and accepted at gap_seq == 2.
+    auth_v1 = _auth_row("row-1", "ws-gap1", lease, env, eol, "open", None, expiry, None, "1")
+    win_o1 = {"a": la, "kind": "settle", "charge": 10, "record_id": "o1", "work": _settle_work()}
+    code, _, err = run_case(
+        auth_v1,
+        [_pack_row("ws-gap1", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([win_o1]), "2026-12-28T09:50:00Z", gap_seq="1")],
+    )
+    assert code == 2 and "reaches gap_seq" in err
+
+    code, out_text, err = run_case(
+        auth_v1,
+        [_pack_row("ws-gap1", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([win_o1]), "2026-12-28T09:50:00Z", gap_seq="2")],
+    )
+    assert code == 0 and err == "" and json.loads(out_text)["winners"] == 1
+
+    # 3. An empty open commit consumes seq 1: refused at gap_seq == 1, accepted at gap_seq == 2.
+    code, _, err = run_case(
+        auth_v1,
+        [_pack_row("ws-gap1", lease, "open", None, expiry, None, "1", "0", gap_seq="1")],
+    )
+    assert code == 2 and "owner packs reach gap_seq" in err
+
+    code, out_text, err = run_case(
+        auth_v1,
+        [_pack_row("ws-gap1", lease, "open", None, expiry, None, "1", "0", gap_seq="2")],
+    )
+    assert code == 1 and err == "" and json.loads(out_text)["still_open"] == 1
+
+    # 4. holds_listed_seq is allowed up to gap_seq - 1 and refused at or above gap_seq.
+    auth_drain_v1 = _auth_row("row-1", "ws-gap1", lease, env, eol, "draining", None, expiry, None, "1")
+    code, _, err = run_case(
+        auth_drain_v1,
+        [_pack_row("ws-gap1", lease, "draining", None, expiry, None, "1", "0", holds_listed_seq="1", boundary_seq=None, gap_seq="1")],
+    )
+    assert code == 2 and "holds_listed_seq cannot reach gap_seq" in err
+
+    code, out_text, err = run_case(
+        auth_drain_v1,
+        [_pack_row("ws-gap1", lease, "draining", None, expiry, None, "1", "0", holds_listed_seq="1", boundary_seq=None, gap_seq="2")],
+    )
+    assert code == 1 and err == "" and json.loads(out_text)["still_open"] == 1
+
+    code, _, err = run_case(
+        auth_v1,
+        [_pack_row("ws-gap1", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([win_o1]), "2026-12-28T09:50:00Z", holds_listed_seq="2", gap_seq="2")],
+    )
+    assert code == 2 and "holds_listed_seq cannot reach gap_seq" in err
+
+    code, out_text, err = run_case(
+        auth_v1,
+        [_pack_row("ws-gap1", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([win_o1]), "2026-12-28T09:50:00Z", holds_listed_seq="2", gap_seq="3")],
+    )
+    assert code == 0 and err == "" and json.loads(out_text)["winners"] == 1
+
+    # 5. Heartbeat snapshot sequence is allowed up to gap_seq - 1 and refused at gap_seq.
+    lease_key = ("ws-gap1", lease)
+    snap_base = {**snaps_v0[lease_key], "state": "draining"}
+    drain_reap_s2 = {
+        ("ws-gap1", lease, la, "reap-1"): {
+            "charge": 0,
+            "estimate": 100,
+            "door_raise": 0,
+            "record_digest": b"\x00" * 32,
+            "money": b"{}",
+            "snapshot_owner_seq": 2,
+            "cause": "reap",
+        },
+    }
+    close_off._check_lease_owner_sequences(
+        {},
+        drain_reap_s2,
+        lease_snapshots={lease_key: {**snap_base, "gap_seq": 3}},
+    )
+    with pytest.raises(close_off.Refused, match="heartbeat snapshot sequence reaches gap_seq"):
+        close_off._check_lease_owner_sequences(
+            {},
+            drain_reap_s2,
+            lease_snapshots={lease_key: {**snap_base, "gap_seq": 2}},
+        )
+
+    # 6. Adopted owner winner sequence is allowed up to gap_seq - 1 and refused at gap_seq.
+    adopted_rid = _drain_settle_id(10)
+    win_adopted = {"a": la, "kind": "settle", "charge": 10, "record_id": adopted_rid, "work": _settle_work()}
+    code, _, err = run_case(
+        auth_v1,
+        [
+            _pack_row("ws-gap1", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([win_adopted]), "2026-12-28T09:50:00Z", gap_seq="1", drain_auth_count="1"),
+            _drain_auth_row("ws-gap1", lease, la),
+        ],
+    )
+    assert code == 2 and "adopted owner sequence reaches gap_seq" in err
+
+    code, out_text, err = run_case(
+        auth_v1,
+        [
+            _pack_row("ws-gap1", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([win_adopted]), "2026-12-28T09:50:00Z", gap_seq="2", drain_auth_count="1"),
+            _drain_auth_row("ws-gap1", lease, la),
+        ],
+    )
+    assert code == 0 and err == "" and json.loads(out_text)["winners"] == 1
