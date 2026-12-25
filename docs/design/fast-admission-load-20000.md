@@ -299,12 +299,10 @@ production but the first, which ships as any release does.
   that costs less, with a generator that follows the living doors as the balancer
   does.
 - **One very busy workspace.** It waits for a note on several owners for one
-  workspace, which the design has (4.3) and production does not use. The first
-  candidate for where their number is kept needs no new column: an operator splits
-  a busy workspace's credit over several rows already, and the number of those can
-  be the number of owners. The note has to show what a small balance does when it
-  is split over more leases, that two owners of one workspace land on two nodes,
-  and that front doors which see different numbers for a while do no harm.
+  workspace, which the design has (4.3) and production does not use. Three things
+  have to be settled there: what a request is answered when the owners that it may
+  ask have no room, what becomes of the money that an owner holds when their number
+  falls, and how two owners of one workspace land on two nodes.
 - **The comparison of finished packs' records.** It has one owner for the fleet and
   a limit of 200 packs and settles a second together, so at such a load it has to
   read a sample.
