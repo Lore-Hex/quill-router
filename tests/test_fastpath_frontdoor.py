@@ -780,6 +780,38 @@ def test_a_settle_that_no_front_door_could_publish_is_failed(second: str) -> Non
         assert doors["10.0.0.3:8080"].seen == [], "a call has two tries"
 
 
+@pytest.mark.parametrize("second", ["late", "hangs"])
+def test_a_settle_that_no_other_front_door_answers_in_time_is_failed(
+    monkeypatch: pytest.MonkeyPatch, second: str,
+) -> None:
+    """The second one's answer comes once the caller's budget is spent, or after
+    the caller has gone. What the first said is what the caller gets."""
+    clock, asked, entered, gate = [0.0], [], threading.Event(), threading.Event()
+
+    def answered(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.netloc.decode())
+        if len(asked) == 1:
+            return httpx.Response(200, json=UNPUBLISHED)
+        entered.set()
+        if second == "hangs":
+            assert gate.wait(HANG_GUARD_SECONDS)
+        clock[0] = HANG_GUARD_SECONDS
+        return httpx.Response(200, json=SETTLE_WON)
+
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=HANG_GUARD_SECONDS,
+        clock=lambda: clock[0], transport=httpx.MockTransport(answered))
+    if second == "hangs":
+        _gives_up_once(monkeypatch, entered)
+    try:
+        assert _settle(client).status == fd.FAILED
+        assert asked == ["10.0.0.1:8080", "10.0.0.2:8080"]
+        assert [client._breakers[address].failures for address in asked] == [1, 0]
+    finally:
+        gate.set()
+    _every_permit_comes_back(client)
+
+
 def test_a_settle_that_failed_for_another_reason_is_not_sent_to_another_front_door() -> None:
     failed, other = _Door({"/v1/settle": {"Status": "failed"}}), _Door({"/v1/settle": SETTLE_WON})
     client = _client({"10.0.0.1:8080": failed, "10.0.0.2:8080": other})

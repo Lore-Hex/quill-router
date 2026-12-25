@@ -41,7 +41,8 @@ def test_its_own_regions_cell_is_asked_first(cells: str, region: str, asked: lis
 
 @pytest.mark.parametrize("cells", [
     "us-central1", "us-central1=", "=10.128.0.0/20", "us-central1=10.128.0.0", "us-central1=10.128.0.1/20",
-    "us-central1=10.128.0.0/33", "us-central1=fd00::/64", "us-central1=0.0.0.0/0", "US=10.128.0.0/20",
+    "us-central1=10.128.0.0/33", "us-central1=10.128.0.0/020", "us-central1=10.128.0.0/255.255.240.0",
+    "us-central1=10.128.0.0/0.0.15.255", f"{HERE}\n", "us-central1=.........", "us-central1=fd00::/64", "us-central1=0.0.0.0/0", "US=10.128.0.0/20",
     "us-central1=10.128.0.0/20=1", f"{HERE},us-central1=10.150.0.0/20", f"{HERE},us-east4=10.128.8.0/24",
     f"{HERE};{THERE}",
 ])

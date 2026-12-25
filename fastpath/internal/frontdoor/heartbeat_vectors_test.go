@@ -732,6 +732,9 @@ func TestTheSharedAnswerVectors(t *testing.T) {
 			var a TerminalAnswer
 			if err = readOne(bytes.NewReader(raw), &a); err == nil {
 				got, err = termExpect(a), a.Validate()
+				if a.Unpublished != bytes.Contains(raw, []byte(`"Unpublished":true`)) {
+					t.Errorf("%s: read as unpublished %t", tc.Name, a.Unpublished)
+				}
 			}
 		} else {
 			var a DispositionAnswer

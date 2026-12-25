@@ -139,7 +139,10 @@ TWO_CELLS = "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20"
 def test_the_worker_asks_the_cells_that_the_routers_ask():
     """Its own region's first, whichever way the router's own go."""
     assert tuple(CONFIG["OPTIONAL_COPIED_CELLS"]) == (CELLS,)
-    for listed, asked in ((None, []), ("", []), (TWO_CELLS, ["10.128.0.0/20", "10.150.0.0/20"])):
+    both = ["10.128.0.0/20", "10.150.0.0/20"]
+    many = [f"region-{i}=10.{i}.0.0/20" for i in range(1, 12)]
+    for listed, asked in ((None, []), ("", []), (" , ", []), (TWO_CELLS, both), (TWO_CELLS.replace(",", " , ") + ",", both),
+                          (",".join(many), [cell.partition("=")[2] for cell in many])):
         revision = router_revision()
         if listed is not None:
             revision["spec"]["containers"][0]["env"].append({"name": CELLS, "value": listed})
@@ -154,11 +157,11 @@ def test_the_worker_asks_the_cells_that_the_routers_ask():
 
 @pytest.mark.parametrize("entries", [
     [{"name": CELLS, "value": TWO_CELLS + "|TR_ENVIRONMENT=test"}],
-    [{"name": CELLS, "value": "10.128.0.0/20"}],
+    [{"name": CELLS, "value": TWO_CELLS + "\n"}],
     [{"name": CELLS, "valueFrom": {"secretKeyRef": {"name": "cells", "key": "1"}}}],
     [{"name": CELLS, "value": TWO_CELLS}, {"name": CELLS.lower(), "value": ""}],
-], ids=["separator", "no_region", "secret", "twice"])
-def test_the_worker_refuses_a_list_of_cells_that_it_cannot_tell(entries):
+], ids=["separator", "line", "secret", "twice"])
+def test_the_worker_refuses_a_list_of_cells_that_it_cannot_copy(entries):
     revision = router_revision()
     revision["spec"]["containers"][0]["env"] += entries
     with pytest.raises(ValueError, match=CELLS):

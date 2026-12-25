@@ -53,9 +53,9 @@ OPTIONAL_COPIED_MARKS = {
 }
 # Whose front doors the routers ask (Settings.fastpath_cells), copied so too: the
 # worker asks them what a lease decided, and a cell on trial is asked by neither.
-OPTIONAL_COPIED_CELLS = {
-    "TR_FASTPATH_CELLS": (r"(?:[a-z0-9\-]{1,32}=[0-9./]{9,18}(?:,[a-z0-9\-]{1,32}=[0-9./]{9,18}){0,7})?", ""),
-}
+# The router that serves with it has read it, in the image that the worker gets,
+# so this refuses only what the deploy's own list of settings cannot carry.
+OPTIONAL_COPIED_CELLS = {"TR_FASTPATH_CELLS": (r"[^|\r\n]*", "")}
 
 
 def worker_plan(revision: dict[str, Any]) -> dict[str, Any]:

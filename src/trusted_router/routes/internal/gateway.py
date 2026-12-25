@@ -6529,7 +6529,7 @@ def _fastpath_switch_copy(settings: Settings) -> _fastpath.EnabledWorkspaceCopy 
     (docs/design/fast-admission-widening.md section 11, PR 5), built and
     started on first use, over the store's Spanner database. None, and
     nothing read, unless the pilot is on in all mode and this process's
-    serving region is a pilot region; None without a database, which then
+    serving region may admit; None without a database, which then
     enables nobody."""
     global _fastpath_switch  # noqa: PLW0603 - one copy per process, as the front door client
     if not (settings.fastpath_pilot_enabled and settings.fastpath_pilot_all

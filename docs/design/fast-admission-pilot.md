@@ -202,7 +202,7 @@ include list (`TR_FASTPATH_ENABLER_INCLUDE`), and the exclude list names
 the probes' workspaces.
 
 `TR_FASTPATH_PILOT_REGIONS` is `us-central1` and stays so until the fast
-path has nodes elsewhere. With more than one region it needs
+path has nodes elsewhere. With more than one region, and the pilot on, it needs
 `TR_FASTPATH_CELLS`, or no router starts. `TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS` is the
 whole budget of one call, 1.5 s, spent inline on a customer request; past
 it the request takes today's path. The front door answers every call within

@@ -2321,14 +2321,15 @@ class Settings(BaseSettings):
         if any(re.fullmatch(r"[a-z0-9\-]{1,32}", value) is None for value in regions):
             raise ValueError("invalid fast path pilot region set")
         cells: dict[str, ipaddress.IPv4Network] = {}
-        for part in filter(None, (part.strip() for part in self.fastpath_cells.split(","))):
+        for part in filter(None, (part.strip(" ") for part in self.fastpath_cells.split(","))):
             region, _, addresses = part.partition("=")
-            if re.fullmatch(r"[a-z0-9\-]{1,32}", region) is None or "/" not in addresses:
-                raise ValueError("a fast path cell is a region and the range of its nodes' addresses")
             try:
                 found = ipaddress.IPv4Network(addresses)
             except ValueError as exc:
                 raise ValueError("a fast path cell is a region and the range of its nodes' addresses") from exc
+            # As the nodes' own -region-range is written, and not as a mask.
+            if re.fullmatch(r"[a-z0-9\-]{1,32}", region) is None or str(found) != addresses:
+                raise ValueError("a fast path cell is a region and the range of its nodes' addresses")
             if not found.prefixlen or region in cells or any(found.overlaps(other) for other in cells.values()):
                 raise ValueError("a fast path cell of every address, or two of one region or with one address")
             cells[region] = found

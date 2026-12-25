@@ -292,9 +292,9 @@ class EnabledWorkspaceCopy:
     request takes today's path without a front door call. A read that fails
     keeps the last rows, ageing, and is logged.
 
-    Built and started only in all mode, in a process whose serving region is
-    a pilot region (gateway._fastpath_switch_copy): anywhere else nothing
-    reads the table."""
+    Built and started only in all mode, in a process whose serving region may
+    admit (gateway._fastpath_switch_copy): anywhere else nothing reads the
+    table."""
 
     def __init__(
         self, read: Callable[[], frozenset[str]], *, clock: Callable[[], float] = time.monotonic,
@@ -711,10 +711,13 @@ class FrontDoorClient:
             return None
         done = threading.Event()
         answer: list[dict[str, Any] | None] = [None]
+        # Of a front door that could not publish: what the caller gets if the
+        # next has not answered in time.
+        unpublished: list[dict[str, Any]] = []
 
         def run() -> None:
             try:
-                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json, budget)
+                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json, budget, unpublished)
             except Exception:  # noqa: BLE001 - a front door call must not fail the request
                 logger.exception("fastpath %s failed", path)
             finally:
@@ -737,7 +740,7 @@ class FrontDoorClient:
             if budget is not None:
                 budget.asked()
             logger.warning("fastpath %s: budget spent", path)
-            return None
+            return unpublished[-1] if unpublished else None
         return answer[0]
 
     def _call_within(
@@ -748,6 +751,7 @@ class FrontDoorClient:
         unserved_ok: bool = False,
         strict_json: bool = False,
         budget: CallersBudget | None = None,
+        unpublished: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """The call itself, tried on at most DOORS_PER_CALL front doors the
         breakers allow, in turn from a rotating start, each request given what
@@ -755,7 +759,7 @@ class FrontDoorClient:
         answer that comes late changes no breaker: the caller has gone.
         A settle that its front door could not publish (`Unpublished`) is that
         front door's failure, and the next is asked; the answer is given only
-        when no other came. With
+        when no other comes in time, and is put in `unpublished` at once. With
         `unserved_ok`, a 404 is answered {"Status": "unserved"} and moves no
         breaker: a front door from before a read-only path. So is a 400 to a
         question that names its row: one from before those refuses a body with a
@@ -771,8 +775,8 @@ class FrontDoorClient:
             logger.warning("fastpath %s: no serving front door", path)
             return None
         payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        unpublished = [] if unpublished is None else unpublished
         tries = 0
-        unpublished: dict[str, Any] | None = None
         for address in addresses:
             if tries == DOORS_PER_CALL:
                 break
@@ -829,15 +833,15 @@ class FrontDoorClient:
             if self._clock() >= deadline:
                 # Too late for the caller, who has gone: neither health nor
                 # failure, the breaker is left as it was.
-                return None
+                break
             if answer.get("Unpublished") is True:
                 self._failed(breaker, deadline)
                 logger.warning("fastpath %s via %s: not published", path, address)
-                unpublished = answer
+                unpublished.append(answer)
                 continue
             breaker.record_success()
             return answer
-        return unpublished
+        return unpublished[-1] if unpublished else None
 
     def _failed(self, breaker: _Breaker, deadline: float) -> None:
         """A failure counts only while the caller is still waiting."""
