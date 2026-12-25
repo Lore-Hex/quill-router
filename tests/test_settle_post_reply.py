@@ -561,7 +561,12 @@ assert pool.in_flight == MAX_IN_FLIGHT
 atexit.register(lambda: print("ATEXIT_FLUSHED", flush=True))
 print("READY", flush=True)
 input()
+never = threading.Lock()
+never.acquire()
 def wait(*args, **kwargs):
+    # The exit is the main thread's. A worker may get to its own wait only now.
+    if threading.current_thread() is not threading.main_thread():
+        never.acquire()
     print("WAITED", flush=True)
 threading.Condition.wait = threading.Event.wait = threading.Thread.join = time.sleep = wait
 """

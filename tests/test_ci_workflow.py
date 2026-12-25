@@ -395,7 +395,7 @@ def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
     set_up = [step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/setup-go@")]
     assert set_up == [step for step in go["steps"] if str(step.get("uses", "")).startswith("actions/setup-go@")]
     runs = [step.get("run", "") for step in job["steps"]]
-    fetch = next(i for i, step in enumerate(job["steps"]) if step.get("run") == "go mod download")
+    fetch = next(i for i, step in enumerate(job["steps"]) if "go mod download" in step.get("run", ""))
     assert job["steps"][fetch]["working-directory"] == "fastpath"
     nodes = (ROOT / "tests/conformance/fastpath_nodes.py").read_text()
     assert 'env["GOPROXY"] = "off"' in nodes
