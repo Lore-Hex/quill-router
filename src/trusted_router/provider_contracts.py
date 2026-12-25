@@ -537,11 +537,12 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
 # keys do not use the operator's team, so this is not a provider-wide rule.
 # Phala's replacement key (December 17) is also GCP-only: the sealed AWS and
 # Azure bundles still hold the rejected one. The same goes for Inceptron's
-# (December 19), W&B's (December 21), and Thinking Machines' (December 24).
+# (December 19), W&B's (December 21), Thinking Machines' (December 24), and
+# Chutes' (December 25; the old key's account is out of funds).
 # Drop each entry once those bundles are rebuilt and serving.
 CREDENTIAL_GATEWAY_REGIONS = {
     (slug, "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("friendli", "phala", "inceptron", "wandb", "thinkingmachines")
+    for slug in ("friendli", "phala", "inceptron", "wandb", "thinkingmachines", "chutes")
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
