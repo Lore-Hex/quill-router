@@ -54,8 +54,8 @@ def test_the_rules_cover_every_node_before_it_starts() -> None:
     assert address.endswith(f'/network-interfaces/0/ip\'):{PORT}"')
 
 
-def test_the_port_is_open_until_the_routers_have_the_tag() -> None:
-    assert re.search(r"^  fastpath_door_closed += false$", TF, re.M)
+def test_the_port_is_closed_to_everyone_else() -> None:
+    assert re.search(r"^  fastpath_door_closed += true$", TF, re.M)
 
 
 def test_only_the_services_that_call_a_node_are_deployed_with_the_tag() -> None:

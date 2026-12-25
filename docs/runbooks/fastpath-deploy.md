@@ -2467,6 +2467,40 @@ one account and a right it lacked would stop both:
    gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --member=serviceAccount:tr-fastpath-node@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/spanner.databaseUser --condition=None
    ```
 
+## The nodes' internal port
+
+Port 8080 of a node takes authorizes, settles and refunds without a credential
+of its own. `infra/fastpath_door_firewall.tf` lets the services with the tag
+`tr-fastpath-client`, the nodes and the load generator connect to it, and refuses
+everyone else on the network.
+
+**A service that calls a node needs the tag.** Its deploy script gives it, as
+those of the router and of the settle drain do. Without it each of its calls to a
+node fails by timeout.
+
+**No traffic goes to a revision without the tag.** The routers have it since
+2026-12-24. This prints the tags of a revision:
+
+```bash
+gcloud run revisions describe REVISION --region=REGION --project=quill-cloud-proxy --format='value(metadata.annotations."run.googleapis.com/network-interfaces")'
+```
+
+Where an older one has to serve again, open the port first.
+
+**Opening it, at once:**
+
+```bash
+gcloud compute firewall-rules update tr-fastpath-door-closed --project=quill-cloud-proxy --disabled
+```
+
+Then set `fastpath_door_closed` to false in that file, or the next apply closes it
+again.
+
+**To see that it works**, run one Cloud Run job with the tag and one without, on
+the default network with `--vpc-egress=private-ranges-only`, each of which opens
+`http://NODE:8080/owner/ping`. The first gets 204 and the second no connection.
+Delete both jobs.
+
 ## Turning the record comparer on
 
 The record comparer (`docs/design/fast-admission-terminals.md` section 8, step
