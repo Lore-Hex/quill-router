@@ -1389,22 +1389,27 @@ def test_no_exclusion_matches_the_auditor_summary_or_canary_deploy_lines() -> No
     assert not matches(diag_filter, warning)
 
 
-def _edge_report_filter(since: str, until: str) -> str:
+def _edge_report_filter(region: str, since: str, until: str) -> str:
     """The filter fastpathwatch's edge report reads the journal with
-    (edgeFilter in fastpath/cmd/fastpathwatch/edge.go), for the span given."""
+    (edgeFilter in fastpath/cmd/fastpathwatch/edge.go), for the region and the
+    span given."""
     go = (ROOT / "fastpath/cmd/fastpathwatch/edge.go").read_text()
     start = go.index("func edgeFilter(")
     call = go[go.index("fmt.Sprintf(", start): go.index(", project,", start)]
     text = "".join(re.findall(r"`([^`]*)`", call))
-    assert text.count("%s") == 3, text
-    return text.replace("%s", "quill-cloud-proxy", 1).replace("%s", since, 1).replace("%s", until, 1)
+    assert text.count("%s") == 4, text
+    for value in ("quill-cloud-proxy", region, since, until):
+        text = text.replace("%s", value, 1)
+    return text
 
 
 def test_no_exclusion_matches_a_line_fastpathwatchs_edge_report_reads() -> None:
-    edge = _edge_report_filter("2001-02-03T00:00:00Z", "2001-02-04T00:00:00Z")
+    edge, its = (_edge_report_filter(region, "2001-02-03T00:00:00Z", "2001-02-04T00:00:00Z") for region in ("us-central1", "us-east4"))
+    where = {"timestamp": "2001-02-03T04:05:06Z", "resource": {"type": "gce_instance", "labels": {"zone": "us-central1-a"}}}
     for entry in EDGE_REPORT_LINES:
-        entry = {**entry, "timestamp": "2001-02-03T04:05:06Z"}
+        entry = {**entry, **where}
         assert matches(edge, entry), f"the fixture no longer matches {edge}"
+        assert not matches(its, entry), entry
         for exclusion in EXCLUSIONS:
             assert not matches_either_way(_filter(exclusion), entry), (entry, exclusion)
     # The report reads the decide path's and the shadow's lines, not the
@@ -1418,7 +1423,7 @@ def test_no_exclusion_matches_a_line_fastpathwatchs_edge_report_reads() -> None:
         EDGE_HEARTBEAT_PASS_TOTAL_LINE,
         SAMPLED[AGENT_WARNINGS][0],
     ):
-        assert not matches(edge, {**entry, "timestamp": "2001-02-03T04:05:06Z"}), entry
+        assert not matches(edge, {**entry, **where}), entry
 
 
 def test_runbook_states_how_long_a_stalled_start_line_holds_the_exit() -> None:
