@@ -1695,8 +1695,8 @@ it (step 5).
 | 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2), answers a check of a heartbeat without logging or keeping it, and says with its verdict on an open hold the sequence it held before, as the row's transaction now returns the row's (§8, step 12's gate) | Go, then router | revert |
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
-| 11 | **Stage B:** Go answers settles, one workspace, then 10%, then all | router (the policy's workspaces) | the policy's workspaces, then the route |
-| | **Gate: match** (the owner's heartbeat verdicts against the row's, from step 9; its day is one of step 11's) | | |
+| 11 | **Stage B:** Go answers settles, 10%, then all (§8: step 11 has no size of one workspace) | router (the policy's workspaces) | the policy's workspaces, then the route |
+| | **Gate: match** (the owner's heartbeat verdicts against the row's, from step 9; its day begins once step 11 answers all) | | |
 | 12 | Both marks at admission; Python stops writing heartbeats, the same way, and says whose a refusal is; the reservation's expiry covers the longest stream; the policy's second mark list reaches every node first | Go, then router | unmark; the router's code goes back only once live second-marked streams finish, up to 2 h 20 m |
 | 13 | Heartbeats reach the edge, which checks and prices them beside Python; the per-source request ceiling, applied by hand, is checked for heartbeats; the edge's heartbeat 5xx joins the billing alert and gate | Go on every node (the policy's heartbeat field), then router (the field), then deploy scripts, then the route (the unversioned heartbeat path) | the route, and the policy's heartbeat workspaces emptied |
 | | **Gate: match** | | |
@@ -1711,10 +1711,13 @@ each take two days that count: one workspace and then a tenth in the first,
 and all in the second, with a hundredth of their authorizations left on the
 path before them as the reference (§8.1). The gates of steps 11 and 14 read
 the second day of the step before: step 10's comparison runs on step 8's, and
-step 13's on step 12's, so that each adds no day. Step 8 is the one exception,
-by the owner's choice of 2026-12-22: it has no size of one workspace, and its
-first day is a tenth's alone, its second all's
-(`docs/runbooks/fastpath-deploy.md`, "Marking settles").
+step 13's on step 12's, so that each adds no day. Steps 8 and 11 are the
+exceptions, step 8 by the owner's choice of 2026-12-22 and step 11 after it:
+they have no size of one workspace, whose id would stand in a public file. The
+first day of step 8 is a tenth's alone and its second all's, and each of step
+11's two sizes has a window of the standing comparison (§8.1)
+(`docs/runbooks/fastpath-deploy.md`, "Marking settles" and "Answering
+settles").
 
 **Match** means the synthetic match (§8.1) passes on the releases being
 gated, and then a day that counts (§8.1), in production, with no unexplained
@@ -1879,7 +1882,7 @@ difference:
   drain: the expiry, the longest hold's life, the grace and ten minutes
   (`DrainOverdue`, `fastpath/internal/auditor/runtime.go`). One that does
   not end so is a difference. The comparison runs from
-  step 9, and its day is one of step 11's, so it adds no wait.
+  step 9, and its day begins once step 11 answers all.
 - Step 13 compares, for each heartbeat, the edge's own verdict with Python's
   before the owner is asked: the exact status and reason of a refusal, or an
   accept with its running charge, cap and clamped running total. The owner's
@@ -2183,8 +2186,8 @@ its own:
 A release that changes nothing on the path compared, or a node replaced, starts
 nothing again. What a window gives up is the hours of the day that are not in
 it: a fault that only those show is not seen before the step. The step that uses a window first
-gives its reader one (`scripts/fastpath/comparison_day.py` reads a gate's day);
-until then its runbook's text says a day.
+gives its reader one: `scripts/fastpath/comparison_day.py` reads a size over any
+window, and a gate over its day.
 
 #### A day that counts
 
@@ -2265,7 +2268,7 @@ day is twenty-four hours in a row, and it counts when:
   size, the new path itself (the auditor's writes, the edge's answers,
   the owner's second-marked heartbeats) served at least a thousand
   requests across the size's workspaces together, and its hundredth
-  compared at least ten (step 8 begins at a tenth, as §8 says). The first
+  compared at least ten (steps 8 and 11 begin at a tenth, as §8 says). The first
   size's one workspace is chosen busy
   enough for that alone; no workspace of a later size has to be, most of
   them being quiet (`scripts/deploy/fastpath_enabler_job.sh`). In the day

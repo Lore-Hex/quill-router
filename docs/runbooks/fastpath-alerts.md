@@ -122,7 +122,7 @@ page names does not change.
 
 | Kind | What happened | What to do |
 |---|---|---|
-| `gap` | A gap in a lease's records stopped it. | Turn the workspace off. Then [refill the lease from the archive](#refilling-a-lease-that-stopped-at-a-gap). |
+| `gap` | A gap in a lease's records stopped it, or its age did though no record is missing. | Turn the workspace off. Then [refill the lease from the archive](#refilling-a-lease-that-stopped-at-a-gap). |
 | `audit_fault` | An owner's checkpoint disagrees with its records. | Turn the workspace off and run the audit. |
 | `fault_usage` | A charge went past its lease's allocation. | Turn the workspace off and run the audit. |
 | `unreadable_record` | The auditor cannot read a record. | Turn the workspace off. Keep the archive's copy of the message for the fix. |
@@ -976,12 +976,20 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 
 ## Refilling a lease that stopped at a gap
 
-A stopped lease stays reserved until it is refilled. Nothing is lost by
-waiting, up to a month after its grant, so take the time to look first.
+A stopped lease stays reserved until it is refilled, and the auditors book,
+reap and release nothing of it meanwhile. Refill it within the day all the same.
+What a refill needs ages with the lease: it takes none whose archive's lag was
+sampled 30 days and 23 hours after the grant or later, and step 5 asks for logs
+back to the grant, some of which are kept for 30 days.
 `fastpathctl refill` reads the lease's records from the settle log's archive,
 applies them by the auditor's own rules, and stores the lease's end
 (`docs/design/fast-admission-and-batched-settlement.md`, section 4.8). The
 auditors then close the lease as any other.
+
+An auditor also stops a lease that was granted 25 days ago or more and has no
+end stored, or that has no `granted_at`, though no record need be missing: the
+gap is then the number after the last one applied. The alert is the same, and
+such a lease has at most some days left.
 
 **Who runs it.** A person, with a login that may read the archive's bucket and
 the subscription's metric in Cloud Monitoring, and read and write the database
@@ -990,19 +998,29 @@ question, and fails at the first write. The nodes' account may read neither the
 bucket nor the metric, on purpose. Use the `fastpathctl` of the release that the
 nodes run.
 
-1. Turn the workspace off, and wait until `fastpathctl -database "$DB" status
+1. Read the lease. The alert has its id alone, and this finds the rest:
+
+   ```bash
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low --timeout=15s --sql="SELECT workspace_id, state, gap_seq, applied_seq, boundary_seq, granted_at, CURRENT_TIMESTAMP() AS now FROM tr_lease@{FORCE_INDEX=tr_lease_by_id} WHERE lease_id='LEASE'"
+   ```
+
+   If it was granted 25 days ago or more, make the reads of step 5 now, before
+   anything else, with FROM the grant and TO now, and keep all that they print:
+   its first days are the next that the logs drop. Step 5 then needs only the
+   time since.
+2. Turn the workspace off, and wait until `fastpathctl -database "$DB" status
    WORKSPACE` counts no open lease. It names none, so wait for all of them. The
    ticker drains a lease some minutes after its expiry. An owner that still
    renews it has to be revoked, which turning the workspace off does.
-2. Wait ten minutes more, so that the archive has a tick after the lease's
+3. Wait ten minutes more, so that the archive has a tick after the lease's
    fence and has passed it by the margin.
-3. Run it. The limit covers the reading and your answer:
+4. Run it. The limit covers the reading and your answer:
 
    ```bash
    ./fastpathctl -database "$DB" -timeout 60m refill WORKSPACE LEASE
    ```
 
-4. It reads, writes nothing yet, and asks you to confirm two things for a time
+5. It reads, writes nothing yet, and asks you to confirm two things for a time
    that it prints. Establish both before you type `yes`. FROM is the grant that
    it printed, and TO the sample.
    - **Nobody changed the settle log's topic or its archive subscription.** Its
@@ -1021,8 +1039,9 @@ nodes run.
 
      Two records that do not depend on each other have each change and each seek:
      the audit logs, and the metrics of Pub/Sub. Both can be late. The logs keep
-     a seek for 30 days, so for an older lease the answer is no, and only a login
-     with the role Private Logs Viewer sees one. So, now that the question is on
+     a seek for 30 days, so for an older lease the answer is no unless step 1's
+     reads have its first days, and only a login with the role Private Logs Viewer
+     sees one. So, now that the question is on
      the screen, make an entry of your own, and repeat the second command until
      it prints a time after the first one's:
 
@@ -1075,14 +1094,15 @@ nodes run.
 
    If you cannot establish either, type anything else. Nothing is written, and
    the lease stays reserved.
-5. Read the answer. `"done":true` with exit 0 is a finished refill. Exit 3
+6. Read the answer. `"done":true` with exit 0 is a finished refill. Exit 3
    says in `why_not` which condition does not hold:
 
    | `why_not` says | What to do |
    |---|---|
-   | not stopped at a gap, or already has a stored boundary | An earlier run may have finished it, with its answer lost. Read the row, below. |
-   | not draining | Step 1. |
-   | no qualifying fence tick, has not caught up, or below the gap | Wait some minutes and run it again. If it stays, see [Subscription lag](#subscription-lag). |
+   | not stopped at a gap, or already has a stored boundary | An earlier run may have finished it, with its answer lost. Read the row again, as in step 1. |
+   | not draining | Step 2. |
+   | no qualifying fence tick, or has not caught up | Wait some minutes and run it again. If it stays, see [Subscription lag](#subscription-lag). |
+   | below the gap | The archive has all that was published before the fence tick, and no record as high as the gap, so waiting does not help. A lease that its age stopped can say so with nothing lost. But it says so before it asks what step 5 has you establish, so by itself it proves nothing of what was there. Stop, make step 5's reads all the same, and keep them: a person decides, from those, this answer and the lease's row. Until then its holds stay reserved. |
    | the archive is missing a number | A publish that timed out can be stored later. Run it again after an hour. If the record is still missing, stop: a person decides what the lease is charged. |
    | a message cannot be decoded, is another lease's, or two copies of one number differ | Stop, and keep the files. This is a fault in the code or in the log. |
    | no `granted_at`, or not within 31 days of it | Stop. The log may no longer have all of it. |
@@ -1095,14 +1115,10 @@ nodes run.
    stop. One that names a file which the bucket holds only as an old version
    means that a record may be gone.
 
-   This is the lease's row. With no `gap_seq` and a `boundary_seq`, the refill is
-   done: go on with step 6. With neither, the lease did not stop at a gap, and
-   there is nothing to refill:
-
-   ```bash
-   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --sql="SELECT state, gap_seq, applied_seq, boundary_seq FROM tr_lease WHERE workspace_id='WORKSPACE' AND lease_id='LEASE'"
-   ```
-6. Wait until `status WORKSPACE` counts no open and no draining lease, and run
+   In the lease's row, read again as in step 1, no `gap_seq` and a `boundary_seq`
+   say that the refill is done: go on with step 7. With neither, the lease did
+   not stop at a gap, and there is nothing to refill.
+7. Wait until `status WORKSPACE` counts no open and no draining lease, and run
    `audit WORKSPACE`. Turn the workspace on again only when that exits 0.
 
 ## Subscription lag
@@ -1708,7 +1724,7 @@ retained deliveries are bounded only by time and memory and are monitored via
 | `in_flight` | Gauge (do not sum) | Attempts inside `runCommit` (between `beginAttempt` and `recordAttempt`) at emission. | Must be `>= 0` on every line; selects `CUTOFF_UTC` (first line `>= END_UTC + 1m` with `in_flight == 0`); must also be `0` on `DECISION_UTC` (else hold and advance `DECISION_UTC`). |
 | `accepted_entries` | Counter (sum) | Total `len(reqs)` processed by `acceptCommitResults` on `err == nil` commits. | Must equal `committed_leases + refusals + malformed`. |
 | `committed_leases` | Counter (sum) | Lease entries accepted as committed by `acceptCommitResults`. | Checked in the `accepted_entries` identity. |
-| `refusals` | Counter (sum) | Lease entries returning one of the 4 recognized conditional refusals (`RefusedVersion`, `RefusedClosed`, `RefusedGap`, `RefusedBoundary`) with zero/empty result fields. | Checked in `accepted_entries`; any unexplained `refusals > 0` stops the gate, and the evaluator holds on every one. |
+| `refusals` | Counter (sum) | Lease entries returning one of the 5 recognized conditional refusals (`RefusedVersion`, `RefusedClosed`, `RefusedGap`, `RefusedBoundary`, `RefusedTooOld`) with zero/empty result fields. | Checked in `accepted_entries`; any unexplained `refusals > 0` stops the gate, and the evaluator holds on every one. |
 | `malformed` | Counter (sum) | Lease entries rejected as malformed by `acceptCommitResults` (also turns the attempt into `failures += 1`, `failure_classes` `malformed`; wrong cardinality or zero commit timestamp drops the entire batch, whereas a malformed individual entry drops only that lease while valid siblings still commit and acknowledge). | Must be `0` on every line across `L_0..DECISION_UTC`. |
 | `pending_count` | Gauge (do not sum) | Retained unacknowledged deliveries across `rt.leases` at emit time. | Monotonic growth across the observation stops the gate (liveness regression). |
 | `pending_bytes` | Gauge (do not sum) | Total payload bytes of retained unacknowledged deliveries at emit time. | Monotonic growth across the observation stops the gate. |

@@ -66,6 +66,14 @@ var (
 	errCommitState          = errors.New("store: invalid lease state for commit")
 )
 
+// MaxLeaseAge is the oldest a lease without a stored boundary S may be before
+// ordinary commits and renewals refuse it. It is six days below the 31 days
+// that the settle log's subscriptions keep a message (infra/fastpath.tf),
+// leaving time for a person to refill the lease before any record can expire
+// unread. Age is judged by Spanner's clock inside each transaction, never by
+// a node's.
+const MaxLeaseAge = 25 * 24 * time.Hour
+
 // Why the auditor's writes to a lease are refused. Every one of them is
 // conditional on the commit version the member read (§4.8: one guard on
 // every write); after a refusal the member re-reads the lease and applies
@@ -74,6 +82,7 @@ const (
 	RefusedVersion  Refusal = "another member has committed since this one read the lease"
 	RefusedGap      Refusal = "the lease is stopped at a gap"
 	RefusedBoundary Refusal = "the lease's progress is held at its stored boundary S"
+	RefusedTooOld   Refusal = "the lease is too old to commit without a stored boundary S"
 )
 
 // HoldRow is a stored open hold (§4.8): its estimate and deadline, its
@@ -502,8 +511,11 @@ func (r CommitRequest) validate() error {
 // many leases. Each lease's part is conditional on the version the member
 // read, on the lease not being closed, its row kept or deleted since, on no
 // gap, and, once S is stored, on the request's progress being S, since no
-// owner record past S is applied; a lease refused writes nothing, and the
-// others commit. A closed lease's remainder is returned and its row may be
+// owner record past S is applied; for an ordinary commit (Gap == nil) without
+// a stored S, it is also refused with RefusedTooOld if granted_at is NULL or
+// at least MaxLeaseAge before Spanner's clock. A refill's commit (Gap != nil)
+// is not refused for age. A lease refused writes nothing, and the others
+// commit. A closed lease's remainder is returned and its row may be
 // going, so nothing more is booked on it or left pending in a pack. For a
 // lease it commits, it advances the version by one, stores the progress,
 // books and returns the money in log order against the row as read in the
@@ -559,6 +571,7 @@ func (s *Store) Commit(ctx context.Context, reqs []CommitRequest) ([]CommitResul
 		shards := map[string]map[int64]shardMoney{}
 		releases := map[string][]creditRelease{}
 		var mutations []*spanner.Mutation
+		var cutoff spanner.NullTime
 		for i, r := range reqs {
 			out[i] = CommitResult{Ref: r.Ref}
 			l, money, err := readLeaseMoney(ctx, txn, r.Ref, "commit")
@@ -581,6 +594,21 @@ func (s *Store) Commit(ctx context.Context, reqs []CommitRequest) ([]CommitResul
 					out[i].Refused = RefusedGap
 				case l.BoundarySeq.Valid && l.BoundarySeq.Int64 != r.AppliedSeq:
 					out[i].Refused = RefusedBoundary
+				case !l.BoundarySeq.Valid:
+					if !l.grantedAt.Valid {
+						out[i].Refused = RefusedTooOld
+					} else {
+						if !cutoff.Valid {
+							now, err := s.leaseAgeNow(ctx, txn, "commit")
+							if err != nil {
+								return err
+							}
+							cutoff = spanner.NullTime{Time: now.Add(-MaxLeaseAge), Valid: true}
+						}
+						if !l.grantedAt.Time.After(cutoff.Time) {
+							out[i].Refused = RefusedTooOld
+						}
+					}
 				}
 			} else {
 				switch {
@@ -622,7 +650,7 @@ func (s *Store) Commit(ctx context.Context, reqs []CommitRequest) ([]CommitResul
 				r.AuditFault = nil
 			}
 			out[i].AuditFault = r.AuditFault
-			if err := writeLeaseCommit(ctx, txn, r, eff.After, money, &out[i]); err != nil {
+			if err := writeLeaseCommit(ctx, txn, r, eff.After, money, cutoff, &out[i]); err != nil {
 				return err
 			}
 			if shards[r.Ref.Workspace] == nil {
@@ -759,21 +787,43 @@ func readLeaseMoney(ctx context.Context, txn *spanner.ReadWriteTransaction, ref 
 
 // A normal auditor commit does not depend on expiry or revocation. Reading
 // those columns here would hold shared locks against the owner's renewals.
-// CloseLease still uses the full row, including its expiry fence.
+// Reading granted_at is safe because it is written once, at the grant, so no
+// renewal writes it or waits on a shared lock held on it. CloseLease still
+// uses the full row, including its expiry fence.
 var commitLeaseColumns = []string{"state", "allocation", "consumed", "shortfall_total", "returned", "fault_usage",
-	"commit_version", "audit_fault_seq", "gap_seq", "boundary_seq"}
+	"commit_version", "audit_fault_seq", "gap_seq", "boundary_seq", "granted_at"}
 
 func (l *Lease) scanCommit(row *spanner.Row) error {
 	return row.Columns(&l.State, &l.Allocation, &l.Consumed, &l.ShortfallTotal, &l.Returned, &l.FaultUsage,
-		&l.CommitVersion, &l.AuditFaultSeq, &l.GapSeq, &l.BoundarySeq)
+		&l.CommitVersion, &l.AuditFaultSeq, &l.GapSeq, &l.BoundarySeq, &l.grantedAt)
+}
+
+func (s *Store) ageNowParam() spanner.NullTime {
+	if s.ageNow == nil {
+		return spanner.NullTime{}
+	}
+	return spanner.NullTime{Time: s.ageNow().UTC(), Valid: true}
+}
+
+// leaseAgeNow reads Spanner's current time inside a transaction (or s.ageNow
+// in a test) to judge lease age without using any node's clock.
+func (s *Store) leaseAgeNow(ctx context.Context, txn *spanner.ReadWriteTransaction, operation string) (time.Time, error) {
+	var now time.Time
+	err := txn.QueryWithOptions(ctx, spanner.Statement{
+		SQL:    "SELECT COALESCE(@age_now, CURRENT_TIMESTAMP())",
+		Params: map[string]any{"age_now": s.ageNowParam()},
+	}, spanner.QueryOptions{RequestTag: tag(operation)}).Do(func(row *spanner.Row) error {
+		return row.Column(0, &now)
+	})
+	return now.UTC(), err
 }
 
 // writeLeaseCommit writes a lease's row and its donors for a commit. The
 // row's statement repeats the guards the transaction checked on its read.
 func writeLeaseCommit(ctx context.Context, txn *spanner.ReadWriteTransaction, r CommitRequest, after, before leaseMoney,
-	result *CommitResult) error {
+	cutoff spanner.NullTime, result *CommitResult) error {
 	rows := 0
-	err := txn.QueryWithOptions(ctx, commitLeaseStatement(r, after), spanner.QueryOptions{RequestTag: tag("commit")}).Do(func(row *spanner.Row) error {
+	err := txn.QueryWithOptions(ctx, commitLeaseStatement(r, after, cutoff), spanner.QueryOptions{RequestTag: tag("commit")}).Do(func(row *spanner.Row) error {
 		rows++
 		return row.Columns(&result.State, &result.NewVersion)
 	})
@@ -804,7 +854,7 @@ func writeLeaseCommit(ctx context.Context, txn *spanner.ReadWriteTransaction, r 
 	return nil
 }
 
-func commitLeaseStatement(r CommitRequest, after leaseMoney) spanner.Statement {
+func commitLeaseStatement(r CommitRequest, after leaseMoney, cutoff spanner.NullTime) spanner.Statement {
 	params := r.Ref.params()
 	params["read"], params["applied"], params["tick"], params["osum"] = r.ReadVersion, r.AppliedSeq, r.LastTick, r.AuditOsum
 	params["allocation"], params["consumed"], params["total"] = after.Allocation, after.Consumed, after.ShortfallTotal
@@ -826,6 +876,7 @@ func commitLeaseStatement(r CommitRequest, after leaseMoney) spanner.Statement {
 		revoke = ", revoked = TRUE"
 	}
 	if r.Gap == nil {
+		params["cutoff"] = cutoff
 		return spanner.Statement{
 			SQL: `UPDATE tr_lease
 		         SET commit_version = commit_version + 1, applied_seq = @applied, last_tick = @tick, audit_osum = @osum,
@@ -837,6 +888,7 @@ func commitLeaseStatement(r CommitRequest, after leaseMoney) spanner.Statement {
 		             audit_fault_seq = COALESCE(audit_fault_seq, @fault_seq)` + revoke + `
 		       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read AND state != 'closed'
 		         AND gap_seq IS NULL AND (boundary_seq IS NULL OR boundary_seq = @applied)
+		         AND (boundary_seq IS NOT NULL OR (granted_at IS NOT NULL AND granted_at > @cutoff))
 		      THEN RETURN state, commit_version`,
 			Params: params,
 		}
@@ -933,10 +985,39 @@ func (s *Store) StopForGap(ctx context.Context, ref LeaseRef, readVersion, seq i
 	})
 }
 
+// StopForAge stores a gap at applied_seq + 1 to stop a lease that is too old to
+// commit without a stored boundary S (§4.8). The write is conditional on the
+// version the member read, the lease not being closed, no gap stored, no
+// boundary S stored, and granted_at being NULL or at least MaxLeaseAge before
+// Spanner's clock. It does not advance the version. It reports whether the
+// lease took it, and the commit timestamp.
+func (s *Store) StopForAge(ctx context.Context, ref LeaseRef, readVersion int64) (bool, time.Time, error) {
+	var n int64
+	resp, err := s.client.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		n = 0
+		params := ref.params()
+		params["read"] = readVersion
+		params["max_age"] = MaxLeaseAge.Microseconds()
+		params["age_now"] = s.ageNowParam()
+		var err error
+		n, err = txn.UpdateWithOptions(ctx, spanner.Statement{
+			SQL: `UPDATE tr_lease SET gap_seq = applied_seq + 1
+			       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read
+			         AND gap_seq IS NULL AND boundary_seq IS NULL AND state != 'closed'
+			         AND (granted_at IS NULL OR granted_at <= TIMESTAMP_SUB(COALESCE(@age_now, CURRENT_TIMESTAMP()), INTERVAL @max_age MICROSECOND))`,
+			Params: params,
+		}, spanner.QueryOptions{RequestTag: tag("stop-for-age")})
+		return err
+	}, spanner.TransactionOptions{TransactionTag: tag("stop-for-age")})
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	return n == 1, resp.CommitTs.UTC(), nil
+}
+
 // GrantedAt reads a lease's granted_at timestamp by primary key. It returns
 // (t, true, nil) when set, (time.Time{}, false, nil) when NULL, and ErrNoLease
-// when there is no row. It is separate from ReadLease and Load so a binary can
-// run before the column is added.
+// when there is no row. ReadLease and Load do not answer it.
 func (s *Store) GrantedAt(ctx context.Context, ref LeaseRef) (time.Time, bool, error) {
 	ro := s.client.Single()
 	defer ro.Close()

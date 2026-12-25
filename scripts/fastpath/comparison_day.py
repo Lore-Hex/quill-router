@@ -10,7 +10,10 @@ once a minute, and with last=1 once its last request has ended:
 
 The edge's totals line and Python's heartbeat_rules totals line may carry a
 second member after totals={...}, written " held_back={...}". For --of settle
-it is read and ignored. For --of heartbeat it is validated strictly (valid JSON
+it is read with --size alone, which needs it on every line: it has the ends, by
+the same words, of the settles that the edge would have answered but for step
+11's hundredth, and none rises between two lines by more than its word does in
+the totals. For --of heartbeat it is validated strictly (valid JSON
 with no duplicate keys, whole numbers of zero or more, keys of the form
 <same|differs>@YYYY-MM-DDTHH naming a valid UTC admission hour, at most 28
 distinct hours, never exceeding totals for any word cumulatively or in any
@@ -36,14 +39,23 @@ apart lines: those counted apart are on its totals line alone.
 
 What the operator must bring:
 
-1. The comparison's logs from ten minutes before the day to ten minutes after it,
-   covering totals, apart, and differs lines, with the instance label as the first
+1. The comparison's logs from ten minutes before the day to ten minutes after it
+   (twelve for a size of settles, whose totals have to be there from outside
+   those ten minutes), covering totals, apart, and differs lines, with the instance label as the first
    word and the log entry's RFC 3339 timestamp as the second word of every line
    (for example, --format='value(labels.instanceId,timestamp,textPayload)').
 2. A --served FILE from the platform's request log, where each non-blank line is
    "<instance> <time>" (RFC 3339 with a zone) recording that this instance served
    a request of the compared kind at that time.
-3. Optional --earlier N flags (repeatable, at most seven) giving how many requests
+3. For --of settle with --size, a --passes FILE of the lines that each of the
+   edge's processes writes of the settles it passes ("fastpath edge settle pass
+   total:"), over the times of the logs. A process writes one as it starts and
+   each minute, as it does its totals, whatever reaches it. So within the window
+   each line of either has one of the other within ten minutes, and a process
+   that started within it has both within ten minutes of its start: one that
+   ended before its first totals, or that wrote no more of them, is seen here
+   alone.
+4. Optional --earlier N flags (repeatable, at most seven) giving how many requests
    each earlier day compared, once the comparison has run a day.
 
 Example:
@@ -65,7 +77,8 @@ What is checked:
   on that instance must have a valid totals line (including one with last=1) at
   or after t and no later than ten minutes after t. The --served file must name
   at least one request within [start, end); an empty or out-of-window --served
-  file is a fault. Missing coverage is reported
+  file is a fault. With --passes, a process that started after t says nothing of
+  it. Missing coverage is reported
   once per instance and ten minutes. An instance that served within the day with
   no process at all is reported as such and counts among the five ended by force;
   it may be explained by its instance word. An instance with totals lines that is
@@ -104,14 +117,21 @@ What is checked:
   sizes).
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
-- For --of heartbeat --size (with optional --end, defaulting to 24 hours after
-  --start), the window [start, end) may be any positive length, --earlier is
-  not accepted, and the size counts when it is whole with no wrong ends, at
-  least 1,000 second-marked heartbeats received an owner verdict
-  (heartbeat_marked) strictly within the window, and at least 10 step-12
-  held-back heartbeats from streams admitted in UTC hours starting at least
-  HELD_BACK_CLOCK_SKEW_MS after start and before end were compared strictly
-  within the window.
+- With --size, for --of heartbeat and --of settle (and optional --end, defaulting
+  to 24 hours after --start), the window [start, end) may be any positive length
+  for --of heartbeat and four hours or more for --of settle, --earlier is not
+  accepted, and the size counts when it is whole with no wrong ends, the step's
+  new path served at least 1,000 strictly within the window, and at least 10 of
+  the step's hundredth were compared strictly within it. For --of settle a
+  difference that the totals show within ten minutes of either end is a wrong
+  end too, so the lines have to reach past both.
+  For --of heartbeat (step 12) those are the second-marked heartbeats that
+  received an owner verdict (heartbeat_marked), and the held-back ones from
+  streams admitted in UTC hours starting at least HELD_BACK_CLOCK_SKEW_MS after
+  start and before end. For --of settle (step 11) they are the settles that the
+  edge answered (answered), and those held back. There answered is no wrong end,
+  and nor is asked.<reason>: the edge asked the lease and had no win to answer
+  with, so Python has that settle and answers it.
 
 It prints what it found as JSON, writes the authorizations of those counted apart to
 the --apart file one per line, and exits 1 unless the day counts.
@@ -124,6 +144,7 @@ import bisect
 import datetime as dt
 import fileinput
 import hashlib
+import itertools
 import json
 import re
 import sys
@@ -134,6 +155,8 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 LEAST = 1000
+# What a window of the standing comparison is long (section 8.1 of the design).
+SETTLE_SIZE_MS = 4 * 3_600_000
 SIZE_SERVED_LEAST = 1000
 SIZE_HELD_BACK_LEAST = 10
 EARLIER_MAX = 7
@@ -147,7 +170,10 @@ HELD_BACK_CLOCK_SKEW_MS = 60_000
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 BOUNDARY_PRECISION_ERROR = "window boundary cannot be finer than whole milliseconds"
 COMPARED = ("same", "differs")
-HEARTBEAT_SERVED = ("heartbeat_marked",)
+# What a step's new path did, for the steps whose sizes are read here (12 and 11).
+SERVED = {"heartbeat": ("heartbeat_marked",), "settle": ("answered",)}
+# The ends that are right at a size and wrong on the day of the gate before it.
+SIZE_RIGHT = {"heartbeat": frozenset({"heartbeat_marked"}), "settle": frozenset({"answered", "asked"})}
 HEARTBEAT_HELD_BACK_HOURS = 28
 HEARTBEAT_TOTAL_WORDS = frozenset({
     "arrived",
@@ -164,6 +190,28 @@ HEARTBEAT_TOTAL_WORDS = frozenset({
     "answered",
 })
 HEARTBEAT_HELD_BACK_KEY = re.compile(r"^(same|differs)@([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})$")
+# Every end that the edge counts of a settle (settles.recordEnd in settle.go), by
+# asyncsettle's reasons and its own. Read's are of a body that gave no settle, so
+# of none that was held back; Compose's, and prepare's, are of one that it gave.
+SETTLE_READ_REASONS = frozenset({
+    "body", "ticket_form", "ticket_signature", "ticket_claims", "ticket_audience", "refund", "ticket_binding",
+    "snapshot_hash", "excluded", "decide_off", "price", "usage", "ticket_expired", "ticket_epoch", "journal_region",
+})
+SETTLE_COMPOSE_REASONS = frozenset({
+    "not_marked", "settled", "not_as_written", "not_the_tickets", "not_let_in", "no_provider_name", "unrecordable",
+    "record_too_large", "not_taken", "no_row",
+})
+SETTLE_HELD_BACK_WORDS = frozenset({
+    "same", "differs", "undecided", "unanswered", "lost", "expired", "no_verdict",
+    "failed.panic", "failed.row_unread", "failed.no_snapshot", "failed.no_admitter",
+    *(f"{end}.{why}" for end in ("passed", "gap") for why in SETTLE_COMPOSE_REASONS),
+}) - {"gap.not_marked"}
+SETTLE_WORDS = SETTLE_HELD_BACK_WORDS | {
+    "arrived", "answered", "failed.busy", "failed.body", "passed.no_rules",
+    *(f"{end}.{why}" for end in ("passed", "gap") for why in SETTLE_READ_REASONS),
+}
+# The lease's owner names the cause of an answer that is no win.
+SETTLE_ASKED = re.compile(r"asked\.[a-z0-9_-]+")
 METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles", "edge_heartbeat": "edge_heartbeats"}
 # A comparison without one writes no numbered lines.
 APART_LINE = {"heartbeat": "fastpath.heartbeat_rules_apart", "settle": "fastpath.settle_apart"}
@@ -194,11 +242,16 @@ TOTALS = re.compile(
     r"\bmetric=(\w+) process=([0-9a-f]+) last=([01]) at_ms=(\d+) "
     r"totals=(\{[^{}]*\})(?: held_back=(\{[^{}]*\}))?\s*$"
 )
+SETTLE_APART_WORDS = frozenset(word for word in SETTLE_WORDS if word.split(".")[0] in APART["settle"])
 ONE_APART = re.compile(
     r"(?<!\S)(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
 )
 ONE_DIFF = re.compile(
     r"(?<!\S)(" + "|".join(re.escape(name) for name in DIFF_LINE.values()) + r") authorization_id=(\S+)"
+)
+PASSES = re.compile(
+    r"(?<!\S)fastpath edge settle pass total: "
+    r"process=([0-9a-f]+) started_ms=(\d+) last=([01]) at_ms=(\d+) totals=(\{.*\})\s*$"
 )
 METRIC_TAG = {of: re.compile(rf"\bmetric={re.escape(name)}\b") for of, name in METRIC.items()}
 # A word of its own: another line can be given the name in an id.
@@ -351,6 +404,71 @@ def read_served(lines: Iterable[str]) -> dict[str, list[int]]:
     return dict(served)
 
 
+class Passes(NamedTuple):
+    began: int
+    at: list[int]
+    ended: int | None = None
+
+
+def read_passes(lines: Iterable[str]) -> dict[str, Passes]:
+    """When each process of a --passes file started, the times of its lines, and
+    that of its last=1."""
+    read: dict[str, Passes] = {}
+    for number, raw in enumerate(lines, 1):
+        if not raw.strip():
+            continue
+        said = PASSES.search(raw)
+        try:
+            whole = said is not None and isinstance(json.loads(said.group(5)), dict)
+        except json.JSONDecodeError:
+            whole = False
+        if said is None or not whole:
+            raise ValueError(f"passes line {number}: not a whole line of a process's settle passes")
+        process, began, at = said.group(1), int(said.group(2)), int(said.group(4))
+        if at < began:
+            raise ValueError(f"passes line {number}: process {process} wrote it before it started")
+        if read.setdefault(process, Passes(began, [])).began != began:
+            raise ValueError(f"passes line {number}: process {process} started at two times")
+        read[process].at.append(at)
+        if said.group(3) == "1":
+            # The first of them, if there are two: the other comes after it.
+            read[process] = read[process]._replace(ended=min(at, read[process].ended or at))
+    for process, passes in read.items():
+        if passes.ended is not None and max(passes.at) > passes.ended:
+            raise ValueError(f"passes of process {process} go on after its last at {passes.ended}")
+    if not read:
+        raise ValueError("the passes file names no process")
+    return read
+
+
+def passes_faults(passes: Mapping[str, Passes], totals: Mapping[str, Sequence[Line]], start: int, end: int) -> list[str]:
+    """Where a process left its passes or its totals unsaid. It writes both each
+    minute from its start to its end, and its last totals before its last passes."""
+    found = []
+    for process in sorted(passes.keys() | totals.keys()):
+        began, passed, ended = passes.get(process, Passes(0, []))
+        said = totals.get(process, ())
+        written = {"passes": sorted(passed), "totals": sorted(line.at for line in said)}
+        if written["totals"] and written["totals"][0] < began:
+            found.append(f"process {process} has totals at {written['totals'][0]}, before it started")
+        # The files begin twelve minutes before the size, and a process may have started since.
+        first = max(began, start - SILENT)
+        until = min(max(written["passes"] + written["totals"]), end)
+        if until < first:
+            continue
+        for of, times in written.items():
+            due = [first, *(at for at in times if first <= at <= until), until]
+            late = next((one for one, after in itertools.pairwise(due) if after - one > SILENT), None)
+            # The first ten minutes of one that started near the end go on after it.
+            if late is None and (not times or next((at for at in times if at >= first), until) - first > SILENT):
+                late = first
+            if late is not None:
+                found.append(f"process {process} has no {of} within ten minutes of {late}")
+        if ended is not None and not any(line.last and line.at <= ended for line in said):
+            found.append(f"process {process} wrote its last passes at {ended} and no last totals by then")
+    return found
+
+
 def _parse_counts(
     raw: str, *, process: str, at: int, what: str, faults: set[str],
 ) -> dict[str, int] | None:
@@ -387,7 +505,7 @@ def _parse_counts(
     return cleaned
 
 
-def read(lines: Iterable[str], of: str) -> Parsed:
+def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
     """Read each process's valid totals in order, its instance, its apart lines,
     each instance's differs lines, and any line-level faults."""
     said_raw: dict[str, set[tuple[str, int, bool, str, str]]] = defaultdict(set)
@@ -398,6 +516,7 @@ def read(lines: Iterable[str], of: str) -> Parsed:
     want_metric = METRIC[of]
     want_apart = APART_LINE.get(of)
     want_diff = DIFF_LINE[of]
+    apart_words = APART["heartbeat"] if of == "heartbeat" else SETTLE_APART_WORDS if of == "settle" and size else ()
 
     for raw in lines:
         text = raw.rstrip("\r\n")
@@ -447,8 +566,8 @@ def read(lines: Iterable[str], of: str) -> Parsed:
             _, process, word, num_str, authorization = m_apart.groups()
             proc_instances[process].add(instance)
             num = int(num_str)
-            if of == "heartbeat" and word not in APART["heartbeat"]:
-                faults.add(f"process {process} has unknown heartbeat apart end {word!r}")
+            if apart_words and word not in apart_words:
+                faults.add(f"process {process} has unknown {of} apart end {word!r}")
             elif num <= 0:
                 faults.add(f"process {process} has invalid {word} number {num}")
             else:
@@ -463,8 +582,8 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                 _, process, word, num_str, authorization = m_any.groups()
                 faults.add(f"line of {want_apart} for process {process} {word} number {num_str} has no instance")
                 num = int(num_str)
-                if of == "heartbeat" and word not in APART["heartbeat"]:
-                    faults.add(f"process {process} has unknown heartbeat apart end {word!r}")
+                if apart_words and word not in apart_words:
+                    faults.add(f"process {process} has unknown {of} apart end {word!r}")
                 elif num > 0:
                     existing = apart[process, word].get(num)
                     if existing is not None and existing != authorization:
@@ -502,6 +621,13 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                 if unknown is not None:
                     faults.add(f"process {process} has unknown heartbeat word {unknown!r} in totals at {at}")
                     continue
+            if of == "settle" and size:
+                unknown = next((k for k in cleaned if k not in SETTLE_WORDS and not SETTLE_ASKED.fullmatch(k)), None)
+                if unknown is not None:
+                    # "passed.other" and its like: a node counts 64 words, and what came after is not told apart.
+                    kind = "more settle words than it counts," if unknown.endswith(".other") else "invalid settle word"
+                    faults.add(f"process {process} has {kind} {unknown!r} in totals at {at}")
+                    continue
             arrived_count = cleaned.get("arrived", 0)
             ended_count = sum(v for k, v in cleaned.items() if k != "arrived")
             if ended_count > arrived_count:
@@ -511,7 +637,22 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                 )
                 continue
             cleaned_held: dict[str, int] = {}
-            if of == "heartbeat" and raw_held_back:
+            if of == "settle" and size:
+                if not raw_held_back:
+                    faults.add(f"process {process} has no held_back at {at}")
+                    continue
+                by_word = _parse_counts(raw_held_back, process=process, at=at, what="held_back", faults=faults)
+                if by_word is None:
+                    continue
+                unknown = next((k for k in by_word if k not in SETTLE_HELD_BACK_WORDS), None)
+                if unknown is not None:
+                    faults.add(f"process {process} has invalid settle word {unknown!r} in held_back at {at}")
+                    continue
+                if any(count > cleaned.get(word, 0) for word, count in by_word.items()):
+                    faults.add(f"process {process} has impossible held_back at {at}: more than its totals")
+                    continue
+                cleaned_held = by_word
+            elif of == "heartbeat" and raw_held_back:
                 parsed_held = _parse_counts(raw_held_back, process=process, at=at, what="held_back", faults=faults)
                 if parsed_held is None:
                     continue
@@ -606,6 +747,19 @@ def of_the_day(lines: list[Line], start: int, end: int) -> tuple[Line | None, Li
     return (before[-1] if before else None), lines[-1], False
 
 
+def differed_near(said: list[Line], start: int, end: int) -> tuple[int, int, int]:
+    """How many more differences a process's totals have ten minutes after a
+    size, or once all that arrived in it has its end, than they had ten minutes
+    before it, and between what times: each of those is of the size, and its own
+    line may be lost. A process without totals from before counts from none,
+    whether it started since or its totals are not here."""
+    before = [line for line in said if line.at < start - SILENT]
+    after = next((line for line in said if line.at >= end + SILENT), said[-1])
+    after = max(after, of_the_day(said, start, end)[1], key=said.index)  # as written: two can have one time
+    had = before[-1].totals.get("differs", 0) if before else 0
+    return after.totals.get("differs", 0) - had, before[-1].at if before else start - SILENT, after.at
+
+
 def surely_within(
     lines: list[Line],
     start: int,
@@ -630,10 +784,11 @@ def surely_within_held_back(
     *,
     words: Sequence[str] = COMPARED,
 ) -> int:
-    """How many held-back ends of `words` from streams admitted in UTC hours
-    beginning at least HELD_BACK_CLOCK_SKEW_MS after start and before end ended
-    between the first and the last of the process's lines within [start, end),
-    less those in flight at the first line."""
+    """How many held-back ends of `words` ended between the first and the last
+    of the process's lines within [start, end), less those in flight at the
+    first line. Those counted by the hour of admission are taken only from
+    streams admitted in UTC hours beginning at least HELD_BACK_CLOCK_SKEW_MS
+    after start and before end."""
     within = [line for line in lines if start <= line.at < end]
     if not within:
         return 0
@@ -641,11 +796,13 @@ def surely_within_held_back(
     min_hour_ms = start + HELD_BACK_CLOCK_SKEW_MS
     delta = 0
     for key, count in last.held_back.items():
-        word, _, hour = key.partition("@")
+        word, by_hour, hour = key.partition("@")
         if word not in words:
             continue
         hour_ms = _held_back_hour_ms(hour)
-        if hour_ms is None or not (min_hour_ms <= hour_ms < end) or hour_ms > last.at + HELD_BACK_CLOCK_SKEW_MS:
+        if by_hour and (
+            hour_ms is None or not (min_hour_ms <= hour_ms < end) or hour_ms > last.at + HELD_BACK_CLOCK_SKEW_MS
+        ):
             continue
         delta += max(0, count - first.held_back.get(key, 0))
     return max(0, delta - first.open)
@@ -660,12 +817,25 @@ def last_line_faults(process: str, lines: list[Line]) -> list[str]:
     ]
 
 
-def faults_of(process: str, lines: list[Line], start: int, end: int, *, of: str = "heartbeat") -> list[str]:
-    """What its lines leave unsaid between the day's start and its end."""
+def faults_of(
+    process: str, lines: list[Line], start: int, end: int, *, of: str = "heartbeat", gaps: bool = True
+) -> list[str]:
+    """What its lines leave unsaid between the day's start and its end. With
+    `gaps` False another reader looks for the times it says nothing."""
     found = []
     for one, after in zip(lines, lines[1:], strict=False):
         if any(after.totals.get(word, 0) < n for word, n in one.totals.items()):
             found.append(f"process {process} counts less at {after.at} than at {one.at}")
+        if of == "settle":
+            for word in sorted(one.held_back.keys() | after.held_back.keys()):
+                more = after.held_back.get(word, 0) - one.held_back.get(word, 0)
+                if more < 0:
+                    found.append(f"process {process} counts less held_back at {after.at} than at {one.at}")
+                elif more > after.totals.get(word, 0) - one.totals.get(word, 0):
+                    found.append(
+                        f"process {process} held_back increment for {word} at {after.at} "
+                        f"exceeds totals increment since {one.at}"
+                    )
         if of == "heartbeat":
             after_hours = {key.partition("@")[2] for key in after.held_back}
             min_after = min(after_hours) if after_hours else None
@@ -695,7 +865,7 @@ def faults_of(process: str, lines: list[Line], start: int, end: int, *, of: str 
                         f"process {process} held_back increment for {word} at {after.at} "
                         f"exceeds totals increment since {one.at}"
                     )
-        if after.at - one.at > SILENT and after.at > start and one.at < end:
+        if gaps and after.at - one.at > SILENT and after.at > start and one.at < end:
             found.append(f"process {process} says nothing from {one.at} to {after.at}")
     return found
 
@@ -710,15 +880,18 @@ def day(
     earlier: Sequence[int] = (),
     *,
     size: bool = False,
+    passes: Mapping[str, Passes] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """What the day (or size, when `size=True`) from `start` to `end`, in
     milliseconds, came to, and the authorizations of the requests counted
     apart."""
     if size:
-        if of != "heartbeat":
-            raise ValueError("--size is only for --of heartbeat")
+        if of not in SERVED:
+            raise ValueError(f"--size is not for --of {of}")
         if end <= start:
             raise ValueError("a size end must be after its start")
+        if of == "settle" and end - start < SETTLE_SIZE_MS:
+            raise ValueError("a size of settles is four hours or more")
         if earlier:
             raise ValueError("--earlier does not apply to a size")
         least = LEAST
@@ -737,7 +910,7 @@ def day(
 
     ends: Counter[str] = Counter()
     held_back_ends: Counter[str] = Counter()
-    parsed = read(lines, of)
+    parsed = read(lines, of, size=size)
     totals, instances, numbered, diffs = parsed.totals, parsed.instances, parsed.apart, parsed.diffs
     faults: list[str] = list(parsed.faults)
     apart: set[str] = set()
@@ -754,10 +927,16 @@ def day(
     if not served_in_day:
         faults.append("served file has no requests within the window")
 
+    if passes is not None:
+        faults += passes_faults(passes, totals, start, end)
+
     lines_by_instance: dict[str, list[Line]] = defaultdict(list)
-    for said in totals.values():
+    reports: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for process, said in totals.items():
+        began = passes[process].began if passes is not None and process in passes else 0
         for line in said:
             lines_by_instance[line.instance].append(line)
+            reports[line.instance].append((line.at, began))
 
     within_differs_by_instance: Counter[str] = Counter()
     totals_differs_by_instance: Counter[str] = Counter()
@@ -768,21 +947,33 @@ def day(
     for process, said in sorted(totals.items()):
         inst = instances[process]
         faults += last_line_faults(process, said)
+        if of == "settle" and size:
+            differed, lo, hi = differed_near(said, start, end)
+            if differed > 0:
+                totals_differs_by_instance[inst] += differed
+                span_lo[inst] = min(span_lo.get(inst, lo), lo)
+                span_hi[inst] = max(span_hi.get(inst, hi), hi)
 
         before_line, close, whole = of_the_day(said, start, end)
         had = before_line.totals if before_line is not None else {}
 
         if close.at < start:
             if whole:
+                if of == "settle" and size:
+                    faults += faults_of(process, said, start, end, of=of, gaps=False)
                 continue
-            if not (inst in served_in_day or close.open):
+            # The balancer's sample may have none of what it answered after its
+            # last line, so at a size of settles it is no sign that it did not.
+            passed = passes[process].at if passes is not None and process in passes else []
+            may_have_served = of == "settle" and size and max([close.at, *passed]) >= start - SILENT
+            if not (inst in served_in_day or close.open or may_have_served):
                 continue
             if close.open:
                 faults.append(f"process {process} has {close.open} at {close.at} that arrived and did not end")
             if not close.last:
                 forced[process] = close.at
                 forced_by_instance[inst].append((process, close.at))
-            faults += faults_of(process, said, start, end, of=of)
+            faults += faults_of(process, said, start, end, of=of, gaps=passes is None)
             continue
 
         within = [line for line in said if start <= line.at < end]
@@ -793,20 +984,25 @@ def day(
 
         if close.open:
             faults.append(f"process {process} has {close.open} at {close.at} that arrived and did not end")
-        if not whole and close.at < end:
-            forced[process] = close.at
-            forced_by_instance[inst].append((process, close.at))
-        faults += faults_of(process, said, start, end, of=of)
+        # A size of settles needs its totals for ten minutes more (differed_near).
+        short = of == "settle" and size and not said[-1].last and said[-1].at < end + SILENT
+        if short or (not whole and close.at < end):
+            forced[process] = said[-1].at
+            forced_by_instance[inst].append((process, said[-1].at))
+        faults += faults_of(process, said, start, end, of=of, gaps=passes is None)
         compared += surely_within(said, start, end)
         if size:
-            size_served += surely_within(said, start, end, words=HEARTBEAT_SERVED)
+            size_served += surely_within(said, start, end, words=SERVED[of])
             size_held_back_compared += surely_within_held_back(said, start, end, words=COMPARED)
             had_held = before_line.held_back if before_line is not None else {}
             min_hour_ms = start + HELD_BACK_CLOCK_SKEW_MS
             for key, n in close.held_back.items():
-                word, _, hour = key.partition("@")
+                word, by_hour, hour = key.partition("@")
                 hour_ms = _held_back_hour_ms(hour)
-                if hour_ms is None or not (min_hour_ms <= hour_ms < end) or hour_ms > close.at + HELD_BACK_CLOCK_SKEW_MS:
+                if by_hour and (
+                    hour_ms is None or not (min_hour_ms <= hour_ms < end)
+                    or hour_ms > close.at + HELD_BACK_CLOCK_SKEW_MS
+                ):
                     continue
                 delta = n - had_held.get(key, 0)
                 if delta > 0:
@@ -815,7 +1011,7 @@ def day(
         arrived += came.pop("arrived", 0)
         came_differs = came.pop("differs", 0)
         processes += bool(came) or bool(came_differs)
-        if came_differs > 0:
+        if came_differs > 0 and not (of == "settle" and size):
             totals_differs_by_instance[inst] += came_differs
         lo = before_line.at if before_line is not None else start
         span_lo[inst] = min(span_lo[inst], lo) if inst in span_lo else lo
@@ -887,16 +1083,22 @@ def day(
             forced[inst] = times[-1]
         if no_process and inst in explained_set:
             continue
-        report_times = sorted(line.at for line in inst_lines)
-        explained_stops = [at for process, at in forced_by_instance.get(inst, ()) if process in explained_set]
+        said_at = sorted(reports.get(inst, ()))
+        # Each until the node's next process started, which had to report for itself.
+        starts = sorted({began for _, began in said_at})
+        explained_stops = [
+            (at, min([at + SILENT, *(began - 1 for began in starts if began > at)]))
+            for process, at in forced_by_instance.get(inst, ()) if process in explained_set
+        ]
         uncovered: dict[int, int] = {}
         for t in times:
-            idx = bisect.bisect_left(report_times, t)
-            if idx < len(report_times) and report_times[idx] <= t + SILENT:
+            # A process says nothing of what was served before it started.
+            in_time = said_at[bisect.bisect_left(said_at, (t, 0)) : bisect.bisect_left(said_at, (t + SILENT + 1, 0))]
+            if any(began <= t for _, began in in_time):
                 continue
             # An explained forced stop may have served requests after its last line
             # within the ten-minute reporting window before it died.
-            if any(at < t <= at + SILENT for at in explained_stops):
+            if any(at < t <= until for at, until in explained_stops):
                 continue
             bucket = (t - start) // SILENT
             if bucket not in uncovered:
@@ -907,11 +1109,11 @@ def day(
     if len(forced) > FORCED:
         faults.append(f"{len(forced)} processes were ended by force, more than {FORCED}")
     unexplained = {who: at for who, at in forced.items() if who not in explained_set}
-    wrong_words = WRONG_WORDS[of] - frozenset(HEARTBEAT_SERVED) if size else WRONG_WORDS[of]
+    right = SIZE_RIGHT[of] if size else frozenset()
     wrong = {
         word: n
         for word, n in sorted(ends.items())
-        if word in wrong_words or word.split(".")[0] in WRONG_PREFIXES[of]
+        if word in WRONG_WORDS[of] - right or word.split(".")[0] in WRONG_PREFIXES[of] - right
     }
     whole = not faults and not unexplained
     sorted_apart = sorted(apart)
@@ -961,25 +1163,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--end", type=boundary_milliseconds)
     parser.add_argument("--size", action="store_true")
     parser.add_argument("--served", type=Path, required=True, metavar="FILE")
+    parser.add_argument("--passes", type=Path, metavar="FILE")
     parser.add_argument("--apart", type=Path)
     parser.add_argument("--explained", action="append", default=[], metavar="PROCESS")
     parser.add_argument("--earlier", action="append", type=non_negative_int, default=[], metavar="N")
     parser.add_argument("logs", nargs="*")
     args = parser.parse_args(argv)
-    if args.size and args.of != "heartbeat":
-        parser.error("--size is only for --of heartbeat")
+    if args.size and args.of not in SERVED:
+        parser.error(f"--size is not for --of {args.of}")
     if args.end is not None and not args.size:
         parser.error("--end requires --size")
     if args.size and args.earlier:
         parser.error("--earlier cannot be used with --size")
+    if args.passes and not (args.size and args.of == "settle"):
+        parser.error("--passes is for --of settle with --size")
+    if args.size and args.of == "settle" and not args.passes:
+        parser.error("--size of --of settle requires --passes")
     if len(args.earlier) > EARLIER_MAX:
         parser.error(f"--earlier takes at most {EARLIER_MAX} days")
     end = args.end if args.end is not None else args.start + DAY_MS
     if args.size and end <= args.start:
         parser.error("--end must be after --start")
+    if args.size and args.of == "settle" and end - args.start < SETTLE_SIZE_MS:
+        parser.error("a size of settles is four hours or more")
     try:
         with args.served.open(encoding="utf-8") as handle:
             served = read_served(handle)
+        passes = None
+        if args.passes:
+            with args.passes.open(encoding="utf-8") as handle:
+                passes = read_passes(handle)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     with fileinput.input(args.logs, encoding="utf-8") as lines:
@@ -992,6 +1205,7 @@ def main(argv: list[str] | None = None) -> int:
             args.explained,
             args.earlier,
             size=args.size,
+            passes=passes,
         )
     if args.apart:
         args.apart.write_text("".join(f"{one}\n" for one in apart), encoding="utf-8")

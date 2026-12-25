@@ -17060,9 +17060,9 @@ def test_a_heartbeat_that_the_edge_fails_or_answers_apart_stops_the_step(
     elif fault == "differs_total":
         hour["compare"] = _as_heartbeats(_steady_compare(close_differs_n1=1))
     elif fault == "edge_502":
-        hour["edge_lb"] += _as_heartbeats([_lb(502, details="failed_to_connect_to_backend")])
+        hour["edge_lb"] += _as_heartbeats([_lb(502, details="response_sent_by_backend")])
     elif fault == "throttle":
-        hour["edge_lb"] += _as_heartbeats([_lb(429, details="denied_by_security_policy")])
+        hour["edge_lb"] += _as_heartbeats([_lb(429, details="response_sent_by_backend")])
     code, report, err = _run_gate(tmp_path, capsys, extra_args=["--route", "heartbeat"], **hour)
     assert code == 4 and report is not None, (code, err)
     assert report["gates"][gate_name]["state"] == "stop"

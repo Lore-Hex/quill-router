@@ -281,7 +281,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -396,6 +397,6 @@
       "cached_input_token_price_per_m": 130000
     }
   ],
-  "generated_at": "2026-12-25T06:36:40Z",
+  "generated_at": "2026-12-25T10:07:56Z",
   "model_count": 13
 }

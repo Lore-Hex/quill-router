@@ -17,7 +17,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -189,19 +188,20 @@ func TestTheStoreWalksWithAuditorCommit(t *testing.T) {
 	}
 	t.Logf("store calls:%s", b.String())
 	required := []string{"shortfall-write", "owner-mark-draining", "auditor-mark-draining", "append", "load",
-		"load-winners", "read-drain-since", "stop-for-gap", "reap", "commit", "close", "a reap past its time",
+		"load-winners", "read-drain-since", "stop-for-gap", "stop-for-age", "reap", "commit", "close", "a reap past its time",
 		"a close past its time", "a stored hold's snapshot moved on", "a reap at a snapshot moved on",
 		"a commit of a tick's number", "S committed again with another time", "a later audit fault",
 		"drain rows whose IDs sort before an earlier row's", "drain rows whose IDs sort after an earlier row's",
 		"an empty drain read", "a winner beside an open hold", "a stored hold left unsent", "an audit fault answered",
-		"append retry", "append other body"}
+		"append retry", "append other body", "a commit of a too old lease with S"}
 	// Each guard the store has, refused at least once for its own reason.
 	for kind, reasons := range map[string][]Refusal{
-		"commit":         {RefusedVersion, RefusedClosed, RefusedGap, RefusedBoundary},
+		"commit":         {RefusedVersion, RefusedClosed, RefusedGap, RefusedBoundary, RefusedTooOld},
 		"commit below S": {RefusedBoundary},
 		"commit ahead":   {RefusedVersion},
 		"gap": {RefusedVersion, "the version alone", RefusedGap, RefusedBoundary,
 			"the record is the next after the stored progress"},
+		"stop-for-age": {RefusedVersion, RefusedClosed, RefusedGap, RefusedBoundary, "the lease is not too old"},
 		"reap": {RefusedVersion, RefusedGap, RefusedNotDraining, RefusedNoBoundary, RefusedTerminal, RefusedNoHold,
 			RefusedNotDue},
 		"close": {RefusedVersion, RefusedGap, RefusedNotDraining, RefusedNoBoundary, RefusedTooSoon, RefusedHoldsOpen,
@@ -699,6 +699,26 @@ func (w *walker) gap(m, seq int8, taken bool) {
 	}
 }
 
+func (w *walker) withOldClock(f func()) {
+	prev := w.s.ageNow
+	w.s.ageNow = func() time.Time { return w.grantedAt.hi.Add(MaxLeaseAge) }
+	defer func() { w.s.ageNow = prev }()
+	f()
+}
+
+func (w *walker) stopForAge(m int8, taken bool) {
+	w.t.Helper()
+	w.seen["stop-for-age"]++
+	ok, ts, err := w.s.StopForAge(context.Background(), w.ref, int64(w.state.Mem[m].Ver))
+	if err != nil || ok != taken {
+		w.fatalf("member %s's stop-for-age: took it %v, want %v, %v", w.c.Members[m], ok, taken, err)
+	}
+	if taken {
+		w.gapSeq = int64(w.state.Prog) + 1
+		w.landed("stop-for-age", ts)
+	}
+}
+
 func (w *walker) reap(m, a int8, from ac.State, tick time.Time, record string, want Refusal) {
 	w.t.Helper()
 	w.seen["reap"]++
@@ -823,8 +843,18 @@ func (w *walker) commit(m int8, from, to ac.State, want Refusal) {
 	}
 	// The store gets a copy (walkCommit): the ledger below reads req, which
 	// no store call can reach. A refused commit books nothing, so it faults
-	// nothing.
-	result, ts, err := walkCommit(w.s, req, want)
+	// nothing. Once S is stored, a commit still succeeds past MaxLeaseAge.
+	var (
+		result CommitResult
+		ts     time.Time
+		err    error
+	)
+	if want == "" && from.S != ac.NoS {
+		w.withOldClock(func() { result, ts, err = walkCommit(w.s, req, want) })
+		w.seen["a commit of a too old lease with S"]++
+	} else {
+		result, ts, err = walkCommit(w.s, req, want)
+	}
 	if err != nil {
 		w.fatalf("member %s's commit: %v", w.c.Members[m], err)
 	}
@@ -975,6 +1005,10 @@ func (w *walker) probe() bool {
 			if s.S > 0 {
 				try("commit below S", RefusedBoundary, func() { w.commitOff(m, s, -1) })
 			}
+		} else {
+			try("commit", RefusedTooOld, func() {
+				w.withOldClock(func() { w.commit(m, s, s, RefusedTooOld) })
+			})
 		}
 		// A gap past the member's progress, the stored progress's next
 		// record, which is no gap, and a gap past the stored progress, which
@@ -985,6 +1019,15 @@ func (w *walker) probe() bool {
 					why = "the version alone"
 				}
 				try("gap", why, func() { w.gap(m, seq, false) })
+			}
+		}
+		if why := w.stopForAgeRefusal(m); why != "" {
+			if why == "the lease is not too old" {
+				try("stop-for-age", why, func() { w.stopForAge(m, false) })
+			} else {
+				try("stop-for-age", why, func() {
+					w.withOldClock(func() { w.stopForAge(m, false) })
+				})
 			}
 		}
 		// A reap of any authorization, held or not.
@@ -1091,57 +1134,10 @@ func (w *walker) snapshot() string {
 	return out
 }
 
-// everyRow is every row a write to the lease could touch, as text: each row,
-// every column of it, of every table with a workspace_id column, that is the
-// lease's workspace's and, where the table has a lease_id column, the
-// lease's. The tables are read from the schema, so one added later is read
-// too, and a column no reader of the store returns is compared all the same.
-func everyRow(ref LeaseRef) (string, error) { return rowsOf(ref, false) }
-
 // leaseRows is every row of the lease's own, as everyRow reads them: the
 // tables with a lease_id column only, so the workspace's rows another
 // lease's write in the same transaction moves are left out.
 func leaseRows(ref LeaseRef) (string, error) { return rowsOf(ref, true) }
-
-func rowsOf(ref LeaseRef, leaseOnly bool) (string, error) {
-	ctx := context.Background()
-	tables, err := schemaTables(ctx)
-	if err != nil {
-		return "", err
-	}
-	var b strings.Builder
-	for _, t := range tables {
-		if !slices.Contains(t.columns, "workspace_id") || (leaseOnly && !slices.Contains(t.columns, "lease_id")) {
-			continue
-		}
-		stmt := spanner.Statement{SQL: "SELECT * FROM " + t.name + " WHERE workspace_id = @w",
-			Params: map[string]any{"w": ref.Workspace}}
-		// A ref with no lease reads the whole workspace's rows.
-		if ref.LeaseID != "" && slices.Contains(t.columns, "lease_id") {
-			stmt.SQL += " AND lease_id = @l"
-			stmt.Params["l"] = ref.LeaseID
-		}
-		var rows []string
-		err := single().Query(ctx, stmt).Do(func(r *spanner.Row) error {
-			fields := make([]string, r.Size())
-			for i, name := range r.ColumnNames() {
-				var v spanner.GenericColumnValue
-				if err := r.Column(i, &v); err != nil {
-					return err
-				}
-				fields[i] = fmt.Sprintf("%s=%v", name, v.Value.AsInterface())
-			}
-			rows = append(rows, strings.Join(fields, " "))
-			return nil
-		})
-		if err != nil {
-			return "", fmt.Errorf("reading %s: %w", t.name, err)
-		}
-		slices.Sort(rows)
-		fmt.Fprintf(&b, "%s %q; ", t.name, rows)
-	}
-	return b.String(), nil
-}
 
 // within is a time a statement took from Spanner's clock: at or after lo,
 // the walk's last write's commit before the statement's call, and at or
@@ -1316,27 +1312,6 @@ func checkDecoded(l Lease, want leaseWant) error {
 	return nil
 }
 
-// spannerNow is Spanner's time, as a strong read's timestamp.
-func spannerNow(t testing.TB) time.Time {
-	t.Helper()
-	ts, err := spannerTime(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ts
-}
-
-func spannerTime(ctx context.Context) (time.Time, error) {
-	ro := shared.Single() // strong: Spanner's clock, not a bound
-	defer ro.Close()
-	if err := ro.Query(ctx, spanner.Statement{SQL: "SELECT 1"}).Do(func(*spanner.Row) error {
-		return nil
-	}); err != nil {
-		return time.Time{}, err
-	}
-	return ro.Timestamp()
-}
-
 // checkReads holds the lease's row and both of the store's reads of it to
 // the walk's expectations after a write: the row, column by column
 // (checkLease); Load's lease and ReadLease's, field by field
@@ -1384,38 +1359,6 @@ func checkReads(s *Store, ref LeaseRef, want leaseWant) error {
 		return errors.New(strings.Join(problems, "; "))
 	}
 	return nil
-}
-
-type schemaTable struct {
-	name    string
-	columns []string
-}
-
-var (
-	schemaOnce    sync.Once
-	schemaTabs    []schemaTable
-	schemaReadErr error
-)
-
-// schemaTables is the database's tables, each with its columns, read once.
-func schemaTables(ctx context.Context) ([]schemaTable, error) {
-	schemaOnce.Do(func() {
-		schemaReadErr = single().Query(ctx, spanner.Statement{
-			SQL: `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = ''
-			       ORDER BY table_name, ordinal_position`,
-		}).Do(func(r *spanner.Row) error {
-			var table, column string
-			if err := r.Columns(&table, &column); err != nil {
-				return err
-			}
-			if n := len(schemaTabs); n == 0 || schemaTabs[n-1].name != table {
-				schemaTabs = append(schemaTabs, schemaTable{name: table})
-			}
-			schemaTabs[len(schemaTabs)-1].columns = append(schemaTabs[len(schemaTabs)-1].columns, column)
-			return nil
-		})
-	})
-	return schemaTabs, schemaReadErr
 }
 
 // walkCommit commits one request, a copy of it (detached), and holds the
@@ -1498,6 +1441,24 @@ func (w *walker) gapRefusal(m, seq int8) Refusal {
 		return "the record is the next after the stored progress"
 	}
 	return ""
+}
+
+// stopForAgeRefusal is why StopForAge refuses member m: version, closed, gap,
+// boundary (each tested past MaxLeaseAge so that guard refuses alone), or the
+// lease being young.
+func (w *walker) stopForAgeRefusal(m int8) Refusal {
+	s, mem := w.state, w.state.Mem[m]
+	switch {
+	case s.Ver != mem.Ver:
+		return RefusedVersion
+	case s.St == ac.Closed:
+		return RefusedClosed
+	case s.Gap:
+		return RefusedGap
+	case s.S != ac.NoS:
+		return RefusedBoundary
+	}
+	return "the lease is not too old"
 }
 
 // reapRefusal is the store's refusal of member m's reap of a, at its

@@ -63,7 +63,7 @@ def test_marking_heartbeats_prerequisites_step_11_and_loadgen_check() -> None:
         "X-TR-Heartbeat-Refusal-By",
         "infra/fastpath_control_plane_alerts.tf",
         "fastpath.heartbeat_rules_differ",
-        "one of step 11's qualifying days",
+        "begun at the S of step 11's size of all or later",
         "never while step 11 is still off",
         "reservation's longest life",
         "section 4.6",
