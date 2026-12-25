@@ -1018,7 +1018,7 @@ ENV_VARS=(
   # region; should the edge's own 5xx roll that deploy back, the settle route goes
   # to weight 0 first (docs/runbooks/fastpath-deploy.md, "Answering settles", "To
   # stop").
-  "TR_FASTPATH_EDGE_SETTLE_PERCENT=10"
+  "TR_FASTPATH_EDGE_SETTLE_PERCENT=100"
   # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
   # the signed edge policy, so the edge checks and prices a second-marked
   # heartbeat beside Python and compares the two. It answers none:
