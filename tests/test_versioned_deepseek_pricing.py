@@ -30,6 +30,7 @@ def test_siliconflow_discovers_dated_model_and_reuses_family_price(
     monkeypatch.setenv("SILICON_FLOW_API_KEY", "test-key")
     monkeypatch.setattr(siliconflow, "UPSTREAM_ID_MAP", {})
     monkeypatch.setattr(base, "fetch_html", lambda *_args, **_kwargs: fixture)
+    monkeypatch.setattr(siliconflow, "fetch_html", {siliconflow.URL: fixture}.__getitem__)
     monkeypatch.setattr(base, "self_heal_parser", _unexpected_self_heal)
     monkeypatch.setattr(
         siliconflow,
