@@ -155,6 +155,11 @@ class ScopeRepo:
         tests = [line for line in output.read_text().splitlines() if line.startswith("post_cutover_tests=")]
         assert len(tests) == 1, output.read_text()
         self.post_cutover_tests = tests[0].removeprefix("post_cutover_tests=").split()
+        shards = [line for line in output.read_text().splitlines() if line.startswith("post_cutover_shards=")]
+        assert len(shards) == 1, output.read_text()
+        # The job's matrix, whatever was selected: ci.yml reads it with fromJSON.
+        count = len(json.loads(shards[0].removeprefix("post_cutover_shards=")))
+        assert shards == [f"post_cutover_shards={list(range(1, count + 1))}"] and count >= 1
         drafts = [line for line in output.read_text().splitlines() if line.startswith("draft=")]
         assert len(drafts) == 1, output.read_text()
         self.draft = drafts[0] == "draft=true"

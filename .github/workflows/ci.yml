@@ -112,6 +112,7 @@ jobs:
       run_heavy: ${{ steps.scope.outputs.run_heavy }}
       run_post_cutover: ${{ steps.scope.outputs.run_post_cutover }}
       post_cutover_tests: ${{ steps.scope.outputs.post_cutover_tests }}
+      post_cutover_shards: ${{ steps.scope.outputs.post_cutover_shards }}
       run_proof_oracle: ${{ steps.scope.outputs.run_proof_oracle }}
       run_proofs: ${{ steps.scope.outputs.run_proofs }}
       draft: ${{ steps.scope.outputs.draft }}
@@ -123,7 +124,23 @@ jobs:
       DISPATCH_SCOPE: ${{ inputs.scope }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A git transfer that crawls gives up after 30 seconds, and actions/checkout
+      # tries it again (up to three times). Of 4,633 checkouts on 2026-12-24 and 25, 8
+      # ran at 200 to 300 KB a second for 6 to 10 minutes (one full run in four has
+      # one); the others ran at more than 10 MB a second. The next attempt often gets
+      # another connection, but not always, and a sparse checkout has no such retry.
+      # So a second step takes what the first did not get, with no limit: a slow runner
+      # makes a job late, never red.
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: &crawls
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000" # bytes per second
+          GIT_HTTP_LOW_SPEED_TIME: "30" # seconds
+      - &checkout-again
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Classify the commit by its changed paths
         id: scope
         # The base is the commit this one supersedes: for a push the previous
@@ -338,8 +355,9 @@ jobs:
   lint:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
       - name: Ruff
@@ -354,7 +372,16 @@ jobs:
     if: needs.scope.outputs.data_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    # The emulator runs one read-write transaction at a time, so each part has
+    # its own: the conformance tests in five shards, and the two focused
+    # suites. Every step that runs tests names its part.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [conformance-1, conformance-2, conformance-3, conformance-4, conformance-5, acceptance, budgets]
     env:
+      CONFORMANCE_SHARDS: "5"
+      PART: ${{ matrix.part }}
       SPANNER_EMULATOR_HOST: 127.0.0.1:9010
       TR_CONFORMANCE_EMULATOR_SCHEMA: "1"
       TR_SPANNER_POOL_SIZE: "2"
@@ -365,8 +392,9 @@ jobs:
           - 9010:9010
           - 9020:9020
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
       - name: Wait for the Spanner emulator (fail if unavailable)
@@ -390,12 +418,31 @@ jobs:
       # Serial: Spanner emulator locks the entire database for read-write
       # transactions. Each conformance test provisions disposable resources;
       # SQL acceptance shares its own database and always rolls back DML.
-      - name: Native GoogleSQL conformance
+      - name: Choose this shard's conformance files
+        if: startsWith(matrix.part, 'conformance-')
         # The fault and corpus tests need Go: the fastpath-faults job runs both
         # files.
-        run: uv run pytest -q -rsx tests/conformance -k spanner-emulator --ignore=tests/conformance/test_fastpath_faults_native.py --ignore=tests/conformance/test_fastpath_corpus_native.py
+        run: |
+          set -euo pipefail
+          files=$(python3 scripts/ci/shard_files.py --shard "${PART#conformance-}/${CONFORMANCE_SHARDS}" --weights .test_durations-emulator --under tests/conformance --except tests/conformance/test_fastpath_faults_native.py --except tests/conformance/test_fastpath_corpus_native.py)
+          echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"
+      - name: Native GoogleSQL conformance
+        if: startsWith(matrix.part, 'conformance-')
+        run: >-
+          uv run pytest -q -rsx -k spanner-emulator
+          --store-durations --durations-path=durations-${{ matrix.part }}.json --clean-durations
+          ${SHARD_FILES}
+      - name: Upload this shard's durations
+        if: always() && startsWith(matrix.part, 'conformance-')
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: durations-emulator-${{ matrix.part }}
+          path: durations-${{ matrix.part }}.json
+          retention-days: 7
       - name: Production SQL acceptance and schema drift
-        if: ${{ !cancelled() }}
+        if: matrix.part == 'acceptance'
         run: >-
           uv run pytest -q -rsx
           tests/conformance/test_speculation_shadow_native.py
@@ -406,7 +453,7 @@ jobs:
       # A fresh package-only process can collect live objects without native
       # SDK leftovers from other tests. Mixed-suite workers skip that count.
       - name: P5 package object budgets
-        if: ${{ !cancelled() }}
+        if: matrix.part == 'budgets'
         # Runner speed, not test growth: 57 green main runs (2026-10-24..28)
         # took 635 s median / 669 s max; P5/conformance correlation was 0.73.
         # Run 40736263651 hit 720 s at 88% (~876 s projected), then reran in
@@ -428,7 +475,8 @@ jobs:
     if: needs.scope.outputs.data_only != 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - *checkout-again
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: ".node-version"
@@ -448,8 +496,9 @@ jobs:
   production-import:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync production dependencies only
         run: uv sync --frozen --no-dev
       - name: Import the production application
@@ -514,10 +563,15 @@ jobs:
         # #2377's pull request run, under the proof oracle's longest shard
         # (26 to 28 minutes), with four fewer jobs in the organization's
         # queue and 91 runner-minutes against 110 to 126.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        #
+        # Dec 25: shards are lists of files (scripts/ci/shard_files.py). Each
+        # of eight shards collected all 77,000 tests in four workers, about
+        # four minutes, and the slowest took 25; a shard now collects only
+        # what it runs, so more of them cost no more runner time in all.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44]
     runs-on: ubuntu-24.04
     env:
-      TEST_SHARDS: "8"
+      TEST_SHARDS: "44"
       TR_CONFORMANCE_POSTGRES_DSN: postgresql://postgres:tr@localhost:5432/postgres
       # The same throwaway service superuser (its POSTGRES_PASSWORD below),
       # for the tests that need their own databases and cluster-wide roles:
@@ -558,18 +612,28 @@ jobs:
         ports:
           - 5434:5432
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
-      - name: Check out enclave source for the mandatory Sentry guard
+      - &enclave-source
+        name: Check out enclave source for the mandatory Sentry guard
+        id: enclave-source
+        continue-on-error: true
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
+        env: *crawls
+        with: &enclave-repository
           repository: Lore-Hex/quill-cloud-proxy
           ref: main
           path: .security/quill-cloud-proxy
           sparse-checkout: enclave-go
           persist-credentials: false
+      - &enclave-source-again
+        name: Check out enclave source again, however long it takes
+        if: steps.enclave-source.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: *enclave-repository
       - name: Require and inspect enclave source
         run: |
           echo "TR_ENCLAVE_SOURCE_ROOT=$GITHUB_WORKSPACE/.security/quill-cloud-proxy/enclave-go" >> "$GITHUB_ENV"
@@ -586,52 +650,34 @@ jobs:
       # concurrent schema changes -- measured 14 setup errors under plain -n 4,
       # 53/53 with grouping. Per-test id namespacing makes the shared DATABASE
       # order-independent; grouping is what serializes the DDL.
-      - name: Leave the heavy lane's files to test-heavy
-        # One line of --ignore=<path> arguments (commit_scope.py lists only
-        # paths of [A-Za-z0-9_./-]); the suite step reads it from the
-        # environment, as the post-cutover suite reads its selection.
+      - name: Choose this shard's test files
+        # One line of pytest arguments: every test file but the heavy lane's
+        # (commit_scope.HEAVY_TESTS), divided by .test_durations, which is why
+        # that file is committed. It holds only paths of [A-Za-z0-9_./-], and
+        # the suite step reads it from the environment. It fails rather than
+        # print no file, which would run the whole suite.
         run: |
           set -euo pipefail
-          ignored=$(python3 scripts/ci/commit_scope.py heavy-tests --ignore)
-          echo "HEAVY_IGNORE=${ignored}" >> "$GITHUB_ENV"
-      - name: Copy split weights for this shard
-        # --durations-path is both the split input and the recording output.
+          files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/${{ env.TEST_SHARDS }} --weights .test_durations --without-heavy)
+          echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"
+      - name: Start this shard's durations from the recorded ones
         run: cp .test_durations durations-${{ matrix.shard }}.json
       - name: Tests and coverage
-        # least_duration is greedy per-test bin-packing. The default
-        # duration_based_chunks cuts CONTIGUOUS slices of collection order,
-        # and with one 18.5-minute conformance file early in the ordering the
-        # cumulative boundaries left shard 6 EMPTY (pytest exit 5, red run).
-        # Bin-packing also spreads that file's tests across shards instead of
-        # clumping them into whichever chunk swallows the file whole.
-        # Balanced by .test_durations, which is why that file is committed.
-        # Without it pytest-split splits by test COUNT, and equal counts are not
-        # equal minutes: measured on the first sharded run, shard 2 finished in
-        # 7m40s while shard 1 took 21m30s and every other runner sat idle
-        # waiting for it. The critical path is the slowest shard, so balance is
-        # the whole point -- 1164s of test time over 4 shards is ~291s each.
+        # ${SHARD_FILES}: this shard's files, and for a file too heavy for one
+        # shard which part of its tests to run. Refresh the weights from the
+        # CI duration artifacts as described above the matrix. A stale or
+        # missing weight costs balance, not correctness.
         #
-        # Refresh from the CI duration artifacts as described above the matrix.
-        # Stale durations degrade gracefully: unknown tests are distributed by
-        # count, so a missing entry costs balance, not correctness.
-        #
-        # --splits/--group (pytest-split) shards the suite across matrix jobs;
         # -n 4 runs four workers within each shard. Coverage is
         # collected per shard with NO fail-under: a shard sees only its own
         # slice, so enforcing 70% there would fail on a perfectly covered
         # suite. The `coverage` job below combines them and enforces once.
-        #
-        # ${HEAVY_IGNORE}: the heavy lane's files, which test-heavy runs. An
-        # ignored file is never collected, so the split weighs only what
-        # these shards run, and the two jobs partition the suite.
         run: >-
           uv run pytest -q -n 4 --dist loadgroup
           -m "not provider_health and not proof_oracle"
-          ${HEAVY_IGNORE}
-          --splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}
-          --splitting-algorithm least_duration
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
           --cov=trusted_router --cov-report=
+          ${SHARD_FILES}
       # Split weights for later runs (merge_shard_durations.py), advisory: a
       # failed upload (the artifact service timing out) must not fail the
       # shard or skip the coverage stash after it, which would fail the
@@ -694,40 +740,38 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Three shards each carry about as much recorded weight as one of the
-        # eight `test` shards after the move, so the lane is not the slowest
-        # job of a run that runs it.
-        shard: [1, 2, 3]
+        # Each shard carries about as much recorded weight as a `test` shard,
+        # so the lane is not the slowest job of a run that runs it.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-24.04
     env:
-      TEST_SHARDS: "3"
+      TEST_SHARDS: "8"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
-      - name: Select the heavy lane's files
-        # One line of paths (commit_scope.py lists only [A-Za-z0-9_./-]);
-        # it fails rather than print nothing, which would run the whole suite.
+      - name: Choose this shard's part of the heavy lane
+        # Both commands fail rather than print nothing, which would run the
+        # whole suite.
         run: |
           set -euo pipefail
-          files=$(python3 scripts/ci/commit_scope.py heavy-tests --files)
-          echo "HEAVY_FILES=${files}" >> "$GITHUB_ENV"
-      - name: Copy split weights for this shard
-        # --durations-path is both the split input and the recording output.
+          lane=$(python3 scripts/ci/commit_scope.py heavy-tests --files)
+          files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/${{ env.TEST_SHARDS }} --weights .test_durations ${lane})
+          echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"
+      - name: Start this shard's durations from the recorded ones
         run: cp .test_durations durations-${{ matrix.shard }}.json
       - name: Heavy lane tests and coverage
         run: >-
           uv run pytest -q -n 4 --dist loadgroup
           -m "not provider_health and not proof_oracle"
-          --splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}
-          --splitting-algorithm least_duration
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
           --cov=trusted_router --cov-report=
-          ${HEAVY_FILES}
+          ${SHARD_FILES}
       - name: Upload this shard's durations
         # Named under durations-default-*, so merge_shard_durations.py's
-        # default profile reads the lane with the eight shards. Advisory, as
+        # default profile reads the lane with the `test` shards. Advisory, as
         # the shards' upload: it cannot fail the lane or skip the coverage
         # stash.
         if: always()
@@ -795,8 +839,8 @@ jobs:
     env:
       # The two shard counts the floor expects: ci.yml's test and test-heavy
       # matrices (tests/test_ci_workflow.py holds them equal).
-      TEST_SHARDS: "8"
-      HEAVY_SHARDS: "3"
+      TEST_SHARDS: "44"
+      HEAVY_SHARDS: "8"
     # The shadow test selection reads the per-test footprint map (an artifact
     # of the "Test map" workflow's runs) and the pull request's labels; its
     # comparison reads the test shards' failure records (this run's artifacts).
@@ -805,8 +849,9 @@ jobs:
       actions: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
       - name: Collect every shard's coverage
@@ -953,31 +998,27 @@ jobs:
     #
     # When the only Python that changed is outside src/, the scope job lists
     # the test files that can reach it (post_cutover_tests) and the suite runs
-    # on those, in one shard; an empty list is the whole suite, in eight.
+    # on those, in as many shards as their recorded weight needs
+    # (post_cutover_shards); an empty list is the whole suite.
     # commit_scope.py only lists paths of [A-Za-z0-9_./-], and the step reads
     # the list from the environment, not from an expression in the script.
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.scope.outputs.post_cutover_tests == '' && '[1, 2, 3, 4, 5, 6, 7, 8]' || '[1]') }}
+        shard: ${{ fromJSON(needs.scope.outputs.post_cutover_shards) }}
     runs-on: ubuntu-24.04
     env:
-      TEST_SHARDS: ${{ needs.scope.outputs.post_cutover_tests == '' && '8' || '1' }}
+      TEST_SHARDS: ${{ strategy.job-total }}
       POST_CUTOVER_TESTS: ${{ needs.scope.outputs.post_cutover_tests }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
-      - name: Check out enclave source for the mandatory Sentry guard
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: Lore-Hex/quill-cloud-proxy
-          ref: main
-          path: .security/quill-cloud-proxy
-          sparse-checkout: enclave-go
-          persist-credentials: false
+      - *enclave-source
+      - *enclave-source-again
       - name: Require and inspect enclave source
         run: |
           echo "TR_ENCLAVE_SOURCE_ROOT=$GITHUB_WORKSPACE/.security/quill-cloud-proxy/enclave-go" >> "$GITHUB_ENV"
@@ -999,17 +1040,21 @@ jobs:
               env.write(f"TR_LIFECYCLE_CLOCK_OVERRIDE={stamp}\n")
           print(f"lifecycle clock pinned to {stamp}")
           '
-      - name: Use the independent post-cutover profile
-        # --durations-path is both the split input and the recording output.
+      - name: Choose this shard's test files
+        # The files of POST_CUTOVER_TESTS, or every test file when it is empty,
+        # divided by the independent post-cutover profile.
+        run: |
+          set -euo pipefail
+          files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/${{ env.TEST_SHARDS }} --weights .test_durations-post-cutover ${POST_CUTOVER_TESTS})
+          echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"
+      - name: Start this shard's durations from the recorded ones
         run: cp .test_durations-post-cutover durations-${{ matrix.shard }}.json
       - name: Tests with every scheduled cutover already past
         run: >-
           uv run pytest -q -n 4 --dist loadgroup
           -m "not provider_health and not proof_oracle"
-          --splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}
-          --splitting-algorithm least_duration
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
-          ${POST_CUTOVER_TESTS}
+          ${SHARD_FILES}
       - name: Upload this shard's durations
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1045,10 +1090,11 @@ jobs:
         clock: [default]
         # Even balanced, the six-group run 44875188622 waited 27m for its
         # slowest runner. Use smaller groups; retain all cases and the 45m cap.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
       - name: Pin the lifecycle clock past the latest scheduled cutover
@@ -1064,6 +1110,11 @@ jobs:
               env.write(f"TR_LIFECYCLE_CLOCK_OVERRIDE={stamp}\n")
           print(f"lifecycle clock pinned to {stamp}")
           '
+      - name: Choose this shard's part of the oracle's files
+        run: |
+          set -euo pipefail
+          files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/40 --weights .test_durations-oracle tests/test_async_settle_proof_oracle.py tests/test_async_settle_shadow_v2_gate_window.py)
+          echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"
       - name: Copy oracle split weights for recording
         # Median non-coverage proof timings. Training and held-out run IDs:
         # docs/design/ci-deploy-latency.md. Keep coverage and clock profiles separate.
@@ -1074,10 +1125,9 @@ jobs:
         # price refresh can use its one bounded failed-job rerun.
         run: >-
           timeout -k 30 2400 uv run pytest -q -n 4 --dist loadgroup
-          -m proof_oracle tests/test_async_settle_proof_oracle.py tests/test_async_settle_shadow_v2_gate_window.py
-          --splits 8 --group ${{ matrix.shard }}
-          --splitting-algorithm least_duration
+          -m proof_oracle
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
+          ${SHARD_FILES}
       - name: Upload oracle durations separately from the full suites
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1088,9 +1138,15 @@ jobs:
 
   browser:
     runs-on: ubuntu-24.04
+    # Playwright divides the spec files; one job took 13 minutes on two workers.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -1109,11 +1165,12 @@ jobs:
       # playwright.config.js starts the app itself (uv run uvicorn, memory
       # backend) and waits on /health — no DB service containers needed.
       - name: Homepage JavaScript regression checks
+        if: ${{ matrix.shard == 1 }}
         run: node --test tests/js/homepage_*.test.cjs
       - name: Stage verified webfonts in the browser test checkout
         run: python3 scripts/deploy/verify_pelikan.py --stage-tr-preview
       - name: Browser smoke
-        run: npm run test:browser
+        run: npm run test:browser -- --reporter=list --shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
   # The browser smoke again with the provider-lifecycle clock pinned past every
   # scheduled cutover, for the reason test-post-cutover runs the Python suite
@@ -1126,16 +1183,20 @@ jobs:
   # price refresh red that day. A spec that decides from a scheduled date asks
   # tests/browser/lifecycle_clock.js, which reads the same pin.
   #
-  # Always run, like `browser`, not path-scoped: the suite is one unsharded job
-  # of about seven minutes that runs beside the twelve test shards, so it adds
-  # no wall time, and a browser-only change is exactly the change that can add
-  # such a spec. tests/test_ci_workflow.py keeps its steps equal to `browser`'s
+  # Always run, like `browser`, not path-scoped: its shards run beside the test
+  # shards, so it adds no wall time, and a browser-only change is exactly the
+  # change that can add such a spec. tests/test_ci_workflow.py keeps its steps equal to `browser`'s
   # plus test-post-cutover's pin.
   browser-post-cutover:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -1164,11 +1225,12 @@ jobs:
           print(f"lifecycle clock pinned to {stamp}")
           '
       - name: Homepage JavaScript regression checks
+        if: ${{ matrix.shard == 1 }}
         run: node --test tests/js/homepage_*.test.cjs
       - name: Stage verified webfonts in the browser test checkout
         run: python3 scripts/deploy/verify_pelikan.py --stage-tr-preview
       - name: Browser smoke with every scheduled cutover already past
-        run: npm run test:browser
+        run: npm run test:browser -- --reporter=list --shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
   # The BYOK envelope ordering constraint, checked against the DIFF rather than
   # against a deploy.
@@ -1198,8 +1260,9 @@ jobs:
     if: needs.scope.outputs.data_only != 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
       # `-m` rather than a path: the script imports scripts.verify_trust_
@@ -1230,6 +1293,19 @@ jobs:
     if: needs.scope.outputs.data_only != 'true' && needs.scope.outputs.run_fastpath != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # Every package runs twice, with the race detector and without it. The
+    # slowest have runners of their own, and `rest` is every package that is
+    # not named here, so a new package needs no entry.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {part: race-edge, packages: internal/edge}
+          - {part: race-models, packages: internal/auditor schema}
+          - {part: race-rest, but: internal/edge internal/auditor schema}
+          - {part: tlc-auditorcommit, packages: internal/auditorcommit}
+          - {part: tlc-terminalorder, packages: internal/terminalorder}
+          - {part: tlc-rest, but: internal/auditorcommit internal/terminalorder}
     # The module stays on the patched Go 1.26 toolchain: a dependency that needs a
     # later Go fails the build rather than fetching a newer toolchain.
     env:
@@ -1238,7 +1314,8 @@ jobs:
       run:
         working-directory: fastpath
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - *checkout-again
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.26.10"
@@ -1254,20 +1331,28 @@ jobs:
         working-directory: proofs
         run: sha256sum -c tla2tools.jar.sha256
       - name: gofmt
+        if: matrix.part == 'race-rest'
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - name: go vet
+        if: matrix.part == 'race-rest'
         run: go vet ./...
+      - name: Choose the packages
+        env:
+          PACKAGES: ${{ matrix.packages }}
+          BUT: ${{ matrix.but }}
+        run: ../scripts/ci/go_packages.sh >> "$GITHUB_ENV"
       - name: go test -race
-        run: go test -race -count=1 ./...
+        if: startsWith(matrix.part, 'race-')
+        run: go test -race -count=1 ${GO_PACKAGES}
       # The whole-graph comparisons with TLC are single-threaded and some ten
       # times slower under the race detector. The files that hold them say
-      # `//go:build !race`, so the step above leaves them out and this one,
-      # without the race detector, runs them with everything else.
-      # AuditorCommit's five configurations take about five minutes on a
-      # laptop and ran past ten here beside the other packages, Go's default
-      # timeout for a package's tests.
+      # `//go:build !race`, so the race parts leave them out and the tlc parts,
+      # without the race detector, run them with everything else.
+      # AuditorCommit's five configurations ran past ten minutes here beside
+      # the other packages, Go's default timeout for a package's tests.
       - name: go test, with the comparisons against TLC
-        run: go test -count=1 -timeout 30m ./...
+        if: startsWith(matrix.part, 'tlc-')
+        run: go test -count=1 -timeout 30m ${GO_PACKAGES}
 
   # The spike's store (fastpath/internal/store) against the Spanner emulator,
   # at the image the spanner-emulator job pins. The emulator runs one
@@ -1279,6 +1364,28 @@ jobs:
     if: needs.scope.outputs.data_only != 'true' && needs.scope.outputs.run_fastpath != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # An emulator for each part, since a part runs one package at a time. The
+    # service's tests took seven minutes as one part, so `tests` divides them
+    # (scripts/ci/go_test_part.sh).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {part: store-1, packages: ./internal/store, tests: 1/2}
+          - {part: store-2, packages: ./internal/store, tests: 2/2}
+          - {part: service-1, packages: ./internal/service, tests: 1/3}
+          - {part: service-2, packages: ./internal/service, tests: 2/3}
+          - {part: service-3, packages: ./internal/service, tests: 3/3}
+          # The owner's, the auditor's, the front door's, the service's, the
+          # gateway state cache's, fastpathctl's and loadgen's tests against the
+          # store skip without the emulator, so the fastpath job runs none of
+          # them; they run here. The watch's store sources need the emulator
+          # too; its other tests run in the fastpath job as well.
+          - {part: auditor, packages: ./internal/auditor/...}
+          - part: clients
+            packages: >-
+              ./internal/store/storetest/... ./internal/owner/... ./internal/frontdoor/... ./internal/gwstate/...
+              ./cmd/fastpathctl/... ./cmd/loadgen/... ./internal/watch/... ./cmd/fastpathwatch/...
     env:
       GOTOOLCHAIN: local
       SPANNER_EMULATOR_HOST: 127.0.0.1:9010
@@ -1293,7 +1400,8 @@ jobs:
       run:
         working-directory: fastpath
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - *checkout-again
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.26.10"
@@ -1309,18 +1417,18 @@ jobs:
           done
           echo "the Spanner emulator did not start"
           exit 1
-      - name: The store against the emulator
-        run: go test -race -count=1 -p 1 ./internal/store/...
-      # The owner's, the auditor's, the front door's, the service's, the
-      # gateway state cache's, fastpathctl's and loadgen's tests against the
-      # store skip without the emulator, so the fastpath job runs none of
-      # them; they run here.
-      - name: The owner, the auditor, the front door, the service, the gateway state cache, fastpathctl and loadgen against the emulator
-        run: go test -race -count=1 -p 1 ./internal/owner/... ./internal/auditor/... ./internal/frontdoor/... ./internal/service/... ./internal/gwstate/... ./cmd/fastpathctl/... ./cmd/loadgen/...
-      # The watch's store sources need the emulator; its other tests run in
-      # the fastpath job too.
-      - name: The watch against the emulator
-        run: go test -race -count=1 -p 1 ./internal/watch/... ./cmd/fastpathwatch/...
+      - name: The ${{ matrix.part }} tests against the emulator
+        env:
+          PACKAGES: ${{ matrix.packages }}
+          TESTS: ${{ matrix.tests }}
+        run: |
+          set -euo pipefail
+          pattern=.
+          if [[ -n "${TESTS}" ]]; then
+            pattern="$(../scripts/ci/go_test_part.sh "${TESTS}" "${PACKAGES}" -race)"
+          fi
+          # shellcheck disable=SC2086 # package patterns, one word each
+          go test -race -count=1 -p 1 -run "${pattern}" ${PACKAGES}
 
   # The fault tests of docs/design/fast-admission-terminals.md, section 8.1,
   # that go through Python's own routes: two fast path nodes built from this
@@ -1328,12 +1436,20 @@ jobs:
   # which the spanner-emulator job has not, so that job leaves the file out
   # and it runs here. A change to Python's routes can fail them as well as one
   # to the Go module, so the job is not scoped to the module's paths.
+  #
+  # A part's tests are the cases that fastpath_nodes.py's PARTS lists for it,
+  # and the same list checks that each of them ran. No other job runs these files.
   fastpath-faults:
     needs: scope
     if: needs.scope.outputs.data_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [faults-1, faults-2, faults-3, corpus]
     env:
+      PART: ${{ matrix.part }}
       GOTOOLCHAIN: local
       SPANNER_EMULATOR_HOST: 127.0.0.1:9010
       TR_CONFORMANCE_EMULATOR_SCHEMA: "1"
@@ -1344,7 +1460,9 @@ jobs:
           - 9010:9010
           - 9020:9020
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.26.10"
@@ -1354,7 +1472,6 @@ jobs:
       - name: Fetch the Go modules
         working-directory: fastpath
         run: ../scripts/ci/fetch.sh go mod download
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       - name: Wait for the Spanner emulator (fail if unavailable)
@@ -1365,24 +1482,16 @@ jobs:
           done
           echo "the Spanner emulator did not start"
           exit 1
-      - name: The faults through Python's routes and two nodes
-        run: uv run pytest -q -rsx tests/conformance/test_fastpath_faults_native.py -k spanner-emulator --junitxml=fastpath-faults.xml
-      # Every required case must run by name with no skips: no other job runs this file.
-      - name: Every fault test ran
+      # The faults through Python's routes and two nodes, or the async-v1
+      # terminal corpus through Python and Go.
+      - name: The ${{ matrix.part }} tests
         run: |
-          python3 - <<'PY'
-          from tests.conformance.fastpath_nodes import verify_fault_junit
-          verify_fault_junit("fastpath-faults.xml")
-          PY
-      - name: The async-v1 terminal corpus through Python and Go
-        run: uv run pytest -q -rsx tests/conformance/test_fastpath_corpus_native.py --junitxml=fastpath-corpus.xml
-      # Every required corpus check must run by name with no skips: no other job runs this file.
-      - name: Every corpus test ran
-        run: |
-          python3 - <<'PY'
-          from tests.conformance.fastpath_nodes import verify_corpus_junit
-          verify_corpus_junit("fastpath-corpus.xml")
-          PY
+          set -euo pipefail
+          cases="$(python3 -m tests.conformance.fastpath_nodes cases "${PART}")"
+          mapfile -t cases <<<"${cases}"
+          uv run pytest -q -rsx --durations=0 --durations-min=1 "${cases[@]}" --junitxml=fastpath-part.xml
+      - name: Every case of the part ran, and none was skipped
+        run: python3 -m tests.conformance.fastpath_nodes verify "${PART}" fastpath-part.xml
 
   # The walks (walk_test.go, debt_walk_test.go) drive the store through
   # thousands of transactions: about two hours for the debt walk, past Go's default
@@ -1412,7 +1521,8 @@ jobs:
       run:
         working-directory: fastpath
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - *checkout-again
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.26.10"
@@ -1465,16 +1575,21 @@ jobs:
     if: needs.scope.outputs.data_only != 'true' && needs.scope.outputs.run_proofs != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [--self-test, --shard 1/8, --shard 2/8, --shard 3/8, --shard 4/8, --shard 5/8, --shard 6/8, --shard 7/8, --shard 8/8]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - *checkout-again
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "17"
       # The model checker is in the repository, pinned by its sha256, which
       # check.sh verifies before it runs anything (see proofs/check.sh).
-      - name: Model-check every spec
-        run: ./proofs/check.sh
+      - name: Model-check every spec, this job's part
+        run: ./proofs/check.sh ${{ matrix.part }}
 
   # The run's conclusion, derived from every job's result. GitHub concludes a
   # run success when its jobs succeeded or were skipped; this job accepts a
@@ -1517,6 +1632,7 @@ jobs:
       DATA_ONLY: ${{ needs.scope.outputs.data_only }}
       EVENT_NAME: ${{ github.event_name }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - *checkout-again
       - name: Every job succeeded, or was skipped for a data-only commit, unchanged inputs or a push
         run: python3 scripts/ci/commit_scope.py summarize

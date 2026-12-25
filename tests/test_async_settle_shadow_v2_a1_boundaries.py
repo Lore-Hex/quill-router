@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import math
 from dataclasses import replace
@@ -677,14 +678,16 @@ def hostile_number_documents() -> list[bytes]:
     ]
 
 
+# Each part takes every fourth prefix, so the longest document is in all four.
 @exhaustive
-def test_number_scanner_every_hostile_prefix() -> None:
-    for raw in hostile_number_documents():
-        for end in range(len(raw) + 1):
-            prefix = raw[:end]
-            assert_number_token_differential(prefix)
-            for retained in (False, True):
-                assert_active_number_transport(prefix, retained)
+@pytest.mark.parametrize("part", range(4))
+def test_number_scanner_every_hostile_prefix(part: int) -> None:
+    prefixes = ((raw, end) for raw in hostile_number_documents() for end in range(len(raw) + 1))
+    for raw, end in itertools.islice(prefixes, part, None, 4):
+        prefix = raw[:end]
+        assert_number_token_differential(prefix)
+        for retained in (False, True):
+            assert_active_number_transport(prefix, retained)
 
 
 def test_number_scanner_string_tokens_and_paths() -> None:
