@@ -7088,6 +7088,7 @@ class SpannerStore(OperationalAnalyticsReads):
         stage_d_prompt_tokens: int | None = None,
         stage_d_max_output_tokens: int | None = None,
         stage_d_boot_kid: str | None = None,
+        peanut_open_ms: int | None = None,
         invocation_nonce: str | None = None,
         gateway_request_id: str | None = None,
         created_at: dt.datetime | None = None,
@@ -7220,6 +7221,11 @@ class SpannerStore(OperationalAnalyticsReads):
                 invocation_nonce=invocation_nonce,
                 gateway_request_id=gateway_request_id,
             )
+            if (peanut_open_ms is not None and fastpath_envelope is None
+                    and self.request_record_write_mode == "typed"):
+                from trusted_router.peanut_open import prepare_opening
+
+                prepare_opening(built, peanut_open_ms)
             built_authorizations[authorization_id] = built
             return built
 

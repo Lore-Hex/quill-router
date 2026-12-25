@@ -2535,7 +2535,7 @@ class _FakeTransaction:
         if sql.startswith("UPDATE tr_gateway_authorization SET heartbeat_seq=@seq"):
             _require_pred(
                 sql,
-                "started_at=IF(@seq=1 AND started_at IS NULL,@started_at,started_at)",
+                "started_at=IF((@seq=1 OR @confirm_open) AND started_at IS NULL,@started_at,started_at)",
                 "stage-d-heartbeat-write-once-start",
             )
             _require_pred(
@@ -2568,9 +2568,9 @@ class _FakeTransaction:
                 heartbeat_hash=p["heartbeat_hash"],
                 delivered_usage=p["delivered_usage"],
             )
+            if (int(p["seq"]) == 1 or p["confirm_open"]) and new.get("started_at") is None:
+                new["started_at"] = p["started_at"]
             if int(p["seq"]) == 1:
-                if new.get("started_at") is None:
-                    new["started_at"] = p["started_at"]
                 if new.get("selected_endpoint_id") is None:
                     new["selected_endpoint_id"] = p["selected_endpoint_id"]
             self.pending_writes.append(

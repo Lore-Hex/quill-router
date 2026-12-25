@@ -2972,7 +2972,7 @@
       ]
     },
     "storage_gcp_stage_d:txn:1": {
-      "fingerprint": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
+      "fingerprint": "59951c50a251f1d08484d257fe3fcb405a1a33d88f741fc4272b5339d4d6bbb6",
       "scenarios": [
         {
           "bindings": {},
@@ -2983,12 +2983,13 @@
       ]
     },
     "storage_gcp_stage_d:txn:2": {
-      "fingerprint": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
+      "fingerprint": "59951c50a251f1d08484d257fe3fcb405a1a33d88f741fc4272b5339d4d6bbb6",
       "scenarios": [
         {
           "bindings": {},
           "types": {
             "authorization_id": "STRING",
+            "confirm_open": "BOOL",
             "delivered_usage": "STRING",
             "heartbeat_at": "TIMESTAMP",
             "heartbeat_hash": "STRING",
@@ -2996,11 +2997,28 @@
             "seq": "INT64",
             "started_at": "TIMESTAMP"
           }
+        },
+        {
+          "bindings": {},
+          "types": {
+            "authorization_id": "STRING",
+            "confirm_open": "BOOL",
+            "delivered_usage": "STRING",
+            "heartbeat_at": "TIMESTAMP",
+            "heartbeat_hash": "STRING",
+            "selected_endpoint_id": "STRING",
+            "seq": "INT64",
+            "started_at": "TIMESTAMP"
+          },
+          "values": {
+            "confirm_open": true,
+            "seq": 2
+          }
         }
       ]
     },
     "storage_gcp_stage_d:txn:3": {
-      "fingerprint": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
+      "fingerprint": "59951c50a251f1d08484d257fe3fcb405a1a33d88f741fc4272b5339d4d6bbb6",
       "scenarios": [
         {
           "bindings": {},
@@ -5691,7 +5709,7 @@
     "storage_gcp_shadow_observation:ObservationStore.snapshot_query": "3ba01c37908cd1a6cb113ac4bb5302961cc207a7d9b0c1ea8a4405999e1988b5",
     "storage_gcp_shadow_v2_export:open_page": "9f96c5fe6fb1fa21be6fe58d56f4c8dffed10a376870b43a940086010b0773e1",
     "storage_gcp_speculation_shadow:SpannerSpeculationShadow.resolve": "60b4164bcc55c1a951cc255c39ead135495fc8040f1a2543c71d0a487eb143b6",
-    "storage_gcp_stage_d:heartbeat_gateway_atomic.txn": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
+    "storage_gcp_stage_d:heartbeat_gateway_atomic.txn": "59951c50a251f1d08484d257fe3fcb405a1a33d88f741fc4272b5339d4d6bbb6",
     "storage_gcp_stage_d_policy:advance_stage_d_policy_watermark.txn": "f8692a3d8d16677e42220de0981b22ff0872777f5a80f690e3a91236d0874df8",
     "storage_gcp_stage_d_policy:get_stage_d_policy_watermark": "8a15b7d23674a778d0b3a0267e0a8ed3080f8e99d94c926c79bbcee32f13839d",
     "storage_gcp_strict_budget:reserve_strict_key": "e04729c0c164a2da9412ae17ed4709c8f5bcda80e84d4eb82750a5741dbced62",
