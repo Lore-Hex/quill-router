@@ -263,11 +263,12 @@
 // (settle-log/) and subscription (settle-log-archive) follow from the project P
 // in -database. It reads the lease's granted_at, samples
 // oldest_unacked_message_age for settle-log-archive before listing and reading
-// the archive over the lease's window, and runs auditor.Refill with the store's
-// configured skew. Before anything is written, it prints the read counts,
-// timestamps and the design's two trust questions to standard error and reads
-// one line from standard input; only yes proceeds, and -yes is refused. It
-// prints one JSON object to standard output and exits 0 when done, 3 when a
+// the archive over the lease's window, and runs auditor.Refill with a tick later
+// than any node's skew allowance asks for (refillAllowance). Before anything is
+// written, it prints the read counts, timestamps and the design's two trust
+// questions to standard error and reads one line from standard input; only a
+// whole line that is yes proceeds, and -yes is refused. It prints one JSON
+// object to standard output and exits 0 when done, 3 when a
 // completeness check or the operator declines, 2 on invalid arguments, and 1 on
 // any other error. -timeout covers the whole command, waiting for the
 // operator's answer included; its 30s default is short for refill.
@@ -421,7 +422,7 @@ type runEnv struct {
 	in               io.Reader
 	errOut           io.Writer
 	openBucket       func(ctx context.Context, name string) (archive.Bucket, error)
-	sampleMetric     func(ctx context.Context, project, subscription string) (time.Time, time.Duration, error)
+	sampleMetric     func(ctx context.Context, project, subscription string, now time.Time) (time.Time, time.Duration, error)
 	secretOpts       []option.ClientOption
 	backfillPageSize int
 	censusPageSize   int
@@ -763,7 +764,7 @@ func (e runEnv) run(ctx context.Context, args []string, out io.Writer,
 		return leaseCensusCommand(ctx, s, censusT, censusNow, *yes, e.censusPageSize, e.txnTimeout, out)
 	case "refill":
 		return refillCommand(ctx, s, store.LeaseRef{Workspace: workspace, LeaseID: refillLease},
-			refillProject, cfg.Store.Skew, e, out)
+			refillProject, refillAllowance(cfg.Store), e, out)
 	case "decide-off-all":
 		off, at, err := s.DecideOffAll(ctx)
 		if err != nil {

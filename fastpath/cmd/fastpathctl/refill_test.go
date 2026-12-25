@@ -195,6 +195,13 @@ func encodeRecord(t *testing.T, r record.Record) []byte {
 
 func newRefillFixture(t *testing.T, open opener) *refillFixture {
 	t.Helper()
+	return newRefillFixtureWithTick(t, open, refillAllowance(service.Defaults().Store))
+}
+
+// newRefillFixtureWithTick is a lease whose one tick in the archive carries the
+// time tickAfterFence after its fence.
+func newRefillFixtureWithTick(t *testing.T, open opener, tickAfterFence time.Duration) *refillFixture {
+	t.Helper()
 	ctx := context.Background()
 	ws := storetest.UniqueID("ws")
 	owner := store.Owner{Node: "node-refill", Epoch: 1}
@@ -260,8 +267,7 @@ func newRefillFixture(t *testing.T, open opener) *refillFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	skew := service.Defaults().Store.Skew
-	fenceTickAt := row.FenceTime.Time.Add(skew).UTC()
+	fenceTickAt := row.FenceTime.Time.Add(tickAfterFence).UTC()
 	tickPub := fenceTickAt.Add(time.Second).UTC().Truncate(time.Microsecond)
 	sampledAt := tickPub.Add(10 * time.Minute).UTC().Truncate(time.Second)
 	readEndAt := sampledAt.Add(15 * time.Second).UTC()
@@ -328,7 +334,7 @@ func TestRefillRefusesBadArgsAndYesFlag(t *testing.T) {
 		t.Fatal("store was opened")
 		return nil, nil, nil
 	}
-	neverSample := func(context.Context, string, string) (time.Time, time.Duration, error) {
+	neverSample := func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
 		t.Fatal("metric was sampled")
 		return time.Time{}, 0, nil
 	}
@@ -406,6 +412,7 @@ func TestRefillSucceedsAndSamplesBeforeListing(t *testing.T) {
 		gotSubscription string
 		gotBucketName   string
 		gotPrefix       string
+		gotNow          time.Time
 	)
 	f.bucket.onList = func(prefix, _, _ string) {
 		mu.Lock()
@@ -420,10 +427,11 @@ func TestRefillSucceedsAndSamplesBeforeListing(t *testing.T) {
 		getenv: func(string) string { return "" },
 		in:     strings.NewReader("yes\n"),
 		errOut: &stderr,
-		sampleMetric: func(_ context.Context, project, subscription string) (time.Time, time.Duration, error) {
+		sampleMetric: func(_ context.Context, project, subscription string, now time.Time) (time.Time, time.Duration, error) {
 			mu.Lock()
 			gotProject = project
 			gotSubscription = subscription
+			gotNow = now
 			order = append(order, "sample")
 			mu.Unlock()
 			return f.sampledAt, 30 * time.Second, nil
@@ -447,8 +455,9 @@ func TestRefillSucceedsAndSamplesBeforeListing(t *testing.T) {
 		t.Fatalf("call order = %v, want [sample openBucket list]", order)
 	}
 	if gotProject != "test-proj" || gotSubscription != "settle-log-archive" ||
-		gotBucketName != "tr-fastpath-archive-settle-log-test-proj" || gotPrefix != "settle-log/" {
-		t.Fatalf("targets = (%q, %q, %q, %q)", gotProject, gotSubscription, gotBucketName, gotPrefix)
+		gotBucketName != "tr-fastpath-archive-settle-log-test-proj" || gotPrefix != "settle-log/" ||
+		!gotNow.Equal(f.readEndAt) {
+		t.Fatalf("targets = (%q, %q, %q, %q) at %s", gotProject, gotSubscription, gotBucketName, gotPrefix, gotNow)
 	}
 
 	// Verify JSON answer on stdout.
@@ -509,7 +518,7 @@ func TestRefillSucceedsAndSamplesBeforeListing(t *testing.T) {
 		t.Fatalf("second refill: code=%d err=%v out=%q", code, err, out2.String())
 	}
 	var got2 map[string]any
-	if err := json.Unmarshal(out2.Bytes(), &got2); err != nil || got2["done"] != false || got2["why_not"] == "" {
+	if err := json.Unmarshal(out2.Bytes(), &got2); err != nil || got2["done"] != false || !strings.Contains(fmt.Sprint(got2["why_not"]), auditor.ErrRefillNoGap.Error()) {
 		t.Fatalf("second refill JSON: %q %v", out2.String(), err)
 	}
 }
@@ -527,6 +536,8 @@ func TestRefillOperatorDeclinesWritesNothing(t *testing.T) {
 		{"trailing space", "yes \n"},
 		{"leading space", " yes\n"},
 		{"single y", "y\n"},
+		{"yes without the end of its line", "yes"},
+		{"yes and a carriage return without the end of its line", "yes\r"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRefillFixture(t, open)
@@ -541,7 +552,7 @@ func TestRefillOperatorDeclinesWritesNothing(t *testing.T) {
 				getenv: func(string) string { return "" },
 				in:     strings.NewReader(tc.input),
 				errOut: &stderr,
-				sampleMetric: func(context.Context, string, string) (time.Time, time.Duration, error) {
+				sampleMetric: func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
 					return f.sampledAt, 30 * time.Second, nil
 				},
 				openBucket: func(context.Context, string) (archive.Bucket, error) {
@@ -557,7 +568,8 @@ func TestRefillOperatorDeclinesWritesNothing(t *testing.T) {
 			if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
 				t.Fatalf("invalid JSON %q: %v", stdout.String(), err)
 			}
-			if got["done"] != false || got["commits"] != float64(0) || got["why_not"] == "" {
+			if got["done"] != false || got["commits"] != float64(0) ||
+				!strings.Contains(fmt.Sprint(got["why_not"]), errOperatorDeclined.Error()) {
 				t.Fatalf("unexpected JSON: %v", got)
 			}
 			if stderr.Len() == 0 {
@@ -575,6 +587,37 @@ func TestRefillOperatorDeclinesWritesNothing(t *testing.T) {
 	}
 }
 
+// A node may run with a longer skew allowance than the default, and the command
+// cannot know it.
+func TestRefillTakesNoTickThatANodesOwnSkewMightRefuse(t *testing.T) {
+	cfg := service.Defaults().Store
+	most := (cfg.Grace - cfg.PublishDeadline) / 2
+	if refillAllowance(cfg) < most {
+		t.Fatalf("the allowance is %v, and a node may run with a skew of nearly %v", refillAllowance(cfg), most)
+	}
+
+	open := onShared(t)
+	f := newRefillFixtureWithTick(t, open, refillAllowance(cfg)-time.Microsecond)
+	var stderr, stdout bytes.Buffer
+	env := runEnv{
+		now:    func() time.Time { return f.readEndAt },
+		getenv: func(string) string { return "" },
+		in:     strings.NewReader("yes\n"),
+		errOut: &stderr,
+		sampleMetric: func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
+			return f.sampledAt, 30 * time.Second, nil
+		},
+		openBucket: func(context.Context, string) (archive.Bucket, error) { return f.bucket, nil },
+	}
+	code, err := env.run(context.Background(), []string{"-database", refillTestDB, "refill", f.ws, f.ref.LeaseID}, &stdout, open)
+	if code != notDone || err != nil || !strings.Contains(stdout.String(), auditor.ErrRefillNoFenceTick.Error()) {
+		t.Fatalf("code=%d err=%v stdout=%q, want the refusal for want of a tick", code, err, stdout.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("the operator was asked: %q", stderr.String())
+	}
+}
+
 func TestRefillMissingFile(t *testing.T) {
 	open := onShared(t)
 
@@ -588,7 +631,7 @@ func TestRefillMissingFile(t *testing.T) {
 			getenv: func(string) string { return "" },
 			in:     strings.NewReader("yes\n"),
 			errOut: &stderr,
-			sampleMetric: func(context.Context, string, string) (time.Time, time.Duration, error) {
+			sampleMetric: func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
 				return f.sampledAt, 30 * time.Second, nil
 			},
 			openBucket: func(context.Context, string) (archive.Bucket, error) {
@@ -627,7 +670,7 @@ func TestRefillMissingFile(t *testing.T) {
 			getenv: func(string) string { return "" },
 			in:     strings.NewReader("yes\n"),
 			errOut: &stderr,
-			sampleMetric: func(context.Context, string, string) (time.Time, time.Duration, error) {
+			sampleMetric: func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
 				return f.sampledAt, 30 * time.Second, nil
 			},
 			openBucket: func(context.Context, string) (archive.Bucket, error) {
@@ -690,8 +733,8 @@ func TestRefillMissingSampleAndMissingGrantedAt(t *testing.T) {
 			getenv: func(string) string { return "" },
 			in:     strings.NewReader("yes\n"),
 			errOut: &stderr,
-			sampleMetric: func(ctx context.Context, project, subscription string) (time.Time, time.Duration, error) {
-				return archive.Sample(ctx, client, project, subscription)
+			sampleMetric: func(ctx context.Context, project, subscription string, now time.Time) (time.Time, time.Duration, error) {
+				return archive.Sample(ctx, client, project, subscription, now)
 			},
 			openBucket: func(context.Context, string) (archive.Bucket, error) {
 				t.Fatal("bucket opened despite missing sample")
@@ -722,8 +765,8 @@ func TestRefillMissingSampleAndMissingGrantedAt(t *testing.T) {
 			getenv: func(string) string { return "" },
 			in:     strings.NewReader("yes\n"),
 			errOut: &bytes.Buffer{},
-			sampleMetric: func(ctx context.Context, project, subscription string) (time.Time, time.Duration, error) {
-				return archive.Sample(ctx, client, project, subscription)
+			sampleMetric: func(ctx context.Context, project, subscription string, now time.Time) (time.Time, time.Duration, error) {
+				return archive.Sample(ctx, client, project, subscription, now)
 			},
 			openBucket: func(context.Context, string) (archive.Bucket, error) {
 				t.Fatal("bucket opened despite metric RPC error")
@@ -754,7 +797,7 @@ func TestRefillMissingSampleAndMissingGrantedAt(t *testing.T) {
 			getenv: func(string) string { return "" },
 			in:     strings.NewReader("yes\n"),
 			errOut: &bytes.Buffer{},
-			sampleMetric: func(context.Context, string, string) (time.Time, time.Duration, error) {
+			sampleMetric: func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
 				t.Fatal("metric sampled despite NULL granted_at")
 				return time.Time{}, 0, nil
 			},
@@ -810,7 +853,7 @@ func TestRefillTimeoutCoversOperatorAnswer(t *testing.T) {
 		getenv: func(string) string { return "" },
 		in:     pr,
 		errOut: errOut,
-		sampleMetric: func(context.Context, string, string) (time.Time, time.Duration, error) {
+		sampleMetric: func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
 			return f.sampledAt, 30 * time.Second, nil
 		},
 		openBucket: func(context.Context, string) (archive.Bucket, error) {
@@ -911,7 +954,7 @@ func TestRefillCommitExitCodes(t *testing.T) {
 			getenv: func(string) string { return "" },
 			in:     strings.NewReader("yes\n"),
 			errOut: &bytes.Buffer{},
-			sampleMetric: func(context.Context, string, string) (time.Time, time.Duration, error) {
+			sampleMetric: func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
 				return f.sampledAt, 30 * time.Second, nil
 			},
 			openBucket: func(context.Context, string) (archive.Bucket, error) {
@@ -938,7 +981,7 @@ func TestRefillCommitExitCodes(t *testing.T) {
 			getenv: func(string) string { return "" },
 			in:     strings.NewReader("yes\n"),
 			errOut: &bytes.Buffer{},
-			sampleMetric: func(context.Context, string, string) (time.Time, time.Duration, error) {
+			sampleMetric: func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
 				return f.sampledAt, 30 * time.Second, nil
 			},
 			openBucket: func(context.Context, string) (archive.Bucket, error) {
@@ -963,7 +1006,7 @@ func TestRefillCommitExitCodes(t *testing.T) {
 			getenv: func(string) string { return "" },
 			in:     strings.NewReader("no\n"),
 			errOut: &bytes.Buffer{},
-			sampleMetric: func(context.Context, string, string) (time.Time, time.Duration, error) {
+			sampleMetric: func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
 				return f.sampledAt, 30 * time.Second, nil
 			},
 			openBucket: func(context.Context, string) (archive.Bucket, error) {

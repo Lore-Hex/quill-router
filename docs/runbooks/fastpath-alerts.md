@@ -927,10 +927,10 @@ subscription's metric in Cloud Monitoring and the database. The nodes' account
 may read neither of the first two, on purpose. Use the `fastpathctl` of the
 release that the nodes run.
 
-1. Turn the workspace off, and wait until the lease is `draining`
-   (`fastpathctl -database "$DB" status WORKSPACE`). The ticker drains it some
-   minutes after its expiry. An owner that still renews it has to be revoked,
-   which turning the workspace off does.
+1. Turn the workspace off, and wait until `fastpathctl -database "$DB" status
+   WORKSPACE` counts no open lease. It names none, so wait for all of them. The
+   ticker drains a lease some minutes after its expiry. An owner that still
+   renews it has to be revoked, which turning the workspace off does.
 2. Wait ten minutes more, so that the archive has a tick after the lease's
    fence and has passed it by the margin.
 3. Run it. The limit covers the reading and your answer:
@@ -941,28 +941,30 @@ release that the nodes run.
 
 4. It reads, writes nothing yet, and asks you to confirm two things for a time
    that it prints. Establish both before you type `yes`:
-   - **Nobody changed the settle log's topic or its archive subscription.**
-     Every change is in the audit log. This prints none for that time:
+   - **Nobody changed the settle log's topic or its archive subscription.** The
+     audit logs have each change, and each seek. They keep a seek for 30 days, so
+     for an older lease the answer is no. This prints none for that time:
 
      ```bash
-     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Factivity" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log" AND timestamp>="FROM" AND timestamp<="TO"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName,protoPayload.request.updateMask)'
+     gcloud logging read 'logName:"cloudaudit.googleapis.com" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log" AND NOT protoPayload.methodName:("Get" OR "List" OR "IamPolicy") AND timestamp>="FROM" AND timestamp<="TO"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
      ```
 
-     It names what each change set. A Terraform apply that only made the
-     retention longer, say, took nothing from the archive. A seek, another
-     bucket or prefix, or a subscription or topic that was deleted and made
-     again may have, and then the answer is no.
-   - **Nobody deleted or replaced an object of the archive.** The audit log
-     does not hold this. The bucket keeps what was deleted or replaced for
-     seven days, so for a lease granted less than seven days ago this says, for
-     each day of the lease, that it matched no objects:
+     If it prints anything, the answer is no, whatever the change was for. A
+     longer retention, say, does not bring back what had expired before it.
+   - **Nobody deleted or replaced an object of the archive.** The bucket refuses
+     both for an object's first 35 days (`retention_policy` in
+     `infra/fastpath.tf`), so what is left to ask is whether it did so for all of
+     that time. The first of these gives the rule and since when it holds, which
+     has to be 35 days (3024000 seconds) and before the grant. The second prints
+     nothing if nobody changed the bucket since:
 
      ```bash
-     gcloud storage ls --soft-deleted "gs://tr-fastpath-archive-settle-log-quill-cloud-proxy/settle-log/DAY*"
+     gcloud storage buckets describe gs://tr-fastpath-archive-settle-log-quill-cloud-proxy --format='yaml(retention_policy)'
      ```
 
-     For an older lease, only knowing who had access and what they did can
-     establish it.
+     ```bash
+     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Factivity" AND protoPayload.methodName:("storage.buckets.update" OR "storage.buckets.delete" OR "storage.buckets.create") AND protoPayload.resourceName:"tr-fastpath-archive-settle-log" AND timestamp>="FROM"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
+     ```
 
    If you cannot establish either, type anything else. Nothing is written, and
    the lease stays reserved.
@@ -977,13 +979,13 @@ release that the nodes run.
    | a message cannot be decoded, is another lease's, or two copies of one number differ | Stop, and keep the files. This is a fault in the code or in the log. |
    | no `granted_at`, or not within 31 days of it | Stop. The log may no longer have all of it. |
    | the lag sample is missing | The metric had no point in the last ten minutes. Run it again. |
-   | declined by operator | You did not type `yes`. |
+   | declined by operator | You did not type `yes` and Enter. |
    | the lease changed | Run it again. It goes on from what is stored. |
 
    Any other error is exit 1. Run it again: a refill that ended part way goes
    on where it stopped, and books nothing twice.
-6. Watch the lease close (`status`), run `audit WORKSPACE`, and turn the
-   workspace on again.
+6. Wait until `status WORKSPACE` counts no open and no draining lease, and run
+   `audit WORKSPACE`. Turn the workspace on again only when that exits 0.
 
 ## Subscription lag
 

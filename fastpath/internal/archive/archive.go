@@ -215,7 +215,7 @@ func readObject(ctx context.Context, bucket Bucket, obj Object, lease string) ([
 	)
 	for {
 		msg, err := dec.Next()
-		if errors.Is(err, io.EOF) {
+		if err == io.EOF { //nolint:errorlint // a wrapped one is a fault inside the file
 			break
 		}
 		if err != nil {
@@ -408,12 +408,8 @@ func (v *verifiedReader) Close() error {
 }
 
 // Sample reads the newest point of pubsub.googleapis.com/subscription/oldest_unacked_message_age
-// for subscription over the last SampleWindow and returns its sample time and age.
-func Sample(ctx context.Context, client *monitoring.MetricClient, project, subscription string) (time.Time, time.Duration, error) {
-	return sampleAt(ctx, client, project, subscription, time.Now().UTC())
-}
-
-func sampleAt(ctx context.Context, client *monitoring.MetricClient, project, subscription string, now time.Time) (time.Time, time.Duration, error) {
+// for project's subscription over the SampleWindow before now, and returns its sample time and age.
+func Sample(ctx context.Context, client *monitoring.MetricClient, project, subscription string, now time.Time) (time.Time, time.Duration, error) {
 	if client == nil {
 		return time.Time{}, 0, errors.New("archive: nil monitoring client")
 	}
@@ -421,8 +417,11 @@ func sampleAt(ctx context.Context, client *monitoring.MetricClient, project, sub
 		return time.Time{}, 0, errors.New("archive: project and subscription are required")
 	}
 
-	filter := fmt.Sprintf(`resource.type = "pubsub_subscription" AND resource.labels.subscription_id = %q AND `+
-		`metric.type = "pubsub.googleapis.com/subscription/oldest_unacked_message_age"`, subscription)
+	// A project can also watch others' metrics, and each has a subscription of
+	// this name.
+	filter := fmt.Sprintf(`resource.type = "pubsub_subscription" AND resource.labels.project_id = %q AND `+
+		`resource.labels.subscription_id = %q AND `+
+		`metric.type = "pubsub.googleapis.com/subscription/oldest_unacked_message_age"`, project, subscription)
 	it := client.ListTimeSeries(ctx, &monitoringpb.ListTimeSeriesRequest{
 		Name:   "projects/" + project,
 		Filter: filter,
@@ -460,6 +459,10 @@ func sampleAt(ctx context.Context, client *monitoring.MetricClient, project, sub
 				ErrSampleMissing, seriesCount, subscription)
 		}
 		for _, series := range page {
+			if of := series.GetResource().GetLabels(); of["project_id"] != project || of["subscription_id"] != subscription {
+				return time.Time{}, 0, fmt.Errorf("%w: got a series of %q in project %q, want %s in %s",
+					ErrSampleMissing, of["subscription_id"], of["project_id"], subscription, project)
+			}
 			for _, p := range series.GetPoints() {
 				endPB := p.GetInterval().GetEndTime()
 				if endPB == nil || !endPB.IsValid() || endPB.AsTime().IsZero() {

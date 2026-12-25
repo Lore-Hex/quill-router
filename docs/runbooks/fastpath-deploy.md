@@ -129,10 +129,10 @@ snapshot rather than its settle.
 That recovery is the auditor's, and it has a limit: a lease stopped at a
 gap in its settle log, a record the auditor never received, or one whose
 log it cannot read, it does not close (`fastpath-turn-off.md`): the lease
-stays open, its holds held against the workspace's allowance, until the
-gap is filled from the log's archive, work item W2b, which is not built
-yet. So after a forced exit, once the process is gone, fence its row and
-check that its leases do close:
+stays, its holds held against the workspace's allowance, until a person
+refills it from the log's archive (`fastpath-alerts.md`, "Refilling a lease
+that stopped at a gap"). So after a forced exit, once the process is gone,
+fence its row and check that its leases do close:
 
 ```bash
 fastpathctl -database projects/P/instances/I/databases/D leave OLD_ADDRESS

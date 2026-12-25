@@ -60,17 +60,25 @@ func openArchiveBucket(ctx context.Context, name string) (archive.Bucket, error)
 	return archive.NewGCSBucket(svc, name)
 }
 
-func sampleArchiveMetric(ctx context.Context, project, subscription string) (time.Time, time.Duration, error) {
+func sampleArchiveMetric(ctx context.Context, project, subscription string, now time.Time) (time.Time, time.Duration, error) {
 	client, err := monitoring.NewMetricClient(ctx)
 	if err != nil {
 		return time.Time{}, 0, fmt.Errorf("refill: open monitoring client: %w", err)
 	}
 	defer client.Close()
-	return archive.Sample(ctx, client, project, subscription)
+	return archive.Sample(ctx, client, project, subscription, now)
 }
 
+// refillAllowance is the allowance refillCommand takes. A node may run with a
+// -skew of its own, and store.New refuses one of half the grace or more.
+func refillAllowance(cfg store.Config) time.Duration { return cfg.Grace }
+
+// refillCommand refills ref from project's archive. allowance is how long after
+// the fence a tick has to carry its time. It must be no less than any node's
+// skew allowance, which this command does not know. More is safe: a later tick
+// comes after the same records.
 func refillCommand(ctx context.Context, s auditor.RefillStore, ref store.LeaseRef, project string,
-	skew time.Duration, e runEnv, out io.Writer) (int, error) {
+	allowance time.Duration, e runEnv, out io.Writer) (int, error) {
 	grantedAt, ok, err := s.GrantedAt(ctx, ref)
 	if err != nil {
 		return 1, err
@@ -82,7 +90,7 @@ func refillCommand(ctx context.Context, s auditor.RefillStore, ref store.LeaseRe
 
 	// Take the lag sample before listing the archive so every object finalized
 	// before the sample appears in the listing.
-	sampledAt, oldestUnacked, err := e.sampleMetric(ctx, project, archiveSubscription)
+	sampledAt, oldestUnacked, err := e.sampleMetric(ctx, project, archiveSubscription, e.now().UTC())
 	if err != nil {
 		if errors.Is(err, archive.ErrSampleMissing) {
 			return writeRefillAnswer(out, ref, auditor.RefillResult{}, false, err.Error())
@@ -111,7 +119,7 @@ func refillCommand(ctx context.Context, s auditor.RefillStore, ref store.LeaseRe
 		Messages:      read.Messages,
 		SampledAt:     sampledAt,
 		OldestUnacked: oldestUnacked,
-	}, skew, confirm)
+	}, allowance, confirm)
 	if err != nil {
 		if isRefillNotDone(err) {
 			return writeRefillAnswer(out, ref, res, false, err.Error())
@@ -155,6 +163,8 @@ func confirmRefill(ctx context.Context, in io.Reader, errOut io.Writer, ref stor
 	return nil
 }
 
+// readLineContext reads one whole line, without its newline. An input that ends
+// before the newline has no answer, and gives an empty one.
 func readLineContext(ctx context.Context, r io.Reader) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -193,10 +203,12 @@ func readLineContext(ctx context.Context, r io.Reader) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if res.err != nil && !errors.Is(res.err, io.EOF) {
-			return "", res.err
+		if errors.Is(res.err, io.EOF) {
+			// The input ended inside the line, so what is there may be the
+			// beginning of another answer.
+			return "", nil
 		}
-		return res.line, nil
+		return res.line, res.err
 	}
 }
 

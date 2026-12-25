@@ -683,6 +683,16 @@ func TestDecodeRefusals(t *testing.T) {
 			wantSub: "EOF",
 		},
 		{
+			name: "file ends before block sync marker",
+			build: func(t *testing.T) []byte {
+				out := encodeHeader(t, defaultEncodeOpts())
+				out = appendLong(out, 1)
+				out = appendLong(out, int64(len(oneMsgBody)))
+				return append(out, oneMsgBody...)
+			},
+			wantSub: "unexpected EOF",
+		},
+		{
 			name: "file ends inside block sync marker",
 			build: func(t *testing.T) []byte {
 				out := encodeHeader(t, defaultEncodeOpts())

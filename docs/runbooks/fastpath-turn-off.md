@@ -213,7 +213,6 @@ to the route.
 ## A lease that does not end
 
 A lease stopped at a gap, or one whose settle log cannot be read, does not
-drain by itself. The alerts (W7) name it. It is recovered from the settle
-log's archive (design §4.8), work item W2b, which comes before any stage that
-grants leases (P1). Until it is in, such a lease is left running, the nodes
-with it, and escalated.
+close by itself. The alerts name it. A person refills it from the settle log's
+archive (`fastpath-alerts.md`, "Refilling a lease that stopped at a gap"). Until
+then it stays reserved, and the nodes keep running.

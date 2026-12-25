@@ -143,7 +143,7 @@ func DecodeAll(r io.Reader) ([]Message, error) {
 	var out []Message
 	for {
 		msg, err := dec.Next()
-		if errors.Is(err, io.EOF) {
+		if err == io.EOF { //nolint:errorlint // a wrapped one is a fault inside the file
 			return out, nil
 		}
 		if err != nil {
@@ -153,6 +153,9 @@ func DecodeAll(r io.Reader) ([]Message, error) {
 	}
 }
 
+// loadBlock reads the next block. It returns io.EOF itself only where the file
+// ends between two blocks: an end inside one is io.ErrUnexpectedEOF, so that no
+// caller takes a cut file for a complete one.
 func (d *Decoder) loadBlock() error {
 	count, err := readLong(d.br)
 	if errors.Is(err, io.EOF) {
@@ -186,6 +189,9 @@ func (d *Decoder) loadBlock() error {
 
 	var marker [avroSyncSize]byte
 	if _, err := io.ReadFull(d.br, marker[:]); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return fmt.Errorf("archive: read block sync marker: %w", err)
 	}
 	if marker != d.sync {

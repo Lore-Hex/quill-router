@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -22,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	monitoring "cloud.google.com/go/monitoring/apiv3/v2"
@@ -38,6 +40,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 )
 
 func TestWindowBoundsAndTerraformMaxDuration(t *testing.T) {
@@ -361,50 +364,43 @@ func TestReadConcurrencyAndStopOnFirstError(t *testing.T) {
 	from := time.Date(2026, 12, 24, 22, 0, 0, 0, time.UTC)
 	to := time.Date(2026, 12, 24, 22, 30, 0, 0, time.UTC)
 
-	// Part 1: verify 8 concurrent reads run at once using a barrier channel.
-	t.Run("reads eight files concurrently", func(t *testing.T) {
+	t.Run("reads eight files at once and no ninth", func(t *testing.T) {
 		objs := map[string]memObject{}
 		valid := encodeFile(t, defaultEncodeOpts(), nil)
 		for i := range 12 {
 			name := fmt.Sprintf("settle-log/2026-12-24T22:%02d:00+00:00_f%02d", i, i)
 			objs[name] = memObject{gen: int64(i + 1), data: valid}
 		}
-		var active, peak atomic.Int32
-		reached8 := make(chan struct{})
-		var once sync.Once
-		b := &memBucket{
-			objects: objs,
-			onOpen: func(ctx context.Context, obj Object) (io.ReadCloser, error) {
-				cur := active.Add(1)
-				for {
-					p := peak.Load()
-					if cur <= p || peak.CompareAndSwap(p, cur) {
-						break
-					}
-				}
-				if cur == 8 {
-					once.Do(func() { close(reached8) })
-				}
-				// Hold the first 8 workers until all 8 are active together.
-				select {
-				case <-reached8:
-				case <-ctx.Done():
-					active.Add(-1)
-					return nil, ctx.Err()
-				}
-				active.Add(-1)
-				return io.NopCloser(bytes.NewReader(objs[obj.Name].data)), nil
-			},
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		res, err := Read(ctx, b, "settle-log/", from, to, "lease-a")
-		if err != nil {
-			t.Fatalf("Read: %v", err)
-		}
-		if res.Files != 12 || peak.Load() != 8 {
-			t.Fatalf("Files=%d peak concurrency=%d, want 12 and 8", res.Files, peak.Load())
-		}
+		bubble.Test(t, func(t *testing.T) {
+			opened, release := make(chan struct{}, len(objs)), make(chan struct{})
+			b := &memBucket{
+				objects: objs,
+				onOpen: func(_ context.Context, obj Object) (io.ReadCloser, error) {
+					opened <- struct{}{}
+					<-release
+					return io.NopCloser(bytes.NewReader(objs[obj.Name].data)), nil
+				},
+			}
+			var (
+				res ReadResult
+				err error
+			)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				res, err = Read(context.Background(), b, "settle-log/", from, to, "lease-a")
+			}()
+			// Now every worker waits in the file it opened.
+			synctest.Wait()
+			if len(opened) != 8 {
+				t.Errorf("%d files are open at once, want 8", len(opened))
+			}
+			close(release)
+			<-done
+			if err != nil || res.Files != 12 || len(opened) != 12 {
+				t.Fatalf("Read: %+v %v after %d opens, want 12 files", res, err, len(opened))
+			}
+		})
 	})
 
 	// Part 2: first error cancels in-flight opens and stops remaining files.
@@ -563,10 +559,15 @@ func TestGCSBucketPaginationGenerationAndIntegrity(t *testing.T) {
 	if len(objs) != 2 || len(listQueries) != 2 {
 		t.Fatalf("listed %d objects over %d pages, want 2 and 2", len(objs), len(listQueries))
 	}
-	if !strings.Contains(listQueries[0], "prefix=settle-log") ||
-		!strings.Contains(listQueries[0], "startOffset=settle-log") ||
-		!strings.Contains(listQueries[0], "endOffset=settle-log") {
-		t.Fatalf("list query missing offsets: %s", listQueries[0])
+	for i, query := range listQueries {
+		got, err := url.ParseQuery(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Get("prefix") != "settle-log/" || got.Get("startOffset") != "settle-log/2026-12-24T22:00:00" ||
+			got.Get("endOffset") != "settle-log/2026-12-24T22:03:00" {
+			t.Fatalf("page %d asked for prefix %q from %q to %q", i, got.Get("prefix"), got.Get("startOffset"), got.Get("endOffset"))
+		}
 	}
 
 	for i, obj := range objs {
@@ -806,6 +807,14 @@ func intPoint(at time.Time, v int64) *monitoringpb.Point {
 	}
 }
 
+func archiveSubscription(project, name string) *monitoredres.MonitoredResource {
+	return &monitoredres.MonitoredResource{Labels: map[string]string{"project_id": project, "subscription_id": name}}
+}
+
+func series(points ...*monitoringpb.Point) *monitoringpb.TimeSeries {
+	return &monitoringpb.TimeSeries{Resource: archiveSubscription("my-proj", "settle-log-archive"), Points: points}
+}
+
 func TestSampleNewestPointAndZeroValue(t *testing.T) {
 	now := time.Date(2026, 12, 24, 22, 10, 0, 0, time.UTC)
 	tOld := now.Add(-4 * time.Minute)
@@ -815,23 +824,24 @@ func TestSampleNewestPointAndZeroValue(t *testing.T) {
 	srv := &fakeMetricServer{
 		pages: []*monitoringpb.ListTimeSeriesResponse{{
 			TimeSeries: []*monitoringpb.TimeSeries{{
-				Resource: &monitoredres.MonitoredResource{Labels: map[string]string{"subscription_id": "settle-log-archive"}},
+				Resource: archiveSubscription("my-proj", "settle-log-archive"),
 				Points:   []*monitoringpb.Point{intPoint(tOld, 45), intPoint(tNew, 12), intPoint(tMid, 30)},
 			}},
 		}},
 	}
 	client := serveMetric(t, srv)
 
-	gotAt, gotAge, err := sampleAt(context.Background(), client, "my-proj", "settle-log-archive", now)
+	gotAt, gotAge, err := Sample(context.Background(), client, "my-proj", "settle-log-archive", now)
 	if err != nil {
-		t.Fatalf("sampleAt: %v", err)
+		t.Fatalf("Sample: %v", err)
 	}
 	if !gotAt.Equal(tNew) || gotAge != 12*time.Second {
 		t.Fatalf("got (%s, %v), want (%s, 12s)", gotAt, gotAge, tNew)
 	}
 
 	req := srv.requests[0]
-	wantFilter := `resource.type = "pubsub_subscription" AND resource.labels.subscription_id = "settle-log-archive" AND ` +
+	wantFilter := `resource.type = "pubsub_subscription" AND resource.labels.project_id = "my-proj" AND ` +
+		`resource.labels.subscription_id = "settle-log-archive" AND ` +
 		`metric.type = "pubsub.googleapis.com/subscription/oldest_unacked_message_age"`
 	if req.GetName() != "projects/my-proj" || req.GetFilter() != wantFilter ||
 		req.GetView() != monitoringpb.ListTimeSeriesRequest_FULL || req.GetAggregation() != nil ||
@@ -843,18 +853,12 @@ func TestSampleNewestPointAndZeroValue(t *testing.T) {
 	// A value of 0 is a valid sample.
 	srv.mu.Lock()
 	srv.pages = []*monitoringpb.ListTimeSeriesResponse{{
-		TimeSeries: []*monitoringpb.TimeSeries{{Points: []*monitoringpb.Point{intPoint(tNew, 0)}}},
+		TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(tNew, 0))},
 	}}
 	srv.mu.Unlock()
-	gotAt, gotAge, err = Sample(context.Background(), client, "my-proj", "settle-log-archive")
+	gotAt, gotAge, err = Sample(context.Background(), client, "my-proj", "settle-log-archive", now)
 	if err != nil || !gotAt.Equal(tNew) || gotAge != 0 {
 		t.Fatalf("zero value sample: got (%s, %v, %v), want (%s, 0, nil)", gotAt, gotAge, err, tNew)
-	}
-	// Verify Sample requested a 10-minute interval.
-	lastReq := srv.requests[len(srv.requests)-1]
-	iv := lastReq.GetInterval()
-	if gotSpan := iv.GetEndTime().AsTime().Sub(iv.GetStartTime().AsTime()); gotSpan != 10*time.Minute {
-		t.Fatalf("Sample window = %v, want 10m", gotSpan)
 	}
 }
 
@@ -876,7 +880,7 @@ func TestSampleRefusals(t *testing.T) {
 		{
 			name: "no points",
 			pages: []*monitoringpb.ListTimeSeriesResponse{{
-				TimeSeries: []*monitoringpb.TimeSeries{{Points: nil}},
+				TimeSeries: []*monitoringpb.TimeSeries{series()},
 			}},
 			wantMissing: true,
 		},
@@ -884,8 +888,8 @@ func TestSampleRefusals(t *testing.T) {
 			name: "more than one series on one page",
 			pages: []*monitoringpb.ListTimeSeriesResponse{{
 				TimeSeries: []*monitoringpb.TimeSeries{
-					{Points: []*monitoringpb.Point{intPoint(t1, 5)}},
-					{Points: []*monitoringpb.Point{intPoint(t1, 6)}},
+					series(intPoint(t1, 5)),
+					series(intPoint(t1, 6)),
 				},
 			}},
 			wantMissing: true,
@@ -895,25 +899,48 @@ func TestSampleRefusals(t *testing.T) {
 			pages: []*monitoringpb.ListTimeSeriesResponse{
 				{
 					NextPageToken: "1",
-					TimeSeries:    []*monitoringpb.TimeSeries{{Points: []*monitoringpb.Point{intPoint(t1, 5)}}},
+					TimeSeries:    []*monitoringpb.TimeSeries{series(intPoint(t1, 5))},
 				},
 				{
-					TimeSeries: []*monitoringpb.TimeSeries{{Points: []*monitoringpb.Point{intPoint(t1, 6)}}},
+					TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(t1, 6))},
 				},
 			},
 			wantMissing: true,
 		},
 		{
+			name: "the subscription of another project",
+			pages: []*monitoringpb.ListTimeSeriesResponse{{TimeSeries: []*monitoringpb.TimeSeries{{
+				Resource: archiveSubscription("another-proj", "settle-log-archive"),
+				Points:   []*monitoringpb.Point{intPoint(t1, 0)},
+			}}}},
+			wantMissing: true,
+		},
+		{
+			name: "another subscription",
+			pages: []*monitoringpb.ListTimeSeriesResponse{{TimeSeries: []*monitoringpb.TimeSeries{{
+				Resource: archiveSubscription("my-proj", "records-archive"),
+				Points:   []*monitoringpb.Point{intPoint(t1, 0)},
+			}}}},
+			wantMissing: true,
+		},
+		{
+			name: "a series that does not say whose it is",
+			pages: []*monitoringpb.ListTimeSeriesResponse{{TimeSeries: []*monitoringpb.TimeSeries{{
+				Points: []*monitoringpb.Point{intPoint(t1, 0)},
+			}}}},
+			wantMissing: true,
+		},
+		{
 			name: "negative value",
 			pages: []*monitoringpb.ListTimeSeriesResponse{{
-				TimeSeries: []*monitoringpb.TimeSeries{{Points: []*monitoringpb.Point{intPoint(t1, -1)}}},
+				TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(t1, -1))},
 			}},
 			wantMissing: true,
 		},
 		{
 			name: "execution errors on page with point",
 			pages: []*monitoringpb.ListTimeSeriesResponse{{
-				TimeSeries:      []*monitoringpb.TimeSeries{{Points: []*monitoringpb.Point{intPoint(t1, 0)}}},
+				TimeSeries:      []*monitoringpb.TimeSeries{series(intPoint(t1, 0))},
 				ExecutionErrors: []*rpcstatus.Status{{Code: int32(codes.Unavailable), Message: "backend partial"}},
 			}},
 			wantMissing: true,
@@ -926,7 +953,7 @@ func TestSampleRefusals(t *testing.T) {
 					ExecutionErrors: []*rpcstatus.Status{{Code: int32(codes.Unavailable), Message: "replica down"}},
 				},
 				{
-					TimeSeries: []*monitoringpb.TimeSeries{{Points: []*monitoringpb.Point{intPoint(t1, 0)}}},
+					TimeSeries: []*monitoringpb.TimeSeries{series(intPoint(t1, 0))},
 				},
 			},
 			wantMissing: true,
@@ -934,19 +961,19 @@ func TestSampleRefusals(t *testing.T) {
 		{
 			name: "non-int64 value type",
 			pages: []*monitoringpb.ListTimeSeriesResponse{{
-				TimeSeries: []*monitoringpb.TimeSeries{{Points: []*monitoringpb.Point{{
+				TimeSeries: []*monitoringpb.TimeSeries{series(&monitoringpb.Point{
 					Interval: &monitoringpb.TimeInterval{EndTime: timestamppb.New(t1)},
 					Value:    &monitoringpb.TypedValue{Value: &monitoringpb.TypedValue_DoubleValue{DoubleValue: 1.5}},
-				}}}},
+				})},
 			}},
 			wantMissing: true,
 		},
 		{
 			name: "missing point timestamp",
 			pages: []*monitoringpb.ListTimeSeriesResponse{{
-				TimeSeries: []*monitoringpb.TimeSeries{{Points: []*monitoringpb.Point{{
+				TimeSeries: []*monitoringpb.TimeSeries{series(&monitoringpb.Point{
 					Value: &monitoringpb.TypedValue{Value: &monitoringpb.TypedValue_Int64Value{Int64Value: 1}},
-				}}}},
+				})},
 			}},
 			wantMissing: true,
 		},
@@ -961,7 +988,7 @@ func TestSampleRefusals(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := &fakeMetricServer{pages: tc.pages, rpcErr: tc.rpcErr}
 			client := serveMetric(t, srv)
-			_, _, err := sampleAt(context.Background(), client, "my-proj", "settle-log-archive", now)
+			_, _, err := Sample(context.Background(), client, "my-proj", "settle-log-archive", now)
 			if err == nil {
 				t.Fatal("expected error, got nil")
 			}
