@@ -978,7 +978,7 @@ def test_a_route_that_loses_its_cached_price_is_judged_by_what_cached_input_cost
 
 
 @pytest.mark.parametrize(("cached", "fails"), [
-    (None, True), ("0.00000002", True), ("0.000000019", False), ("0", False)])
+    (None, True), ("0.000000019", True), ("0.000000018", False), ("0", False)])
 def test_cached_input_that_was_free_is_judged_from_the_least_a_customer_pays(
     cached: str | None, fails: bool,
 ) -> None:
@@ -991,6 +991,84 @@ def test_cached_input_that_was_free_is_judged_from_the_least_a_customer_pays(
     assert bool(check(before, after)[0]) is fails
     # The refresh holds the provider by the same rule.
     assert check_price_spike.failing_routes(before, after) == ({f"{route} cached-input"} if fails else set())
+
+
+def _by_length(*tiers: tuple[str, str, str, str | None]) -> dict[str, dict[str, str]]:
+    """A route whose price depends on the prompt's length: (up to, prompt,
+    completion, cached), in dollars per million; "" is a price for any length."""
+    out = {}
+    for upto, prompt, completion, cached in [("", *tiers[0][1:]), *(tier for tier in tiers if tier[0])]:
+        name = LONG + (f" tier[{upto}]" if upto else "")
+        out[name] = {"prompt": str(Decimal(prompt) / 10**6), "completion": str(Decimal(completion) / 10**6)}
+        if cached is not None:
+            out[f"{name} cached-input"] = {"prompt": str(Decimal(cached) / 10**6), "completion": "0"}
+    return out
+
+
+LONG = "a/b [parasail:parasail:a/b]"
+SHORT = ("0.3", "1.2", "0.06")
+DOUBLE = ("0.6", "2.4", "0.12")
+
+
+@pytest.mark.parametrize(("before", "after", "held"), [
+    # The boundary moves down: prompts between the two now cost double.
+    ([("max=512000", *SHORT), ("uncapped", *DOUBLE)], [("max=256000", *SHORT), ("uncapped", *DOUBLE)],
+     ["tier[max=512000]", "tier[max=512000] cached-input"]),
+    # The same boundary, said another way.
+    ([("max=272000", *SHORT), ("uncapped", *DOUBLE)], [("max=271999", *SHORT), ("uncapped", *DOUBLE)], []),
+    ([("max=524288", *SHORT), ("uncapped", *DOUBLE)], [("max=512000", *SHORT), ("uncapped", *DOUBLE)], []),
+    ([("max=1048576", *SHORT), ("uncapped", *DOUBLE)], [("max=1000000", *SHORT), ("uncapped", *DOUBLE)], []),
+    # It moves up: some prompts cost half.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("max=512000", *SHORT), ("uncapped", *DOUBLE)], []),
+    # One price for every length, and then a higher one for long prompts.
+    ([("", *SHORT)], [("max=256000", *SHORT), ("uncapped", *DOUBLE)], ["", "cached-input"]),
+    ([("", *SHORT)], [("max=256000", *SHORT), ("uncapped", "0.5", "2", "0.1")], []),
+    # The tiers go: long prompts cost less, or short ones more.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("", *SHORT)], []),
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("", *DOUBLE)],
+     ["tier[max=256000]", "tier[max=256000] cached-input"]),
+    # A tier in between: only the prompts that it covers are dearer.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=32000", "0.1", "0.4", "0.02"), ("max=128000", *SHORT), ("max=256000", *DOUBLE), ("uncapped", *DOUBLE)],
+     ["tier[max=256000]", "tier[max=256000] cached-input"]),
+    # Every length twice as dear: one line for each tier, none for the headline.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("max=256000", *DOUBLE), ("uncapped", "1.2", "4.8", "0.24")],
+     ["tier[max=256000]", "tier[max=256000] cached-input", "tier[uncapped]", "tier[uncapped] cached-input"]),
+    # Only the long prompts lose their discount on cached input.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=256000", *SHORT), ("uncapped", "0.6", "2.4", None)], ["tier[uncapped] cached-input"]),
+    # A tier narrower than the tolerance is still judged.
+    ([("max=100000", *SHORT), ("max=104000", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=102000", *SHORT), ("uncapped", *DOUBLE)],
+     ["tier[max=104000]", "tier[max=104000] cached-input"]),
+])
+def test_a_price_by_prompt_length_is_judged_by_what_the_same_prompts_cost_now(
+    before: list[tuple[str, ...]], after: list[tuple[str, ...]], held: list[str],
+) -> None:
+    old, new = _by_length(*before), _by_length(*after)  # type: ignore[arg-type]
+    routes = {f"{LONG} {tier}".strip() for tier in held}
+    failures = check(old, new)[0]
+    assert {line.split(" prompt: ")[0].split(" completion: ")[0] for line in failures} == routes
+    assert check_price_spike.failing_routes(old, new) == routes
+    assert check(old, old)[0] == check(new, new)[0] == []
+
+
+def test_a_route_whose_tiers_go_is_not_removed_and_one_that_goes_is() -> None:
+    tiers = _by_length(("max=256000", *SHORT), ("uncapped", *DOUBLE))
+    assert check(tiers, _by_length(("", *SHORT)))[2] == []
+    assert set(check(tiers, {})[2]) == set(tiers)
+
+
+def test_one_approval_covers_a_headline_and_its_first_tier(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = _by_length(("max=256000", *SHORT), ("uncapped", *DOUBLE))
+    new = _by_length(("max=256000", "0.6", "1.2", "0.06"), ("uncapped", *DOUBLE))
+    assert len(check(old, new)[0]) == 1
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset({
+        (f"{LONG} tier[max=256000]", "prompt", Decimal("0.0000003"), Decimal("0.0000006"))}))
+    assert check(old, new)[0] == []
+    # A headline that says something else than its first tier speaks for itself.
+    new[LONG] = {"prompt": "0.0000009", "completion": "0.0000012"}
+    assert len(check(old, new)[0]) == 1
 
 
 def _sold(tmp_path: Path, name: str, *, snapshot: str | None, manifest: str | None) -> tuple[Path, Path]:
@@ -1019,10 +1097,16 @@ def _sold(tmp_path: Path, name: str, *, snapshot: str | None, manifest: str | No
     # The same change in both files is one change, and takes one approval.
     (("0.5", "0.5"), ("1.2", "1.2"), ["a/b [parasail:parasail:A/B] cached-input"]),
     (("0.5", "0.5"), (None, None), ["a/b [parasail:parasail:A/B] cached-input"]),
+    # Not the same change: the snapshot's side is dearer.
+    (("0.5", "0.5"), ("1.3", "1.2"), [
+        "a/b [parasail:parasail:a/b] cached-input", "a/b [parasail:parasail:A/B] cached-input"]),
+    (("0.5", "0.5"), ("1.3", "0.5"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    # The manifest stops selling it; what the snapshot still sells has lost its discount.
+    (("0.5", "0.5"), (None, "0"), ["a/b [parasail:parasail:a/b] cached-input"]),
     (("0.5", "1.2"), ("1.2", "1.2"), ["a/b [parasail:parasail:a/b] cached-input"]),
     (("0.5", "0.5"), ("0.6", "0.6"), None),
 ])
-def test_a_snapshot_routes_cached_price_is_compared_once(
+def test_the_same_change_of_a_cached_price_in_both_files_is_judged_once(
     tmp_path: Path, before: tuple[str | None, str | None], after: tuple[str | None, str | None],
     held: list[str] | None,
 ) -> None:

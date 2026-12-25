@@ -12,16 +12,19 @@ cheapest route disappears or when a new route has a different input/output
 mix. Comparing headlines froze every provider refresh in July 2026 even though
 no continuing provider endpoint changed price.
 
-Fails (exit 1) when the same stable provider endpoint:
-  * increases prompt OR completion cost by ≥ 2×; OR
-  * cuts prompt OR completion cost by ≥ 100×, including to 0 (a misread
-    unit: per-1K or per-token prices read as per-1M); OR
-  * changes both prompt and completion to literal 0; OR
-  * stops stating a cached-input price, when cached input then costs ≥ 2× what
-    it did.
+It compares what the same tokens cost: a rate of a prompt-length tier with
+every rate that prompts of those lengths have now, whether tiers came, went or
+moved, and cached input that no longer has a price of its own with what it is
+then charged.
 
-A verified real change of either size is approved per route, dimension and
-exact old and new value in APPROVED_ENDPOINT_PRICE_TRANSITIONS. Both prices
+Fails (exit 1) when, at the same stable provider endpoint:
+  * prompt, completion OR cached-input cost rises by ≥ 2×; OR
+  * one of them falls by ≥ 100×, including to 0 (a misread unit: per-1K or
+    per-token prices read as per-1M); OR
+  * both prompt and completion change to literal 0.
+
+A verified real change of either size is approved per route, dimension and exact
+old and new value in APPROVED_ENDPOINT_PRICE_TRANSITIONS. Both prices
 going to 0 is not approvable that way; it always fails.
 
 Removed models are noted in --summary output. Individual removals do not
@@ -43,10 +46,11 @@ import argparse
 import json
 import math
 import sys
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 
-from trusted_router.pricing import _PRICE_FLOOR_MICRODOLLARS_PER_M, cache_token_prices_microdollars
+from trusted_router.pricing import _customer_price, cache_token_prices_microdollars
 from trusted_router.pricing_approvals import approved_dated_price_transition
 
 DEFAULT_SPIKE_RATIO = 2.0  # 100% increase = ≥2× the previous value
@@ -1081,8 +1085,9 @@ RoutePrices = dict[str, dict[str, str]]
 PricePair = tuple[RoutePrices, RoutePrices]
 CACHED_SUFFIX = " cached-input"
 MICRODOLLARS_PER_M = Decimal(10**12)  # in dollars per token
-# What a customer pays for cached input that the provider gives away.
-LEAST_CHARGE = _PRICE_FLOOR_MICRODOLLARS_PER_M / MICRODOLLARS_PER_M
+# Two lengths this close are one length, written "up to" or "under", in
+# thousands or in 1,024s, in millions or in 1,048,576s.
+SAME_LENGTH = Decimal("1.05")
 
 
 def _load(path: Path) -> dict[str, dict[str, str]]:
@@ -1352,24 +1357,137 @@ def _to_decimal(value: str) -> Decimal:
         return Decimal("0")
 
 
-def _cached_price_without_a_rate(
-    route: str, after: dict[str, dict[str, str]]
-) -> dict[str, str] | None:
-    """What cached input costs on a route that is still sold but no longer
-    states a cached price: settlement then charges its share of the input
-    price, all of it for most providers. None for any other missing rate."""
-    sold = after.get(route.removesuffix(CACHED_SUFFIX)) if route.endswith(CACHED_SUFFIX) else None
-    if sold is None:
-        return None
-    unit = MICRODOLLARS_PER_M
+def _split(route: str) -> tuple[str, str, bool]:
+    """A rate's route, its tier label ("" for the headline), and whether it is
+    the price of cached input."""
+    base, _, tier = route.removesuffix(CACHED_SUFFIX).partition(" tier[")
+    return base, tier.removesuffix("]"), route.endswith(CACHED_SUFFIX)
+
+
+def _tiers(prices: RoutePrices) -> dict[str, list[tuple[Decimal, Decimal, str]]]:
+    """Of each route with a price by prompt length: above how many tokens and up
+    to how many each tier applies, and its label."""
+    bounds: dict[str, list[tuple[Decimal, str]]] = {}
+    for route in prices:
+        base, tier, cached = _split(route)
+        if tier and not cached:
+            upto = Decimal("Infinity") if tier == "uncapped" else Decimal(tier.removeprefix("max="))
+            bounds.setdefault(base, []).append((upto, tier))
+    out: dict[str, list[tuple[Decimal, Decimal, str]]] = {}
+    for base, found in bounds.items():
+        over = Decimal(0)
+        for upto, tier in sorted(found):
+            out.setdefault(base, []).append((over, upto, tier))
+            over = upto
+    return out
+
+
+def _stated(after: RoutePrices, base: str, tier: str, cached: bool) -> dict[str, str] | None:
+    """The rate for one tier, or for the headline. A route that states no price
+    for cached input charges its share of the input price, all of it for most
+    providers."""
+    route = f"{base} tier[{tier}]" if tier else base
+    if cached and (rate := after.get(route + CACHED_SUFFIX)) is not None:
+        return rate
+    sold = after.get(route)
+    if not cached or sold is None:
+        return sold
     read, _write = cache_token_prices_microdollars(
-        route_provider(route) or "", int(_to_decimal(sold["prompt"]) * unit))
-    return {"prompt": str(read / unit), "completion": "0"}
+        route_provider(route) or "", int(_to_decimal(sold["prompt"]) * MICRODOLLARS_PER_M))
+    return {"prompt": str(read / MICRODOLLARS_PER_M), "completion": "0"}
+
+
+def _now(
+    route: str,
+    after: RoutePrices,
+    before_tiers: dict[str, list[tuple[Decimal, Decimal, str]]],
+    after_tiers: dict[str, list[tuple[Decimal, Decimal, str]]],
+) -> list[dict[str, str]]:
+    """What the tokens that were sold at this rate cost now: a rate for every
+    tier that covers prompts as long. Tiers may have come, gone or moved. None:
+    the route is not sold any more."""
+    base, tier, cached = _split(route)
+    old, new = before_tiers.get(base), after_tiers.get(base)
+    if tier:
+        assert old is not None
+        over, upto = next((over, upto) for over, upto, label in old if label == tier)
+        shared = [(max(low, over), min(high, upto), label) for low, high, label in new or [(Decimal(0), Decimal("Infinity"), "")]]
+        labels = ([label for low, high, label in shared if high > low * SAME_LENGTH]
+                  or [label for low, high, label in shared if high > low])
+    elif old or not new:
+        # The headline of a route with tiers is its first tier's price, and
+        # may leave the cached price to the tiers.
+        labels = [new[0][2] if new and cached and base + CACHED_SUFFIX not in after else ""]
+    else:
+        labels = [label for _, _, label in new]
+    rates = [_stated(after, base, label, cached) for label in labels]
+    return [rate for rate in rates if rate is not None]
+
+
+def _compare(
+    route: str, prev: dict[str, str], cur: dict[str, str], spike: Decimal, drop: Decimal,
+) -> list[str]:
+    """Why one rate's change must not be published unseen."""
+    failures: list[str] = []
+    prev_p, cur_p = _to_decimal(prev["prompt"]), _to_decimal(cur["prompt"])
+    prev_c, cur_c = _to_decimal(prev["completion"]), _to_decimal(cur["completion"])
+    approved_pair = approved_dated_price_transition(
+        route,
+        (prev_p * 10**12, prev_c * 10**12),
+        (cur_p * 10**12, cur_c * 10**12),
+    )
+    both_zeroed = prev_p > 0 and prev_c > 0 and cur_p == 0 and cur_c == 0
+    for dim, prv, curv in (("prompt", prev_p, cur_p), ("completion", prev_c, cur_c)):
+        # Literal 2× spike on either dimension.
+        ratio = curv / prv if prv > 0 else Decimal(0)
+        if prv == 0 and route.endswith(CACHED_SUFFIX):
+            # A customer pays the least charge for cached input that the
+            # provider gives away.
+            ratio = Decimal(_customer_price(int(curv * MICRODOLLARS_PER_M))) / _customer_price(0)
+        if ratio >= spike and not (approved_pair or (route, dim, prv, curv) in APPROVED_ENDPOINT_PRICE_TRANSITIONS):
+            failures.append(f"{route} {dim}: {prv} → {curv} (×{ratio:.2f} ≥ ×{spike})")
+        # A ≥100× drop on either dimension, including to 0: the signature of a
+        # misread unit (a per-1K or per-token price read as per-1M is 1,000× or
+        # 1,000,000× too low), which would under-bill silently. A real cut that
+        # large is approved the same way as a spike.
+        if (prv > 0 and curv * drop <= prv and not both_zeroed
+                and not (approved_pair or (route, dim, prv, curv) in APPROVED_ENDPOINT_PRICE_TRANSITIONS)):
+            size = f"÷{prv / curv:.2f}" if curv else "to 0"
+            failures.append(f"{route} {dim}: {prv} → {curv} ({size} ≥ ÷{drop})")
+    # Both dimensions zeroed out.
+    if both_zeroed:
+        failures.append(
+            f"{route}: both prompt and completion went to 0 "
+            f"(was prompt={prev_p}, completion={prev_c})"
+        )
+    return failures
+
+
+def _failures(
+    before: RoutePrices, after: RoutePrices, spike_ratio: float, drop_ratio: float,
+) -> Iterator[tuple[str, list[dict[str, str]], list[str]]]:
+    """Each rate, what the same tokens cost now, and why that must not be
+    published unseen."""
+    spike, drop = Decimal(str(spike_ratio)), Decimal(str(drop_ratio))
+    before_tiers, after_tiers = _tiers(before), _tiers(after)
+    for route, prev in before.items():
+        now = _now(route, after, before_tiers, after_tiers)
+        base, tier, cached = _split(route)
+        if not tier and base in before_tiers:
+            # The first tier's price, said again: one change takes one approval.
+            first = f"{base} tier[{before_tiers[base][0][2]}]" + CACHED_SUFFIX * cached
+            if before.get(first) == prev:
+                also = _now(first, after, before_tiers, after_tiers)
+                if all(cur in also for cur in now):
+                    yield route, now, []
+                    continue
+        found = [failure for cur in now for failure in _compare(route, prev, cur, spike, drop)]
+        yield route, now, list(dict.fromkeys(found))
 
 
 def check(
-    before: dict[str, dict[str, str]],
-    after: dict[str, dict[str, str]],
+    before: RoutePrices,
+    after: RoutePrices,
     spike_ratio: float = DEFAULT_SPIKE_RATIO,
     drop_ratio: float = DEFAULT_DROP_RATIO,
 ) -> tuple[list[str], list[str], list[str]]:
@@ -1382,85 +1500,21 @@ def check(
     failures: list[str] = []
     changes: list[str] = []
     removed: list[str] = []
-    spike = Decimal(str(spike_ratio))
-    drop = Decimal(str(drop_ratio))
-
-    for model_id, prev in before.items():
-        cur = after.get(model_id) or _cached_price_without_a_rate(model_id, after)
-        if cur is None:
-            removed.append(model_id)
-            continue
-        prev_p = _to_decimal(prev["prompt"])
-        cur_p = _to_decimal(cur["prompt"])
-        prev_c = _to_decimal(prev["completion"])
-        cur_c = _to_decimal(cur["completion"])
-        approved_pair = approved_dated_price_transition(
-            model_id,
-            (prev_p * 10**12, prev_c * 10**12),
-            (cur_p * 10**12, cur_c * 10**12),
-        )
-
-        # Literal 2× spike on either dimension.
-        for dim, prv, curv in (
-            ("prompt", prev_p, cur_p),
-            ("completion", prev_c, cur_c),
-        ):
-            paid = prv or (LEAST_CHARGE if model_id.endswith(CACHED_SUFFIX) else prv)
-            if paid > 0 and curv >= paid * spike:
-                if (
-                    model_id,
-                    dim,
-                    prv,
-                    curv,
-                ) in APPROVED_ENDPOINT_PRICE_TRANSITIONS or approved_pair:
-                    continue
-                ratio = curv / paid
-                failures.append(
-                    f"{model_id} {dim}: {prv} → {curv} (×{ratio:.2f} ≥ ×{spike})"
-                )
-
-        both_zeroed = prev_p > 0 and prev_c > 0 and cur_p == 0 and cur_c == 0
-
-        # A ≥100× drop on either dimension, including to 0: the signature of a
-        # misread unit (a per-1K or per-token price read as per-1M is 1,000× or
-        # 1,000,000× too low), which would under-bill silently. A real cut that
-        # large is approved the same way as a spike.
-        for dim, prv, curv in (
-            ("prompt", prev_p, cur_p),
-            ("completion", prev_c, cur_c),
-        ):
-            if prv > 0 and curv * drop <= prv and not both_zeroed:
-                if (
-                    model_id,
-                    dim,
-                    prv,
-                    curv,
-                ) in APPROVED_ENDPOINT_PRICE_TRANSITIONS or approved_pair:
-                    continue
-                size = f"÷{prv / curv:.2f}" if curv else "to 0"
-                failures.append(
-                    f"{model_id} {dim}: {prv} → {curv} ({size} ≥ ÷{drop})"
-                )
-
-        # Both dimensions zeroed out.
-        if both_zeroed:
-            failures.append(
-                f"{model_id}: both prompt and completion went to 0 "
-                f"(was prompt={prev_p}, completion={prev_c})"
-            )
-
-        if prev_p != cur_p or prev_c != cur_c:
-            direction_p = (
-                "+" if cur_p > prev_p else "-" if cur_p < prev_p else "="
-            )
-            direction_c = (
-                "+" if cur_c > prev_c else "-" if cur_c < prev_c else "="
-            )
+    for route, now, found in _failures(before, after, spike_ratio, drop_ratio):
+        if not now:
+            removed.append(route)
+        failures.extend(found)
+        prev_p, prev_c = (_to_decimal(before[route][dim]) for dim in ("prompt", "completion"))
+        for cur in now:
+            cur_p, cur_c = _to_decimal(cur["prompt"]), _to_decimal(cur["completion"])
+            if prev_p == cur_p and prev_c == cur_c:
+                continue
+            direction_p = "+" if cur_p > prev_p else "-" if cur_p < prev_p else "="
+            direction_c = "+" if cur_c > prev_c else "-" if cur_c < prev_c else "="
             changes.append(
-                f"{model_id}: prompt {prev_p}{direction_p}{cur_p}, "
+                f"{route}: prompt {prev_p}{direction_p}{cur_p}, "
                 f"completion {prev_c}{direction_c}{cur_c}"
             )
-
     return failures, changes, removed
 
 
@@ -1499,36 +1553,14 @@ class SpikingRoute(str):
         return value
 
 
-def _once(snapshot: PricePair, manifests: PricePair) -> PricePair:
-    """The snapshot pair without the cached and long-prompt rates whose change
-    a manifest shows too. It spells the upstream id differently, so one change
-    would need two approvals."""
-    def change(pair: PricePair, route: str) -> tuple[object, ...]:
-        seller, _, rest = route.partition(":")
-        rate = rest.partition(" tier[")[2] or rest.endswith(CACHED_SUFFIX)
-        return seller, rate, *(
-            tuple(_to_decimal(price) for price in side[route].values()) if route in side else None for side in pair)
-
-    shown = {change(manifests, route) for side in manifests for route in side}
-    before, after = (
-        {route: price for route, price in side.items()
-         if not (route.endswith(CACHED_SUFFIX) or " tier[" in route) or change(snapshot, route) not in shown}
-        for side in snapshot)
-    return before, after
-
-
 def failing_route_reasons(
-    before: dict[str, dict[str, str]],
-    after: dict[str, dict[str, str]],
+    before: RoutePrices,
+    after: RoutePrices,
     spike_ratio: float = DEFAULT_SPIKE_RATIO,
     drop_ratio: float = DEFAULT_DROP_RATIO,
 ) -> dict[str, list[str]]:
     """Each route that fails on its own, with check()'s failure lines for it."""
-    out: dict[str, list[str]] = {}
-    for route, prev in before.items():
-        if failures := check({route: prev}, after, spike_ratio, drop_ratio)[0]:
-            out[route] = failures
-    return out
+    return {route: found for route, _, found in _failures(before, after, spike_ratio, drop_ratio) if found}
 
 
 def failing_routes(
@@ -1584,7 +1616,27 @@ def route_pairs(
         _load_provider_manifests(before_provider_manifests),
         _load_provider_manifests(after_provider_manifests),
     )
-    return _once(snapshot_pair, manifests), manifests
+    return _said_once(snapshot_pair, manifests), manifests
+
+
+def _said_once(snapshots: PricePair, manifests: PricePair) -> PricePair:
+    """The snapshot's side without the changes of a cached price that the
+    manifest states too: the same model, provider and tier, the same price
+    before and the same price now. The two files spell the upstream id their own
+    way, and one change takes one approval, by the manifest's name. A change
+    that differs in any of these stays."""
+    def changes(pair: PricePair) -> Iterator[tuple[str, tuple[object, ...]]]:
+        before, after = pair
+        tiers = _tiers(before), _tiers(after)
+        for route, prev in before.items():
+            base, tier, cached = _split(route)
+            if cached and (now := _now(route, after, *tiers)):
+                yield route, (base.partition(" [")[0], route_provider(base), tier,
+                              *(_to_decimal(rate["prompt"]) for rate in (prev, *now)))
+    stated = {change for _, change in changes(manifests)}
+    again = {route for route, change in changes(snapshots) if change in stated}
+    before, after = snapshots
+    return {route: rate for route, rate in before.items() if route not in again}, after
 
 
 def spiking_providers(
