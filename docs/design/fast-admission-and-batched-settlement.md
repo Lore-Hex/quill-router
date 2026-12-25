@@ -1386,9 +1386,10 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
     once it was granted 25 days ago or more by Spanner's clock, or when it has
     no `granted_at`: before a record of it can expire unread, at 31 days. An
     ordinary commit of it is refused. The auditor then stores a gap at the
-    highest owner sequence number of the lease that it holds, and at least
-    `applied_seq + 1`, raises the gap alert, and only after that acknowledges
-    its deliveries. `Renew` refuses it too, and its owner drops it. A lease
+    number after the last one applied, raises the gap alert, and only after that
+    acknowledges its deliveries. The gap says nothing of what the auditors held,
+    and need not: a refill goes by the archive, once that has all that was
+    published before the fence tick. `Renew` refuses it too, and its owner drops it. A lease
     with S stored goes on as before. So does a refill's commit. The six days
     are there only when the stop is found soon after day 25, since a lease that
     nobody looked at until day 31 has lost its records in the subscription, and

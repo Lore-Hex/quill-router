@@ -1896,7 +1896,7 @@ type memStore struct {
 	closeCalls       int
 	onCommit         func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool)
 	onStopForGap     func(ctx context.Context, ref store.LeaseRef, ver, seq int64) (bool, time.Time, error, bool)
-	onStopForAge     func(ctx context.Context, ref store.LeaseRef, ver, seen int64) (bool, time.Time, error, bool)
+	onStopForAge     func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool)
 	onReadDrain      func(ctx context.Context, ref store.LeaseRef, cursor time.Time) ([]store.DrainRow, time.Time, error, bool)
 }
 
@@ -2146,16 +2146,13 @@ func (m *memStore) StopForGap(ctx context.Context, ref store.LeaseRef, ver, seq 
 	return true, m.now(), nil
 }
 
-func (m *memStore) StopForAge(ctx context.Context, ref store.LeaseRef, ver, seen int64) (bool, time.Time, error) {
-	if seen < 0 {
-		return false, time.Time{}, fmt.Errorf("store: a gap seen sequence number %d", seen)
-	}
+func (m *memStore) StopForAge(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error) {
 	m.mu.Lock()
 	m.stopForAgeCalls++
 	hook := m.onStopForAge
 	m.mu.Unlock()
 	if hook != nil {
-		if ok, ts, err, handled := hook(ctx, ref, ver, seen); handled {
+		if ok, ts, err, handled := hook(ctx, ref, ver); handled {
 			return ok, ts, err
 		}
 	}
@@ -2166,7 +2163,7 @@ func (m *memStore) StopForAge(ctx context.Context, ref store.LeaseRef, ver, seen
 		ml.lease.GapSeq.Valid || ml.lease.BoundarySeq.Valid || !ml.tooOld {
 		return false, m.now(), nil
 	}
-	ml.lease.GapSeq = spanner.NullInt64{Int64: max(ml.lease.AppliedSeq+1, seen), Valid: true}
+	ml.lease.GapSeq = spanner.NullInt64{Int64: ml.lease.AppliedSeq + 1, Valid: true}
 	return true, m.now(), nil
 }
 
@@ -6001,11 +5998,11 @@ func (b *barrierStore) StopForGap(ctx context.Context, ref store.LeaseRef, readV
 	return b.Store.StopForGap(ctx, ref, readVersion, seq)
 }
 
-func (b *barrierStore) StopForAge(ctx context.Context, ref store.LeaseRef, readVersion, seen int64) (bool, time.Time, error) {
+func (b *barrierStore) StopForAge(ctx context.Context, ref store.LeaseRef, readVersion int64) (bool, time.Time, error) {
 	b.mu.Lock()
 	b.stopForAgeN++
 	b.mu.Unlock()
-	return b.Store.StopForAge(ctx, ref, readVersion, seen)
+	return b.Store.StopForAge(ctx, ref, readVersion)
 }
 
 func (b *barrierStore) Reap(ctx context.Context, ref store.LeaseRef, readVersion int64, tickAt time.Time, r store.ReapRow) (store.Refusal, time.Time, error) {
@@ -10422,9 +10419,9 @@ func TestTooOldLeaseStopsAtGapBeforeAck(t *testing.T) {
 			dTick := on(t, r, tk)
 			dTick.onAck = func() { recordEvent("ack:tick") }
 
-			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver, seen int64) (bool, time.Time, error, bool) {
-				if ver != 2 || seen != 4 {
-					t.Errorf("StopForAge version=%d seen=%d, want 2 and 4", ver, seen)
+			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool) {
+				if ver != 2 {
+					t.Errorf("StopForAge version=%d, want 2", ver)
 				}
 				if dRec.acked() != 0 || dTick.acked() != 0 {
 					t.Errorf("deliveries acked before StopForAge stored gap: %v", acks(dRec, dTick))
@@ -10542,10 +10539,7 @@ func TestTooOldLeaseStopsAtGapBeforeAck(t *testing.T) {
 			ft.Lease = r.LeaseID
 			dFence := on(t, r, ft)
 			dFence.onAck = func() { recordEvent("ack:tick") }
-			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver, seen int64) (bool, time.Time, error, bool) {
-				if seen != 0 {
-					t.Errorf("StopForAge seen for tick-only lease = %d, want 0", seen)
-				}
+			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool) {
 				if dFence.acked() != 0 {
 					t.Errorf("fence tick acked before StopForAge stored gap")
 				}
@@ -10614,10 +10608,7 @@ func TestTooOldLeaseStopsAtGapBeforeAck(t *testing.T) {
 							h.mu.Unlock()
 						}
 					})
-					ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver, seen int64) (bool, time.Time, error, bool) {
-						if seen != 1 {
-							t.Errorf("StopForAge seen = %d, want 1", seen)
-						}
+					ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool) {
 						if mode == "error" {
 							return false, time.Time{}, errInjected, true
 						}
@@ -10780,10 +10771,7 @@ func TestTooOldLeaseStopsAtGapBeforeAck(t *testing.T) {
 				}
 				return nil, time.Time{}, nil, false
 			}
-			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver, seen int64) (bool, time.Time, error, bool) {
-				if seen != 3 {
-					t.Errorf("StopForAge seen = %d, want 3", seen)
-				}
+			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool) {
 				if d1.acked() != 0 || d3.acked() != 0 {
 					t.Errorf("deliveries acked before StopForAge: %v", acks(d1, d3))
 				}
@@ -10801,7 +10789,7 @@ func TestTooOldLeaseStopsAtGapBeforeAck(t *testing.T) {
 				t.Fatalf("acks = %v, want [1 1]", got)
 			}
 			snap, packs, _, _ := ms.snapshot(r)
-			if snap.GapSeq != (spanner.NullInt64{Int64: 3, Valid: true}) || snap.AppliedSeq != 0 || len(packs) != 0 {
+			if snap.GapSeq != (spanner.NullInt64{Int64: 1, Valid: true}) || snap.AppliedSeq != 0 || len(packs) != 0 {
 				t.Fatalf("lease after stopAtGap RefusedTooOld: %+v packs=%d", snap, len(packs))
 			}
 			alertsMu.Lock()
@@ -10825,9 +10813,9 @@ func TestTooOldLeaseStopsAtGapBeforeAck(t *testing.T) {
 			ms.mu.Unlock()
 
 			d1 := on(t, r, settle(1, "a1", 20, 0))
-			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver, seen int64) (bool, time.Time, error, bool) {
-				if ver != 0 || seen != 1 {
-					t.Errorf("StopForAge version=%d seen=%d, want 0 and 1", ver, seen)
+			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool) {
+				if ver != 0 {
+					t.Errorf("StopForAge version=%d, want 0", ver)
 				}
 				if d1.acked() != 0 {
 					t.Errorf("record 1 acked before StopForAge stored gap")
@@ -10890,9 +10878,9 @@ func TestTooOldLeaseStopsAtGapBeforeAck(t *testing.T) {
 			dOld1.onAck = func() { recordEvent("ack:old1") }
 			dOld2.onAck = func() { recordEvent("ack:old2") }
 
-			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver, seen int64) (bool, time.Time, error, bool) {
-				if ref != rOld || ver != 0 || seen != 2 {
-					t.Errorf("StopForAge(%v, ver=%d, seen=%d), want (%v, 0, 2)", ref, ver, seen, rOld)
+			ms.onStopForAge = func(ctx context.Context, ref store.LeaseRef, ver int64) (bool, time.Time, error, bool) {
+				if ref != rOld || ver != 0 {
+					t.Errorf("StopForAge(%v, ver=%d), want (%v, 0)", ref, ver, rOld)
 				}
 				if dOld1.acked() != 0 || dOld2.acked() != 0 {
 					t.Errorf("old lease deliveries acked before gap stored: %v", acks(dOld1, dOld2))
@@ -10939,7 +10927,7 @@ func TestTooOldLeaseStopsAtGapBeforeAck(t *testing.T) {
 			}
 			snapOld, packsOld, _, _ := ms.snapshot(rOld)
 			if snapOld.CommitVersion != 0 || snapOld.AppliedSeq != 0 || snapOld.AuditOsum != 0 ||
-				snapOld.GapSeq != (spanner.NullInt64{Int64: 2, Valid: true}) || len(packsOld) != 0 {
+				snapOld.GapSeq != (spanner.NullInt64{Int64: 1, Valid: true}) || len(packsOld) != 0 {
 				t.Fatalf("old lease = %+v packs=%d", snapOld, len(packsOld))
 			}
 			if ms.getStopForAgeCalls() != 1 || ms.getStopForGapCalls() != 0 {

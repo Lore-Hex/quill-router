@@ -709,7 +709,7 @@ func (w *walker) withOldClock(f func()) {
 func (w *walker) stopForAge(m int8, taken bool) {
 	w.t.Helper()
 	w.seen["stop-for-age"]++
-	ok, ts, err := w.s.StopForAge(context.Background(), w.ref, int64(w.state.Mem[m].Ver), 0)
+	ok, ts, err := w.s.StopForAge(context.Background(), w.ref, int64(w.state.Mem[m].Ver))
 	if err != nil || ok != taken {
 		w.fatalf("member %s's stop-for-age: took it %v, want %v, %v", w.c.Members[m], ok, taken, err)
 	}

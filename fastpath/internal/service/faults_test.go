@@ -4023,7 +4023,7 @@ func runStopForAge(t *testing.T, ic *abortFirstCommitInterceptor, storeCfg store
 		t.Fatalf("aged lease Commit: res=%+v err=%v, want RefusedTooOld", res, err)
 	}
 
-	ok, ts, err := svcStore.StopForAge(callCtx, ref, 0, 1)
+	ok, ts, err := svcStore.StopForAge(callCtx, ref, 0)
 	if err != nil || !ok || ts.IsZero() {
 		t.Fatalf("StopForAge: ok=%v ts=%v err=%v", ok, ts, err)
 	}

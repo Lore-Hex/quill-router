@@ -2129,8 +2129,8 @@ def _check_lease_owner_sequences(
                     if snap_seq > boundary_seq:
                         raise Refused("heartbeat snapshot sequence exceeds boundary_seq")
             gap_seq = snapshot.get("gap_seq")
-            if type(gap_seq) is int and gap_seq >= 1:
-                max_pre_gap = gap_seq - 1
+            if type(gap_seq) is int and gap_seq >= 2:
+                max_pre_gap = gap_seq - 2
                 gap_limits[lease_key] = max_pre_gap
                 for snap_seq in lease_snap_seqs.get(lease_key, ()):
                     if snap_seq > max_pre_gap:
@@ -2370,7 +2370,7 @@ def _check_lease_packs_and_boundary(
         if "gap_seq" not in snapshot:
             raise Refused("winners input lacks gap_seq")
         gap_seq = snapshot["gap_seq"]
-        if gap_seq is not None and (type(gap_seq) is not int or gap_seq < 1):
+        if gap_seq is not None and (type(gap_seq) is not int or gap_seq < 2):
             raise Refused("winners input has an invalid gap_seq")
         if "open_holds" not in snapshot:
             raise Refused("winners input lacks open_holds")
@@ -2394,7 +2394,7 @@ def _check_lease_packs_and_boundary(
             raise Refused("a lease cannot have both boundary_seq and gap_seq")
         if boundary_seq is not None and listed_seq is not None and listed_seq > boundary_seq:
             raise Refused("holds_listed_seq cannot exceed boundary_seq")
-        if gap_seq is not None and listed_seq is not None and listed_seq >= gap_seq:
+        if gap_seq is not None and listed_seq is not None and listed_seq >= gap_seq - 1:
             raise Refused("holds_listed_seq cannot reach gap_seq")
         if state == "closed" and close_kind == "auditor":
             if open_holds:
@@ -2692,7 +2692,7 @@ def read_apart_winners(
             gap_seq: int | None = None
             if gap_seq_raw is not None:
                 gap_seq = _canonical_int64(gap_seq_raw)
-                if gap_seq is None or gap_seq < 1:
+                if gap_seq is None or gap_seq < 2:
                     raise Refused(f"{what}: a lease without a valid canonical INT64 gap_seq")
             pack_count = _canonical_int64(pack_count_raw)
             if pack_count is None:

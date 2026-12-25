@@ -27,7 +27,7 @@ type Store interface {
 	LoadWinners(ctx context.Context, ref store.LeaseRef) ([]store.Pack, time.Time, error)
 	Commit(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error)
 	StopForGap(ctx context.Context, ref store.LeaseRef, readVersion, seq int64) (bool, time.Time, error)
-	StopForAge(ctx context.Context, ref store.LeaseRef, readVersion, seen int64) (bool, time.Time, error)
+	StopForAge(ctx context.Context, ref store.LeaseRef, readVersion int64) (bool, time.Time, error)
 	ReadDrainSince(ctx context.Context, ref store.LeaseRef, cursor time.Time) ([]store.DrainRow, time.Time, error)
 	Reap(ctx context.Context, ref store.LeaseRef, readVersion int64, tick time.Time, r store.ReapRow) (store.Refusal, time.Time, error)
 	CloseLease(ctx context.Context, ref store.LeaseRef, readVersion int64, drainRead, now time.Time) (store.CloseResult, error)
@@ -1095,26 +1095,19 @@ func (rt *Runtime) acceptCommitResults(batch []*held, reqs []store.CommitRequest
 	return committed, refused, malformed, drainSeq, tooOld
 }
 
-// stopForAge stores the gap of a lease whose commit was refused for age at the
-// highest owner sequence number the member holds in h.pending (and at least
-// applied_seq + 1), raises AlertGap, and finishes the lease so its deliveries
-// are acknowledged only after the gap is stored. Any member that meets the
-// stopped lease later, or this one after a restart or once it forgets the
-// lease, raises AlertGap again when it reads the row. If StopForAge stops
-// nothing or fails, the lease was already dropped with h.pending left intact
-// and nothing is acknowledged, so the caller reloads it as after a refused
-// version.
+// stopForAge stops a lease whose commit was refused for age: it stores a gap at
+// the number after the last one applied, raises AlertGap, and finishes the
+// lease, so its deliveries are acknowledged only after the gap is stored. As
+// after a hole, the refill does not go by what a member held: it applies the
+// archive's records from there to the fence tick, once the archive has all that
+// was published before it. If StopForAge stops nothing or fails, nothing is
+// acknowledged: the lease was already dropped with h.pending left intact, and
+// the caller reloads it as after a refused version.
 func (rt *Runtime) stopForAge(ctx context.Context, h *held, readVersion int64) {
 	if ctx.Err() != nil {
 		return
 	}
-	var seen int64
-	for _, x := range h.pending {
-		if !x.bad && x.r.Kind != record.Tick && x.r.Lease == h.id && x.r.Seq > seen {
-			seen = x.r.Seq
-		}
-	}
-	stopped, _, err := rt.cfg.Store.StopForAge(ctx, h.ref, readVersion, seen)
+	stopped, _, err := rt.cfg.Store.StopForAge(ctx, h.ref, readVersion)
 	if err != nil || !stopped {
 		return
 	}
