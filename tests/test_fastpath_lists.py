@@ -143,6 +143,14 @@ def _every_region() -> dict[str, str]:
     return deployed
 
 
+def _every_region_with_the_plan_on() -> dict[str, str]:
+    """As once steps 11 to 13 have all, whichever of their switches is off now:
+    a way back starts from there."""
+    return _every_region() | {f"TR_FASTPATH_{name}": "true" for name in (
+        "MARKED_SETTLES", "SETTLE_FOLLOWUPS", "MARKED_HEARTBEATS", "EDGE_SETTLES", "EDGE_HEARTBEATS",
+    )} | {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "100"}
+
+
 def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest.MonkeyPatch) -> None:
     """The switches that a mark needs are on in every region, literals, whoever is
     marked, and together with the lists they are settings that a router starts with:
@@ -257,11 +265,10 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
     for name in list(os.environ):
         if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
             monkeypatch.delenv(name)
-    # As once step 11 answers all. Its own stop is no "false".
-    values = _every_region() | {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "100"}
+    # Step 11's own stop is no "false".
     stopped = {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES": ""}
     assert off.isdisjoint(stopped) or set(stopped) < off
-    for name, value in values.items():
+    for name, value in _every_region_with_the_plan_on().items():
         monkeypatch.setenv(name, stopped.get(name, "false") if name in off else value)
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
         monkeypatch.setenv(name, "true")
@@ -293,7 +300,7 @@ def test_stopping_the_settle_marks_stops_the_heartbeats_with_them(monkeypatch: p
     for name in list(os.environ):
         if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
             monkeypatch.delenv(name)
-    for name, value in _every_region().items():
+    for name, value in _every_region_with_the_plan_on().items():
         monkeypatch.setenv(name, value)
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
         monkeypatch.setenv(name, "true")

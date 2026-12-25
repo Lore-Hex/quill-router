@@ -2715,8 +2715,46 @@ def test_the_totals_of_a_size_go_on_for_ten_minutes_after_it(
     served = _served_for(_settle_size(), "settle")
     found, _ = comparison_day.day(lines, "settle", S, E, served, explained, size=True, passes=passes)
     assert found["whole"] is whole and found["counts"] is whole, found
-    said = f"process b2 has no totals from {E + 10 * MINUTE} or later, and no last ones"
-    assert (said in found["first_of_them"]) is not whole
+    assert found["unexplained"] == ([] if whole else ["b2"])
+    assert found["ended_by_force"] == ({} if ended or until == 10 else {"b2": E + until * MINUTE})
+
+
+@pytest.mark.parametrize(("differs", "ended"), [(1, True), (1, False), (0, True)])
+def test_a_settle_that_ends_long_after_a_size_is_still_of_it(differs: int, ended: bool) -> None:
+    """It arrived in the size's last minute, and is open ten minutes after it."""
+    def line(at: int, open_: int, last: int = 0, **ends: int) -> str:
+        return _line(E + at * MINUTE, "b2", last=last, of="settle", open_=open_, held_back={}, **ends)
+
+    lines = [*_settle_size(), line(-5, 0, answered=1), line(-1, 1, answered=1), line(10, 1, answered=1),
+             line(11, 0, int(ended), answered=1, **({"differs": 1} if differs else {"same": 1}))]
+    passes = {"a1": A1_PASSES, "b2": _passes(E - 5 * MINUTE, E - 5 * MINUTE, E)}
+    served = _served_for(_settle_size(), "settle")
+    found, _ = comparison_day.day(lines, "settle", S, E, served, size=True, passes=passes)
+    assert found["wrong"] == ({"differs": 1} if differs else {}), found
+    assert found["counts"] is (not differs), found
+
+
+def test_counts_that_fall_before_a_size_leave_it_unread() -> None:
+    """A process that ended before the size, whose last totals have less than
+    those before them: which of the two is right is not known."""
+    lines = [*_settle_size(), _line(S - 3 * MINUTE, "b2", of="settle", held_back={}, differs=1),
+             _line(S - 2 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=1)]
+    passes = {"a1": A1_PASSES, "b2": _passes(S - 9 * MINUTE, S - 9 * MINUTE, S - 2 * MINUTE)}
+    found, _ = comparison_day.day(lines, "settle", S, E, _served_for(_settle_size(), "settle"), size=True, passes=passes)
+    assert not found["counts"]
+    assert any("process b2 counts less" in fault for fault in found["first_of_them"]), found
+
+
+@pytest.mark.parametrize(("stops", "whole"), [(5, True), (6, False)])
+def test_no_more_than_five_stops_are_explained_the_ones_just_after_a_size_as_well(stops: int, whole: bool) -> None:
+    names = [f"b{n}" for n in range(stops)]
+    lines, passes = _settle_size(), {"a1": A1_PASSES}
+    for name in names:
+        lines += [_line(E + at * MINUTE, name, of="settle", held_back={}, answered=1) for at in (-5, 1)]
+        passes[name] = _passes(E - 5 * MINUTE, E - 5 * MINUTE, E)
+    served = _served_for(_settle_size(), "settle")
+    found, _ = comparison_day.day(lines, "settle", S, E, served, names, size=True, passes=passes)
+    assert found["whole"] is whole and len(found["ended_by_force"]) == stops, found
 
 
 @pytest.mark.parametrize(("next_began", "whole"), [(None, True), (-4, True), (-6, False)])

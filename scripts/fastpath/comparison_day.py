@@ -39,8 +39,9 @@ apart lines: those counted apart are on its totals line alone.
 
 What the operator must bring:
 
-1. The comparison's logs from ten minutes before the day to ten minutes after it,
-   covering totals, apart, and differs lines, with the instance label as the first
+1. The comparison's logs from ten minutes before the day to ten minutes after it
+   (twelve for a size of settles, whose totals have to be there from outside
+   those ten minutes), covering totals, apart, and differs lines, with the instance label as the first
    word and the log entry's RFC 3339 timestamp as the second word of every line
    (for example, --format='value(labels.instanceId,timestamp,textPayload)').
 2. A --served FILE from the platform's request log, where each non-blank line is
@@ -440,13 +441,9 @@ def read_passes(lines: Iterable[str]) -> dict[str, Passes]:
     return read
 
 
-def passes_faults(
-    passes: Mapping[str, Passes], totals: Mapping[str, Sequence[Line]], start: int, end: int, explained: Sequence[str] = ()
-) -> list[str]:
+def passes_faults(passes: Mapping[str, Passes], totals: Mapping[str, Sequence[Line]], start: int, end: int) -> list[str]:
     """Where a process left its passes or its totals unsaid. It writes both each
-    minute from its start to its end, and its last totals before its last passes.
-    Its totals go on to ten minutes after the size, or to its last ones, as
-    differed_near reads them."""
+    minute from its start to its end, and its last totals before its last passes."""
     found = []
     for process in sorted(passes.keys() | totals.keys()):
         began, passed, ended = passes.get(process, Passes(0, []))
@@ -454,8 +451,6 @@ def passes_faults(
         written = {"passes": sorted(passed), "totals": sorted(line.at for line in said)}
         if written["totals"] and written["totals"][0] < began:
             found.append(f"process {process} has totals at {written['totals'][0]}, before it started")
-        if said and not said[-1].last and end <= said[-1].at < end + SILENT and process not in explained:
-            found.append(f"process {process} has no totals from {end + SILENT} or later, and no last ones")
         # The files begin twelve minutes before the size, and a process may have started since.
         first = max(began, start - SILENT)
         until = min(max(written["passes"] + written["totals"]), end)
@@ -753,12 +748,13 @@ def of_the_day(lines: list[Line], start: int, end: int) -> tuple[Line | None, Li
 
 def differed_near(said: list[Line], start: int, end: int) -> tuple[int, int, int]:
     """How many more differences a process's totals have ten minutes after a
-    size than they had ten minutes before it, and between what times: each of
-    those is of the size, and its own line may be lost. A process without totals
-    from before counts from none, whether it started since or its totals are not
-    here."""
+    size, or once all that arrived in it has its end, than they had ten minutes
+    before it, and between what times: each of those is of the size, and its own
+    line may be lost. A process without totals from before counts from none,
+    whether it started since or its totals are not here."""
     before = [line for line in said if line.at < start - SILENT]
     after = next((line for line in said if line.at >= end + SILENT), said[-1])
+    after = max(after, of_the_day(said, start, end)[1], key=lambda line: line.at)
     had = before[-1].totals.get("differs", 0) if before else 0
     return after.totals.get("differs", 0) - had, before[-1].at if before else start - SILENT, after.at
 
@@ -931,7 +927,7 @@ def day(
         faults.append("served file has no requests within the window")
 
     if passes is not None:
-        faults += passes_faults(passes, totals, start, end, explained)
+        faults += passes_faults(passes, totals, start, end)
 
     lines_by_instance: dict[str, list[Line]] = defaultdict(list)
     reports: dict[str, list[tuple[int, int]]] = defaultdict(list)
@@ -962,6 +958,8 @@ def day(
 
         if close.at < start:
             if whole:
+                if of == "settle" and size:
+                    faults += faults_of(process, said, start, end, of=of, gaps=False)
                 continue
             # The balancer's sample may have none of what it answered after its
             # last line, so at a size of settles it is no sign that it did not.
@@ -985,9 +983,11 @@ def day(
 
         if close.open:
             faults.append(f"process {process} has {close.open} at {close.at} that arrived and did not end")
-        if not whole and close.at < end:
-            forced[process] = close.at
-            forced_by_instance[inst].append((process, close.at))
+        # A size of settles needs its totals for ten minutes more (differed_near).
+        short = of == "settle" and size and not said[-1].last and said[-1].at < end + SILENT
+        if short or (not whole and close.at < end):
+            forced[process] = said[-1].at
+            forced_by_instance[inst].append((process, said[-1].at))
         faults += faults_of(process, said, start, end, of=of, gaps=passes is None)
         compared += surely_within(said, start, end)
         if size:
