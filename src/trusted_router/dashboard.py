@@ -7860,6 +7860,11 @@ class _ModelPublisher:
         return self.provider.slug if self.provider is not None else None
 
 
+def _sells_only_decisions(model: Model | None) -> bool:
+    """A decision's $0 output is its price. A chat model's may be a missing one."""
+    return model is not None and model.supports_decide and not model.supports_chat
+
+
 def _model_publisher(model: Model) -> _ModelPublisher:
     if model.id == PEANUT_ID:
         return _ModelPublisher(PROVIDERS["hixtube"].name, PROVIDERS["hixtube"])
@@ -8551,7 +8556,7 @@ def _model_detail_view(
         ),
         "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _price(
             model.completion_price_microdollars_per_million_tokens,
-            include_zero=model.supports_decide
+            include_zero=_sells_only_decisions(model)
             or (model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
         ),
         "minimum_charge": (
@@ -9132,7 +9137,7 @@ def _model_route_evidence(
             "Included" if audio_price and endpoints else _price(
                 lowest_completion,
                 # A decision's output is often free: its $0 is a price, not a gap.
-                include_zero=model.supports_decide
+                include_zero=_sells_only_decisions(model)
                 or (model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
             )
             if lowest_completion is not None
@@ -10095,7 +10100,7 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
             f"shown is USD per million prompt tokens (cheapest provider). "
             + (
                 "Output tokens are free."
-                if model.supports_decide
+                if _sells_only_decisions(model)
                 and endpoints
                 and not any(ep.completion_price_microdollars_per_million_tokens for ep in endpoints)
                 else "Output tokens billed separately at the endpoint's published rate."
@@ -10135,7 +10140,10 @@ def _endpoint_price_values(endpoints: Sequence[ModelEndpoint], attr: str) -> lis
         free_output = (
             value == 0
             and attr == "completion_price_microdollars_per_million_tokens"
-            and (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+            and (
+                (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+                or _sells_only_decisions(MODELS.get(endpoint.model_id))
+            )
         )
         if value > 0 or free_output or (
             value == 0 and (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS

@@ -11,11 +11,12 @@ from fastapi.testclient import TestClient
 from scripts.pricing.providers import tinfoil
 from tests.pinned_manifests import build_manifest_rows, serve_manifest_rows
 from tests.test_decide_models import _assert_no_financial_side_effects, _authorize
-from trusted_router import decision_model_page
-from trusted_router.catalog import endpoint_e2ee
+from trusted_router import dashboard, decision_model_page
+from trusted_router.catalog import MODELS, endpoint_e2ee, endpoints_for_model
 from trusted_router.catalog_data import model_origin_for_model_id
 from trusted_router.catalog_privacy import served_by_model_vendor
 from trusted_router.provider_manifest_policy import decision_manifest_price_is_valid
+from trusted_router.request_capabilities import endpoint_capabilities
 
 CHECKPOINTS = {"small": "vllm-sr/d3-mini", "medium": "vllm-sr/d3-flash", "large": "vllm-sr/d3"}
 
@@ -154,7 +155,21 @@ async def test_tinfoil_decisions_authorization_is_confidential_and_protocol_spec
     assert payload["usage_type"] == "Credits"
 
 
-def test_decision_pages_name_the_checkpoint_author_and_say_output_is_free(client: TestClient) -> None:
+def test_public_pages_describe_the_decision_offer(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Its own rows: a refresh that holds the live model must not break this test.
+    path = tmp_path / "tinfoil.json"
+    monkeypatch.setattr(tinfoil, "MANIFEST_PATH", path)
+    monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": [decision_row()]})
+    tinfoil.write_provider_manifest(tinfoil.fetch())
+    serve_manifest_rows(monkeypatch, tmp_path / "catalog", "tinfoil", json.loads(path.read_text())["models"])
+    model = MODELS["tinfoil/decision-small"]
+    (endpoint,) = endpoints_for_model(model.id)
+    assert endpoint_capabilities(model, endpoint)["confidential"] is True
+    assert dashboard._endpoint_price_range(
+        [endpoint], "completion_price_microdollars_per_million_tokens"
+    ).startswith("$0")
     html = client.get("/models/tinfoil/decision-small").text
     assert "the lowest Credits output price is $0" in html
     assert "output price is selected route" not in html

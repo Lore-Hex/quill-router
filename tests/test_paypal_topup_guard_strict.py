@@ -884,25 +884,31 @@ def test_console_capture_uses_the_workspace_that_started_the_checkout(
     seen, location = _named_capture(monkeypatch, client, started.id)
     assert seen == [started.id]
     assert location.startswith("/console/credits?checkout=success")
-    # The credits page then shows the balance that was paid for.
-    assert _selected_workspace(client) == started.id
+    # Other tabs share this session, so their workspace must not change under
+    # them; the page says where the credit went instead.
+    assert _selected_workspace(client) == selected.id
+    assert "Your PayPal credit went to the workspace that started the payment" in client.get(location).text
 
 
-def test_console_capture_stays_a_success_when_the_workspace_cannot_be_selected(
+def test_a_member_of_the_selected_workspace_still_sees_how_the_payment_ended(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The buyer has been charged and credited by then; not every store can switch."""
-    client, user, selected = _console_client(prior_topup=True)
-    started = STORE.create_workspace(owner_user_id=user.id, name="Started here")
+    """A member's credits page has no billing controls, but the return can end there."""
+    client, user, started = _console_client(prior_topup=True)
+    owner = STORE.ensure_user("paypal-owner@example.com")
+    joined = STORE.create_workspace(owner_user_id=owner.id, name="Joined")
+    STORE.add_members(joined.id, [user.email], role="member")
+    assert STORE.set_auth_session_workspace(client.cookies["tr_session"], joined.id) is not None
 
-    def unsupported(*_args: object, **_kwargs: object) -> None:
-        raise NotImplementedError
+    seen, location = _named_capture(monkeypatch, client, joined.id)
+    assert seen == []
+    page = client.get(location).text
+    assert "data-billing-manager-note" in page
+    assert "start the payment again if the credit is not there" in page
 
-    monkeypatch.setattr(type(STORE.auth_session_store), "set_workspace", unsupported)
     seen, location = _named_capture(monkeypatch, client, started.id)
     assert seen == [started.id]
-    assert location.startswith("/console/credits?checkout=success")
-    assert _selected_workspace(client) == selected.id
+    assert "Your PayPal credit went to the workspace that started the payment" in client.get(location).text
 
 
 @pytest.mark.parametrize("role", ["none", "member"])
