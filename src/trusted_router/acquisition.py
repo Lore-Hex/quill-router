@@ -62,7 +62,9 @@ _TAGGED_SIGN_IN_PATHS = frozenset({"/auth/google/login", "/auth/github/login"})
 # home page, which would otherwise be recorded as where they landed. /console
 # redirects to the keys page, so it is recorded as itself.
 _CONSOLE_ENTRY_PATHS = frozenset({"/console", "/console/api-keys"})
-_CONSOLE_REDIRECT_SECONDS = 60
+# A quicker second click from the same site looks just like the redirect, so it
+# keeps the earlier landing. Long enough for a slow page, short enough to be rare.
+_CONSOLE_REDIRECT_SECONDS = 15
 _GOOGLE_CLICK_ID_FIELDS = ("gclid", "gbraid", "wbraid")
 _CLICK_FINGERPRINT_FIELDS = tuple(f"{name}_fingerprint" for name in _RAW_CLICK_ID_FIELDS)
 _AUTOMATED_USER_AGENT_TOKENS = (

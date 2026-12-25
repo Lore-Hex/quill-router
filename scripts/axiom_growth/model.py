@@ -355,8 +355,8 @@ def digest(value):
 
 
 def safe_landing(value, exchange=False):
-    # Apps link straight to the keys page, so as a landing it keeps its own name.
-    return value if value == '/console/api-keys' else safe_path(value, exchange)
+    # Apps link straight to these two, so as landings they keep their own names.
+    return value if value in {'/console', '/console/api-keys'} else safe_path(value, exchange)
 
 
 def safe_path(value, exchange=False):
