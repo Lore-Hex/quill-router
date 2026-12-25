@@ -353,7 +353,7 @@ def test_unchanged_context_boundaries_allow_updated_rates() -> None:
     assert row["price_tiers"][1]["input_token_price_per_m"] == 2_600_000
 
 
-def test_manifest_refresh_retains_file_and_reports_lost_tiers(
+def test_manifest_refresh_retains_prices_and_reports_lost_tiers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     row = {"id": MODEL}
@@ -364,11 +364,10 @@ def test_manifest_refresh_retains_file_and_reports_lost_tiers(
     monkeypatch.setattr(provider, "MANIFEST_PATH", path)
     monkeypatch.setattr(provider, "_DISCOVERED_MANIFEST_ROWS", {MODEL: {"id": MODEL}})
     monkeypatch.setattr(refresh, "_import_provider", lambda _slug: provider)
-    notes, failures = refresh._write_provider_manifests({"gemini": _result({
-        MODEL: ModelPrice(1_250_000, 10_000_000, prompt_cached_micro_per_m=125_000),
-    })})
-    assert notes == []
-    assert len(failures) == 1
-    assert failures[0][0] == "gemini"
-    assert "stage=manifest" in failures[0][1]
-    assert path.read_text() == original
+    published = _result(_prices(_page())).prices[MODEL]
+    lost = _result({MODEL: ModelPrice(1_250_000, 10_000_000, prompt_cached_micro_per_m=125_000)})
+    assert refresh._write_provider_manifests({"gemini": lost})[1] == []
+    assert json.loads(path.read_text())["models"] == json.loads(original)["models"]
+    assert set(lost.price_holds) == {MODEL}
+    # The snapshot is written from the result.
+    assert lost.prices[MODEL] == published

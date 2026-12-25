@@ -16,7 +16,6 @@ from scripts.pricing.base import (
 from scripts.pricing.base import (
     fetch_catalog_json as fetch_json,
 )
-from scripts.pricing.manifest import keep_tiers
 from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
@@ -167,9 +166,7 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
             # A window the API stopped reporting is no longer API-reported.
             row.pop("context_length_source", None)
         price = result.prices.get(model_id)
-        if keep_tiers(result, model_id, existing_by_id.get(model_id), row):
-            updated.append(model_id)
-        elif price is not None:
+        if price is not None:
             tier = price.tiers[0]
             row["input_token_price_per_m"] = tier.prompt_micro_per_m
             row["output_token_price_per_m"] = tier.completion_micro_per_m

@@ -101,7 +101,8 @@ def test_markdown_tiers_survive_manifest_write(tmp_path: Path, monkeypatch: pyte
     lost = ProviderPricingResult(slug="minimax", source="api", prices={
         **prices, "minimax/minimax-m3": ModelPrice(tiers=[
             replace(prices["minimax/minimax-m3"].tiers[0], max_prompt_tokens=None)])})
-    provider.write_provider_manifest(lost)
+    monkeypatch.setattr(refresh, "_import_provider", lambda _slug: provider)
+    assert refresh._write_provider_manifests({"minimax": lost})[1] == []
     assert json.loads(path.read_bytes())["models"] == json.loads(tiered)["models"]
     assert set(lost.price_holds) == {"minimax/minimax-m3"}
 

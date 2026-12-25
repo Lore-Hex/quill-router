@@ -64,6 +64,7 @@ from scripts.pricing.base import (
     safe_exception_message,
     safe_exception_summary,
 )
+from scripts.pricing.manifest import keep_lost_tiers, require_kept_tiers
 from scripts.pricing.quarantine import (
     MAX_RECHECKS,
     PROBE_TIMEOUT_SECONDS,
@@ -1626,6 +1627,8 @@ def _write_provider_manifests(
                 before_rows = before_raw["models"]
 
         try:
+            if before_rows is not None:
+                keep_lost_tiers(result, before_rows, by_hand=getattr(module, "TIERS_KEPT_BY_HAND", False))
             raw_notes = hook(result)
             after_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
             after_rows = after_raw.get("models") if isinstance(after_raw, dict) else None
@@ -1648,6 +1651,7 @@ def _write_provider_manifests(
                 )
                 if guarded is before_rows:
                     raise ValueError("manifest writer triggered mass-prune guard")
+                require_kept_tiers(before_rows, after_rows)
             if raw_notes is not None:
                 notes.extend(str(note) for note in raw_notes)
         except Exception as exc:

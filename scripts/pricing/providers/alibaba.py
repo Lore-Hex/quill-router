@@ -53,6 +53,9 @@ FLASH_NATIVE = DEEPSEEK_FLASH_1214.removeprefix("deepseek/")
 FRANKFURT = "https://ws-el6e4bpnggpx7g88.eu-central-1.maas.aliyuncs.com/compatible-mode/v1"
 URL = (os.environ.get("ALIBABA_BASE_URL") or FRANKFURT) + "/models"
 MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "alibaba.json"
+# Several older families have hand-verified prices by prompt length in the
+# manifest, while _price() has only the first of them.
+TIERS_KEPT_BY_HAND = True
 
 EXPECTED_MODELS = [
     "z-ai/glm-5.2",
@@ -477,9 +480,7 @@ def _apply_price(row: dict[str, Any], price: ModelPrice) -> None:
         row.pop("cached_input_token_price_per_m", None)
 
     if len(price.tiers) == 1:
-        # Several older Alibaba families have hand-verified context tiers in
-        # the committed manifest while the public source parser currently
-        # exposes only the headline rate. Do not erase those safer tiers.
+        row.pop("price_tiers", None)
         return
     row["price_tiers"] = [
         {

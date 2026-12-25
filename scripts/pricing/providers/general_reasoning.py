@@ -93,6 +93,6 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         raise RuntimeError("general-reasoning: fetch must succeed before publication")
     return write_discovered_chat_manifest(
         result, manifest_path=MANIFEST_PATH, discovered_rows=_DISCOVERED_ROWS,
-        source_url=URL, pricing_source_url=PRICING_URL, hold_tier_removal=True,
+        source_url=URL, pricing_source_url=PRICING_URL,
         operator_hold_reasons={mid: "review-pending" for mid in _DISCOVERED_ROWS if mid != RELIC_MODEL},
     )

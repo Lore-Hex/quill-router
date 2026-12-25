@@ -80,7 +80,8 @@ def _price(row: dict[str, Any]) -> ModelPrice | None:
         row.get("cached_prompt_text_token_price_long_context")
     )
     long_context = (threshold, long_prompt, long_completion)
-    if any((*long_context, long_cached)) and not all(long_context):
+    complete = all(long_context) and (cached is None or long_cached is not None)
+    if any((*long_context, long_cached)) and not complete:
         # Selling long prompts at the short price would charge half of what xAI
         # does. Failing keeps every xAI price as published.
         raise RuntimeError(f"xAI states only part of the long-context tariff of {row.get('id')}")
@@ -95,7 +96,7 @@ def _price(row: dict[str, Any]) -> ModelPrice | None:
             # xAI's threshold is the first long-context token count; our
             # max_prompt_tokens bounds are inclusive.
             PriceTier(threshold - 1, prompt, completion, cached),
-            PriceTier(None, long_prompt, long_completion, long_cached or cached),
+            PriceTier(None, long_prompt, long_completion, long_cached),
         ]
     )
 

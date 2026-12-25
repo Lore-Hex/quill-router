@@ -1424,6 +1424,21 @@ def _now(
     return [rate for rate in rates if rate is not None]
 
 
+def _with_cached(before: RoutePrices, after: RoutePrices) -> RoutePrices:
+    """The rates before, and what cached input cost on each route that states a
+    price for it only now: its provider's share of the input price."""
+    out = dict(before)
+    tiered = _tiers(before)
+    stated = {_split(route)[0] for route in after if route.endswith(CACHED_SUFFIX)}
+    for route in before:
+        base, tier, cached = _split(route)
+        if base in stated and not cached and route + CACHED_SUFFIX not in before and (tier or base not in tiered):
+            rate = _stated(before, base, tier, True)
+            assert rate is not None
+            out[route + CACHED_SUFFIX] = rate
+    return out
+
+
 def _compare(
     route: str, prev: dict[str, str], cur: dict[str, str], spike: Decimal, drop: Decimal,
 ) -> list[str]:
@@ -1599,6 +1614,7 @@ def route_pairs(
         # Keep the utility useful for compact fixtures and older snapshots that
         # predate endpoint pricing.
         snapshot_pair = (_load(before), _load(after))
+    snapshot_pair = (_with_cached(*snapshot_pair), snapshot_pair[1])
     if before_provider_manifests is None or after_provider_manifests is None:
         return snapshot_pair, None
     before_manifest_names = {
@@ -1612,10 +1628,8 @@ def route_pairs(
         raise ValueError(
             "provider manifests disappeared after refresh: " + ", ".join(missing_manifests)
         )
-    manifests = (
-        _load_provider_manifests(before_provider_manifests),
-        _load_provider_manifests(after_provider_manifests),
-    )
+    manifests_now = _load_provider_manifests(after_provider_manifests)
+    manifests = (_with_cached(_load_provider_manifests(before_provider_manifests), manifests_now), manifests_now)
     return _said_once(snapshot_pair, manifests), manifests
 
 

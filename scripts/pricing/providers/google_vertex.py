@@ -311,5 +311,4 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         source_url=MODELS_URL,
         pricing_source_url=URL,
         # Read off a page: long-context prices that a parser misses are not gone.
-        hold_tier_removal=True,
     )

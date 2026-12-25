@@ -1071,7 +1071,8 @@ def test_one_approval_covers_a_headline_and_its_first_tier(monkeypatch: pytest.M
     assert len(check(old, new)[0]) == 1
 
 
-def _sold(tmp_path: Path, name: str, *, snapshot: str | None, manifest: str | None) -> tuple[Path, Path]:
+def _sold(tmp_path: Path, name: str, *, snapshot: str | None, manifest: str | None,
+          slug: str = "parasail") -> tuple[Path, Path]:
     """A snapshot and a manifest directory whose one route states these cached
     prices, in dollars per million."""
     root = tmp_path / name
@@ -1080,13 +1081,13 @@ def _sold(tmp_path: Path, name: str, *, snapshot: str | None, manifest: str | No
     if snapshot is not None:
         pricing["input_cache_read"] = str(Decimal(snapshot) / 10**6)
     (root / "snapshot.json").write_text(json.dumps({"models": [{"id": "a/b", "endpoints": [
-        {"tr_provider_slug": "parasail", "model_id": "a/b", "tag": "parasail", "pricing": pricing}]}]}))
+        {"tr_provider_slug": slug, "model_id": "a/b", "tag": slug, "pricing": pricing}]}]}))
     row = {"id": "a/b", "upstream_id": "A/B", "input_token_price_per_m": 1300000, "output_token_price_per_m": 4000000}
     if manifest is not None:
         row["cached_input_token_price_per_m"] = int(Decimal(manifest) * 10**6)
     other = {"id": "c/d", "input_token_price_per_m": 1, "output_token_price_per_m": 1}
-    (root / "manifests" / "parasail.json").write_text(json.dumps(
-        {"provider": "parasail", "models": [other if manifest == "0" else row]}))
+    (root / "manifests" / f"{slug}.json").write_text(json.dumps(
+        {"provider": slug, "models": [other if manifest == "0" else row]}))
     return root / "snapshot.json", root / "manifests"
 
 
@@ -1117,6 +1118,40 @@ def test_the_same_change_of_a_cached_price_in_both_files_is_judged_once(
     assert check_price_spike.main([
         str(old[0]), str(new[0]), "--before-provider-manifests", str(old[1]),
         "--after-provider-manifests", str(new[1])]) == (1 if held else 0)
+
+
+@pytest.mark.parametrize(("stated", "held"), [
+    # Mistral's input costs $1.30, and cached input a tenth of that while no
+    # price for it is stated: $0.13.
+    ("0.13", False), ("0.05", False), ("0.25", False), ("0.26", True), ("0.52", True),
+])
+def test_a_cached_price_stated_for_the_first_time_is_judged_by_what_it_cost_until_then(
+    tmp_path: Path, stated: str, held: bool,
+) -> None:
+    old = _sold(tmp_path, "before", snapshot=None, manifest=None, slug="mistral")
+    new = _sold(tmp_path, "after", snapshot=stated, manifest=stated, slug="mistral")
+    grouped = check_price_spike.spiking_providers(old[0], new[0], old[1], new[1])
+    assert grouped == ({"mistral": ["a/b [mistral:mistral:A/B] cached-input"]} if held else {})
+    # The same with the snapshot alone, and where only the snapshot states it.
+    assert bool(check_price_spike.spiking_providers(old[0], new[0])) is held
+    alone = _sold(tmp_path, "alone", snapshot=stated, manifest=None, slug="mistral")
+    grouped = check_price_spike.spiking_providers(old[0], alone[0], old[1], alone[1])
+    assert grouped == ({"mistral": ["a/b [mistral:mistral:a/b] cached-input"]} if held else {})
+
+
+@pytest.mark.parametrize(("stated", "held"), [("0.06", False), ("0.13", True)])
+def test_the_first_cached_price_of_one_tier_is_judged_by_that_tier(stated: str, held: bool) -> None:
+    route = "a/b [mistral:mistral:a/b]"
+    def sold(cached: str | None) -> dict[str, dict[str, str]]:
+        rates = {route: "0.3", f"{route} tier[max=256000]": "0.3", f"{route} tier[uncapped]": "0.6"}
+        if cached is not None:
+            rates[f"{route} tier[uncapped] cached-input"] = cached
+        return {name: {"prompt": str(Decimal(rate) / 10**6), "completion": "0"} for name, rate in rates.items()}
+    old, new = sold(None), sold(stated)
+    completed = check_price_spike._with_cached(old, new)
+    assert old.items() <= completed.items()
+    assert check_price_spike.failing_routes(completed, new) == (
+        {f"{route} tier[uncapped] cached-input"} if held else set())
 
 
 def test_mass_model_removal_fails_the_gate(tmp_path: Path, capsys) -> None:
