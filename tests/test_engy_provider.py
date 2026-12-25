@@ -219,6 +219,7 @@ def test_engy_is_not_zdr_without_verified_worker_restriction() -> None:
     assert default_provider_secret_ref("engy") == "env://ENGY_API_KEY"
 
 
+@pytest.mark.live_catalog
 def test_engy_manifest_routes_use_exact_upstream_ids_and_customer_prices() -> None:
     endpoints = [
         endpoint

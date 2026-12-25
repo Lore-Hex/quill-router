@@ -88,13 +88,8 @@ def test_confidential_privatemode_has_only_reviewed_priced_credits_routes():
     assert catalog.PROVIDERS["privatemode"].supports_byok is False
     manifest = json.loads(privatemode.MANIFEST_PATH.read_text(encoding="utf-8"))
     routable = {row["id"] for row in manifest["models"] if row.get("routable") is not False}
-    built = catalog_vehicles.registry_endpoints()
     for model_id, upstream_id in privatemode.UPSTREAM_ID_MAP.items():
-        routes = [
-            e
-            for e in catalog.endpoints_for_model(model_id)
-            if e.provider == "privatemode" and e.id in built
-        ]
+        routes = catalog_vehicles.registry_routes(model_id, "privatemode")
         # One route per reviewed model while its row is routable; a row the
         # refresh tombstoned is simply not expected.
         assert len(routes) == (model_id in routable)

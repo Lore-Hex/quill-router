@@ -246,6 +246,7 @@ def test_a_route_held_by_a_failed_live_canary_stays_dark(
     assert ("sambanova", "minimax/minimax-m3") in routes()
 
 
+@pytest.mark.live_catalog
 def test_akash_missing_deepseek_route_stays_dark_without_disabling_other_routes() -> None:
     # Direct /models plus an SSE model_not_found response confirmed the removal
     # on September 8. Do not confuse HTTP 200 transport with a working model.

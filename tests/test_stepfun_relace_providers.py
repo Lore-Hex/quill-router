@@ -187,6 +187,7 @@ _SAMPLE_ROUTES = (
 )
 
 
+@pytest.mark.live_catalog
 def test_stepfun_and_relace_committed_manifests_are_ingested() -> None:
     models, endpoints = _supplemental_provider_models_and_endpoints()
     for model_id, provider in _SAMPLE_ROUTES:

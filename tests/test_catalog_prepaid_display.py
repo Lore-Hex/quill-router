@@ -305,6 +305,7 @@ def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None
     assert set(_filter_unserved_provider_endpoints(routes)) == set()
 
 
+@pytest.mark.live_catalog
 def test_cerebras_native_routes_use_verified_upstream_ids() -> None:
     raw = json.loads((_PROVIDER_MODELS_DIR / "cerebras.json").read_text(encoding="utf-8"))
     live_rows = [

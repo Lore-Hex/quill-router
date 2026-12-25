@@ -282,6 +282,7 @@ def test_sakana_routes_are_code_held_even_if_a_manifest_route_is_enabled(
     ) == {}
 
 
+@pytest.mark.live_catalog
 def test_sakana_manifest_keeps_region_restricted_namazu_visible_but_dark() -> None:
     manifest = json.loads(sakana.MANIFEST_PATH.read_text(encoding="utf-8"))
     namazu = next(

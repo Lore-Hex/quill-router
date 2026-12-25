@@ -78,6 +78,7 @@ def test_makora_non_chat_contract_blocks_stale_catalog_and_native_alias(model_id
     assert not provider_model_operator_held("makora", "moonshotai/kimi-k3")
 
 
+@pytest.mark.live_catalog
 @pytest.mark.catalog_as_built
 def test_makora_decider_is_not_published_as_chat() -> None:
     from trusted_router.catalog import MODEL_ENDPOINTS

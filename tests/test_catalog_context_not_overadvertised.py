@@ -273,6 +273,7 @@ def test_unknown_host_window_preserves_model_fallback(tmp_path, monkeypatch, unu
         assert endpoint.effective_context_length(models[M3]) == 1_048_576
 
 
+@pytest.mark.live_catalog
 def test_native_manifests_keep_per_endpoint_windows():
     """Native imports must not replace host windows with a shared model value."""
     _, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints()

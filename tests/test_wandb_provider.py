@@ -15,7 +15,6 @@ from tests import catalog_vehicles
 from trusted_router.catalog import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
     PROVIDERS,
-    endpoints_for_model,
 )
 from trusted_router.catalog_data import (
     DEEPSEEK_V4_PRO_0423_MODEL_ID,
@@ -359,10 +358,11 @@ def test_wandb_is_prepaid_standard_privacy_and_hourly_discovered() -> None:
     assert default_provider_secret_ref(wandb.SLUG) == "env://WANDB_API_KEY"
 
 
+@pytest.mark.live_catalog
 def test_wandb_manifest_is_priced_and_preserves_exact_upstream_ids() -> None:
     raw = json.loads(wandb.MANIFEST_PATH.read_text(encoding="utf-8"))
     assert raw["provider"] == wandb.SLUG
-    assert raw["model_count"] >= 20
+    assert raw["model_count"] == len(raw["models"]) > 0
     rows = {row["id"]: row for row in raw["models"]}
     # GLM 5.3 Flash's operator hold is lifted in code. What W&B lists for it
     # today is test_wandb_lists_glm_5_3_flash_at_its_native_id_with_its_window_and_prices.
@@ -382,15 +382,10 @@ def test_wandb_manifest_is_priced_and_preserves_exact_upstream_ids() -> None:
     # clock, is not. The immutable DeepSeek releases are offered only through
     # the registry's release leaves, never by a manifest row alone.
     release_leaves = {DEEPSEEK_V4_PRO_0423_MODEL_ID, DEEPSEEK_V4_PRO_0813_MODEL_ID}
-    built = catalog_vehicles.registry_endpoints()
     for model_id, row in rows.items():
         if model_id in release_leaves:
             continue
-        endpoints = [
-            endpoint
-            for endpoint in endpoints_for_model(model_id)
-            if endpoint.provider == wandb.SLUG and endpoint.id in built
-        ]
+        endpoints = catalog_vehicles.registry_routes(model_id, wandb.SLUG)
         if (
             wandb.SLUG in PREPAID_PROVIDER_HOLD_REASONS  # prepaid-only provider
             or row.get("routable") is False

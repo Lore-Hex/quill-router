@@ -459,8 +459,6 @@ def test_routable_nvidia_manifest_rows_create_prepaid_endpoints() -> None:
     # route bills is test_an_nvidia_route_bills_its_row_price_plus_markup, on a
     # pinned row; what today's routes bill is
     # test_routable_nvidia_routes_bill_the_conservative_price.
-    from trusted_router.catalog import endpoints_for_model
-
     built = catalog_vehicles.registry_endpoints()
     raw = json.loads(nvidia_nim.MANIFEST_PATH.read_text())
     routable = [
@@ -481,31 +479,22 @@ def test_routable_nvidia_manifest_rows_create_prepaid_endpoints() -> None:
             continue
         endpoints = [
             endpoint
-            for endpoint in endpoints_for_model(row["id"])
-            if endpoint.provider == "nvidia-nim"
-            and str(endpoint.usage_type) == "Credits"
-            and endpoint.id in built
+            for endpoint in catalog_vehicles.registry_routes(row["id"], "nvidia-nim")
+            if str(endpoint.usage_type) == "Credits"
         ]
         assert len(endpoints) == 1
         assert endpoints[0].upstream_id == row["upstream_id"]
 
-    assert not any(
-        endpoint.provider == "nvidia-nim" and endpoint.id in built
-        for endpoint in endpoints_for_model(DEEPSEEK_V4_PRO_0813_MODEL_ID)
-    )
+    assert not catalog_vehicles.registry_routes(DEEPSEEK_V4_PRO_0813_MODEL_ID, "nvidia-nim")
 
     unroutable_ids = {
         row["id"]
         for row in raw["models"]
         if row.get("model_type") == "chat" and row.get("routable") is False
     }
-    assert all(
-        not any(
-            endpoint.provider == "nvidia-nim" and endpoint.id in built
-            for endpoint in endpoints_for_model(model_id)
-        )
-        for model_id in unroutable_ids
-    )
+    assert not [
+        model_id for model_id in unroutable_ids if catalog_vehicles.registry_routes(model_id, "nvidia-nim")
+    ]
 
 
 def test_an_nvidia_route_bills_its_row_price_plus_markup(monkeypatch, tmp_path) -> None:

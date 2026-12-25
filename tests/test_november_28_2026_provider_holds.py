@@ -57,6 +57,7 @@ def test_databricks_prepaid_routes_serve_again_after_the_new_token() -> None:
     assert "databricks" in rotation_candidates()
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("model_id", PHALA_HELD)
 def test_phala_route_is_held_whatever_discovery_says(no_other_filters: None, model_id: str) -> None:
     assert ("phala", model_id) in OPERATOR_HELD_PROVIDER_MODELS

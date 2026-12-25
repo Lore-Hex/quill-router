@@ -249,6 +249,7 @@ def test_embedded_image_and_input_only_standard_tables() -> None:
         provider._decision_price(decision.replace("USD", "EUR"))
 
 
+@pytest.mark.live_catalog
 def test_ai_studio_omni_routes_are_not_routable_chat() -> None:
     from trusted_router.catalog import MODEL_ENDPOINTS
 

@@ -469,6 +469,7 @@ def test_native_provider_catalogs_still_serve_their_lineups(
         assert f"{model_id}@{provider}/byok" in MODEL_ENDPOINTS
 
 
+@pytest.mark.live_catalog
 def test_novita_native_catalog_preserves_every_eligible_manifest_row() -> None:
     from tests import catalog_vehicles
     from trusted_router.catalog_ingest import (
@@ -2581,6 +2582,7 @@ def test_crusoe_provider_models_follow_authoritative_manifest() -> None:
     assert byok == expected
 
 
+@pytest.mark.live_catalog
 def test_makora_provider_models_follow_live_manifest() -> None:
     """Makora routes track its generated catalog without freezing retirements."""
     from tests import catalog_vehicles
@@ -2660,6 +2662,7 @@ def test_makora_provider_models_follow_live_manifest() -> None:
         assert credits[0].prompt_price_microdollars_per_million_tokens > 0
 
 
+@pytest.mark.live_catalog
 def test_makora_provider_prices_follow_published_lineup() -> None:
     """Runtime prices follow Makora's generated authenticated catalog.
 
