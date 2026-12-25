@@ -36,7 +36,7 @@ curl -sfG -H "Authorization: Bearer $(gcloud auth print-access-token)" \
   --data-urlencode aggregation.groupByFields=resource.labels.service_name \
   --data-urlencode aggregation.groupByFields=resource.labels.location \
   --data-urlencode aggregation.groupByFields=metric.labels.response_code |
-  jq -r '.timeSeries[] | . as $s | .points[] | [$s.resource.labels.service_name, $s.resource.labels.location, .interval.startTime[11:16], $s.metric.labels.response_code, .value.int64Value] | @tsv' | sort &&
+  jq -r 'if .executionErrors then error("the reading is not whole") else . end | .timeSeries[] | . as $s | .points[] | [$s.resource.labels.service_name, $s.resource.labels.location, .interval.startTime[11:16], $s.metric.labels.response_code, .value.int64Value] | @tsv' | sort &&
 echo "end of the reading" )
 ```
 
@@ -122,7 +122,8 @@ is elsewhere, and from Europe more of them are tried again. That is expected.
 ## 4. Finish what was left
 
 In us-central1 a worker books what waits in the settle outbox, and a schedule gives
-back the reservations of requests whose gateway died. A row that is in the outbox with
+back the reservations of requests whose gateway died, or charges a stream for what was
+delivered before that, as on any other day. A row that is in the outbox with
 its creation time is not lost by waiting, but its money stays reserved. Two things are
 not in it, and nothing here brings them back: a settle that a lost instance had only in
 its memory, and one that a gateway still has because its lease has not answered, which
@@ -168,9 +169,11 @@ gcloud spanner databases execute-sql trusted-router --instance=trusted-router-na
   --sql="SELECT attempts, last_error FROM tr_settle_outbox WHERE authorization_id = '$A' AND intent_kind = '$K'"
 ```
 
-`fast path undecided` is a settle whose lease a lost node held. Only the lease decides
-it, so it waits until the nodes are back. For anything else, go on with what
-`docs/runbook.md` says under "unresolved outbox age overdue".
+A settle that says `fast path undecided` has a lease that a lost node held. Only the
+lease decides it, so it waits until the nodes are back. For a refund that says so, look
+at the settle's row of the same authorization first: `docs/runbook.md`, where it speaks of
+the note `fast path undecided`. For anything else, go on there with "unresolved outbox
+age overdue".
 
 ## 5. Put it back
 
@@ -209,15 +212,16 @@ gcloud spanner databases execute-sql trusted-router --instance=trusted-router-na
   --sql="SELECT CAST(UNIX_SECONDS(CURRENT_TIMESTAMP()) - CAST(JSON_VALUE(body, '\$.worker_heartbeat') AS FLOAT64) AS INT64) AS seconds_ago FROM tr_entities WHERE kind = 'settle_drain_control' AND id = 'fleet-v1'"
 ```
 
-And its schedule has ended a run in the last ten minutes with `200`:
+And its schedule is on, and its newest run ended with `200` in the last ten minutes:
 
 ```bash
-J=trusted-router-settle-outbox-drain
+J=trusted-router-settle-outbox-drain L=us-central1 N=1
+gcloud scheduler jobs describe $J --project=quill-cloud-proxy --location=$L --format='value(state)' &&
 gcloud logging read "resource.type=\"cloud_scheduler_job\" AND resource.labels.job_id=\"$J\" AND jsonPayload.\"@type\":\"AttemptFinished\"" \
-  --project=quill-cloud-proxy --freshness=10m --limit=4 --format='value(timestamp, httpRequest.status)'
+  --project=quill-cloud-proxy --freshness=20m --limit=$N --format='value(timestamp, httpRequest.status)'
 ```
 
-With less than ten seconds from the first and a `200` from the second:
+With less than ten seconds from the first, and `ENABLED` and a new `200` from the second:
 
 ```bash
 gcloud scheduler jobs delete trusted-router-settle-outbox-drain-east \
@@ -244,7 +248,8 @@ announced to the owner first.
    section 5's first block.
 3. Section 4 for a quarter of an hour. us-central1's worker goes on beside it: every row
    is claimed before it is worked on. Section 5's second reading, with
-   `J=trusted-router-settle-outbox-drain-east`, shows a `200` each minute. Then delete it.
+   `J=trusted-router-settle-outbox-drain-east L=us-east4 N=20`, shows a `200` for every
+   minute, and nothing else. Then delete it.
 4. Section 3's first block for an hour, the terminals by themselves. Before it, note the
    times of the requests that this backend served in the last hour, and compare. Give up
    when a code from 500 up comes that a retry did not cure, or when half of them take
