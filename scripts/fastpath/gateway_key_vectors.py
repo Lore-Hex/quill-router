@@ -247,10 +247,10 @@ def key_facts(body: str, at: dt.datetime) -> dict[str, Any]:
         ("key_disabled", lambda: bool(key.disabled)),
         ("key_expired", lambda: is_api_key_expired(key.expires_at)),
         ("key_scope", lambda: _refuses(_assert_gateway_key_scope, key, 403)),
-        (None, lambda: _low_cost_stays_on_python(key)),
         # _gateway_authorize_metadata's federated branch; the route reads it
         # again for async settlement.
         ("key_federated", lambda: bool(getattr(key, "federated_home", ""))),
+        (None, lambda: _low_cost_stays_on_python(key)),
         # merge_tags(api_key.tags, body.tags): 400 on InvalidTags.
         ("key_tags", lambda: _tags(key) is None),
         ("key_app", lambda: _app_key(key)),
@@ -470,6 +470,9 @@ def key_cases() -> list[dict[str, Any]]:
     add("python_only_app", _stored(python_admission_only=True, app_id="app_synthetic"))
     add("low_cost", _stored(scopes=["inference", "models:low_cost"], python_admission_only=True,
                             limit_microdollars=30_000))
+    # As federation passes it on: without python_admission_only, and refused before that is asked.
+    add("low_cost_federated", _stored(scopes=["inference", "models:low_cost"], federated_home="aws",
+                                      limit_microdollars=30_000))
     add("low_cost_without_cap", _stored(scopes=["inference", "models:low_cost"], python_admission_only=True))
     add("python_only_false", _stored(python_admission_only=False))
     add("python_only_absent", _raw(drop=("python_admission_only",)))

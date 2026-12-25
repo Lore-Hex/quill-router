@@ -496,8 +496,9 @@ def test_cancel_edited_limit_unticked_box_html_name_and_validation(client: TestC
         {"code_challenge": "too-short"},
         {"code_challenge": "a" * 44},
         {"code_challenge": "+" + "a" * 42},
-        {"code_challenge": "a" * 43, "name": "x" * 61},
-        {"code_challenge": "a" * 43, "name": "bad\nname"},
+        {"code_challenge": "A" * 42 + "B"},  # no 32 bytes encode to this
+        {"code_challenge": "A" * 43, "name": "x" * 61},
+        {"code_challenge": "A" * 43, "name": "bad\nname"},
     ):
         assert client.get("/auth/agent", params=params).status_code == 400, params
 
@@ -1714,9 +1715,9 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
                 text=True,
                 check=False,
             )
-            assert step2_before.returncode == 0, (shell_path, step2_before.stderr)
+            assert step2_before.returncode == 1, (shell_path, step2_before.stderr)
             assert step2_before.stderr == "", (shell_path, step2_before.stderr)
-            assert step2_before.stdout == "No key yet: HTTP 202 (202: not approved in the last hour)\n"
+            assert step2_before.stdout == "No key yet: HTTP 202 (202: no approval is waiting)\n"
             assert verifier_file.is_file()
             if preseed_no_newline:
                 assert (work / ".env").read_text(encoding="utf-8") == "EXISTING_VAR=keep-me"

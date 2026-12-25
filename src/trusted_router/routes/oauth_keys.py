@@ -93,7 +93,8 @@ _AUTH_KEYS_RESPONSES: dict[int | str, dict[str, Any]] = {
     }
 }
 CODE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
-CODE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+# 32 bytes as unpadded base64url: the last character carries four bits, so only these 16 end one.
+CODE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")
 NATIVE_CALLBACK_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]{1,63}$")
 UNSAFE_CALLBACK_SCHEMES = {"data", "file", "javascript"}
 OAUTH_AUTHORIZATION_FIELDS = (
@@ -1301,16 +1302,16 @@ def agent_auth_md(settings: Settings) -> str:
             'if [ -n "$key" ]; then',
             '  (umask 077 && printf \'\\nTRUSTEDROUTER_API_KEY=%s\\n\' "$key" >> .env) && rm "$file" && echo "The key is in .env"',
             "else",
-            """  echo "No key yet: HTTP $(printf '%s\\n' "$answer" | tail -n 1) (202: not approved in the last hour)\"""",
+            """  echo "No key yet: HTTP $(printf '%s\\n' "$answer" | tail -n 1) (202: no approval is waiting)"; false""",
             "fi",
             "```",
             "",
-            'Before approval, `POST /v1/auth/keys` answers `202` (`{"status":"pending"}`); an approval waits one hour. After that, open the same link and approve it again.',
+            '`POST /v1/auth/keys` answers `202` (`{"status":"pending"}`) while no approval is waiting. An approval waits one hour and is good for one key. If your user already approved, ask them to open the same link and approve it again.',
             "",
             "## What the key may do",
             "",
-            f"- Defaults: `$0.03` maximum spend (no reset), low-cost text models only (list price up to $0.50 per million tokens in and $2.00 out, credits only). Recommended model: `{AGENT_KEY_DEFAULT_MODEL}` on `{api_base}`.",
-            f"- The user can edit the spending limit or untick the low-cost box on the approval page, and change the spending limit or revoke the key later at {keys_url}. For unrestricted models after approval, ask for a regular key at {keys_url}.",
+            f"- Defaults: `$0.03` maximum spend (no reset), low-cost text models only (list price up to $0.50 per million tokens in and $2.00 out, credits only). Recommended model: `{AGENT_KEY_DEFAULT_MODEL}` with Chat Completions on `{api_base}`.",
+            f"- Claude Code and the Anthropic SDKs need other models: tell your user to untick the low-cost box on the approval page. The user can also edit the spending limit there, and change the spending limit or revoke the key later at {keys_url}. For unrestricted models after approval, ask for a regular key at {keys_url}.",
             "",
             "## Rules",
             "",
