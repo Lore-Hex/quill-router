@@ -373,6 +373,11 @@ NEMOTRON_DECISION = "nvidia/nemotron-3.5-decision-8b"
 NEMOTRON_DECISION_NATIVE = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
 DEEPINFRA_DECISIONS = {**{mid: mid for mid in DREX_DECISIONS}, NEMOTRON_DECISION: NEMOTRON_DECISION_NATIVE}
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
+TINFOIL_DECISIONS = {
+    "tinfoil/decision-small": "vllm-sr/d3-mini",
+    "tinfoil/decision-medium": "vllm-sr/d3-flash",
+    "tinfoil/decision-large": "vllm-sr/d3",
+}
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
 NEAR_SAGE2 = "levanto/sage2"
@@ -391,6 +396,8 @@ SYSTEM_ONE_ROUTES = {
     "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
     **{mid: ("deepinfra", native) for mid, native in DEEPINFRA_DECISIONS.items()},
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
+    # Same single prepaid route contract. The gateway uses Tinfoil's native /decisions wire.
+    **{mid: ("tinfoil", mid.removeprefix("tinfoil/")) for mid in TINFOIL_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
     NEAR_SAGE2: ("near-ai", NEAR_SAGE2),
 }
@@ -596,6 +603,10 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
     ("near-ai", NEAR_AI_GATEWAY_MODEL): NEAR_AI_GATEWAY_REGIONS,
     ("near-ai", NEAR_SAGE2): NEAR_SAGE2_REGIONS,
+    # QCP #1305 reports these two without their cached tokens, as the settle rule
+    # below expects. An older AWS gateway includes them, which would bill them twice.
+    **{("azure", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid in ("anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6")},
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}) for route in USAGE_TRAILER_ROUTES},
 }
 

@@ -183,13 +183,16 @@ def test_frozen_price_is_the_settle_price_for_every_credits_endpoint() -> None:
             assert effective.request_price_microdollars == 0, endpoint.id
             candidate = snapshot.candidates[0]
             # One rule decides the convention, for the snapshot and the settle
-            # path: the anthropic slug, and the two resellers relaying
+            # path: the anthropic slug, Bedrock, Vertex and two Foundry IDs relaying
             # Anthropic-native usage for an anthropic/ model.
             excludes = provider_input_excludes_cache(endpoint.provider, endpoint.model_id)
             assert candidate.prompt_convention == ("excludes_cache" if excludes else "includes_cache")
             assert excludes == (endpoint.provider in CACHE_EXCLUSIVE_INPUT_PROVIDERS or (
                 endpoint.provider in CACHE_EXCLUSIVE_INPUT_RESELLERS
-                and endpoint.model_id.startswith(CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX)))
+                and endpoint.model_id.startswith(CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX)) or (
+                endpoint.provider == "azure" and endpoint.model_id in {
+                    "anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6",
+                }))
             for reported, output, read, written in _grid(candidate):
                 cost, uncached, total = _settle_cost(endpoint, at, reported, output, read, written)
                 frozen = billing.evaluate(snapshot, endpoint.id, billing.RawUsage(
