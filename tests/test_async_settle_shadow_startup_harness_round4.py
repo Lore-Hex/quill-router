@@ -185,9 +185,19 @@ async def test_stalled_original_read_is_bounded(monkeypatch):
         assert not h.admission.ready and not h.ready_raw
         assert len(calls) == 1 and set(limits) == {0.05}
         assert any(name.startswith("ReleaseArtifactOriginals:") for name in h.missing)
+        # The one worker is still taken: every check of the next start finds that
+        # out without waiting for it.
+        worker, tries = module._STARTUP_WORKER, []
+
+        def looked(*args, **kwargs):
+            tries.append((args, kwargs))
+            return worker.acquire(*args, **kwargs)
+
+        monkeypatch.setattr(module, "_STARTUP_WORKER", SimpleNamespace(acquire=looked, release=worker.release))
         other, _, _ = fake_harness()
         await asyncio.wait_for(other.run(descriptor(), manifest()), HANG)
         assert len(calls) == 1 and not other.admission.ready
+        assert tries and all(one == ((), {"blocking": False}) for one in tries)
     finally:
         release.set()
         await async_until(lambda: module._STARTUP_WORKER.acquire(blocking=False), "the worker never finished")

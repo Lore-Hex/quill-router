@@ -229,13 +229,20 @@ async def test_sigterm_interrupts_startup_and_preserves_final_flush(monkeypatch,
             waits.append(timeout)
             return await wait(tasks, timeout=timeout, return_when=return_when)
         monkeypatch.setattr(asyncio, 'wait', noted)
+        pauses, pausing = [], asyncio.sleep
+        async def watched(delay, *args):
+            if delay and asyncio.current_task() is svc.close_task:
+                pauses.append(delay)
+            return await pausing(delay, *args)
+        monkeypatch.setattr(asyncio, 'sleep', watched)
         svc.signal_handler(shell.signal.SIGTERM, None)
         await until(lambda: svc.close_task is not None)
         await asyncio.wait_for(asyncio.shield(svc.close_task), HANG)
         # The interrupted startup gets a quarter of a second to end, and the
         # final flush gets its whole budget (it is told until when, so what is
         # left is a little less): four of the nine seconds of the SIGTERM grace.
-        assert waits == [.25]
+        # Nothing is in flight, so it polls for nothing in between.
+        assert waits == [.25] and pauses == []
         assert flushed and FLUSH_SECONDS-1 < flushed[0] <= FLUSH_SECONDS
         assert svc.task.done() and svc.close_finished
         observer_close.assert_awaited_once()
