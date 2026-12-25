@@ -1745,13 +1745,14 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
             other.mkdir()
             subprocess.run([shell_path, "-c", start_cmd], cwd=other, env=shell_env, capture_output=True, check=True)  # noqa: S603
             [other_file] = [path for path in home_dir.glob(".trustedrouter-login-*") if path != verifier_file]
-            other_file.unlink()
             (other / "notes").write_text("keep", encoding="utf-8")
-            other_file.symlink_to(other / "notes")
-            renewed = subprocess.run([shell_path, "-c", "umask 000; set -C\n" + start_cmd], cwd=other, env=shell_env, capture_output=True, text=True, check=True)  # noqa: S603
-            assert (other / "notes").read_text(encoding="utf-8") == "keep"
-            assert stat.S_IMODE(other_file.lstat().st_mode) == 0o600
-            assert _pkce_challenge(other_file.read_text(encoding="utf-8").strip()) in renewed.stdout
+            for umask in ("000", "777"):
+                other_file.unlink()
+                other_file.symlink_to(other / "notes")
+                renewed = subprocess.run([shell_path, "-c", f"umask {umask}; set -C\n{start_cmd}"], cwd=other, env=shell_env, capture_output=True, text=True, check=True)  # noqa: S603
+                assert (other / "notes").read_text(encoding="utf-8") == "keep"
+                assert stat.S_IMODE(other_file.lstat().st_mode) == 0o600
+                assert _pkce_challenge(other_file.read_text(encoding="utf-8").strip()) in renewed.stdout
             assert verifier_file.read_text(encoding="utf-8").strip() == verifier
 
             # Step 2 before approval: names the answer, keeps verifier, does not add key.

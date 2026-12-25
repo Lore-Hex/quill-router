@@ -1291,8 +1291,8 @@ def agent_auth_md(settings: Settings) -> str:
             "verifier=$(openssl rand -hex 32) &&",
             r"""challenge=$(printf %s "$verifier" | openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=\n') &&""",
             '[ ${#challenge} -eq 43 ] && rm -f "$file" &&',
-            # mktemp makes a file that only its owner can read, whatever the folder's default access rules are.
-            'new=$(mktemp "$file.XXXXXX") && echo "$verifier" >> "$new" && mv "$new" "$file" &&',
+            # Private from the start (mktemp), and readable for its owner whatever the umask is (chmod).
+            'new=$(mktemp "$file.XXXXXX") && chmod 600 "$new" && echo "$verifier" >> "$new" && mv "$new" "$file" &&',
             f'echo "https://{domain}/auth/agent?code_challenge=$challenge&name=my-agent"',
             "```",
             "",
