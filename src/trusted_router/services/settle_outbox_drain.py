@@ -484,8 +484,8 @@ def drain_settle_outbox(
 def _leased_undecided_park_seconds(row: SettleOutboxRow) -> int:
     """The seconds an undecided leased intent is parked before the fast path
     is asked again: the row's age in whole seconds, within the floor and the
-    cap. A row with no readable creation time waits the cap, as one past
-    three hours does."""
+    cap. A row with no readable creation time waits the cap; the drain parks
+    none such (_resolve_row counts its attempt instead)."""
     age = _row_age_seconds(row)
     if age is None:
         return _LEASED_UNDECIDED_PARK_SECONDS
@@ -960,7 +960,8 @@ def _resolve_row(
                 type(apply_error).__name__,
             )
             return
-        if isinstance(outcome, LeasedUndecidedExpiredOutcome):
+        undecided = isinstance(outcome, LeasedUndecidedExpiredOutcome)
+        if undecided and _row_age_seconds(row) is not None:
             outbox.mark(
                 row.authorization_id,
                 row.intent_kind,
@@ -971,15 +972,10 @@ def _resolve_row(
                 guard_zero_reap=True,
                 park_seconds=_LEASED_UNDECIDED_PARK_SECONDS,
             )
-            if _row_age_seconds(row) is None:
-                # The overdue alert goes by a row's age, so it cannot report this one.
-                ops_alert(
-                    f"ALERT settle outbox undecided leased intent has no creation time "
-                    f"authorization_id={row.authorization_id}",
-                    fingerprint=["settle-outbox", "undecided-without-creation-time"],
-                    tags={"authorization_id": row.authorization_id},
-                )
             return
+        # The overdue alert goes by a row's age and cannot report one that has none:
+        # it spends its attempts, and is told of once it is dead.
+        mark_kwargs: dict[str, Any] = {"guard_zero_reap": True} if undecided else {}
         status = outbox.mark(
             row.authorization_id,
             row.intent_kind,
@@ -987,6 +983,7 @@ def _resolve_row(
             error=error_note or "apply_frozen_settle error",
             lease_owner=lease_owner,
             expected_intent_inputs=frozen_intent_inputs(row),
+            **mark_kwargs,
         )
         if status == "dead":
             ops_alert(

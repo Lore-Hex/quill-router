@@ -1135,19 +1135,19 @@ exception is not applied at all when more than 100 unresolved rows are between
 5 s and about 3 h 5 min old: every age then counts, so a fast path deciding
 nothing for many requests closes admission.
 
-With the note `fast path undecided for over three hours`, first read the
-authorization and both its rows in `tr_settle_outbox`, by their keys. If the
-row is a refund and there is a settle's row too, the lease may have decided
-already, for the settle: a refund cannot book that, so it waits for the
-settle's row, and that is the row to look at. Its status and its `last_error`
-say what it waits for; `dead` needs a person. Otherwise the fast path has not
-decided: no front door answers the drain, or the lease has not closed, because
-its auditor stopped there or none runs
-([fastpath-alerts.md](runbooks/fastpath-alerts.md)). The charge is not lost and
-the hold stays. Do not resolve the row by hand: once the terminal is decided
-and booked, the next try finishes the row. The overdue alert below reports such
-a row, except one with no creation time, which the drain reports to Sentry
-itself (`undecided leased intent has no creation time`).
+With the note `fast path undecided for over three hours`, the last try had no
+answer of the lease that it could book. Read the authorization and both its
+rows in `tr_settle_outbox`, by their keys. If the row is a refund and there is a
+settle's row too, look at that one: the lease may have decided for the settle,
+which a refund cannot book. The other row's status and `last_error` say what it
+waits for, and `dead` needs a person. Otherwise look at the lease. Most often no
+front door answers the drain, or the lease has not closed, because its auditor
+stopped there or none runs
+([fastpath-alerts.md](runbooks/fastpath-alerts.md)). Do not resolve the row by
+hand: the next try that gets an answer it can book finishes it. The overdue
+alert below reports such a row. A row with no creation time, which that alert
+cannot report, is not kept waiting: it spends its attempts, toward `dead` and
+its alert.
 If the read behind this fails, the publisher publishes the ages without it.
 
 The worker's logs do not say why such a row waits. Its `settle outbox leased

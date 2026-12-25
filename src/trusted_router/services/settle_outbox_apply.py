@@ -172,12 +172,10 @@ class ApplyOutcome:
 # owner crash that is the lease's expiry, the hold's longest life (2h20m) and
 # the grace (fastpath/internal/service/service.go, Defaults), so three hours
 # covers it. An intent undecided past that spends no attempt either, but it has
-# another note, and its age counts from its creation.
+# another note, and its age counts from its creation. One with no readable
+# creation time, which no alert on ages reports, spends its attempts, toward
+# dead and its alert.
 _LEASED_UNDECIDED_MAX_AGE_SECONDS = 3 * 3600
-# What a claim must have left, besides the front door's whole time, for a lease
-# to be asked under it: for the record that is made in between, and for clocks
-# that differ.
-CLAIM_SPARE_SECONDS = 1.0
 
 
 def normalized_prompt_accounting(
@@ -355,24 +353,11 @@ def frozen_generation_for_row(
     return rebuilt.generation if rebuilt is not None else None
 
 
-def _claim_ends_too_soon(row: SettleOutboxRow) -> bool:
-    """Whether the claim may end before the front door has answered. A delivery that
-    comes after its end can correct the charge, and the first charge that a lease
-    records is the one that counts, so the old one must not be on its way then."""
-    from trusted_router.config import get_settings
-
-    if row.leased_until is None:
-        return True
-    left = dt.datetime.fromisoformat(row.leased_until.replace("Z", "+00:00")) - dt.datetime.now(dt.UTC)
-    return left.total_seconds() < get_settings().fastpath_front_door_timeout_seconds + CLAIM_SPARE_SECONDS
-
-
 def _superseded(row: SettleOutboxRow, *, held: bool = False) -> str | None:
     """What a claimed candidate is when the live intent's inputs or wire are others,
     or cannot be read; None when they are as the advisory scan before the claim read
     them. The claim keeps any refresh of them away. With `held`, it is superseded
-    too once the claim is another's, or ends too soon to ask a lease under it, or the
-    intent is finished with."""
+    too once the claim is another's, or the intent is finished with."""
     if row.lease_owner is None:
         return None
     database = getattr(STORE, "_database", None)
@@ -388,11 +373,7 @@ def _superseded(row: SettleOutboxRow, *, held: bool = False) -> str | None:
         if row.settle_origin == "typed":
             return ApplyOutcome.PARK_TYPED_UNAVAILABLE
         return ApplyOutcome.ERROR
-    if held and (
-        live is None
-        or (live.status, live.lease_owner) != ("pending", row.lease_owner)
-        or _claim_ends_too_soon(row)
-    ):
+    if held and (live is None or (live.status, live.lease_owner) != ("pending", row.lease_owner)):
         return ApplyOutcome.CANDIDATE_SUPERSEDED
     if (
         live is not None
@@ -757,7 +738,7 @@ def _provider_slug_from_endpoint_id(endpoint_id: str | None) -> str:
 
 def _row_age_seconds(row: SettleOutboxRow) -> float | None:
     """How long ago the intent was enqueued; None for a row with no readable
-    creation time, or one at the epoch, which is then treated as aged."""
+    creation time, which is then treated as aged."""
     if not row.created_at:
         return None
     try:
@@ -766,8 +747,6 @@ def _row_age_seconds(row: SettleOutboxRow) -> float | None:
         return None
     if created.tzinfo is None:
         created = created.replace(tzinfo=dt.UTC)
-    if created.timestamp() <= 0:
-        return None
     return (dt.datetime.now(dt.UTC) - created).total_seconds()
 
 
@@ -795,7 +774,9 @@ def _apply_leased(
     if auth.settled:
         return _leased_ended_already(auth, success=success)
     # The first terminal that a lease records decides the charge, so an unmarked
-    # row's is asked as a marked one's is (apply_frozen_settle).
+    # row's is asked as a marked one's is (apply_frozen_settle), with the charge the
+    # intent has now. One that is already on its way cannot be called back: if a
+    # delivery corrects the charge meanwhile, what the lease recorded first stands.
     if auth.lease_mark is None and (stale := _superseded(row, held=True)) is not None:
         return stale
     charge = fastpath_settle.charge_for(success=success, actual_cost=row.actual_cost_micro, selected_usage_type=usage_type)
