@@ -232,8 +232,8 @@ def heartbeat_gateway_atomic(
             from trusted_router.peanut_open import opening_hash
             from trusted_router.provider_contracts import PEANUT_ENDPOINT, PEANUT_ID
 
-            if (authorization.model_id == PEANUT_ID and selected_endpoint_id == PEANUT_ENDPOINT
-                    and authorization.fastpath_envelope is None):
+            if (selected_endpoint_id == PEANUT_ENDPOINT and authorization.fastpath_envelope is None
+                    and selected_endpoint_identity(authorization, selected_endpoint_id) == ("trustedrouter", PEANUT_ID)):
                 if authorization.heartbeat_hash != opening_hash(authorization, _epoch_millis(started_at)):
                     return reject("stale_seq", held_seq=stored_seq)
                 confirm_open = True
