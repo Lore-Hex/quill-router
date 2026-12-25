@@ -71,8 +71,8 @@ policy opens an incident at `WARNING` and notifies no one:
   reference hundredth) disagreed with Python's or the front door's answer. See
   [Edge heartbeat differences (`heartbeat_differs`)](#edge-heartbeat-differences-heartbeat_differs).
 - **TR Fast path: no settle compared** and **TR Fast path: no heartbeat
-  compared**, when no node's minute line has counted one compared, the same or
-  not, for about two hours (metrics
+  compared**, when for about two hours Monitoring has had no point of a node's
+  minute line that counts one compared, the same or not (metrics
   `logging.googleapis.com/user/fastpath_settle_compared` and
   `fastpath_heartbeat_compared`, absent): without a comparison there is no
   difference to page on. Each is on while its route is there
@@ -607,8 +607,8 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 
-- Lines with `same` or `differs` among their `ends`: the edge compares, and the
-  metric is late or broken.
+- Lines with `same` or `differs` among their `ends` in the two hours before the
+  mail: the metric is late or broken.
 - No line at all: see whether the nodes run (`fastpath-p1.md`), then the journal
   on a node.
 - Lines with `arrived=0`: the edge took none in to compare. See a settle line's

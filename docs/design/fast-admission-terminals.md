@@ -2160,17 +2160,18 @@ reached the lease; and §4.6's pages.
 
 A comparison on a route that carries everything runs for as long as the route
 does, so since 2026-12-24 it is watched all the time, by two alerts
-(`infra/fastpath_alerts.tf`): one for each difference, and one for about two hours in
-which nothing was compared. From step 11 on, a gate or a size is read over a
+(`infra/fastpath_alerts.tf`): one for each difference, and one for about two hours
+without a point that says one was compared. From step 11 on, a gate or a size is read over a
 window that ends at least ten minutes before it is read, in place of a day of
 its own:
 
 - **It begins** at the last of these: every node and router that can serve has
   the code that is compared, as the gate names it; for a comparison at the edge,
-  the route's weight is 100; the marks that the gate needs are on, which for step 13's comparison at the edge is step 12 marking
-  every workspace that it can, however busy a tenth is (step 12's own gate is
-  read before its first mark); the cause of the last difference is mended there;
-  and, for a size, the size began.
+  the route's weight is 100; the marks that the gate needs are on, which for
+  step 13's comparison at the edge is step 12 marking every workspace that it
+  can, however busy a tenth is (step 12's own gate is read before its first
+  mark); the cause of the last difference is mended there; and, for a size, the
+  size began.
 - **It is long enough** once it has four hours in a row and the numbers that a
   day needs: a thousand compared at a gate; at a size, a thousand served by the
   new path and ten of its hundredth compared. A gate needs no share of an
@@ -2181,8 +2182,7 @@ its own:
 
 A release that changes nothing on the path compared, or a node replaced, starts
 nothing again. What a window gives up is the hours of the day that are not in
-it. A fault that only those show is seen after the step and not before it: by
-the alert, at a size, with the same way back. The step that uses a window first
+it: a fault that only those show is not seen before the step. The step that uses a window first
 gives its reader one (`scripts/fastpath/comparison_day.py` reads a gate's day);
 until then its runbook's text says a day.
 

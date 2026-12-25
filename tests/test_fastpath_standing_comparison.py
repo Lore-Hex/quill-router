@@ -24,18 +24,25 @@ def _joined(block: str, name: str) -> list[str]:
     return [part.replace("${local.gcp_project_id}", "quill-cloud-proxy") for part in parts]
 
 
-def _minute(what: str, ends: dict[str, int], busy: bool = True) -> str:
+# How many arrived and how many the edge answered by itself, in a minute.
+COUNTS = ((0, 0), (7, 7), (12, 0), (0, 3), (1234, 56))
+
+
+def _minute(what: str, ends: dict[str, int], counts: tuple[int, int] = (7, 7)) -> str:
     """A node's minute line, by the format that the Go code has for it. The Go
-    logger puts the date and the time before it. Beside its ends all the rest is
-    busy, with their names in it, or nothing is; one that it answered by itself
-    is among the ends too."""
+    logger puts the date and the time before it. The maps beside its ends are
+    empty, or, when one arrived, have the ends' names in them; one that it
+    answered by itself is among the ends too."""
     go = _read("fastpath", "internal", "edge", {"settles": "settle.go", "heartbeats": "heartbeat.go"}[what])
     (form,) = re.findall(rf'"(fastpath edge {what}: [^"]*)"', go)
     assert form.count("ends=%s") == 1
-    if busy:
-        ends = {"answered": 7, **ends, "unanswered": 1}
+    arrived, answered = counts
+    if answered:
+        ends = {"answered": answered, **ends, "unanswered": 1}
     said = form.replace("ends=%s", "ends=" + json.dumps(ends, separators=(",", ":")))
-    return LOGGED + said.replace("%d", "7" if busy else "0").replace("%s", '{"differs":7,"same":7}' if busy else "{}")
+    said = said.replace("arrived=%d answered=%d", f"arrived={arrived} answered={answered}")
+    assert "%d" not in said
+    return LOGGED + said.replace("%s", '{"differs":7,"same":7}' if arrived else "{}")
 
 
 def test_each_heartbeat_difference_pages() -> None:
@@ -68,9 +75,9 @@ def test_each_heartbeat_difference_pages() -> None:
     # A line that a node dropped is in its minute's counts.
     for ends, counted in (({"passed": 42, "same": 3, "differs": 1}, True), ({"differs": 20}, True), ({"differs": 7, "same": 1}, True),
                           ({"passed": 42, "same": 12}, False), ({"differs": 0, "same": 1}, False), ({}, False)):
-        for busy in (True, False):
-            minute = journal(_minute("heartbeats", ends, busy))
-            assert matches(query, minute) is counted, (ends, busy)
+        for counts in COUNTS:
+            minute = journal(_minute("heartbeats", ends, counts))
+            assert matches(query, minute) is counted, (ends, counts)
             assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), minute)]
     assert not matches(query, journal(_minute("settles", {"differs": 1})))
     assert not matches(query, journal(f'{LOGGED}x fastpath edge heartbeats: arrived=1 ends={{"differs":1}}'))
@@ -85,7 +92,7 @@ def test_each_heartbeat_difference_pages() -> None:
     for kind in ("google_logging_metric", "google_monitoring_alert_policy"):
         mine, its = (re.sub(r'^\s+(content|description) .*\n', "", _resource(tf, kind, f"fastpath_{what}_differs"), flags=re.M)
                      for what in ("heartbeat", "settle"))
-        assert "settle" not in mine and "heartbeat" not in its
+        assert "settle" not in mine and "heartbeat" not in its and "disabled" not in mine
         assert mine.replace("heartbeat", "settle").replace(" line or counted one", " line") == its
 
 
@@ -96,14 +103,15 @@ def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> 
     assert re.search(r"^  for_each\s+= local\.fastpath_compared$", block, re.M)
     assert re.search(r'^  name\s+= "fastpath_\$\{each\.key\}_compared"$', block, re.M)
     assert re.search(rf'^    {kind}\s+= \{{ line = "{what}", on = local\.terminal_c1_route_enabled && local\.fastpath_edge_{kind}_weight == 100 \}}$', tf, re.M)
+    assert "disabled" not in block  # it counts at every weight, and only the policy waits for 100
     parts = _joined(block, "filter")
     assert parts[:2] == [LOG, UNIT] and len(parts) == 3
     query = " AND ".join(parts).replace("${each.value.line}", what)
     for ends, counted in (({"passed": 42, "same": 1}, True), ({"differs": 2}, True), ({"same": 120}, True), ({"same": 30, "x": 1}, True),
                           ({"differs": 9}, True), ({"same": 47, "differs": 5}, True),
                           ({"passed": 42}, False), ({}, False), ({"same": 0, "undecided": 1, "failed": 2}, False)):
-        for busy in (True, False):
-            assert matches(query, journal(_minute(what, ends, busy))) is counted, (ends, busy)
+        for counts in COUNTS:
+            assert matches(query, journal(_minute(what, ends, counts))) is counted, (ends, counts)
     other = next(word for word in KINDS.values() if word != what)
     assert not matches(query, journal(_minute(other, {"same": 1})))
     for prefix in (f"{what} total: metric=edge_{what} process=a last=1 at_ms=1", f"{what}: arrived=1 answered=0 ends={{}}"):

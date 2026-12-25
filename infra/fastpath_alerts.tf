@@ -675,9 +675,9 @@ resource "google_monitoring_alert_policy" "fastpath_heartbeat_differs" {
 # That the two comparisons go on. A node writes the period's counts once a
 # minute (settle.go flush, heartbeat.go snapshot), with "same" or "differs"
 # among the ends of a minute in which it compared one; the logger puts the date
-# and the time before the line's words. No such minute on any
-# node for about two hours is no comparison: one that is silent has no difference
-# either, so without this the two policies above say nothing by saying nothing.
+# and the time before the line's words. A comparison that has stopped has no
+# difference either, so the two policies above say nothing of it: this one says
+# that for about two hours no such minute of any node reached Monitoring.
 # Each is on while its route sends everything through the edge: the weight
 # (fastpath_edge_backend.tf) is 100, and the balancer has the route at all
 # (control_terminal_backend.tf). At a smaller weight whole hours can pass with
@@ -718,7 +718,7 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
   enabled      = each.value.on
 
   conditions {
-    display_name = "No ${each.key} logged as compared by a fast path node for about two hours"
+    display_name = "No point of a compared ${each.key} for about two hours"
     condition_absent {
       filter = join(" AND ", [
         "resource.type = \"gce_instance\"",
@@ -744,7 +744,7 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
   }
 
   documentation {
-    content   = "For about two hours no fast path node's log has shown a ${each.key} compared with Python's, so a wrong one may raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "For about two hours Monitoring has had no point of a ${each.key} that a fast path node compared with Python's, so a wrong one may raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 
