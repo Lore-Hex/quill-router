@@ -1,8 +1,8 @@
 # What the fast path's second region needs before its first node
 # (docs/design/fast-admission-regions.md, section 5): topics, subscriptions,
 # archives and a release bucket of its own, each like the first region's in
-# infra/fastpath.tf, whose comments give the reasons. Nothing publishes or
-# reads here yet. The names are the ones that the code gives a region
+# infra/fastpath.tf, whose comments give the reasons. The release job writes the
+# bucket, and nothing else here is written or read yet. The names are the ones that the code gives a region
 # (settlelog.Names and settlelog.Archive), and a node of either region runs as
 # the one account.
 locals {
@@ -167,7 +167,8 @@ resource "google_pubsub_subscription_iam_member" "fastpath_second_subscriber" {
 }
 
 # The releases, so that a node of this region starts without the first one.
-# The release job does not write it yet.
+# The release job writes them here once the first region's bucket has them
+# (.github/workflows/fastpath-release.yml).
 resource "google_storage_bucket" "fastpath_second_releases" {
   project                     = local.gcp_project_id
   name                        = "tr-fp-releases-${local.fastpath_second_region}-${local.gcp_project_id}"

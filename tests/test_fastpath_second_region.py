@@ -170,8 +170,15 @@ def test_the_second_regions_edge_has_its_own_control_plane() -> None:
     (below)."""
     fleet = dict(re.findall(r'^    (fastpath-edge-[a-z-]+) += "(.*)"$', FIRST[
         FIRST.index("  fastpath_edge_snapshot = tomap({\n"):FIRST.index("\n  })\n", FIRST.index("  fastpath_edge_snapshot = tomap({\n"))], re.M))
-    named = {name: f'"{value}"' for name, value in fleet.items() if "local." in value}
-    named["fastpath-edge-upstream"] = "local.fastpath_edge_upstream"
+    node = _block(FIRST, "google_compute_instance", "fastpath_node")
+    given = node[node.index("  metadata = merge({\n"):node.index("  metadata_startup_script")]
+    # What every node is given, of which each value that names the first region
+    # is one that the second's own takes the place of.
+    named = {name: value for name, value in [
+        *((name, f'"{value}"') for name, value in fleet.items()),
+        *re.findall(r"^    ([a-z0-9-]+) += (.+)$", given[:given.index("\n  }, ")], re.M),
+    ] if re.search(r"us-central1|-uc\.|local\.fastpath_(?:region|edge_upstream)\b", value)}
+    assert len(named) == 4 and named["fastpath-edge-upstream"] == "local.fastpath_edge_upstream"
     _, metadata = _cell("fastpath_second_region")
     assert metadata.pop("fastpath-region-range") == "local.flow_log_subnets[local.fastpath_second_region]"
     del metadata["fastpath-fleet-audit"], metadata["fastpath-compare-records"]
@@ -182,8 +189,8 @@ def test_the_second_regions_edge_has_its_own_control_plane() -> None:
     (here,) = re.findall(r'^  fastpath_edge_upstream += "(.+)"$', FIRST, re.M)
     (there,) = re.findall(r'^  fastpath_second_edge_upstream += "(.+)"$', SECOND, re.M)
     assert here.endswith("-uc.a.run.app") and there == here.replace("-uc.", "-uk.")
-    # A node's own come last, and so stand.
-    assert ", local.fastpath_zones[each.value.zone].metadata)\n\n  metadata_startup_script" in FIRST
+    # A region's own come last, and so stand.
+    assert given.rstrip().endswith(", local.fastpath_zones[each.value.zone].metadata)")
 
 
 def test_the_first_regions_nodes_have_their_range_before_the_second_has_a_node() -> None:
@@ -194,10 +201,19 @@ def test_the_first_regions_nodes_have_their_range_before_the_second_has_a_node()
             "        if local.fastpath_first_region_range\n") in first
     (switch,) = re.findall(r"^  fastpath_first_region_range += (true|false)$", SECOND, re.M)
     node = _block(FIRST, "google_compute_instance", "fastpath_node")
-    regions = {zone[:-2] for zone in re.findall(r'\{ zone = "([a-z0-9-]+)"', node)}
-    assert "us-central1" in regions <= {"us-central1", "us-east4"}
-    if "us-east4" in regions:
+    entries = node[node.index("  for_each = {\n") + len("  for_each = {\n"):node.index("\n  }\n")].splitlines()
+    zones = {}
+    for entry in entries:
+        found = re.fullmatch(r'    "(tr-fastpath-[0-9]+)" += \{ zone = "([a-z0-9-]+)-[a-c]", .*\}', entry)
+        assert found, entry
+        zones[found[1]] = found[2]
+    assert "us-central1" in zones.values() and set(zones.values()) <= {"us-central1", "us-east4"}
+    if "us-east4" in zones.values():
         assert switch == "true"
+        # A node keeps the script that it was made with, and these are from
+        # before the one that reads the range (docs/runbooks/fastpath-deploy.md,
+        # "The range of a region's nodes", step 2).
+        assert not {"tr-fastpath-21", "tr-fastpath-22"} & set(zones)
     line = re.search(r"^  -subscriptions \$\{subscriptions\}( \$\w+)+$", SCRIPT, re.M)
     assert line and "$cell_flags" in line.group(0).split()
     command = "fastpath/cmd/fastpath/main.go"
@@ -234,15 +250,22 @@ def test_the_unit_passes_the_range_that_the_node_is_given() -> None:
     for attributes, flags in (
         ({}, []), ({"A_RANGE": "", "A_COMPARE": ""}, []),
         ({"A_RANGE": "10.128.0.0/20"}, ["-region-range", "10.128.0.0/20"]),
+        ({"A_RANGE": "10.0.99.0/20"}, ["-region-range", "10.0.99.0/20"]),
+        ({"A_RANGE": "10.255.240.0/20"}, ["-region-range", "10.255.240.0/20"]),
+        ({"A_RANGE": "10.199.249.100/20"}, ["-region-range", "10.199.249.100/20"]),
         ({"A_COMPARE": "false"}, ["-compare-records=false"]),
         ({"A_RANGE": "10.150.0.0/20", "A_COMPARE": "false"}, ["-region-range", "10.150.0.0/20", "-compare-records=false"]),
     ):
         ran = _cell_flags(**attributes)
         assert (ran.returncode, ran.stdout.split()) == (0, flags), (attributes, ran.stderr)
     for value in ("us-east4", "10.150.0.0", "0.0.0.0/0", " 10.150.0.0/20", "10.150.0.0/20 -roles x",
-                  "10.150.0.0/20\n-roles x", "x\n10.150.0.0/20", "fd00::/64"):
+                  "10.150.0.0/20\n-roles x", "x\n10.150.0.0/20", "fd00::/64",
+                  # Wide enough for two regions' nodes, or for every address.
+                  "10.150.0.0/0", "10.150.0.0/2", "10.150.0.0/8", "10.150.0.0/19", "10.150.0.0/21",
+                  # What the release would not read.
+                  "10.256.0.0/20", "10.150.300.0/20", "10.01.0.0/20", "10.150.0.0/020", "10.150.0.0/200", "10.150.0/20"):
         ran = _cell_flags(A_RANGE=value)
-        assert ran.returncode == 1 and "fastpath-region-range is a range" in ran.stderr, (value, ran.stdout, ran.stderr)
+        assert ran.returncode == 1 and "fastpath-region-range is a subnet's range" in ran.stderr, (value, ran.stdout, ran.stderr)
     for value in ("true", "no", "false -roles x"):
         ran = _cell_flags(A_COMPARE=value)
         assert ran.returncode == 1 and "fastpath-compare-records is false" in ran.stderr, (value, ran.stdout, ran.stderr)
@@ -260,6 +283,8 @@ def test_the_audits_of_the_whole_database_are_the_first_regions_alone() -> None:
 def test_only_the_first_regions_nodes_are_backends() -> None:
     backend = _active_terraform((ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8"))
     assert re.search(r"^  fastpath_edge_regions = \[local\.fastpath_region\]$", backend, re.M)
+    service = _block(backend, "google_compute_backend_service", "fastpath_edge")
+    assert re.findall(r"^ *(?:dynamic )?\"?backend\"? \{$", service, re.M) == ['  dynamic "backend" {'], service
     assert ("      for name, group in google_compute_instance_group.fastpath_edge : name => group\n"
             "      if !contains(local.fastpath_edge_retiring, name)\n"
             "      && contains(local.fastpath_edge_regions, "

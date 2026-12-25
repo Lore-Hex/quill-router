@@ -1664,6 +1664,8 @@ resource "google_compute_instance" "fastpath_node" {
     google_spanner_database_iam_member.fastpath_node_data,
     google_pubsub_subscription_iam_member.fastpath_node_subscriber,
     google_storage_bucket_iam_member.fastpath_releases_reader,
+    google_pubsub_subscription_iam_member.fastpath_second_subscriber,
+    google_storage_bucket_iam_member.fastpath_second_releases_reader,
   ]
 }
 

@@ -132,9 +132,9 @@ fi
 # The fleet audit (docs/design/fast-admission-widening.md section 7):
 # fastpath-fleet-audit "true" passes -fleet-audit, and the node audits every
 # workspace the switch names while it owns the ring key fleet-audit; absent
-# or "false", the default, it audits nothing. Every node is given the same
-# value, so whichever node owns the key runs it, and the pinned release must
-# take the flag before the attribute is "true" (tests/test_fastpath_fleet_audit.py).
+# or "false", the default, it audits nothing. Every node of the first region is
+# given the same value, so whichever of them owns the key runs it, and one of
+# another region "false". The pinned release must take the flag before the attribute is "true" (tests/test_fastpath_fleet_audit.py).
 fleet_audit="$(attribute fastpath-fleet-audit)" || exit 1
 fleet_flags=""
 case "$fleet_audit" in
@@ -168,13 +168,14 @@ fi
 # node as one of its own cell only if its address is among them. Absent, every
 # node is one of a single cell (docs/runbooks/fastpath-deploy.md, "The range of
 # a region's nodes"). The pinned release must take -region-range before the
-# attribute is set; a value the release would refuse stops the script.
+# attribute is set. Each region's subnet is a /20: a wider range could hold the
+# nodes of two regions. The release refuses one that its own address is not in.
 region_range="$(attribute fastpath-region-range)" || exit 1
 cell_flags=""
 if [ -n "$region_range" ]; then
   # The whole value, newlines included, as for the hedge.
-  if ! [[ "$region_range" =~ ^10(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; then
-    echo "fastpath: fastpath-region-range is a range of the network's own addresses, or absent; the startup script stops here" | systemd-cat -t fastpath -p err
+  if ! [[ "$region_range" =~ ^10(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}/20$ ]]; then
+    echo "fastpath: fastpath-region-range is a subnet's range (10.x.y.z/20), or absent; the startup script stops here" | systemd-cat -t fastpath -p err
     exit 1
   fi
   cell_flags="-region-range $region_range"

@@ -18,8 +18,8 @@
 # local.fastpath_edge_port is infra/fastpath.tf's; the nodes' unit reads it too.
 locals {
   # Nodes on their way out: drained, out of the backend, removed next.
-  # Each node of infra/fastpath.tf has a group here and is a backend, but a
-  # retiring one's group is not a backend. None is retiring: 21 and 22 serve
+  # Each node of infra/fastpath.tf has a group here, and those of the regions
+  # below are backends, but for a retiring one's. None is retiring: 21 and 22 serve
   # in the place of 19 and 20, which are removed ("A flag the unit passes" in
   # docs/runbooks/fastpath-deploy.md).
   fastpath_edge_retiring = []

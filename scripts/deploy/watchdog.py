@@ -328,7 +328,10 @@ def _edge_backend_region(
     edge_backend_path: Path = FASTPATH_EDGE_BACKEND_TF,
     fastpath_path: Path = FASTPATH_TF,
 ) -> str | None:
-    """The single region of fastpath_edge's zonal instance groups, or UNREADABLE."""
+    """The single region of the instance groups that are fastpath_edge's backends, or UNREADABLE.
+
+    Nodes of another region have groups too, and fastpath_edge_regions says
+    whose are backends."""
     try:
         edge_text = _strip_tf_comments(edge_backend_path.read_text(encoding="utf-8"))
         fastpath_text = _strip_tf_comments(fastpath_path.read_text(encoding="utf-8"))
@@ -346,6 +349,10 @@ def _edge_backend_region(
     )
     if node_block is None:
         return UNREADABLE
+    first = re.findall(r'^\s*fastpath_region\s*=\s*"([a-z0-9-]+)"\s*$', fastpath_text, re.MULTILINE)
+    of_first = re.findall(r"^\s*fastpath_edge_regions\s*=\s*\[local\.fastpath_region\]\s*$", edge_text, re.MULTILINE)
+    if len(first) != 1 or len(of_first) != 1:
+        return UNREADABLE
     raw_zones = re.findall(r'\bzone\s*=\s*"([^"]+)"', node_block.group(1))
     if not raw_zones:
         return UNREADABLE
@@ -355,7 +362,7 @@ def _edge_backend_region(
         if not match:
             return UNREADABLE
         regions.add(match.group(1))
-    return regions.pop() if len(regions) == 1 else UNREADABLE
+    return first[0] if first[0] in regions else UNREADABLE
 
 
 def _tf_settle_block_region(
