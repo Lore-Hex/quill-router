@@ -1,5 +1,29 @@
 {% extends "auth/_base.html" %}
 {% block body %}
+{% if agent_mode %}
+<h1>Approve agent API key</h1>
+<p class="claim-warning"><strong>Only continue if your own agent gave you this link.</strong></p>
+<ul class="consent-facts">
+  <li>The program calls itself <strong>{{ key_label }}</strong>. We can't check that.</li>
+  <li>It will spend from <strong>{{ workspace_name }}</strong>, which has {{ available_display }}.{% if needs_funding %} The key works once you <a href="/console/credits" target="_blank" rel="noopener">add credit</a>.{% endif %}</li>
+</ul>
+<section class="auth-section emphasized" aria-labelledby="approve-heading">
+  <h2 id="approve-heading">Choose this key's limit</h2>
+  <p>You can change the limit or turn the key off later.</p>
+  <form method="post" action="/auth/approve" class="approval-form">
+  {% for name, value in hidden_fields %}
+  <input type="hidden" name="{{ name }}" value="{{ value }}">
+  {% endfor %}
+    <div class="limit-fields">
+      <label>Maximum spend (USD)<input type="number" name="limit" min="0" max="10000" step="0.01" inputmode="decimal" value="{{ effective_limit }}" required></label>
+    </div>
+    <div class="actions">
+      <button class="btn" type="submit">Approve API key</button>
+      <a class="btn secondary" href="{{ cancel_url }}">Cancel</a>
+    </div>
+  </form>
+</section>
+{% else %}
 <h1>Authorize {{ key_label }}</h1>
 <p><strong>{{ callback_host }}</strong> will receive a delegated API key for
 <strong>{{ workspace_name }}</strong>.</p>
@@ -39,4 +63,5 @@
     {% endif %}
   </form>
 </section>
+{% endif %}
 {% endblock %}
