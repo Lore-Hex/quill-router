@@ -2090,7 +2090,7 @@ def test_openrouter_alternatives_page_matches_comparison_intent(
         assert entry["name"] == visible.summary.get_text()
         assert entry["acceptedAnswer"]["text"] == visible.p.get_text()
     page = next(item for item in graph if item["@type"] == "WebPage")
-    assert page["dateModified"] == "2026-10-26"
+    assert page["dateModified"] == "2026-12-25"
     assert alternatives["itemListElement"][1]["name"] == "Requesty"
     assert alternatives["numberOfItems"] == 10
     assert "Which OpenRouter alternative can I self-host?" in response.text

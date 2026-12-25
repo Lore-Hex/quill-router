@@ -129,6 +129,12 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(gift) == int(private)
         if private:
             routes.remove(gift)
+    for path in ("/digitalocean-vs-openrouter", "/digitalocean-vs-openrouter/"):
+        comparison = [path, ["GET", "HEAD"], "register_public_routes.<locals>.seo_digitalocean_vs_openrouter"]
+        published = evidence_surface in {"combined", "public", "observer"}
+        assert routes.count(comparison) == int(published)
+        if published:
+            routes.remove(comparison)
     # Pin both latency ranking paths to the public surfaces only.
     for path in ("/ultra-low-latency-llm-api", "/ultra-low-latency-llm-api/"):
         ranking = [path, ["GET", "HEAD"], "register_public_routes.<locals>.seo_ultra_low_latency"]
