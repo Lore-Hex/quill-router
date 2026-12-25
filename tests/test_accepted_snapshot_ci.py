@@ -102,19 +102,25 @@ def test_waits_for_the_exact_sha_run_to_succeed(gh, capsys: pytest.CaptureFixtur
 
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
 def test_a_red_run_fails_loudly_with_the_revert(gh, capsys: pytest.CaptureFixture[str], conclusion: str) -> None:
-    answers: list[object] = [run("completed", conclusion)]
-    if conclusion == "failure":  # one rerun of the failed jobs, which fails too
-        answers = [run("completed", "failure"), run("completed", "failure"), run("completed", "failure", attempt=2)]
-    fake = gh(answers)
+    # One rerun of the failed jobs, which ends the same way.
+    fake = gh([run("completed", conclusion), run("completed", conclusion), run("completed", conclusion, attempt=2)])
     assert check.wait(REPO, SHA, BRANCH) == 1
     out = capsys.readouterr().out
     assert "::error title=Accepted snapshot CI::" in out
     assert f"git revert --no-edit {SHA}" in out
-    assert verbs(fake).count("run rerun") == (1 if conclusion == "failure" else 0)
+    assert verbs(fake).count("run rerun") == 1
 
 
-def test_a_single_flaky_failure_is_rerun_once(gh) -> None:
-    fake = gh([run("completed", "failure"), run("completed", "failure"),
+def test_a_conclusion_no_rerun_can_mend_ends_the_wait(gh) -> None:
+    fake = gh([run("completed", "startup_failure")])
+    assert check.wait(REPO, SHA, BRANCH) == 1
+    assert "run rerun" not in verbs(fake)
+
+
+# A run with a job past its time limit concludes "cancelled".
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+def test_a_single_flaky_failure_is_rerun_once(gh, conclusion: str) -> None:
+    fake = gh([run("completed", conclusion), run("completed", conclusion),
                run("in_progress", attempt=2), run("completed", "success", attempt=2)])
     assert check.wait(REPO, SHA, BRANCH) == 0
     reruns = [call for call in fake.calls if call[:2] == ["run", "rerun"]]
