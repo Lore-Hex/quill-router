@@ -10,7 +10,6 @@ import socket
 import stat
 import subprocess
 import threading
-import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -25,6 +24,7 @@ from google.api_core import exceptions as google_exceptions
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
+from tests.patience import HANG, until
 from trusted_router import (
     brand_theme,
     catalog,
@@ -1322,10 +1322,7 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
     shells = [sh for sh in ("/bin/sh", "/bin/bash", "/bin/zsh") if Path(sh).is_file()]
     assert "/bin/sh" in shells
     try:
-        for _ in range(50):
-            if server.started:
-                break
-            time.sleep(0.05)
+        until(lambda: server.started or not thread.is_alive(), "the server never started")
         assert server.started
 
         start_cmd = start_snippet.replace("https://trustedrouter.com", origin)
@@ -1503,5 +1500,5 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
                 assert key_info.status_code == 200, key_info.text
     finally:
         server.should_exit = True
-        thread.join(timeout=5)
+        thread.join(timeout=HANG)
         sock.close()
