@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 
+from tests.patience import HANG
 from tests.test_async_settle_shadow_v2_contract import (
     CASES,
     FIXTURES,
@@ -481,7 +482,7 @@ import sys
 import trusted_router.async_settle_shadow_v2_certificate
 assert not any(n.startswith("trusted_router.services") or n.startswith("trusted_router.storage") or n == "trusted_router.main" or n.startswith("trusted_router.routes") for n in sys.modules)
 '''
-    result = subprocess.run([sys.executable, "-c", script], env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}, capture_output=True, text=True, timeout=30, check=False)  # noqa: S603 - fixed local probe
+    result = subprocess.run([sys.executable, "-c", script], env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}, capture_output=True, text=True, timeout=HANG, check=False)  # noqa: S603 - fixed local probe
     assert result.returncode == 0, result.stderr
 
 
@@ -1687,7 +1688,7 @@ assert not any(n.startswith(("trusted_router.services", "trusted_router.storage"
 '''
     result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).parents[1],  # noqa: S603 - fixed local probe
         env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")},
-        capture_output=True, text=True, timeout=30, check=False)
+        capture_output=True, text=True, timeout=HANG, check=False)
     assert result.returncode == 0, result.stderr
 
 

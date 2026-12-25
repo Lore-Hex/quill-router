@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -296,7 +297,6 @@ def test_the_heavy_lane_and_the_shards_partition_the_suite() -> None:
     # from commit_scope.HEAVY_TESTS when the job runs, with the same markers,
     # workers, grouping, weights and coverage. tests/test_shard_files.py holds
     # that each job's shards divide its files and tests.
-    import shlex
 
     from scripts.ci.commit_scope import HEAVY_SHARDS, PATH_SCOPED_JOBS, path_condition
 
@@ -481,7 +481,8 @@ def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
     set_up = [step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/setup-go@")]
     assert set_up == [step for step in go["steps"] if str(step.get("uses", "")).startswith("actions/setup-go@")]
     runs = [step.get("run", "") for step in job["steps"]]
-    fetch = next(i for i, step in enumerate(job["steps"]) if step.get("run") == "go mod download")
+    [fetch] = [i for i, step in enumerate(job["steps"]) if "go mod download" in step.get("run", "")]
+    assert shlex.split(job["steps"][fetch]["run"]) == ["../scripts/ci/fetch.sh", "go", "mod", "download"]
     assert job["steps"][fetch]["working-directory"] == "fastpath"
     nodes = (ROOT / "tests/conformance/fastpath_nodes.py").read_text()
     assert 'env["GOPROXY"] = "off"' in nodes
@@ -632,7 +633,6 @@ def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
 
 
 def test_p5_object_budgets_run_in_a_fresh_package_only_session() -> None:
-    import shlex
 
     from tests.shadow_v2_gate_cache import PACKAGE_MODULES
 
@@ -777,7 +777,6 @@ def test_the_model_checks_run_check_sh_as_it_is() -> None:
 
 
 def test_proof_oracle_ci_split(request, tmp_path):
-    import shlex
 
     import pytest
 
@@ -1435,7 +1434,6 @@ def test_the_heavy_check_of_each_map_is_a_job_of_its_own_after_the_upload() -> N
 def _extract_ci_pytest_args(run_cmd: str) -> list[str] | None:
     """Extract pytest arguments from a single-command step regardless of launcher spelling."""
     import re
-    import shlex
 
     tokens = shlex.split(re.sub(r"\$\{\{[^}]+\}\}", "1", run_cmd))
     if not tokens or any(tok in {"&&", "||", ";", "|"} for tok in tokens):

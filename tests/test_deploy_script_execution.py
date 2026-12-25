@@ -53,6 +53,7 @@ import yaml
 from pydantic import ValidationError
 
 import trusted_router.cloud_rollout_completeness as crc
+from tests.patience import HANG
 from trusted_router.config import Settings
 
 from .deploy_script_harness import (
@@ -485,7 +486,7 @@ if "--baseline-output" in sys.argv:
         "HARNESS_CLOUD_RUN_TRAFFIC": traffic,
         **(overrides or {}),
     }
-    return isolated.run(_RAMP_SECONDARIES, extra_env=env, timeout=30)
+    return isolated.run(_RAMP_SECONDARIES, extra_env=env, timeout=HANG)
 
 
 def _regional_traffic_updates(run: HarnessRun, region: str) -> list[str]:
@@ -1129,7 +1130,7 @@ def test_rendered_shadow_pins_install_only_in_serving_regions(
     finally:
         if worker is not None:
             worker.close()
-            worker.worker.join(2)
+            worker.worker.join(HANG)
         if service is not None:
             for executor in (service.session_executor, service.publisher_executor, service.evidence_executor):
                 executor.shutdown(wait=True, cancel_futures=True)

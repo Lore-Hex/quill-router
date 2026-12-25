@@ -12,6 +12,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from tests.patience import HANG, HOLD, async_until
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort import additions, config
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
@@ -61,7 +62,7 @@ def test_noncohort_full_outputs_and_no_callbacks(monkeypatch, state):
         assert not svc.journal.pages and not svc.port.lost.is_set()
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         svc.publisher_executor.shutdown(wait=True)
         svc.evidence_executor.shutdown(wait=True)
 
@@ -89,7 +90,7 @@ async def test_opted_between_ready_emission_and_ack(monkeypatch):
     )
     monkeypatch.setattr("time.time_ns", lambda: NOW * 10**9)
     try:
-        await asyncio.wait_for(entered.wait(), 3)
+        await asyncio.wait_for(entered.wait(), HANG)
         assert any(json.loads(x)["kind"] == "a3_traffic_ready" for x in lines)
         assert not h.admission.ready
         value = additions()
@@ -113,7 +114,7 @@ async def test_opted_between_ready_emission_and_ack(monkeypatch):
         release.set()
         await task
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         svc.publisher_executor.shutdown(wait=True)
         svc.evidence_executor.shutdown(wait=True)
 
@@ -149,7 +150,7 @@ async def test_listener_real_begin_failure(monkeypatch, failure):
         transport=httpx.ASGITransport(app), base_url="http://test"
     ) as client:
         assert (await client.get("/live")).json() == {"live": True}
-    await asyncio.wait_for(h.task, 3)
+    await asyncio.wait_for(h.task, HANG)
     assert not h.admission.ready
     if failure == "crashing_check":
         assert h.review_crash_called
@@ -164,28 +165,43 @@ async def test_stalled_original_read_is_bounded(monkeypatch):
     def blocked(path):
         calls.append(path)
         entered.set()
-        release.wait(4)
+        release.wait(HOLD)
         return original(path)
 
     monkeypatch.setattr(module, "read_original", blocked)
     monkeypatch.setattr(module, "ORIGINAL_READ_SECONDS", 0.05)
+    limits, startup_call = [], module.startup_call
+
+    def noted(operation, seconds):
+        if getattr(operation, "func", None) is blocked:
+            limits.append(seconds)
+        return startup_call(operation, seconds)
+
+    monkeypatch.setattr(module, "startup_call", noted)
     task = asyncio.create_task(h.run(descriptor(), manifest()))
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
-        await asyncio.wait_for(asyncio.shield(task), 0.5)
+        assert await asyncio.to_thread(entered.wait, HANG)
+        await asyncio.wait_for(asyncio.shield(task), HANG)
         assert not h.admission.ready and not h.ready_raw
-        assert len(calls) == 1
+        assert len(calls) == 1 and set(limits) == {0.05}
         assert any(name.startswith("ReleaseArtifactOriginals:") for name in h.missing)
+        # The one worker is still taken: every check of the next start finds that
+        # out without waiting for it.
+        worker, tries = module._STARTUP_WORKER, []
+
+        def looked(*args, **kwargs):
+            tries.append((args, kwargs))
+            return worker.acquire(*args, **kwargs)
+
+        monkeypatch.setattr(module, "_STARTUP_WORKER", SimpleNamespace(acquire=looked, release=worker.release))
         other, _, _ = fake_harness()
-        await asyncio.wait_for(other.run(descriptor(), manifest()), 0.5)
+        await asyncio.wait_for(other.run(descriptor(), manifest()), HANG)
         assert len(calls) == 1 and not other.admission.ready
+        assert tries and all(one == ((), {"blocking": False}) for one in tries)
     finally:
         release.set()
-        for _ in range(200):
-            if module._STARTUP_WORKER.acquire(blocking=False):
-                module._STARTUP_WORKER.release()
-                break
-            await asyncio.sleep(0.005)
+        await async_until(lambda: module._STARTUP_WORKER.acquire(blocking=False), "the worker never finished")
+        module._STARTUP_WORKER.release()
         await task
 
 
@@ -220,7 +236,7 @@ async def test_resolver_lock_blocks_listener_task(monkeypatch):
     resolver._state_lock.acquire()
     module.listener_started(app)
     try:
-        assert await asyncio.to_thread(entered.wait, 30), "resolver did not reach the held lock"
+        assert await asyncio.to_thread(entered.wait, HANG), "resolver did not reach the held lock"
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app), base_url="http://test"
         ) as client:
@@ -230,7 +246,7 @@ async def test_resolver_lock_blocks_listener_task(monkeypatch):
         assert "DependencyRegistry" in h.missing and not h.admission.ready
     finally:
         resolver._state_lock.release()
-        assert await asyncio.to_thread(module._STARTUP_WORKER.acquire, timeout=30)
+        assert await asyncio.to_thread(module._STARTUP_WORKER.acquire, timeout=HANG)
         module._STARTUP_WORKER.release()
         await h.task
 
@@ -306,7 +322,7 @@ async def test_attempt_identities_equal_journal(monkeypatch, request_value):
         assert row["receipt"]["original"] == module.coordinate("receipt.original", page.body)
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         svc.publisher_executor.shutdown(wait=True)
         svc.evidence_executor.shutdown(wait=True)
 
@@ -524,7 +540,7 @@ async def main():
 asyncio.run(main())
 """.replace("SUPPLIED", repr(supplied))
     result = subprocess.run(  # noqa: S603 - fixed local child
-        [sys.executable, "-c", code], close_fds=True, capture_output=True, text=True, timeout=45
+        [sys.executable, "-c", code], close_fds=True, capture_output=True, text=True, timeout=HANG
     )  # noqa: S603 - fixed local child
     assert result.returncode == 0, result.stderr
 
@@ -569,7 +585,7 @@ def test_admission_recorders_run_only_on_worker(monkeypatch):
         assert calls == [("start", shell.worker.ident), ("result", shell.worker.ident)]
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         svc.publisher_executor.shutdown(wait=True)
         svc.evidence_executor.shutdown(wait=True)
 
@@ -663,7 +679,7 @@ async def test_all_record_producer_joins_with_request_values(monkeypatch, reques
                 assert h.acknowledgement.sha256 == hashlib.sha256(h.ready_raw).hexdigest()
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         svc.publisher_executor.shutdown(wait=True)
         svc.evidence_executor.shutdown(wait=True)
 
@@ -715,6 +731,6 @@ async def test_close_producer_joins_after_request_inputs(monkeypatch, request_va
         assert durations(span)["close_us"] == originals["close_result"]["elapsed_us"]
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         svc.publisher_executor.shutdown(wait=True)
         svc.evidence_executor.shutdown(wait=True)

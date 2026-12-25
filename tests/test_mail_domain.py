@@ -16,6 +16,7 @@ import dns.exception
 import dns.resolver
 import pytest
 
+from tests.patience import HANG, HOLD
 from trusted_router.services import mail_domain
 from trusted_router.services.mail_domain import (
     DnspythonLookup,
@@ -158,20 +159,20 @@ def test_no_free_lookup_slot_fails_open_without_queueing(caplog: pytest.LogCaptu
 
     def blocking(_name: str, _rdtype: str, _timeout: float) -> tuple[str, ...]:
         entered.set()
-        release.wait(5)
+        release.wait(HOLD)
         return ("10 mx.example.",)
 
     checker = MailDomainChecker(blocking, max_concurrent=1)
     worker = threading.Thread(target=checker.check, args=("one.example",))
     worker.start()
     try:
-        assert entered.wait(5)
+        assert entered.wait(HANG)
         with caplog.at_level(logging.INFO, logger=mail_domain.log.name):
             assert checker.check("two.example") is MailDomain.UNKNOWN
         assert "reason=busy" in caplog.text
     finally:
         release.set()
-        worker.join(5)
+        worker.join(HANG)
 
 
 class _FakeResolver:

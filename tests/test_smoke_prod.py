@@ -20,6 +20,7 @@ import httpx
 import pytest
 from bs4 import BeautifulSoup
 
+from tests.patience import HANG
 from tests.private_repository import mentions as private_repository_mentions
 from trusted_router.routing_candidates import auto_candidate_models
 
@@ -44,7 +45,7 @@ def api_client() -> httpx.Client:
 
 @pytest.fixture(scope="module")
 def model_catalog(client: httpx.Client) -> list[dict[str, Any]]:
-    response = client.get("/v1/models", timeout=20.0)
+    response = client.get("/v1/models", timeout=HANG)
     assert response.status_code == 200, response.text
     return response.json()["data"]
 
@@ -184,7 +185,7 @@ def test_image_catalog_is_live_on_control_and_attested_origins(
         "control": client,
         "attested": api_client,
     }.items():
-        response = image_client.get("/images/models", timeout=20.0)
+        response = image_client.get("/images/models", timeout=HANG)
         assert response.status_code == 200, f"{label}: {response.status_code} {response.text}"
         rows = response.json()["data"]
         ids = {row["id"] for row in rows}
@@ -200,7 +201,7 @@ def test_image_catalog_is_live_on_control_and_attested_origins(
 
     endpoint = api_client.get(
         "/images/models/google/gemini-3.1-flash-image/endpoints",
-        timeout=20.0,
+        timeout=HANG,
     )
     assert endpoint.status_code == 200, endpoint.text
     assert endpoint.json()["endpoints"], endpoint.text

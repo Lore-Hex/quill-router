@@ -28,6 +28,7 @@ import trusted_router.token_auction.fence_cli as fence_cli
 import trusted_router.token_auction.round_worker as round_worker
 import trusted_router.token_auction.service as service_mod
 import trusted_router.token_auction.tick_cli as tick_cli
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.storage import _STORE_PROXY, InMemoryStore, configure_store
 from trusted_router.synthetic import fleet as fleet_mod
@@ -1925,7 +1926,7 @@ def test_round_worker_and_tick_cli_changeover_concurrent_real_postgres(
             def wait(self, timeout: float | None = None) -> bool:
                 _ = timeout
                 worker_minute_done.set()
-                next_minute_ready.wait(timeout=30.0)
+                next_minute_ready.wait(timeout=HANG)
                 next_minute_ready.clear()
                 return self._stopped
 
@@ -1940,7 +1941,7 @@ def test_round_worker_and_tick_cli_changeover_concurrent_real_postgres(
 
             class _BarrierService:
                 def tick(self, *, budget_seconds: float = 40.0, clock: Any = None) -> TickReport:
-                    current_barrier[0].wait(timeout=10.0)
+                    current_barrier[0].wait(timeout=HANG)
                     return real.tick(budget_seconds=budget_seconds, clock=clock)
 
                 def close(self) -> None:
@@ -1953,7 +1954,7 @@ def test_round_worker_and_tick_cli_changeover_concurrent_real_postgres(
 
         def _worker_thread_target() -> None:
             try:
-                next_minute_ready.wait(timeout=30.0)
+                next_minute_ready.wait(timeout=HANG)
                 next_minute_ready.clear()
                 rc = round_worker.main(
                     settings=cfg,
@@ -1988,7 +1989,7 @@ def test_round_worker_and_tick_cli_changeover_concurrent_real_postgres(
 
                 class _CliBarrierService:
                     def tick(self, *, budget_seconds: float = 40.0, clock: Any = None) -> TickReport:
-                        barrier.wait(timeout=10.0)
+                        barrier.wait(timeout=HANG)
                         return real.tick(budget_seconds=budget_seconds, clock=clock)
 
                     def close(self) -> None:
@@ -2019,8 +2020,8 @@ def test_round_worker_and_tick_cli_changeover_concurrent_real_postgres(
             t_cli = threading.Thread(target=_run_cli, daemon=True)
             t_cli.start()
             next_minute_ready.set()
-            assert worker_minute_done.wait(timeout=30.0)
-            t_cli.join(timeout=30.0)
+            assert worker_minute_done.wait(timeout=HANG)
+            t_cli.join(timeout=HANG)
             assert not worker_errors, worker_errors
             assert not cli_errors, cli_errors
             assert cli_rc == [0]
@@ -2096,7 +2097,7 @@ def test_round_worker_and_tick_cli_changeover_concurrent_real_postgres(
             _settle_offered_grants()
             _run_concurrent_minute(6)
             worker_stop.set()
-            t_worker.join(timeout=30.0)
+            t_worker.join(timeout=HANG)
             assert not t_worker.is_alive()
             assert not worker_errors, worker_errors
             assert worker_rc == [0]

@@ -19,6 +19,7 @@ from psycopg_pool import ConnectionPool
 import trusted_router.token_auction.book as book_mod
 import trusted_router.token_auction.fence_cli as fence_cli
 import trusted_router.token_auction.service as service_mod
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.storage import InMemoryStore
 from trusted_router.token_auction.book import BookStopped
@@ -842,7 +843,7 @@ def test_e2e_two_services_ticking_concurrently_from_two_threads_never_stop(
 
         def _worker(svc: AuctionService) -> None:
             try:
-                barrier.wait(timeout=10.0)
+                barrier.wait(timeout=HANG)
                 for _ in range(ticks_per_thread):
                     rep = svc.tick(budget_seconds=40.0)
                     with lock:

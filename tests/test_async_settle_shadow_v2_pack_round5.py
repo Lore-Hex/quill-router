@@ -9,6 +9,7 @@ import tracemalloc
 import pytest
 
 from scripts.async_settle import shadow_v2_window as command
+from tests.patience import HANG
 from tests.shadow_v2_gate_cache import payloadgraph_shared_lookup_cache  # noqa: F401
 from tests.shadow_v2_pack_round5_captures import captured_day
 from tests.shadow_v2_pack_round5_peaks import (
@@ -115,7 +116,7 @@ def test_worker_threads_inflate_an_in_process_peak_but_not_the_isolated_one(tmp_
         tracemalloc.start()
         try:
             thread.start()
-            assert first.wait(30)
+            assert first.wait(HANG)
             call()  # The measurement these guards used to make, in this worker.
             _, in_process = tracemalloc.get_traced_memory()
         finally:

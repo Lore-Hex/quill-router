@@ -33,6 +33,7 @@ from google.api_core.exceptions import DeadlineExceeded
 
 from tests.drain_pass_clock import injected_claim_time, injected_pass_time
 from tests.fakes.spanner import _FakeTransaction, _ParamTypes
+from tests.patience import HOLD
 from tests.test_fastpath_pilot_route import (
     WORKSPACE,
     _body,
@@ -1408,7 +1409,7 @@ def test_second_leased_pass_returns_at_once_while_first_runs(
     def handle(_request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
         entered.set()
-        assert release.wait(timeout=HANG_GUARD_SECONDS)
+        assert release.wait(timeout=HOLD)
         return httpx.Response(200, json={"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True})
 
     monkeypatch.setattr(

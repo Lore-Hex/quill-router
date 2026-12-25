@@ -6,6 +6,7 @@ import threading
 
 import pytest
 
+from tests.patience import HANG
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_observation import (  # noqa: F401
     NOW_US,
@@ -161,7 +162,7 @@ async def test_start_dispatches_first_publisher_before_observer(monkeypatch):
     monkeypatch.setattr(svc.observer, "start", observer_start)
     svc.start()
     try:
-        async with asyncio.timeout(3.):
+        async with asyncio.timeout(HANG):
             while svc.publisher_job is None:
                 await asyncio.sleep(.005)
             await svc.publisher_job
