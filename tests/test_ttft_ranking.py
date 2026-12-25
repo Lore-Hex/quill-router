@@ -25,6 +25,9 @@ def test_local_model_joins_public_host_without_changing_long_output_ranks(
     assert row.select_one('a[href="/providers/hixtube"]')
     assert "180 ms" in row.text and "Trusted" in row.text
     speed = BeautifulSoup(client.get("/leaderboard/ultrafast").text, "html.parser")
+    assert [link.get_text(strip=True) for link in speed.select(".ultra-metrics a")] == [
+        "Generation", "Visible answer",
+    ]
     short = speed.select_one('#short-output a[href="/models/hixtube/peanut"]')
     assert short and "123.4" in short.find_parent("li").text
     assert not speed.select_one('.ultra-row a[href="/models/hixtube/peanut"]')

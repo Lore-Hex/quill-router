@@ -47,8 +47,6 @@
   <nav class="ultra-metrics" aria-label="Speed metric">
     <a href="/leaderboard/ultrafast"{% if generation %} aria-current="page"{% endif %}>Generation</a>
     <a href="/leaderboard/ultrafast?metric=answer"{% if scheduled and not generation %} aria-current="page"{% endif %}>Visible answer</a>
-    <a href="/leaderboard/ultrafast?metric=archive"{% if not scheduled %} aria-current="page"{% endif %}>Archive</a>
-    {% if short_routes %}<a href="#short-output">Short output</a>{% endif %}
   </nav>
   <h2 id="ultra-heading">{% if generation %}Generation speed{% elif scheduled %}Visible answer speed{% else %}Archived answer speed{% endif %}</h2>
   {% if not scheduled and metric != 'archive' %}<p>Current results unavailable. Showing the dated answer-only benchmark.</p>{% endif %}
@@ -66,7 +64,7 @@
   {% if short_routes %}
   <section id="short-output" aria-labelledby="short-heading">
     <h2 id="short-heading">Short-output speed</h2>
-    <p>These routes allow up to {{ "{:,}".format(min_tokens) }} output tokens. We show them separately because the long test excludes the first chunk. The <a href="/leaderboard?view=models&amp;sort=throughput">regular benchmark</a> includes the wait for the first token and needs two timed responses for a median.</p>
+    <p>Below the long stream minimum. <a href="/leaderboard?view=models&amp;sort=throughput">Effective speed</a> includes time to first token and requires two timed responses.</p>
     <ul>
       {% for route in short_routes %}
       <li><span><a href="/models/{{ route.id }}">{{ route.id }}</a> on {{ route.provider }}</span>

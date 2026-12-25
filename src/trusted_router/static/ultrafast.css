@@ -1,7 +1,6 @@
 .ultra-results { margin: 24px 0 56px; line-height: 1.55; }
 .ultra-results h2 { margin: 32px 0 12px; }
 .ultra-results p { max-width: 78ch; }
-#short-output { scroll-margin-top: 6rem; }
 #short-output ul { list-style: none; padding: 0; }
 #short-output li {
   display: grid;
