@@ -129,6 +129,21 @@ func TestTheRangeIsOnTheProcesssOwnStore(t *testing.T) {
 	}
 }
 
+// TestAnOwnerOutsideTheRangeIsElsewhere: to the front door that the node runs.
+func TestAnOwnerOutsideTheRangeIsElsewhere(t *testing.T) {
+	cfg := Config{Address: "10.128.0.35:8080", FrontDoor: Defaults().FrontDoor}
+	if fc := cfg.frontDoor(); fc.Elsewhere != nil || fc.Self != cfg.Address || fc.OwnerWait != Defaults().FrontDoor.OwnerWait {
+		t.Errorf("with no range: %+v, want no owner elsewhere", fc)
+	}
+	cfg.RegionRange = netip.MustParsePrefix("10.128.0.0/20")
+	elsewhere := cfg.frontDoor().Elsewhere
+	for owner, want := range map[string]bool{cfg.Address: false, "10.128.0.36:8080": false, "10.142.0.35:8080": true} {
+		if got := elsewhere(owner); got != want {
+			t.Errorf("%s is elsewhere: %v, want %v", owner, got, want)
+		}
+	}
+}
+
 func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
