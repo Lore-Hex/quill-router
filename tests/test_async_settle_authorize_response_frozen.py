@@ -7,7 +7,10 @@ tests/test_authorize_candidates_differential.py loads."""
 # ruff: noqa: F811 - imported pytest fixture
 from __future__ import annotations
 
+import os
 import time
+from collections import OrderedDict
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,12 +25,16 @@ from tests.test_gateway_authorize_spanner_operations import (
 from tests.test_spanner_batch_dml import _state
 from trusted_router.detached_jws import canonical
 from trusted_router.routes.internal import gateway
+from trusted_router.services import async_settle
 
 
 def responses(monkeypatch, *, headers, has_signer, enabled, replay, eligible):
     """(this commit's response, the frozen one's with the one reviewed change)."""
+    for name in [name for name in os.environ if name.startswith('TR_ASYNC_SETTLE_')]:
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(gateway, '_BROADCAST_EMPTY_CACHE', OrderedDict())
     _, db, key = _seed_typed_gateway_store()
-    cfg = settings(async_settle_enabled=enabled)
+    cfg = settings(_env_file=None, async_settle_enabled=enabled)
     rt = runtime()
     if not has_signer:
         rt.signer = None
@@ -42,12 +49,13 @@ def responses(monkeypatch, *, headers, has_signer, enabled, replay, eligible):
 
     monkeypatch.setattr(gateway, '_gateway_authorize_response', capture)
     monkeypatch.setattr(gateway, '_new_gateway_authorization_id', lambda: 'auth-frozen')
-    monkeypatch.setattr(time, 'time', lambda: 1791244801)
+    monkeypatch.setattr(async_settle, 'time', SimpleNamespace(time=lambda: 1791244801, monotonic=time.monotonic))
     body = _body(key.hash)
     body.route_type = 'chat.completions' if eligible else None
     body.invocation_nonce = 'nonce-frozen'
     gateway._authorize_gateway_sync(req, body, cfg)
-    captured['idempotent_replay'] = replay
+    if replay:  # what _replay_response passes
+        captured.update(idempotent_replay=True, stage_d_reason_override='replayed', async_effective_at=None)
     before = _state(db)
     current, frozen = original(**captured), FROZEN_GATEWAY._gateway_authorize_response(**captured)
     assert _state(db) == before, 'building a response wrote something'

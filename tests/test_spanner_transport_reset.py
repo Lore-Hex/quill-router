@@ -9,7 +9,6 @@ for it a reset is an error at once, without the transport's text."""
 from __future__ import annotations
 
 import datetime as dt
-import time
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -17,6 +16,7 @@ import pytest
 from google.api_core.exceptions import DeadlineExceeded, InternalServerError, ServiceUnavailable
 from google.cloud.spanner_v1 import KeySet
 from google.cloud.spanner_v1 import _helpers as sdk_helpers
+from google.cloud.spanner_v1 import session as sdk_session
 from google.cloud.spanner_v1.session import Session
 from google.cloud.spanner_v1.types import CommitResponse, PartialResultSet, Transaction
 
@@ -40,9 +40,10 @@ def sdk_database(monkeypatch, deadline_clock):
         sleeps.append(seconds)
         clock.now += seconds
 
-    # Replace only the SDK helper's module-local sleep, retaining its real clock.
+    # Replace the SDK modules' own references to time, not the time module.
     # Session, Transaction, streaming result decoding and all retry loops are real.
-    monkeypatch.setattr(sdk_helpers, 'time', SimpleNamespace(sleep=sleep, time=time.time))
+    for module in (sdk_helpers, sdk_session):
+        monkeypatch.setattr(module, 'time', SimpleNamespace(sleep=sleep, time=lambda: clock.now))
 
     class Database:
         name = 'projects/offline/instances/offline/databases/offline'
@@ -316,7 +317,7 @@ def test_admission_snapshot_restarts_share_one_budget(
     from trusted_router import storage_gcp_async_admission as admission
 
     db, clock, sleeps = sdk_database
-    monkeypatch.setattr(admission, 'time', clock, raising=False)
+    monkeypatch.setattr(admission, '_read_failure_logs', {})
     db.snapshot = lambda: nullcontext(db.session.snapshot())
     db.read_duration = .2
     db.read_errors = [error_type('RST_STREAM private SQL parameters') for _ in range(4)]

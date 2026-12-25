@@ -146,7 +146,13 @@ def test_a_source_revision_is_a_commit_id_or_empty(monkeypatch):
     assert Settings(_env_file=None, environment="test").source_revision == "c07628b" + "0" * 33
 
 
-@pytest.mark.parametrize("workspaces", ["two words", "w" * 65, ",".join(f"ws-{i}" for i in range(33))])
+@pytest.mark.parametrize("workspaces", ["two words", "*", "é", "w" * 65, ",".join(f"ws-{i}" for i in range(33))])
 def test_the_reserved_shadow_list_takes_only_what_the_edge_policy_can_hold(workspaces):
     with pytest.raises(ValidationError, match="shadow workspace set"):
         Settings(_env_file=None, environment="test", async_settle_shadow_workspaces=workspaces)
+
+
+def test_the_reserved_shadow_list_is_a_set_of_trimmed_ids():
+    listed = Settings(_env_file=None, environment="test", async_settle_shadow_workspaces=" ws-v1, ws-v1 ,ws-v2,")
+    assert listed.async_settle_shadow_workspace_ids == {"ws-v1", "ws-v2"}
+    assert Settings(_env_file=None, environment="test", async_settle_shadow_workspaces=" ").async_settle_shadow_workspace_ids == frozenset()
