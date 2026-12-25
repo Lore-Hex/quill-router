@@ -477,6 +477,8 @@ def test_console_landings_are_named_as_landings_and_nowhere_else():
     assert row['signup_path'] == '(account flow)'
     [journey] = m.build_journeys([row], [], NOW)
     assert {journey[f] for f in ('landing_path', 'first_landing_path', 'last_tagged_landing')} == {'/console/api-keys'}
+    for malformed in (['/console'], {'path': '/console'}, 7, None):
+        assert event(landing_path=malformed)['landing_path'] == '(unknown)'
     for private in ('/console/credits', '/console/api-keys/management', '/console/api-keys?email=x@y.com'):
         assert event(landing_path=private)['landing_path'] == '(account flow)'
 
