@@ -157,6 +157,7 @@ func baseRefillCase(t *testing.T) (store.Lease, spanner.NullTime, Archive, time.
 
 	lease := store.Lease{
 		Ref:           ref,
+		Region:        "us-central1",
 		State:         "draining",
 		Granted:       1000,
 		Allocation:    1000,
@@ -1378,7 +1379,7 @@ func appendDrainSettle(t *testing.T, s *store.Store, ref store.LeaseRef) {
 func newTestRuntime(t *testing.T, s Store, clock func() time.Time) *Runtime {
 	t.Helper()
 	rt, err := New(Config{
-		Store: s, Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
+		Store: s, Region: "us-central1", Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
 		ForgetAfter: time.Hour, Grace: time.Minute, MaxLife: 5 * time.Minute,
 		Records: &fakeRecords{}, Wait: time.Second, Clock: clock,
 	})
@@ -1912,7 +1913,7 @@ func TestTooOldLeaseStopsBeforeLostSettleAndRefillChargesIt(t *testing.T) {
 	now := time.Now().UTC()
 	recs := &fakeRecords{}
 	rt1, err := New(Config{
-		Store: s, Skew: cfg.Skew, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
+		Store: s, Region: "us-central1", Skew: cfg.Skew, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
 		ForgetAfter: time.Hour, Grace: cfg.Grace, MaxLife: cfg.MaxLife, Records: recs, Wait: time.Second,
 		Clock: func() time.Time { return now },
 		Alert: func(lease, what string) {
@@ -1988,7 +1989,7 @@ func TestTooOldLeaseStopsBeforeLostSettleAndRefillChargesIt(t *testing.T) {
 	var alerts2 []string
 	var a2Mu sync.Mutex
 	rt2, err := New(Config{
-		Store: s, Skew: cfg.Skew, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
+		Store: s, Region: "us-central1", Skew: cfg.Skew, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
 		ForgetAfter: time.Hour, Grace: cfg.Grace, MaxLife: cfg.MaxLife, Records: recs, Wait: time.Second,
 		Clock: func() time.Time { return reapAt.Add(cfg.Skew + time.Second) },
 		Alert: func(lease, what string) {
@@ -2082,7 +2083,7 @@ func TestTooOldLeaseStopsBeforeLostSettleAndRefillChargesIt(t *testing.T) {
 	// Once S is stored, a 26-day-old lease still closes cleanly and releases the remaining 155.
 	closeClock := reapAt
 	rt3, err := New(Config{
-		Store: s, Skew: cfg.Skew, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
+		Store: s, Region: "us-central1", Skew: cfg.Skew, CommitEvery: time.Hour, MaxBatch: 10, Retry: time.Millisecond,
 		ForgetAfter: time.Hour, Grace: cfg.Grace, MaxLife: cfg.MaxLife, Records: recs, Wait: time.Second,
 		Clock: func() time.Time { return closeClock },
 	})
