@@ -83,13 +83,14 @@ def run_threads(targets: Sequence[Callable[[], T]], *, db: Any | None = None) ->
                 thread.start()
             hung = join_until(started + HANG_GUARD_SECONDS)
         finally:
-            if db is not None:
-                db._ready_barrier = None
             if not met.is_set():
                 barrier.abort()
             # Those that only waited for a hung worker, or for one that did not
-            # start, end now and not during a later test.
-            join_until(time.monotonic() + CLEANUP_SECONDS)
+            # start, end now and not during a later test. The database keeps the
+            # broken barrier until then: a worker may just be on its way to it.
+            join_until(time.monotonic() + (CLEANUP_SECONDS if hung else HANG_GUARD_SECONDS))
+            if db is not None:
+                db._ready_barrier = None
     if failures:
         raise failures[0]
     assert not hung, f"{len(hung)} of {len(threads)} workers hang"
