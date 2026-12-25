@@ -23,6 +23,7 @@ from tests.test_gateway_authorize_spanner_operations import (
     fixed_operation_catalog,  # noqa: F401
 )
 from tests.test_spanner_batch_dml import _state
+from trusted_router.config import Settings
 from trusted_router.detached_jws import canonical
 from trusted_router.routes.internal import gateway
 from trusted_router.services import async_settle
@@ -30,8 +31,10 @@ from trusted_router.services import async_settle
 
 def responses(monkeypatch, *, headers, has_signer, enabled, replay, eligible):
     """(this commit's response, the frozen one's with the one reviewed change)."""
-    # Settings reads every TR_ name, in either case.
-    for name in [name for name in os.environ if name.upper().startswith('TR_')]:
+    # Every name Settings reads, in either case, and no other: the suite's
+    # pinned clock is a TR_ name too.
+    read = {'TR_' + field.upper() for field in Settings.model_fields} | {'TR_ALLOW_LOCAL_KEY_FILE_IN_TESTS'}
+    for name in [name for name in os.environ if name.upper() in read]:
         monkeypatch.delenv(name)
     monkeypatch.setattr(gateway, '_BROADCAST_EMPTY_CACHE', OrderedDict())
     _, db, key = _seed_typed_gateway_store()
