@@ -4,6 +4,7 @@ import base64
 import binascii
 import datetime
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -1571,6 +1572,14 @@ class Settings(BaseSettings):
     fastpath_pilot_enabled: bool = False
     fastpath_pilot_workspaces: str = ""
     fastpath_pilot_regions: str = "us-central1"
+    # Which cells of nodes this control plane asks (docs/design/
+    # fast-admission-regions.md section 5 rule 7): each a region and the range
+    # of its nodes' addresses, as "us-central1=10.128.0.0/20". Its own region's
+    # is asked first, then the others as listed. A control plane with no cell of
+    # its own region here admits nothing under a lease, and still asks the listed
+    # ones what a lease decides. Empty, there is one cell, and every serving
+    # member is of it.
+    fastpath_cells: str = ""
     # All mode (docs/design/fast-admission-widening.md sections 1, 9 and 11,
     # PR 5): the pilot covers every workspace but those on the exclude list,
     # instead of the explicit list above, which must then be empty. A request
@@ -1776,6 +1785,7 @@ class Settings(BaseSettings):
     fastpath_front_door_timeout_seconds: float = 1.5
     _fastpath_pilot_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_pilot_region_ids: frozenset[str] = PrivateAttr(default=frozenset({"us-central1"}))
+    _fastpath_cell_ranges: dict[str, ipaddress.IPv4Network] = PrivateAttr(default_factory=dict)
     _fastpath_pilot_exclude_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_settle_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_heartbeat_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
@@ -2310,6 +2320,21 @@ class Settings(BaseSettings):
         regions = frozenset(part.strip() for part in self.fastpath_pilot_regions.split(",") if part.strip())
         if any(re.fullmatch(r"[a-z0-9\-]{1,32}", value) is None for value in regions):
             raise ValueError("invalid fast path pilot region set")
+        cells: dict[str, ipaddress.IPv4Network] = {}
+        for part in filter(None, (part.strip() for part in self.fastpath_cells.split(","))):
+            region, _, addresses = part.partition("=")
+            if re.fullmatch(r"[a-z0-9\-]{1,32}", region) is None or "/" not in addresses:
+                raise ValueError("a fast path cell is a region and the range of its nodes' addresses")
+            try:
+                found = ipaddress.IPv4Network(addresses)
+            except ValueError as exc:
+                raise ValueError("a fast path cell is a region and the range of its nodes' addresses") from exc
+            if not found.prefixlen or region in cells or any(found.overlaps(other) for other in cells.values()):
+                raise ValueError("a fast path cell of every address, or two of one region or with one address")
+            cells[region] = found
+        if self.fastpath_pilot_enabled and len(regions) > 1 and not cells:
+            raise ValueError("a fast path pilot in several regions requires fastpath_cells")
+        self._fastpath_cell_ranges = cells
         if not 0 < self.fastpath_front_door_timeout_seconds <= 5:
             raise ValueError("fast path front door timeout must be within (0, 5] seconds")
         # The edge policy's fastpath_pilot_exclude bound (edge_policy
@@ -2382,6 +2407,20 @@ class Settings(BaseSettings):
     @property
     def fastpath_pilot_region_ids(self) -> frozenset[str]:
         return self._fastpath_pilot_region_ids
+
+    @property
+    def fastpath_admission_region_ids(self) -> frozenset[str]:
+        """The pilot regions whose control plane may have a request admitted under
+        a lease: those with a cell of their own to ask."""
+        cells = self._fastpath_cell_ranges
+        return self._fastpath_pilot_region_ids.intersection(cells) if cells else self._fastpath_pilot_region_ids
+
+    @property
+    def fastpath_cells_to_ask(self) -> tuple[ipaddress.IPv4Network, ...]:
+        """The cells' ranges, this control plane's own region's first. None with
+        fastpath_cells empty: every serving member is asked."""
+        ranges = self._fastpath_cell_ranges
+        return tuple(ranges[region] for region in sorted(ranges, key=self.effective_serving_region.__ne__))
 
     @property
     def fastpath_pilot_exclude_ids(self) -> frozenset[str]:

@@ -132,6 +132,39 @@ def test_the_worker_copies_these_marks_alone():
     assert tuple(CONFIG["OPTIONAL_COPIED_MARKS"]) == (MARK_LIST, MARK_PERCENT)
 
 
+CELLS = "TR_FASTPATH_CELLS"
+TWO_CELLS = "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20"
+
+
+def test_the_worker_asks_the_cells_that_the_routers_ask():
+    """Its own region's first, whichever way the router's own go."""
+    assert tuple(CONFIG["OPTIONAL_COPIED_CELLS"]) == (CELLS,)
+    for listed, asked in ((None, []), ("", []), (TWO_CELLS, ["10.128.0.0/20", "10.150.0.0/20"])):
+        revision = router_revision()
+        if listed is not None:
+            revision["spec"]["containers"][0]["env"].append({"name": CELLS, "value": listed})
+        plan = worker_plan(revision)
+        assert plan["env"][CELLS] == (listed or "")
+        cfg = Settings(
+            sentry_dsn="https://public@example.com/1",
+            **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
+        )
+        assert [str(cell) for cell in cfg.fastpath_cells_to_ask] == asked
+
+
+@pytest.mark.parametrize("entries", [
+    [{"name": CELLS, "value": TWO_CELLS + "|TR_ENVIRONMENT=test"}],
+    [{"name": CELLS, "value": "10.128.0.0/20"}],
+    [{"name": CELLS, "valueFrom": {"secretKeyRef": {"name": "cells", "key": "1"}}}],
+    [{"name": CELLS, "value": TWO_CELLS}, {"name": CELLS.lower(), "value": ""}],
+], ids=["separator", "no_region", "secret", "twice"])
+def test_the_worker_refuses_a_list_of_cells_that_it_cannot_tell(entries):
+    revision = router_revision()
+    revision["spec"]["containers"][0]["env"] += entries
+    with pytest.raises(ValueError, match=CELLS):
+        worker_plan(revision)
+
+
 def test_the_worker_does_not_copy_step_12_heartbeat_mark_settings():
     """The settle drain worker serves no heartbeats and admits nothing, so it
     must ignore step 12's heartbeat mark settings on the serving router."""

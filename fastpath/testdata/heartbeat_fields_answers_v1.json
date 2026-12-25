@@ -344,6 +344,25 @@
       "reason": "Failed terminal answer."
     },
     {
+      "name": "terminal_failed_unpublished",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"failed\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"Unpublished\":true}",
+      "accept": true,
+      "expected": {
+        "status": "failed",
+        "kind": "",
+        "charge": 0,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "A settle whose full record no one acknowledged."
+    },
+    {
       "name": "terminal_non_reap_invalid",
       "type": "TerminalAnswer",
       "source": "marshal",
@@ -2572,6 +2591,89 @@
       "wire": "{\"Status\":\"won\",\"Kind\":\"release\",\"Charge\":7}",
       "accept": false,
       "reason": "Won release with a Charge is rejected."
+    },
+    {
+      "name": "terminal_reject_unpublished_won",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Charge\":0,\"Unpublished\":true}",
+      "accept": false,
+      "reason": "Only a Failed answer is unpublished."
+    },
+    {
+      "name": "terminal_reject_unpublished_settled",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Charge\":0,\"Unpublished\":true}",
+      "accept": false,
+      "reason": "Only a Failed answer is unpublished."
+    },
+    {
+      "name": "terminal_reject_unpublished_recorded",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"recorded\",\"Charge\":0,\"Unpublished\":true}",
+      "accept": false,
+      "reason": "Only a Failed answer is unpublished."
+    },
+    {
+      "name": "terminal_reject_unpublished_invalid",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"invalid\",\"Charge\":0,\"Unpublished\":true}",
+      "accept": false,
+      "reason": "Only a Failed answer is unpublished."
+    },
+    {
+      "name": "terminal_reject_unpublished_past_cutoff",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"past_cutoff\",\"Charge\":0,\"Unpublished\":true}",
+      "accept": false,
+      "reason": "Only a Failed answer is unpublished."
+    },
+    {
+      "name": "terminal_reject_unpublished_null",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"failed\",\"Unpublished\":null}",
+      "accept": false,
+      "reason": "Unpublished is a boolean."
+    },
+    {
+      "name": "terminal_reject_unpublished_number",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"failed\",\"Unpublished\":1}",
+      "accept": false,
+      "reason": "Unpublished is a boolean."
+    },
+    {
+      "name": "terminal_reject_unpublished_string",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"failed\",\"Unpublished\":\"true\"}",
+      "accept": false,
+      "reason": "Unpublished is a boolean."
+    },
+    {
+      "name": "terminal_unpublished_false",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"failed\",\"Unpublished\":false}",
+      "accept": true,
+      "expected": {
+        "status": "failed",
+        "kind": "",
+        "charge": 0,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Unpublished false is Unpublished left out."
     },
     {
       "name": "terminal_reject_non_reap_with_seq",

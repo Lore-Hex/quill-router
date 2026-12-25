@@ -668,6 +668,10 @@ type TerminalAnswer struct {
 	// reap, or a Settled disposition with outcome settled or reaped_snapshot;
 	// omitted unless known and Config.AnswerDigest is on.
 	Digest []byte `json:",omitempty"`
+	// Unpublished is of a settle that Failed since its full record was not
+	// acknowledged: nothing was decided or written, and another front door may
+	// still publish it, so its caller asks the next.
+	Unpublished bool `json:",omitempty"`
 }
 
 // Settle records a settle (§4.5, §4.9): its full record is published to the
@@ -722,10 +726,10 @@ func (f *FrontDoor) settle(ctx context.Context, s SettleOf, drain bool) (Termina
 		return TerminalAnswer{Status: Failed}, ""
 	case waitEnded:
 		f.tally.failed(failedPublishTimeout)
-		return TerminalAnswer{Status: Failed}, ""
+		return TerminalAnswer{Status: Failed, Unpublished: true}, ""
 	default:
 		f.tally.failed(failedPublishError)
-		return TerminalAnswer{Status: Failed}, ""
+		return TerminalAnswer{Status: Failed, Unpublished: true}, ""
 	}
 	if (record.SettleOrigin{PublishBegan: pubBegan, PublishAcked: pubAcked}).Validate() != nil {
 		pubBegan, pubAcked = time.Time{}, time.Time{}

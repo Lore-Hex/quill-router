@@ -2366,6 +2366,14 @@ router's heartbeat senders before their Go writers, and keep Go readers that
 accept the newer records rather than pinning back to `6cca24c2e` (see
 "Writing `lease_id` on leased rows: the release order" below).
 
+**A release that answers `Unpublished` comes after the routers.** A front door
+that has the field (`TerminalAnswer.Unpublished`) sends it with a settle that
+`failed` since its full record was not acknowledged. A router or a settle drain
+from before it takes no key that it does not know: it reads the answer as
+broken, not as `failed`. So pin such a release only once every region's routers
+and the settle drain (`trusted-router-settle-drain`) run a deploy that reads it.
+Going back, the nodes go first.
+
 For each node, one at a time, the other serving:
 
 1. Mark it leaving and wait for its leases, as "For each node replaced"

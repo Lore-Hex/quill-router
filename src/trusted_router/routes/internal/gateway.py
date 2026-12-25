@@ -6516,6 +6516,7 @@ def _new_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None:
         _fastpath.SpannerFrontDoors(database),
         timeout_seconds=settings.fastpath_front_door_timeout_seconds,
         names_every_row=settings.fastpath_marked_settles,
+        cells=settings.fastpath_cells_to_ask,
     )
 
 
@@ -6532,7 +6533,7 @@ def _fastpath_switch_copy(settings: Settings) -> _fastpath.EnabledWorkspaceCopy 
     enables nobody."""
     global _fastpath_switch  # noqa: PLW0603 - one copy per process, as the front door client
     if not (settings.fastpath_pilot_enabled and settings.fastpath_pilot_all
-            and settings.effective_serving_region in settings.fastpath_pilot_region_ids):
+            and settings.effective_serving_region in settings.fastpath_admission_region_ids):
         return None
     if _fastpath_switch is not None:
         return _fastpath_switch
@@ -6596,7 +6597,7 @@ def _fastpath_admission(
         workspace_id=workspace_id,
         pilot_workspace_ids=settings.fastpath_pilot_workspace_ids,
         region=settings.effective_serving_region,
-        pilot_region_ids=settings.fastpath_pilot_region_ids,
+        pilot_region_ids=settings.fastpath_admission_region_ids,
         federated=federated,
         # The workspaces the edge policy publishes as
         # async_settle_shadow_workspaces, whatever the shadow's own gates say.

@@ -201,14 +201,21 @@ func TestATerminalAnsweredFailedSaysWhy(t *testing.T) {
 		f := production(t)
 		failed := func(what string, do func() TerminalAnswer) {
 			t.Helper()
-			if got := do(); got.Status != Failed {
+			if got := do(); got.Status != Failed || got.Unpublished {
+				t.Fatalf("%s: %+v", what, got)
+			}
+		}
+		// These two alone say that another front door may still publish it.
+		unpublished := func(what string, do func() TerminalAnswer) {
+			t.Helper()
+			if got := do(); got.Status != Failed || !got.Unpublished {
 				t.Fatalf("%s: %+v", what, got)
 			}
 		}
 
 		f.records.holding = true
 		began := time.Now()
-		failed("a publish that holds", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
+		unpublished("a publish that holds", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
 		if took := time.Since(began); took != 700*time.Millisecond {
 			t.Fatalf("a publish that holds answered after %v, want 700ms", took)
 		}
@@ -216,7 +223,7 @@ func TestATerminalAnsweredFailedSaysWhy(t *testing.T) {
 		f.records.holding = false
 
 		f.records.fail = true
-		failed("a publish that fails", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
+		unpublished("a publish that fails", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
 		f.records.fail = false
 
 		f.records.holding = true

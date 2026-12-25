@@ -105,7 +105,7 @@ var (
 	ownerTerminalKnownKeys  = []string{"Lease", "Auth", "Kind", "Charge", "Digest", "Origin", "PublishBegan", "PublishAcked", "Endpoint"}
 	ownerTerminalNoNullKeys = []string{"Lease", "Auth", "Kind", "Charge", "Origin", "PublishBegan", "PublishAcked", "Endpoint"}
 	ownerTerminalAnswerKeys = []string{"Status", "Kind", "Charge", "SnapshotSeq", "Snapshot", "Digest"}
-	terminalAnswerKeys      = []string{"Status", "Kind", "Charge", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"}
+	terminalAnswerKeys      = []string{"Status", "Kind", "Charge", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest", "Unpublished"}
 	dispositionAnswerKeys   = []string{"Status", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"}
 )
 
@@ -465,6 +465,9 @@ func validateOwnerTerminalContext(a OwnerTerminalAnswer, chargePresent bool) err
 func validateTerminalContext(a TerminalAnswer, chargePresent, costPresent bool) error {
 	if a.Status == "" {
 		return errors.New("frontdoor: missing answer status")
+	}
+	if a.Unpublished && a.Status != Failed {
+		return errors.New("frontdoor: an answer that is unpublished and not failed")
 	}
 	if (a.Status == Won && !chargePresent) || (a.CostKnown && !costPresent) {
 		return errors.New("frontdoor: won answer requires charge, and a known cost its cost")
