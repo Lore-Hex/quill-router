@@ -3,6 +3,7 @@ package settlelog
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -1095,6 +1096,20 @@ func TestARecordHeldPastMaxExtensionComesBack(t *testing.T) {
 	})
 }
 
+// TestOnlyTheRecordThatComesAgainIsForgotten: and not another that was left of
+// the same lease, which a stop has to give back.
+func TestOnlyTheRecordThatComesAgainIsForgotten(t *testing.T) {
+	first, second := &pubsub.Message{ID: "1", OrderingKey: "la"}, &pubsub.Message{ID: "2", OrderingKey: "la"}
+	s := &Subscription{outstanding: map[*pubsub.Message]bool{first: true, second: true}}
+	for _, m := range []*pubsub.Message{first, second} {
+		s.left = append(s.left, leftRecord{msg: m, by: time.Now().Add(24 * time.Hour)})
+	}
+	s.dropLapsed("1")
+	if !maps.Equal(s.outstanding, map[*pubsub.Message]bool{second: true}) || len(s.left) != 1 || s.left[0].msg != second {
+		t.Fatalf("outstanding %v, left %v; want the second alone", s.outstanding, s.left)
+	}
+}
+
 // TestARecordLeftToTheLogIsKeptOnce: a member that leaves a record each time
 // that it comes keeps it until maxExtension has passed since, or until it
 // comes again if that is sooner, as after a slow handler. It stops at once, and
@@ -1120,6 +1135,9 @@ func TestARecordLeftToTheLogIsKeptOnce(t *testing.T) {
 			publish("lb", "lb#2")
 		}()
 		s := Subscribe(f.client, f.sub, -1)
+		// The library waits for no handler, so what comes back at once is ours to
+		// give back.
+		s.sub.ReceiveSettings.ShutdownOptions.Timeout = -1
 		handlers := []time.Duration{time.Second, 12 * time.Second, 0} // of la#1, each time
 		var got []string
 		var stopped time.Time
