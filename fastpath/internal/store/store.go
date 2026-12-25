@@ -76,6 +76,10 @@ func (c Config) AllowanceAt(tier int64) int64 {
 // MaxSetting bounds every duration in Config.
 const MaxSetting = 7 * 24 * time.Hour
 
+// MaxSkew bounds Config.Skew. A refill cannot know the allowance that the nodes
+// run with, so it takes a tick only this long after the fence.
+const MaxSkew = time.Minute
+
 // Store reads and writes the spike's database through client, which its
 // caller opens and closes.
 type Store struct {
@@ -139,6 +143,9 @@ func New(client *spanner.Client, cfg Config) (*Store, error) {
 			return nil, errors.New("store: Window, Skew, PublishDeadline, MaxLife and Grace must be whole microseconds, " +
 				"at most MaxSetting")
 		}
+	}
+	if cfg.Skew > MaxSkew {
+		return nil, errors.New("store: the skew must be at most MaxSkew")
 	}
 	// The ratios §4.5 rests on, which also keep the grace more than twice
 	// the skew: an auditor whose clock is at most the skew fast takes a tick
