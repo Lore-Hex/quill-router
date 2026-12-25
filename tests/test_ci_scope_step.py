@@ -307,6 +307,7 @@ def test_a_snapshot_already_on_main_runs_the_complete_matrix_whatever_its_parent
     assert output_value(scope_repo, "base_pending") == "false"
     assert "is its own base" in scope_repo.last.stdout
     assert scope_repo.flags == ALL
+    assert output_value(scope_repo, "post_cutover_tests") == ""  # The whole suite.
 
 
 @pytest.mark.parametrize(("event", "runs"), [
