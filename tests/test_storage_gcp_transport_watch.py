@@ -58,7 +58,7 @@ class _Credentials(ga_credentials.Scoped, ga_credentials.Credentials):
     def refresh(self, request: Any) -> None:
         control = self._control
         control.entered.set()
-        if not control.release.wait(10):
+        if not control.release.wait(HANG):
             raise AssertionError("the test never released the refresh")
         if control.error is not None:
             raise control.error

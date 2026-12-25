@@ -544,22 +544,26 @@ def test_saturated_executor_does_not_delay_exit_or_atexit(close: bool) -> None:
     code = """
 import atexit
 import threading
+import time
 from trusted_router.post_commit import PostCommitExecutor, WORKERS, MAX_IN_FLIGHT
 pool = PostCommitExecutor()
 entered = threading.Barrier(WORKERS + 1)
 release = threading.Event()
 def blocked():
-    entered.wait(timeout=5)
+    entered.wait(timeout=120)
     release.wait()
 for _ in range(WORKERS):
     pool.submit(blocked)
-entered.wait(timeout=5)
+entered.wait(timeout=120)
 for _ in range(MAX_IN_FLIGHT - WORKERS):
     pool.submit(release.wait)
 assert pool.in_flight == MAX_IN_FLIGHT
 atexit.register(lambda: print("ATEXIT_FLUSHED", flush=True))
 print("READY", flush=True)
 input()
+def wait(*args, **kwargs):
+    print("WAITED", flush=True)
+threading.Condition.wait = threading.Event.wait = threading.Thread.join = time.sleep = wait
 """
     if close:
         code += "pool.close()\n"
@@ -570,13 +574,14 @@ input()
     ) as process:
         try:
             assert process.stdout is not None
-            assert select.select([process.stdout], [], [], 20)[0], "child never became ready"
+            assert select.select([process.stdout], [], [], HANG)[0], "child never became ready"
             assert process.stdout.readline().strip() == "READY"
-            # Startup/import time is unrelated to exit latency. Only now let
-            # the saturated child reach close and ordinary finalization.
-            stdout, stderr = process.communicate(input="\n", timeout=0.5)
+            # Only now let the saturated child reach close and ordinary
+            # finalization. Its workers never end, so an exit that joined them
+            # would hang; one that waited a while for them prints WAITED.
+            stdout, stderr = process.communicate(input="\n", timeout=HANG)
             assert process.returncode == 0, stderr
-            assert "ATEXIT_FLUSHED" in stdout
+            assert stdout.split() == ["ATEXIT_FLUSHED"]
         finally:
             if process.poll() is None:
                 process.kill()

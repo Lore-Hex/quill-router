@@ -1659,22 +1659,20 @@ def test_answers_replay_restores_previous_store_and_pins_budget_clock(
         assert clock.monotonic() == 123.75
 
     outbox_case = next(c for c in corpus if c.tag == "boundary:memory_cap:over:outbox")
-    delayed = [False]
+    delayed = [0.0]
+    real_monotonic = time.monotonic
 
     def _delayed_enqueue(outbox: Any, row: Any, deadline: float) -> None:
-        if not delayed[0]:
-            delayed[0] = True
-            time.sleep(0.55)
+        delayed[0] = 0.55
         real_enqueue(outbox, row, deadline)
 
     with monkeypatch.context() as mp:
         for mod in (handler, storage_gcp_async_settle, storage_gcp_io):
             mp.setattr(mod, "time", time)
         mp.setattr(handler, "enqueue", _delayed_enqueue)
-        t0 = time.perf_counter()
+        mp.setattr(time, "monotonic", lambda: real_monotonic() + delayed[0])
         recs = _collect([outbox_case])
-        elapsed = time.perf_counter() - t0
-    assert delayed[0] and elapsed >= 0.50
+    assert delayed[0]
     assert len(recs) == 1 and recs[0]["status"] == 202 and recs[0]["handoff"] == "outbox"
 
 
