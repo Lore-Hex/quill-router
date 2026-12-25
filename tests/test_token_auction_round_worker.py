@@ -12,7 +12,6 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -47,6 +46,23 @@ from trusted_router.typed_balance import live_credit_summary
 
 # Pool's money path with made-up sellers: see pool_sells_any_model in tests/conftest.py.
 pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
+
+# Only stops a child process that hangs. No test's answer depends on it.
+HANG_GUARD_SECONDS = 120.0
+
+# A child's stop event whose wait only a signal ends, whatever its timeout. A signal
+# that finds the main thread inside Event.wait, holding the event's lock, cannot set the
+# event (round_worker leaves that to its watchdog), so this wait holds none.
+_CHILD_STOP_EVENT = """
+import threading, time
+
+class _Stop(threading.Event):
+    def wait(self, timeout=None):
+        print("WAITS", flush=True)
+        while not self.is_set():
+            time.sleep(0.01)
+        return True
+"""
 
 
 class _NullHealthServer:
@@ -2378,7 +2394,7 @@ def test_round_worker_paused_runs_ten_minutes_with_exchange_down(
 def test_subprocess_sigterm_during_wait_and_during_run(tmp_path: Path) -> None:
     """In a real child process, SIGTERM during wait or during a run exits 0 cleanly and stops new runs."""
     # (a) SIGTERM during wait.
-    wait_script = """
+    wait_script = _CHILD_STOP_EVENT + """
 import sys
 from datetime import UTC, datetime
 from trusted_router.config import Settings
@@ -2421,6 +2437,7 @@ svc = _Svc()
 rc = round_worker.main(
     settings=cfg,
     service=svc,
+    stop_event=_Stop(),
     now=lambda: datetime(2026, 12, 8, 12, 0, 1, 0, tzinfo=UTC),
     health_server_factory=lambda: round_worker.HealthServer(host="127.0.0.1", port=0),
     heartbeat=lambda *_a, **_k: None,
@@ -2442,24 +2459,20 @@ sys.exit(rc)
     )
     try:
         assert proc.stdout is not None
-        first_line = proc.stdout.readline().strip()
-        assert first_line == "TICK=1"
-        t0 = time.monotonic()
+        assert [proc.stdout.readline().strip() for _ in range(2)] == ["TICK=1", "WAITS"]
         proc.send_signal(signal.SIGTERM)
-        out, err = proc.communicate(timeout=5.0)
-        elapsed = time.monotonic() - t0
+        out, err = proc.communicate(timeout=HANG_GUARD_SECONDS)
     except BaseException:
         proc.kill()
         proc.wait()
         raise
     assert proc.returncode == 0, err
-    assert elapsed < 3.0
     assert "DONE rc=0 ticks=1 closed=True" in out
     assert "auction_rounds.stopped" in err
 
     # (b) SIGTERM during an in-flight run: finishes that run, starts no second run, closes, exits 0.
-    run_script = """
-import sys, time
+    run_script = _CHILD_STOP_EVENT + """
+import sys
 from datetime import UTC, datetime, timedelta
 from trusted_router.config import Settings
 from trusted_router.token_auction import round_worker
@@ -2476,6 +2489,7 @@ cfg = Settings(
     auction_database_url="postgresql://user:pw@localhost/auction",
 )
 minute = [0]
+stop = _Stop()
 
 class _Svc:
     def __init__(self):
@@ -2485,7 +2499,7 @@ class _Svc:
     def tick(self, *, budget_seconds=40.0, clock=None):
         self.ticks += 1
         print(f"IN_RUN={self.ticks}", flush=True)
-        time.sleep(0.25)
+        stop.wait()  # The signal comes while this run is in flight.
         self.finished += 1
         minute[0] += 1
         return TickReport(
@@ -2506,6 +2520,7 @@ svc = _Svc()
 rc = round_worker.main(
     settings=cfg,
     service=svc,
+    stop_event=stop,
     now=lambda: datetime(2026, 12, 8, 12, 0, 1, 0, tzinfo=UTC) + timedelta(minutes=minute[0]),
     health_server_factory=lambda: round_worker.HealthServer(host="127.0.0.1", port=0),
     heartbeat=lambda *_a, **_k: None,
@@ -2527,18 +2542,14 @@ sys.exit(rc)
     )
     try:
         assert proc2.stdout is not None
-        started_line = proc2.stdout.readline().strip()
-        assert started_line == "IN_RUN=1"
-        t0 = time.monotonic()
+        assert [proc2.stdout.readline().strip() for _ in range(2)] == ["IN_RUN=1", "WAITS"]
         proc2.send_signal(signal.SIGTERM)
-        out2, err2 = proc2.communicate(timeout=5.0)
-        elapsed2 = time.monotonic() - t0
+        out2, err2 = proc2.communicate(timeout=HANG_GUARD_SECONDS)
     except BaseException:
         proc2.kill()
         proc2.wait()
         raise
     assert proc2.returncode == 0, err2
-    assert elapsed2 < 3.0
     assert "DONE rc=0 ticks=1 finished=1 closed=True" in out2
     assert "auction_rounds.stopped" in err2
 
@@ -2585,7 +2596,7 @@ round_worker.main(
         env=_cold_subprocess_env(empty_dir),
         capture_output=True,
         text=True,
-        timeout=10.0,
+        timeout=HANG_GUARD_SECONDS,
         check=False,
     )
     assert proc.returncode != 0
@@ -2595,7 +2606,7 @@ round_worker.main(
 
 def test_subprocess_idle_does_not_import_storage(tmp_path: Path) -> None:
     """With the market off, a fresh process answers 200 idle and never imports storage."""
-    idle_script = """
+    idle_script = _CHILD_STOP_EVENT + """
 import logging, sys
 from trusted_router.config import Settings
 from trusted_router.token_auction import round_worker
@@ -2622,6 +2633,7 @@ def _make_health():
 
 rc = round_worker.main(
     settings=cfg,
+    stop_event=_Stop(),
     health_server_factory=_make_health,
 )
 assert "trusted_router.storage" not in sys.modules
@@ -2645,13 +2657,14 @@ sys.exit(rc)
         port = int(port_line.removeprefix("PORT="))
         idle_line = proc.stdout.readline().strip()
         assert idle_line == "IDLE_READY"
+        assert proc.stdout.readline().strip() == "WAITS"
 
         status, _, body = _http_request(port, "GET", "/health")
         assert status == 200
         assert json.loads(body) == {"status": "idle"}
 
         proc.send_signal(signal.SIGTERM)
-        out, err = proc.communicate(timeout=5.0)
+        out, err = proc.communicate(timeout=HANG_GUARD_SECONDS)
     except BaseException:
         proc.kill()
         proc.wait()
