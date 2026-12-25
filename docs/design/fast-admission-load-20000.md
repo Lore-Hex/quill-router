@@ -30,23 +30,23 @@ rests on four things nobody has measured:
 
 These need no run to be seen.
 
-- **Four indexes are ordered by time.** Their newest rows all go to one place, or
-  to two, and one server takes all the writes of a place, however many nodes there
-  are:
+- **Four indexes are ordered by time.** Their newest rows all go to one place, and
+  one server takes all the writes of a place, however many nodes there are:
 
   | Index | Its order | Writes at 5,000 a second |
   |---|---|---|
   | `tr_reservation_by_expiry` | settled, expiry | 5,000 at the authorize, and 5,000 rows moved at the settle |
   | `tr_reservation_by_terminal` | settled, time of the end | 5,000 |
   | `tr_generation_by_terminal_at` | time of the end, with the whole payload | 5,000 |
-  | `tr_lease_winners_by_work` | when a pack was finished | about 470 as a pack is written, and 470 rows moved as it is finished |
+  | `tr_lease_winners_by_work` | when a pack was finished | about 470 as it is finished |
 
-  The first and the last have two such places: one for the open reservations and one
-  for the settled, one for the packs that wait and one for the finished. Stage 1
-  shows whether any of these places fills its server on the way to 5,000 a second.
-  One that does not holds at least the writes that it got in the run, which is what
-  is written down: fewer than in the table if the run fell short, and refunds have
-  no rows anyway. If one does, it can be that no single index is to blame: Spanner's
+  The first has two such places, one for the open reservations and one for the
+  settled. The last holds the packs that still wait too, about 470 written and 470
+  taken out a second, but those lie by workspace and can be spread. Stage 1 shows
+  whether any of these places fills its server on the way to 5,000 a second. One
+  that does not holds at least the writes that it got in the run, which is what is
+  written down: fewer than in the table if the run fell short, and refunds have no
+  rows anyway. If one does, it can be that no single index is to blame: Spanner's
   statistics are of splits, with the names of the indexes in each, and one split can
   hold parts of several. Then the run names those that it can be and those that it
   cannot, and what would tell them apart. At which higher rate the others would fill
@@ -203,29 +203,30 @@ with its cause, and is not run again until something was changed.
   run 20, and other errors under one in 1,000. Of the admitted ones' terminals at
   least 99.9% were first sent within a second of the moment they were due, and at
   least 99% had their final answer within ten.
-- **It was finished as fast as it was planned.** This is one measure over the
-  whole way, from the moment a terminal is due in the plan to the time at which
-  the database says that its pack is finished. An answer can come long before
-  that, and a backlog that is looked for between two steps can hide between two
-  others. Every admitted generation due in the counted time is finished at most 60
-  seconds after it was due. And at the end of the counted time those that were due
-  and not finished are at most five seconds' worth of the rate more than at its
-  start. Otherwise a fleet that finishes 96 of 100 passes as long as the run is
-  short. It is worked out afterwards for every generation by its id, so no reading
-  in between can miss one.
+- **It was finished as fast as it was planned.** This is one measure over the whole
+  way, from the moment a terminal is due in the plan to the time at which the
+  database says that its pack is finished. An answer can come long before that, and
+  a backlog that is looked for between two steps can hide between two others. Every
+  admitted generation due in the counted time is finished at most 60 seconds after
+  it was due. And at the end of the counted time those that were due and not
+  finished are at most five seconds' worth of the rate more than at its start, and
+  at least 98.5% of the rate is finished in it. Otherwise a fleet that finishes 98
+  of 100 passes as long as the run is short. It is worked out afterwards for every
+  generation by its id, so no reading in between can miss one.
 - **The money is right.** Before the drain the generators go on asking for every
   terminal until each has its final answer: `recorded` is not one, and one left
   without fails the run. Then, for the whole run and not only the counted time, each
   admitted authorization is compared by its id with the winner that the database
   holds, both ways. What the generator sent, what its final answer said and what the
-  database holds are the same kind and the same charge, without an exception. None
-  is missing, none is there twice, and none is there that no generator had. The
-  lease's own record of the decision, from which a later question is answered when
-  the packs are gone, is there once for each with the same kind and charge, and a
-  settle's names the digest that its winner has. Counts by workspace would let one
-  lost decision and one unexpected one hide each other. The booked charges are the
-  sum of the winners', to the microdollar, and the audit has no problem and no fault
-  usage.
+  database holds are the same kind and the same charge, and for a settle the same
+  digest of its record, which is also worked out anew from the body that is stored,
+  without an exception. None is missing, none is there twice, and none is there that
+  no generator had. The lease's own records of the decision, from which a later
+  question is answered when the packs are gone, agree with the winner: a settle has
+  exactly one `generation` and one `activity`, and a refund exactly one
+  `disposition`. Counts by workspace would let one lost decision and one unexpected
+  one hide each other. The booked charges are the sum of the winners', to the
+  microdollar, and the audit has no problem and no fault usage.
 - **The rows are there.** For every full settle the authorization is settled with
   the winner's charge, and the generation is there once with the same charge. The
   reservation is settled too, with nothing reserved and nothing booked, since the
