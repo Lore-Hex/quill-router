@@ -227,9 +227,13 @@ func TestTheLimitIsTheHeadlinePriceAtTheInstantEqualKept(t *testing.T) {
 		return s.Evaluate(r)
 	}
 	glm := baseRequest()
-	all := s.Evaluate(Request{Model: "z-ai/glm-5.3", RouteType: glm.RouteType,
+	// A Google gateway's request: some hosts are sold from those alone, and a
+	// host the region drops after the price filter is refused in other words.
+	region := "us-central1"
+	glm.Region = &region
+	all := s.Evaluate(Request{Model: "z-ai/glm-5.3", RouteType: glm.RouteType, Region: glm.Region,
 		EstimatedInputTokens: glm.EstimatedInputTokens, At: glm.At})
-	if all.Outcome != Answered || len(all.Candidates) < 5 {
+	if all.Outcome != Answered || len(all.Candidates) < 3 {
 		t.Fatalf("GLM 5.3 unfiltered: %+v", all)
 	}
 	for _, member := range []string{"prompt", "completion"} {
