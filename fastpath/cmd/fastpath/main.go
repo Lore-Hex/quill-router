@@ -57,6 +57,10 @@ func run() error {
 	roles := flag.String("roles", "admission", "the roles to run: admission, auditor, or both, separated by a comma")
 	flag.StringVar(&cfg.Address, "address", "", "an admission node's host and port, as other nodes reach it; an auditor member's own names its row")
 	flag.StringVar(&cfg.Region, "region", "", "the settle log's region")
+	flag.TextVar(&cfg.RegionRange, "region-range", cfg.RegionRange,
+		"the address range of the region's nodes, 10.128.0.0/20 say: the node sees the members in it alone, and does not "+
+			"start unless -address is an IP address in it and a port, an auditor's too "+
+			"(docs/design/fast-admission-regions.md section 5); empty sees every member")
 	database := flag.String("database", "", "the spike's database: projects/P/instances/I/databases/D")
 	keyPath := flag.String("key", "", "a file with the fleet's envelope key, at least 32 bytes")
 	keySecret := flag.String("key-secret", "",
@@ -325,6 +329,9 @@ func parsed(args []string, cfg service.Config) error {
 		return err
 	}
 	if err := service.CheckSpanner(cfg); err != nil {
+		return err
+	}
+	if err := service.CheckRange(cfg); err != nil {
 		return err
 	}
 	if n := cfg.Pending.Workers; n < 1 || n > 64 {
