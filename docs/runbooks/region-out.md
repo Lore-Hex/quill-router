@@ -36,7 +36,7 @@ curl -sfG -H "Authorization: Bearer $(gcloud auth print-access-token)" \
   --data-urlencode aggregation.groupByFields=resource.labels.service_name \
   --data-urlencode aggregation.groupByFields=resource.labels.location \
   --data-urlencode aggregation.groupByFields=metric.labels.response_code |
-  jq -r 'if .executionErrors then error("the reading is not whole") else . end | .timeSeries[] | . as $s | .points[] | [$s.resource.labels.service_name, $s.resource.labels.location, .interval.startTime[11:16], $s.metric.labels.response_code, .value.int64Value] | @tsv' | sort &&
+  jq -r 'if .executionErrors or (.unreachable // [] | length > 0) then error("the reading is not whole") else . end | .timeSeries[] | . as $s | .points[] | [$s.resource.labels.service_name, $s.resource.labels.location, .interval.startTime[11:16], $s.metric.labels.response_code, .value.int64Value] | @tsv' | sort &&
 echo "end of the reading" )
 ```
 
