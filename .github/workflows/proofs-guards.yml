@@ -6,8 +6,9 @@ name: Proofs guard tables
 # that a table lists its spec's guards and was swept against the spec as it
 # is. This checks that the table is true. That takes a model-checking run per
 # guard, so it runs only when proofs/ changes, in twenty-four parts. A guard of
-# AuditorCommit that breaks nothing takes five to ten minutes, by the runner, and
-# with the refill in it a part in sixteen had six of them and ran into its hour.
+# AuditorCommit that breaks nothing takes five to twenty minutes, by the runner,
+# so a part takes twenty minutes to over an hour. The time limit is only for a
+# part that hangs.
 
 on:
   pull_request:
@@ -32,7 +33,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
