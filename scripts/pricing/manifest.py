@@ -184,50 +184,56 @@ def write_discovered_embedding_manifest(
     )
 
 
-def _has_tiers(row: object) -> bool:
-    return isinstance(row, dict) and isinstance(row.get("price_tiers"), list) and len(row["price_tiers"]) > 1
+def _published_tiers(row: object, *, by_hand: bool) -> list[Any]:
+    """The prices by prompt length of a manifest row, if it has any that new
+    data may not replace unseen. A route coming back after being delisted takes
+    the new price, as its old one may be stale."""
+    tiers = row.get("price_tiers") if isinstance(row, dict) else None
+    if not isinstance(tiers, list) or len(tiers) < 2:
+        return []
+    assert isinstance(row, dict)
+    return tiers if by_hand or row.get("routable_reason") != "delisted-upstream" else []
 
 
 def keep_lost_tiers(result: ProviderPricingResult, rows: list[Any], *, by_hand: bool = False) -> None:
-    """Keep the published prices of a model that has a price by prompt length
-    in the manifest's rows and only one price in the fresh result.
+    """Keep the published prices of a model that has more prices by prompt
+    length in the manifest's rows than in the fresh result.
 
-    The first tier alone under-bills every long prompt, and a redesigned page
-    or half an answer looks just like a price change. None of the providers
-    dropped its tiers in the five weeks to 2026-12-25, so a person looks at the
-    first one that does. The fresh result itself takes the old price: the
-    manifest and the snapshot are both written from it. A route coming back
-    after being delisted takes the new price, as its old one may be stale.
+    What is left of the tiers under-bills every long prompt, and a redesigned
+    page or half an answer looks just like a price change. None of the
+    providers dropped a tier in the five weeks to 2026-12-25, so a person looks
+    at the first one that does. The fresh result itself takes the old price: the
+    manifest and the snapshot are both written from it.
 
     by_hand: the provider's module holds the first tier's price as a constant,
-    and only the manifest has the rest. A price that agrees is no news."""
+    and only the manifest has the rest. A price that agrees is no news, and a
+    route that comes back has no fresher one."""
     for row in rows:
-        if not _has_tiers(row) or row.get("routable_reason") == "delisted-upstream":
-            continue
-        model_id = row.get("id")
-        price = result.prices.get(model_id)
-        if price is None or len(price.tiers) != 1:
+        tiers = _published_tiers(row, by_hand=by_hand)
+        price = result.prices.get(row.get("id")) if tiers else None
+        if price is None or len(price.tiers) >= len(tiers):
             continue
         kept = [PriceTier(tier["max_prompt_tokens"], tier["input_token_price_per_m"],
                           tier["output_token_price_per_m"], tier.get("cached_input_token_price_per_m"))
-                for tier in row["price_tiers"]]
+                for tier in tiers]
+        model_id = row["id"]
         result.prices[model_id] = ModelPrice(tiers=kept)
-        if by_hand and price.tiers[0] == replace(kept[0], max_prompt_tokens=None):
+        if by_hand and price.tiers == [replace(kept[0], max_prompt_tokens=None)]:
             continue
         note = (
-            f"kept tiered prices for {model_id}: the new data has a single price; "
-            "if the tiers are really gone, remove price_tiers from the manifest by hand"
+            f"kept tiered prices for {model_id}: the new data has {len(price.tiers)} instead of {len(kept)}; "
+            "if that is right, remove price_tiers from the manifest by hand"
         )
         result.notes.append(note)
         result.price_holds[model_id] = note
 
 
-def require_kept_tiers(before: list[Any], after: list[Any]) -> None:
+def require_kept_tiers(before: list[Any], after: list[Any], *, by_hand: bool = False) -> None:
     """Refuse a manifest whose writer took the tiers from somewhere else than
-    the result, and lost them."""
-    tiered = {row["id"] for row in before if _has_tiers(row) and row.get("routable_reason") != "delisted-upstream"}
-    lost = sorted(row["id"] for row in after if isinstance(row, dict) and row.get("id") in tiered
-                  and not _has_tiers(row) and "input_token_price_per_m" in row)
+    the result, and lost some."""
+    published = {row["id"]: len(tiers) for row in before if (tiers := _published_tiers(row, by_hand=by_hand))}
+    lost = sorted(row["id"] for row in after if isinstance(row, dict) and "input_token_price_per_m" in row
+                  and len(row.get("price_tiers") or [row]) < published.get(row.get("id"), 0))
     if lost:
         raise ValueError("manifest writer dropped the long-prompt price of " + ", ".join(lost))
 

@@ -168,8 +168,8 @@ def _published(pricing: dict) -> dict:
     }
 
 
-NOTE = (f"kept tiered prices for {HAIKU}: the new data has a single price; "
-        "if the tiers are really gone, remove price_tiers from the manifest by hand")
+NOTE = (f"kept tiered prices for {HAIKU}: the new data has 1 instead of 2; "
+        "if that is right, remove price_tiers from the manifest by hand")
 
 
 @pytest.mark.parametrize(("old_tiered", "new_tiered"), [(True, False), (True, True), (False, True), (False, False)])
@@ -221,6 +221,36 @@ def test_a_route_returning_from_delisting_takes_the_new_price(
     assert "price_tiers" not in row
     assert row["input_token_price_per_m"] == 2_000_000
     assert result.price_holds == {}
+
+
+def test_two_tiers_left_of_three_are_no_new_price(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The last tier is missing, so the one before it reads as if it had no end.
+    old = {"id": HAIKU, "display_name": "Saved model", **_manifest_profile(True, 2_000_000)}
+    longest = {"max_prompt_tokens": None, "input_token_price_per_m": 5_000_000,
+               "output_token_price_per_m": 25_000_000, "cached_input_token_price_per_m": 500_000}
+    old["price_tiers"] = [old["price_tiers"][0], {**old["price_tiers"][1], "max_prompt_tokens": 200_000}, longest]
+    row, sold, result = _refresh_once(tmp_path, monkeypatch, old, _new_price(True))
+    assert row == old
+    assert sold is not None
+    assert _published(sold) == _in_snapshot(old)
+    assert result.price_holds == {HAIKU: NOTE.replace("1 instead of 2", "2 instead of 3")}
+    # A writer that takes the tiers from elsewhere fails its provider.
+    with pytest.raises(ValueError, match="dropped the long-prompt price"):
+        require_kept_tiers([old], [{**old, "price_tiers": old["price_tiers"][:2]}])
+
+
+def test_a_returning_route_keeps_the_tiers_that_only_the_manifest_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old = {"id": HAIKU, "display_name": "Saved model", **_manifest_profile(True, 2_000_000),
+           "routable": False, "routable_reason": "delisted-upstream"}
+    row, _, result = _refresh_once(tmp_path, monkeypatch, old, _new_price(False), by_hand=True)
+    assert row["price_tiers"] == old["price_tiers"]
+    assert result.price_holds == {}
+    flat = [{"id": HAIKU, **_manifest_profile(False, 2_000_000)}]
+    require_kept_tiers([old], flat)
+    with pytest.raises(ValueError, match="dropped the long-prompt price"):
+        require_kept_tiers([old], flat, by_hand=True)
 
 
 @pytest.mark.parametrize("reason", ["provider-canary-failed", "operator-safety-hold"])

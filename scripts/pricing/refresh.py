@@ -1626,9 +1626,10 @@ def _write_provider_manifests(
             if isinstance(before_raw, dict) and isinstance(before_raw.get("models"), list):
                 before_rows = before_raw["models"]
 
+        by_hand = getattr(module, "TIERS_KEPT_BY_HAND", False)
         try:
             if before_rows is not None:
-                keep_lost_tiers(result, before_rows, by_hand=getattr(module, "TIERS_KEPT_BY_HAND", False))
+                keep_lost_tiers(result, before_rows, by_hand=by_hand)
             raw_notes = hook(result)
             after_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
             after_rows = after_raw.get("models") if isinstance(after_raw, dict) else None
@@ -1651,7 +1652,7 @@ def _write_provider_manifests(
                 )
                 if guarded is before_rows:
                     raise ValueError("manifest writer triggered mass-prune guard")
-                require_kept_tiers(before_rows, after_rows)
+                require_kept_tiers(before_rows, after_rows, by_hand=by_hand)
             if raw_notes is not None:
                 notes.extend(str(note) for note in raw_notes)
         except Exception as exc:
