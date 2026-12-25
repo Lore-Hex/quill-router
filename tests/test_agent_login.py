@@ -199,11 +199,11 @@ def test_signed_in_agent_flow_pending_key_pending_again(client: TestClient) -> N
     assert exchanged.status_code == 200, exchanged.text
     payload = exchanged.json()
     assert payload["key"].startswith("sk-tr-v1-")
-    assert set(payload) == {"key", "data"}
-    assert payload["data"]["workspace_id"] == ws_id
+    assert set(payload) == {"key"}
 
     key = STORE.get_key_by_raw(payload["key"])
     assert key is not None
+    assert (key.workspace_id, key.creator_user_id) == (ws_id, user_id)
     assert key.name == "Claude Code"
     assert key.management is False
     assert key.limit_microdollars == 30_000
@@ -472,6 +472,7 @@ def test_cancel_edited_limit_html_name_and_validation(client: TestClient) -> Non
     cancel_resp = client.get(str(cancel_link["href"]))
     assert cancel_resp.status_code == 200
     assert "Cancelled. You can close this page." in cancel_resp.text
+    assert "If you approved this link before, your agent can still pick up that key" in cancel_resp.text
     assert client.post("/v1/auth/keys", json={"code_verifier": "xss-verifier-" + "a" * 35}).status_code == 202
 
     # Edited limit (and forged usage_limit_type is forced to None).
@@ -480,6 +481,13 @@ def test_cancel_edited_limit_html_name_and_validation(client: TestClient) -> Non
     page_u = client.get("/auth/agent", params={"code_challenge": challenge_u, "name": "Custom Agent"})
     assert page_u.status_code == 200
     consent_u_id = _hidden_input(page_u.text, "consent")
+    # The limit is this key's only bound: it can't be left out, and a refusal keeps the page usable.
+    for bad_limit in ("", "none", "-1", "10001"):
+        refused = client.post(
+            "/auth/approve",
+            data={"consent": consent_u_id, "csrf_token": _hidden_input(page_u.text, "csrf_token"), "limit": bad_limit},
+        )
+        assert refused.status_code == 400, bad_limit
     assert (
         client.post(
             "/auth/approve",
@@ -572,6 +580,31 @@ def test_disabled_user_cannot_approve_or_exchange(client: TestClient) -> None:
     exchanged = client.post("/v1/auth/keys", json={"code_verifier": verifier_after})
     assert exchanged.status_code == 403
     assert STORE.list_keys(STORE.list_workspaces_for_user(user_id)[0].id) == []
+
+
+def test_admin_removed_after_approving_gets_no_key(client: TestClient) -> None:
+    verifier = "removed-admin-" + "r" * 32
+    owner = STORE.ensure_user("workspace-owner@example.test")
+    workspace_id = STORE.list_workspaces_for_user(owner.id)[0].id
+    STORE.add_members(workspace_id, ["removed-admin@example.test"], "admin")
+    session_raw, user_id, _ = _session_for("removed-admin@example.test", workspace_id=workspace_id)
+    client.cookies.set("tr_session", session_raw)
+    page = client.get("/auth/agent", params={"code_challenge": _pkce_challenge(verifier)})
+    assert page.status_code == 200, page.text
+    approved = client.post(
+        "/auth/approve",
+        data={
+            "consent": _hidden_input(page.text, "consent"),
+            "csrf_token": _hidden_input(page.text, "csrf_token"),
+            "limit": "10000",
+        },
+        follow_redirects=False,
+    )
+    assert approved.status_code == 302
+
+    STORE.remove_members(workspace_id, [user_id])
+    assert client.post("/v1/auth/keys", json={"code_verifier": verifier}).status_code == 403
+    assert STORE.list_keys(workspace_id) == []
 
 
 # 2. New Google and GitHub sign-ups return to /auth/agent with starter credit and no management key
@@ -1020,19 +1053,19 @@ def test_create_oauth_authorization_code_raw_code_all_backends(backend: str) -> 
 # 5. The spending limit is the key's only restriction
 
 
-def test_key_runs_every_model_and_stops_at_its_limit(client: TestClient) -> None:
+def test_key_is_not_bound_to_low_cost_models_and_stops_at_its_limit(client: TestClient) -> None:
     raw, _, _, _ = _approve_agent(client, verifier="limit-verifier-" + "l" * 30, balance_microdollars=5_000_000)
     key = STORE.get_key_by_raw(raw)
     assert key is not None
 
-    def authorize(model: str, max_tokens: int) -> Any:
+    def authorize(model: str, max_tokens: int, input_tokens: int = 32) -> Any:
         return client.post(
             "/internal/gateway/authorize",
             json={
                 "api_key_lookup_hash": key.lookup_hash,
                 "model": model,
                 "route_type": "chat.completions",
-                "estimated_input_tokens": 32,
+                "estimated_input_tokens": input_tokens,
                 "max_tokens": max_tokens,
             },
         )
@@ -1040,12 +1073,42 @@ def test_key_runs_every_model_and_stops_at_its_limit(client: TestClient) -> None
     dearest = max(
         (m for m in catalog.MODELS.values() if m.provider == "anthropic" and m.supports_chat),
         key=lambda m: m.completion_price_microdollars_per_million_tokens,
+    ).id
+    # A coding agent's first request has a long prompt and leaves room for a long answer.
+    first = authorize(AGENT_STARTER_MODEL, 32_000, input_tokens=30_000)
+    assert first.status_code == 200, first.text
+    released = client.post(
+        "/internal/gateway/refund",
+        json={"authorization_id": first.json()["data"]["authorization_id"]},
     )
-    assert authorize(AGENT_STARTER_MODEL, 64).status_code == 200
-    assert authorize(dearest.id, 16).status_code == 200
-    # The workspace has $5, but the key may spend only $0.03.
-    refused = authorize(dearest.id, 30_000)
+    assert released.status_code == 200, released.text
+
+    # The workspace has $5, but the key may spend only $0.03: too much at once ...
+    refused = authorize(dearest, 30_000)
     assert refused.status_code == 402, refused.text
+    assert refused.json()["error"]["type"] == "key_limit_exceeded"
+
+    # ... and little by little.
+    spent = 0
+    for number in range(100):
+        allowed = authorize(dearest, 200)
+        if allowed.status_code != 200:
+            break
+        settled = client.post(
+            "/internal/gateway/settle",
+            json={
+                "authorization_id": allowed.json()["data"]["authorization_id"],
+                "actual_input_tokens": 32,
+                "actual_output_tokens": 200,
+                "request_id": f"limit-{number}",
+                "elapsed_seconds": 0.5,
+            },
+        )
+        assert settled.status_code == 200, settled.text
+        spent += settled.json()["data"]["cost_microdollars"]
+    assert allowed.status_code == 402
+    assert allowed.json()["error"]["type"] == "key_limit_exceeded"
+    assert 15_000 < spent <= 30_000
 
 
 def test_agent_pages_excluded_from_openapi_and_202_documented() -> None:
@@ -1344,7 +1407,7 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
 
             # Step 2 after approval: writes .env, removes verifier, prints ZERO key material.
             step2_after = subprocess.run(  # noqa: S603
-                [shell_path, "-c", finish_cmd],
+                [shell_path, "-c", f"set -C\n{finish_cmd}"],
                 cwd=work,
                 env=shell_env,
                 capture_output=True,
@@ -1385,6 +1448,19 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
             )
             assert loaded.returncode == 0, (shell_path, loaded.stderr)
             assert loaded.stdout == "" and loaded.stderr == ""
+
+            # The command line program uses .env.local where there is one: the same line reads it.
+            local_only = work / "local-only"
+            local_only.mkdir()
+            for others in (None, "OTHER=1", "TRUSTEDROUTER_API_KEY=older\nOTHER=1"):
+                (local_only / ".env.local").write_text("TRUSTEDROUTER_API_KEY=sk-local\n", encoding="utf-8")
+                if others is not None:
+                    (local_only / ".env").write_text(others, encoding="utf-8")
+                from_local = subprocess.run(  # noqa: S603
+                    [shell_path, "-c", f'{loader_cmd} && test "$TRUSTEDROUTER_API_KEY" = sk-local'],
+                    cwd=local_only, env=shell_env, capture_output=True, text=True, check=False,
+                )
+                assert (from_local.returncode, from_local.stdout, from_local.stderr) == (0, "", ""), (shell_path, others)
 
             # The minted key from .env actually authenticates against the real server.
             with httpx.Client(trust_env=False) as http:

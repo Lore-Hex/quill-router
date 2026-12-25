@@ -69,9 +69,11 @@ AGENT_NAME_MAX_LENGTH = 60
 AGENT_KEY_LIMIT_TEXT = "0.03"
 # All the key may do is run models: no profile and no balance.
 AGENT_KEY_SCOPES = [SCOPE_INFERENCE]
-AGENT_STARTER_MODEL = "trustedrouter/cheap"
+# One model with one low price. A router model such as trustedrouter/cheap is estimated at its
+# dearest route, which is too much for this key with an ordinary coding prompt.
+AGENT_STARTER_MODEL = "anthropic/claude-haiku-5.5"
 AGENT_SIGNUP_COMMAND = "npx -y @lore-hex/trusted-router@latest login"
-AGENT_LOAD_KEY_COMMAND = """export TRUSTEDROUTER_API_KEY="$(sed -n 's/^TRUSTEDROUTER_API_KEY=//p' .env | tail -n 1)\""""
+AGENT_LOAD_KEY_COMMAND = """export TRUSTEDROUTER_API_KEY="$(sed -n 's/^TRUSTEDROUTER_API_KEY=//p' .env .env.local 2>/dev/null | tail -n 1)\""""
 RESET_INTERVALS = {"daily", "weekly", "monthly"}
 OAUTH_FUNDING_AMOUNTS = {"5", "20", "100"}
 OAUTH_DEFAULT_FUNDING_AMOUNT = "20"
@@ -173,7 +175,7 @@ def register_oauth_key_routes(router: APIRouter) -> None:
         return HTMLResponse(
             render_template(
                 "auth/agent_done.html",
-                page_title="Nothing was shared" if cancelled else "Done",
+                page_title="Cancelled" if cancelled else "Done",
                 cancelled=cancelled,
             ),
             headers={"Cache-Control": "no-store"},
@@ -287,6 +289,10 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                 if posted_limit_present
                 else None
             )
+            agent_consent = _is_agent_consent(consent)
+            if agent_consent and posted_limit_present and posted_limit is None:
+                # An empty limit means "no limit" on the ordinary page; this key always has one.
+                raise api_error(400, "limit is required", ErrorType.BAD_REQUEST)
             posted_reset_present = "usage_limit_type" in form
             posted_reset = _limit_reset(form.get("usage_limit_type")) if posted_reset_present else None
             consumed = STORE.consume_consent_request(
@@ -297,7 +303,6 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             )
             if consumed is None:
                 raise api_error(400, "Consent request is expired or already used", ErrorType.BAD_REQUEST)
-            agent_consent = _is_agent_consent(consumed)
             limit_microdollars = consumed.limit_microdollars
             limit_reset = consumed.limit_reset
             if consumed.client_app_id:
@@ -417,6 +422,9 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             user = STORE.get_user(code.user_id) if code.user_id else None
             if user is not None and user.disabled:
                 raise api_error(403, "Invalid or expired authorization code", ErrorType.FORBIDDEN)
+            # An approval waits longer than an ordinary code: whoever gave it must still manage the workspace.
+            if agent_exchange and not STORE.user_can_manage(code.user_id or "", code.workspace_id):
+                raise api_error(403, "Invalid or expired authorization code", ErrorType.FORBIDDEN)
             # Quiesce: a pre-pause OAuth code must not mint a key during pause.
             # If the workspace is paused at collection time, the approval is used
             # up (same as the ordinary flow) and the user approves the link again.
@@ -445,10 +453,12 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                 headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
             )
         code, raw_key, key, user = minted
-        payload: dict[str, Any] = {"key": raw_key, "data": key_shape(key)}
+        payload: dict[str, Any] = {"key": raw_key}
         if not agent_exchange:
+            # An agent's program gets the key and nothing about the account.
             payload["user_id"] = code.user_id
             payload["identity"] = await enriched_identity_payload(user, code.workspace_id)
+            payload["data"] = key_shape(key)
         return JSONResponse(
             payload, headers={"Cache-Control": "no-store", "Pragma": "no-cache"}
         )
@@ -1274,9 +1284,9 @@ def agent_auth_md(settings: Settings) -> str:
         [
             "# Get a TrustedRouter API key",
             "",
-            "1. If `TRUSTEDROUTER_API_KEY` is already set in the environment or `.env`, use it and stop.",
+            "1. If `TRUSTEDROUTER_API_KEY` is already set in the environment, `.env` or `.env.local`, use it and stop.",
             f"2. Otherwise run `{AGENT_SIGNUP_COMMAND}` and show your user the link it prints.",
-            f"3. After they approve in the browser, run `{AGENT_SIGNUP_COMMAND}` again. The key is saved to `.env`.",
+            f"3. After they approve in the browser, run `{AGENT_SIGNUP_COMMAND}` again. The key is saved to `.env` (`.env.local` if the project has one).",
             "",
             "## Without Node (`openssl` and `curl`)",
             "",
@@ -1290,14 +1300,14 @@ def agent_auth_md(settings: Settings) -> str:
             f'echo "https://{domain}/auth/agent?code_challenge=$challenge&name=my-agent"',
             "```",
             "",
-            "Run this once: each run makes a new link, and the old one stops working.",
+            "Run this once: after another run, only the new link leads to a key.",
             "",
             "Show the link to your user. After they approve:",
             "",
             "```bash",
             verifier_file,
             # First see that the key can be saved: it is given out only once.
-            '([ -f .env ] || [ ! -e .env ] || { echo ".env is not a regular file"; false; }) && (umask 077 && true >> .env) &&',
+            '([ -f .env ] || [ ! -e .env ] || { echo ".env is not a regular file"; false; }) && (umask 077 && touch .env) && [ -w .env ] &&',
             f"""answer=$(curl -sS -w '\\n%{{http_code}}' https://{domain}/v1/auth/keys -H 'Content-Type: application/json' -d "{{\\"code_verifier\\":\\"$(cat "$file")\\"}}") &&""",
             r"""key=$(printf '%s\n' "$answer" | sed -n 's/.*"key" *: *"\(sk-[^"]*\)".*/\1/p') &&""",
             'if [ -n "$key" ]; then',
@@ -1311,13 +1321,13 @@ def agent_auth_md(settings: Settings) -> str:
             "",
             "## What the key may do",
             "",
-            f"- It can call every model on `{api_base}` until it has spent `$0.03`. Start with a low-cost model such as `{AGENT_STARTER_MODEL}`: a request that could cost more than what is left is refused.",
+            f"- It can call every model on `{api_base}` and has a spending limit of `$0.03`. Start with a low-cost model such as `{AGENT_STARTER_MODEL}`: a request is refused when its estimated cost is more than what is left.",
             f"- Your user can set another limit on the approval page, and change the limit or revoke the key later at {keys_url}.",
             "",
             "## Rules",
             "",
             "- Never print or log the API key.",
-            "- Never commit `.env`.",
+            "- Never commit `.env` or `.env.local`.",
             "- Never open the approval link, sign in, or approve on the user's behalf.",
             "",
         ]

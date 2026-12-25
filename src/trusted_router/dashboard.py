@@ -3766,10 +3766,15 @@ def _env() -> Environment:
     env.globals["gateway_hop_claim"] = GATEWAY_HOP_CLAIM
     env.globals["vendor_exclusion_claim"] = VENDOR_EXCLUSION_CLAIM
     env.globals["starter_credit_offer"] = STARTER_CREDIT_OFFER
-    from trusted_router.routes.oauth_keys import AGENT_LOAD_KEY_COMMAND, AGENT_SIGNUP_COMMAND
+    from trusted_router.routes.oauth_keys import (
+        AGENT_LOAD_KEY_COMMAND,
+        AGENT_SIGNUP_COMMAND,
+        AGENT_STARTER_MODEL,
+    )
 
     env.globals["agent_signup_command"] = AGENT_SIGNUP_COMMAND
     env.globals["agent_load_key_command"] = AGENT_LOAD_KEY_COMMAND
+    env.globals["agent_starter_model"] = AGENT_STARTER_MODEL
     # Callable, not a value: this env is lru_cached and shared across
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
@@ -7173,7 +7178,7 @@ def _llms_agent_key(domain: str) -> list[str]:
     return [
         "## Get an API key in one command",
         f"If `TRUSTEDROUTER_API_KEY` is not set, run `{AGENT_SIGNUP_COMMAND}` and show your user the link it prints.",
-        f"After they approve, run `{AGENT_SIGNUP_COMMAND}` again to save the key to `.env`. Unless your user changes it, the key may spend $0.03. Start with a low-cost model such as `{AGENT_STARTER_MODEL}`.",
+        f"After they approve, run `{AGENT_SIGNUP_COMMAND}` again to save the key to `.env` (`.env.local` if the project has one). The key has a spending limit of $0.03 unless your user changes it. Start with a low-cost model such as `{AGENT_STARTER_MODEL}`; a request is refused when its estimated cost is more than what is left.",
         f"Then load it into the shell without printing it: `{AGENT_LOAD_KEY_COMMAND}`",
         f"Without Node, or for full rules: [Agent auth guide](https://{domain}/auth.md)",
         "",

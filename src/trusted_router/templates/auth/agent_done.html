@@ -2,9 +2,9 @@
 {% block body %}
 {% if cancelled %}
 <h1>Cancelled. You can close this page.</h1>
-<p>This request got no API key.</p>
+<p>You didn't approve a key this time. If you approved this link before, your agent can still pick up that key for an hour after that; you can then revoke it in your console.</p>
 <div class="actions">
-  <a class="btn secondary" href="/">Return home</a>
+  <a class="btn secondary" href="/console/api-keys">Manage keys in console</a>
 </div>
 {% else %}
 <h1>Done. Go back to your agent.</h1>
