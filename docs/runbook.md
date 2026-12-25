@@ -471,7 +471,7 @@ The public-surface companion starts only after the locked convergence job
 finishes and also runs **inside** the gcp reservation: it imports the same
 fence, `public_surface.sh` asserts it, and `finalize-cloud` releases the lease
 only after the companion finishes. It cannot move outside the lease, because it
-changes the load balancer behind `trustedrouter.com`
+switches live traffic on the service behind `trustedrouter.com`
 ([why](design/per-component-leases.md#the-public-surface-step)).
 
 ### Holding regional traffic during an incident

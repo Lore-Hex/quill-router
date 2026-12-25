@@ -248,19 +248,26 @@
   // for the running release. The release also accepts any fingerprint the
   // provider has signed into its production history, as the provider's own apps
   // do. `providerResult` is what the enclave check above concluded. Green only
-  // when the enclave the gateway accepts is one a public record approves, and
-  // this page checks no history signature itself: NYTE's record ('verified')
-  // exists only after NYTE verified that signature, while the provider's
-  // published approval file ('pending') carries none.
-  function gatewayVerdict(pin, livePcr0, providerResult) {
+  // when the enclave the gateway accepts is one a public record approves. This
+  // page checks no history signature itself, so an enclave other than the
+  // release's own build is green only when NYTE's record for that very
+  // fingerprint states that NYTE verified the signature (`historyVerified`).
+  function gatewayVerdict(pin, livePcr0, providerResult, historyVerified) {
     if (!livePcr0) return 'incomplete';
     const approved = providerResult === 'verified' || providerResult === 'pending';
     if (pin !== livePcr0) {
-      if (providerResult === 'verified') return 'signed';
-      return providerResult === 'pending' ? 'approved' : 'pending';
+      if (!approved) return 'pending';
+      return providerResult === 'verified' && historyVerified === true ? 'signed' : 'approved';
     }
     if (approved) return 'verified';
     return providerResult === 'mismatch' ? 'unapproved' : 'unchecked';
+  }
+
+  // Whether NYTE's record states that NYTE verified the provider's signature on
+  // exactly this fingerprint.
+  function historyVerified(record, pcr0) {
+    const evidence = (record && record.evidence) || {};
+    return evidence.history_verified === true && typeof evidence.pcr0 === 'string' && evidence.pcr0.toLowerCase() === pcr0;
   }
 
   // The source commit of a running gateway image. The image tag alone is not
@@ -276,7 +283,7 @@
     return commit;
   }
 
-  const api = {cbor, verifyAttestation, verifyGatewayToken, verdict, gatewayVerdict, releaseCommit, fromBase64, AWS_NITRO_ROOT_SHA256, GOOGLE_KEYS};
+  const api = {cbor, verifyAttestation, verifyGatewayToken, verdict, gatewayVerdict, historyVerified, releaseCommit, fromBase64, AWS_NITRO_ROOT_SHA256, GOOGLE_KEYS};
   if (typeof module !== 'undefined') module.exports = api;
   if (typeof document === 'undefined') return;
 
@@ -336,8 +343,8 @@
   const gateway = gate && panel(gate, {
     verified: ['Gateway attested, and built to accept this enclave', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} fingerprint recorded for that release is the one ${name}’s enclave reports right now.`],
     signed: ['Gateway attested, and accepts this enclave as a signed release', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} build recorded for that release is a different one, and the release also accepts every fingerprint ${name} has signed into its production history, as ${name}’s own apps do. The enclave answering now matches NYTE’s newer rebuild, whose ${name} signature NYTE verified.`, 'verified'],
-    approved: ['Gateway attested, and accepts this enclave if it is signed', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} build recorded for that release is a different one. The enclave answering now matches the fingerprint ${name} published for production, and the release accepts it if that fingerprint is in ${name}’s signed production history, which this page does not check.`, 'pending'],
-    pending: ['Gateway attested, and not built for this enclave', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} fingerprint recorded for that release is not the one ${name}’s enclave reports right now, and the check above did not match that enclave to ${name}’s published approval or NYTE’s rebuild. The release accepts it only if ${name} has signed it into its production history, which this page does not check.`],
+    approved: ['Gateway attested, and accepts this enclave if it is signed', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} build recorded for that release is a different one. The enclave answering now matches a public record of ${name}’s production fingerprint, and the release accepts it if ${name} has signed that fingerprint into its production history, which this page does not check.`, 'pending'],
+    pending: ['Gateway attested, not matched to this enclave', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} fingerprint recorded for that release is not the one ${name}’s enclave reports right now. The release accepts that enclave only if ${name} has signed it into its production history, which this page does not check.`],
     unapproved: ['Gateway attested, enclave not verified', `NYTE’s gateway is running a published release inside sealed hardware, and that release is built to accept the ${name} enclave answering now. That enclave did not pass the check above.`, 'mismatch'],
     unchecked: ['Gateway attested, enclave check incomplete', `NYTE’s gateway is running a published release inside sealed hardware, and that release is built to accept the ${name} enclave answering now. The check above could not finish comparing that enclave with the public records.`, 'incomplete'],
     mismatch: ['Gateway not verified', 'NYTE’s gateway did not pass the check.'],
@@ -405,7 +412,7 @@
     compare('provider', providerPcr0, `${name}’s published approval`);
     compare('nyte', nytePcr0, 'the build NYTE reproduced');
     provider.conclude(result);
-    return {pcr0: live.pcr0, result};
+    return {pcr0: live.pcr0, result, historyVerified: historyVerified(reproduced, live.pcr0)};
   }
 
   // What NYTE's gateway is running, and which enclave it is built to accept.
@@ -426,7 +433,7 @@
       stage = 'pin';
       const pin = fingerprint(await json(sources.pin.replace('{commit}', commit)), 'pcr0');
       if (!pin) throw new Error('the release has no fingerprint record');
-      const result = gatewayVerdict(pin, live && live.pcr0, live && live.result);
+      const result = gatewayVerdict(pin, live && live.pcr0, live && live.result, live && live.historyVerified);
       const [state, text] = {
         incomplete: ['ok', `Read the ${name} fingerprint this release accepts`],
         signed: ['ok', `Accepts the ${name} enclave running now as a release ${name} signed`],

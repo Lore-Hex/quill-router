@@ -148,14 +148,20 @@ async function gatewayControls() {
 
   // Green needs both: the gateway accepts the live enclave, and a public record approves it.
   // A release also accepts what the provider signed. An enclave other than the release's
-  // own build is green only when it matches NYTE's record (signature checked by NYTE); a
-  // match with the provider's unsigned approval file stays pending; anything else is not claimed.
-  assert.deepEqual(['incomplete', 'signed', 'approved', 'pending', 'pending', 'verified', 'verified', 'unapproved', 'unchecked'], [
-    verifier.gatewayVerdict('aa', null, undefined), verifier.gatewayVerdict('aa', 'bb', 'verified'), verifier.gatewayVerdict('aa', 'bb', 'pending'),
+  // own build is green only when it matches NYTE's record and that record states the
+  // signature was verified; any other match stays pending; anything else is not claimed.
+  assert.deepEqual(['incomplete', 'signed', 'approved', 'approved', 'approved', 'pending', 'pending', 'verified', 'verified', 'unapproved', 'unchecked'], [
+    verifier.gatewayVerdict('aa', null, undefined), verifier.gatewayVerdict('aa', 'bb', 'verified', true),
+    verifier.gatewayVerdict('aa', 'bb', 'verified', false), verifier.gatewayVerdict('aa', 'bb', 'verified', 'true'), verifier.gatewayVerdict('aa', 'bb', 'pending', true),
     verifier.gatewayVerdict('aa', 'bb', 'mismatch'), verifier.gatewayVerdict('aa', 'bb', 'incomplete'),
     verifier.gatewayVerdict('aa', 'aa', 'verified'), verifier.gatewayVerdict('aa', 'aa', 'pending'),
     verifier.gatewayVerdict('aa', 'aa', 'mismatch'), verifier.gatewayVerdict('aa', 'aa', 'incomplete'),
   ]);
+  // The statement counts only for the fingerprint it was made about.
+  assert.deepEqual([true, false, false, false, false], [
+    {evidence: {pcr0: 'BB', history_verified: true}}, {evidence: {pcr0: 'cc', history_verified: true}},
+    {evidence: {pcr0: 'bb', history_verified: 'true'}}, {evidence: {pcr0: 'bb'}}, null,
+  ].map(record => verifier.historyVerified(record, 'bb')));
   console.log('PASS gateway verifier: genuine accepted; forged, edited, unknown key, unsigned, wrong issuer, wrong audience, debug, expired rejected');
 }
 
@@ -165,7 +171,7 @@ const OK = ['ok', 'ok', 'ok', 'ok'];
 const STOPPED = ['bad', 'waiting', 'waiting', 'waiting'];
 const ATTESTED = 'Gateway attested, and built to accept this enclave';
 const UNCHECKED = {gateway: 'incomplete', gatewayTitle: 'Gateway attested, enclave check incomplete', gatewayStates: ['ok', 'ok', 'ok', 'wait']};
-const HOLDING = {gateway: 'pending', gatewayTitle: 'Gateway attested, and not built for this enclave', gatewayStates: ['ok', 'ok', 'ok', 'wait']};
+const HOLDING = {gateway: 'pending', gatewayTitle: 'Gateway attested, not matched to this enclave', gatewayStates: ['ok', 'ok', 'ok', 'wait']};
 const SIGNED = {gateway: 'verified', gatewayTitle: 'Gateway attested, and accepts this enclave as a signed release', gatewayStates: OK};
 // The provider's approval file carries no signature, so it never turns the gateway panel green.
 const ONCE_SIGNED = {gateway: 'pending', gatewayTitle: 'Gateway attested, and accepts this enclave if it is signed', gatewayStates: ['ok', 'ok', 'ok', 'wait'], gatewayText: 'which this page does not check'};
@@ -178,6 +184,7 @@ const CASES = [
   {name: 'incomplete', label: 'empty NYTE record', nyte: 'null', title: 'Check incomplete', states: ['ok', 'ok', 'ok', 'bad'], ...UNCHECKED},
   // The record on main is ahead of the deployed gateway: the page must not say NYTE has yet to review it.
   {name: 'verified', label: 'gateway release behind the record', pin: OTHER, title: 'Verified just now', states: OK, ...SIGNED, gatewayText: 'NYTE’s newer rebuild'},
+  {name: 'verified', label: 'record without a verified signature', pin: OTHER, history: false, title: 'Verified just now', states: OK, ...ONCE_SIGNED},
   {name: 'pending', label: 'gateway already accepts the newer release', nyte: OTHER, title: 'Approved by Maple, not yet in NYTE’s record', states: ['ok', 'ok', 'ok', 'wait'], gateway: 'verified', gatewayTitle: ATTESTED, gatewayStates: OK},
   // A gateway that accepts an enclave neither record approves is never green.
   {name: 'mismatch', label: 'gateway accepts an unapproved enclave', provider: OTHER, nyte: OTHER, title: 'Not verified', states: ['ok', 'ok', 'bad', 'bad'], gateway: 'mismatch', gatewayTitle: 'Gateway attested, enclave not verified', gatewayStates: ['ok', 'ok', 'ok', 'bad']},
@@ -229,7 +236,7 @@ async function open(browser, width, scenario, height = 1000, options = {}) {
     if (url.includes(`/quill-cloud-proxy/${ELSEWHERE}/`)) return record(route, {pcr0: scenario.elsewhere});
     assert.ok(url.includes('/quill-cloud-proxy/main/'), url);
     const nyte = scenarioValue(scenario, 'nyte', fixture.pcr0);
-    return record(route, nyte && nyte !== 'null' ? {pcr0: nyte, source_commit: SOURCE_COMMIT, eif_sha256: EIF_SHA256, review: 'https://github.com/Lore-Hex/quill-cloud-proxy/issues/1'} : nyte);
+    return record(route, nyte && nyte !== 'null' ? {pcr0: nyte, evidence: {pcr0: nyte, history_verified: scenario.history !== false}, source_commit: SOURCE_COMMIT, eif_sha256: EIF_SHA256, review: 'https://github.com/Lore-Hex/quill-cloud-proxy/issues/1'} : nyte);
   });
   await page.route('https://api.trustedrouter.com/**', route => {
     const token = scenarioValue(scenario, 'token', gatewayToken());

@@ -13,6 +13,7 @@ re-importing helpers.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Annotated, Any
 from urllib.parse import urlencode
@@ -38,6 +39,9 @@ from trusted_router.typed_balance import live_credit_summary
 from trusted_router.views import render_template
 
 logger = logging.getLogger(__name__)
+
+PAYPAL_CAPTURE_PATH = "/console/credits/paypal/capture"
+PAYPAL_ORDER_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 
 
 @dataclass(frozen=True)
@@ -69,6 +73,17 @@ def require_console_context(request: Request, settings: SettingsDep) -> ConsoleC
             raise HTTPException(status_code=302, headers={
                 "Location": "/?" + urlencode({"reason": "signin", "next": target}),
             })
+        if request.method == "GET" and request.url.path == PAYPAL_CAPTURE_PATH:
+            # The buyer has approved the order but PayPal charges them only when
+            # this page captures it. An API checkout can return to a browser with
+            # no session, so keep the order across the sign-in. The capture still
+            # requires the order to belong to the signed-in workspace.
+            order_id = request.query_params.get("token") or ""
+            if PAYPAL_ORDER_ID.fullmatch(order_id):
+                target = f"{PAYPAL_CAPTURE_PATH}?token={order_id}"
+                raise HTTPException(status_code=302, headers={
+                    "Location": "/?" + urlencode({"reason": "signin", "next": target}),
+                })
         raise HTTPException(status_code=302, headers={"Location": "/?reason=signin"})
     session = context.session
     user = context.user

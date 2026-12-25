@@ -133,8 +133,9 @@ gateway watchdog (`tls_health`, `attestation_nonce`) is already gateway-only.
 asserts it, and `finalize-cloud` waits for it, so it runs inside the gcp lease.
 The runbook sentence saying it "remains outside the mutex" was stale and is
 corrected with this change. Moving it outside the lease is **not safe**: it
-mutates gcp production, the load balancer behind `trustedrouter.com`, which
-the two-cloud rule must cover, and which the gateway depends on (E4). It can
+mutates gcp production, the Cloud Run service behind `trustedrouter.com`
+(it moves live traffic; it changes no load-balancer route), which the two-cloud
+rule must cover, and which the gateway depends on (E4). It can
 only become separable as the `public-surface` component of S3, still exclusive
 with the gateway.
 

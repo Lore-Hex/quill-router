@@ -296,20 +296,15 @@ def register_billing_routes(router: APIRouter) -> None:
     ) -> JSONResponse:
         _reject_wallet_only_traditional_billing(principal)
         account = STORE.get_credit_account(principal.workspace.id)
+        credits_page = f"{request_control_origin(request, settings)}/console/credits"
         return JSONResponse(
             {
                 "data": create_payment_method_session(
                     workspace_id=principal.workspace.id,
                     customer_email=_checkout_customer_email(principal),
                     customer_id=account.stripe_customer_id if account else None,
-                    success_url=(
-                        f"{request_control_origin(request, settings)}"
-                        "/billing/payment-methods/success"
-                    ),
-                    cancel_url=(
-                        f"{request_control_origin(request, settings)}"
-                        "/billing/payment-methods"
-                    ),
+                    success_url=f"{credits_page}?payment_method=success",
+                    cancel_url=f"{credits_page}?payment_method=cancel",
                     settings=settings,
                 )
             },

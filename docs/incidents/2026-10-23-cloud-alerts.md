@@ -46,10 +46,10 @@ deadline or cancelled responses. Since 16:55 on 10-23 it again records zero.
   21-24 ms in the hours ending 05:00 (pins off), 11:00 (pins on) and 16:00.
   These are averages; a per-tag p99 is not available from these tables.
 - Deadline plus cancelled responses were 0.08-0.16% of all requests in the
-  shadow windows. That ratio overlaps real incidents (10-14 contention storm
-  0.42%, 10-17 convoy 0.35%), so neither a ratio nor a higher count threshold
-  separates shadow load from the incidents this policy must catch. The
-  threshold is unchanged.
+  shadow windows. The two real incidents this policy must catch were higher
+  but of the same order (10-14 contention storm 0.42%, 10-17 convoy 0.35%).
+  Two incidents are too few to place a ratio threshold in that narrow gap, so
+  the threshold is unchanged.
 
 ## Why the pins outlived the canary
 
