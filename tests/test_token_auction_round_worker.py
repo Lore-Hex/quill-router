@@ -50,10 +50,12 @@ pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
 # Only stops a child process that hangs. No test's answer depends on it.
 HANG_GUARD_SECONDS = 120.0
 
-# A child's stop event whose wait only a signal ends, whatever its timeout. A signal
-# that finds the main thread inside Event.wait, holding the event's lock, cannot set the
-# event (round_worker leaves that to its watchdog), so this wait holds none.
-_CHILD_STOP_EVENT = """
+# For a child that a signal ends. Its stop event waits until the event is set, whatever
+# the timeout. A signal that finds the main thread inside Event.wait, holding the event's
+# lock, cannot set the event, and in production the watchdog then ends the process
+# (round_worker). So this wait holds no lock, and the child has no watchdog, which would
+# also end a child that is only slow.
+_SIGNALLED_CHILD = """
 import threading, time
 
 class _Stop(threading.Event):
@@ -62,6 +64,12 @@ class _Stop(threading.Event):
         while not self.is_set():
             time.sleep(0.01)
         return True
+
+class _NoWatchdog:
+    def arm(self, seconds):
+        pass
+    def close(self):
+        pass
 """
 
 
@@ -296,8 +304,39 @@ def _cold_subprocess_env(empty_dir: Path) -> dict[str, str]:
     return env
 
 
+def _run_child(
+    script: str, empty_dir: Path, *, signal_when: Callable[[Callable[[], str]], None] | None = None,
+) -> tuple[int, str, str]:
+    """Run the script in a new process and return its exit code, output and errors.
+
+    ``signal_when`` reads the child's lines and returns at the moment to send SIGTERM."""
+    empty_dir.mkdir()
+    proc = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", script],
+        cwd=str(empty_dir),
+        env=_cold_subprocess_env(empty_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    hang_guard = threading.Timer(HANG_GUARD_SECONDS, proc.kill)
+    hang_guard.start()
+    try:
+        if signal_when is not None:
+            stdout = proc.stdout
+            assert stdout is not None
+            signal_when(lambda: stdout.readline().strip())
+            proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate()
+    finally:
+        hang_guard.cancel()
+        proc.kill()
+        proc.wait()
+    return proc.returncode, out, err
+
+
 def _http_request(port: int, method: str, path: str) -> tuple[int, str, bytes]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=HANG_GUARD_SECONDS)
     try:
         conn.request(method, path)
         resp = conn.getresponse()
@@ -2394,7 +2433,7 @@ def test_round_worker_paused_runs_ten_minutes_with_exchange_down(
 def test_subprocess_sigterm_during_wait_and_during_run(tmp_path: Path) -> None:
     """In a real child process, SIGTERM during wait or during a run exits 0 cleanly and stops new runs."""
     # (a) SIGTERM during wait.
-    wait_script = _CHILD_STOP_EVENT + """
+    wait_script = _SIGNALLED_CHILD + """
 import sys
 from datetime import UTC, datetime
 from trusted_router.config import Settings
@@ -2438,6 +2477,7 @@ rc = round_worker.main(
     settings=cfg,
     service=svc,
     stop_event=_Stop(),
+    watchdog=_NoWatchdog(),
     now=lambda: datetime(2026, 12, 8, 12, 0, 1, 0, tzinfo=UTC),
     health_server_factory=lambda: round_worker.HealthServer(host="127.0.0.1", port=0),
     heartbeat=lambda *_a, **_k: None,
@@ -2447,31 +2487,17 @@ rc = round_worker.main(
 print(f"DONE rc={rc} ticks={svc.ticks} closed={svc.closed}", flush=True)
 sys.exit(rc)
 """
-    empty_dir = tmp_path / "sigterm_wait"
-    empty_dir.mkdir()
-    proc = subprocess.Popen(  # noqa: S603
-        [sys.executable, "-c", wait_script],
-        cwd=str(empty_dir),
-        env=_cold_subprocess_env(empty_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert proc.stdout is not None
-        assert [proc.stdout.readline().strip() for _ in range(2)] == ["TICK=1", "WAITS"]
-        proc.send_signal(signal.SIGTERM)
-        out, err = proc.communicate(timeout=HANG_GUARD_SECONDS)
-    except BaseException:
-        proc.kill()
-        proc.wait()
-        raise
-    assert proc.returncode == 0, err
+
+    def waits(line: Callable[[], str]) -> None:
+        assert [line(), line()] == ["TICK=1", "WAITS"]
+
+    code, out, err = _run_child(wait_script, tmp_path / "sigterm_wait", signal_when=waits)
+    assert code == 0, err
     assert "DONE rc=0 ticks=1 closed=True" in out
     assert "auction_rounds.stopped" in err
 
     # (b) SIGTERM during an in-flight run: finishes that run, starts no second run, closes, exits 0.
-    run_script = _CHILD_STOP_EVENT + """
+    run_script = _SIGNALLED_CHILD + """
 import sys
 from datetime import UTC, datetime, timedelta
 from trusted_router.config import Settings
@@ -2521,6 +2547,7 @@ rc = round_worker.main(
     settings=cfg,
     service=svc,
     stop_event=stop,
+    watchdog=_NoWatchdog(),
     now=lambda: datetime(2026, 12, 8, 12, 0, 1, 0, tzinfo=UTC) + timedelta(minutes=minute[0]),
     health_server_factory=lambda: round_worker.HealthServer(host="127.0.0.1", port=0),
     heartbeat=lambda *_a, **_k: None,
@@ -2530,39 +2557,27 @@ rc = round_worker.main(
 print(f"DONE rc={rc} ticks={svc.ticks} finished={svc.finished} closed={svc.closed}", flush=True)
 sys.exit(rc)
 """
-    empty_dir2 = tmp_path / "sigterm_run"
-    empty_dir2.mkdir()
-    proc2 = subprocess.Popen(  # noqa: S603
-        [sys.executable, "-c", run_script],
-        cwd=str(empty_dir2),
-        env=_cold_subprocess_env(empty_dir2),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert proc2.stdout is not None
-        assert [proc2.stdout.readline().strip() for _ in range(2)] == ["IN_RUN=1", "WAITS"]
-        proc2.send_signal(signal.SIGTERM)
-        out2, err2 = proc2.communicate(timeout=HANG_GUARD_SECONDS)
-    except BaseException:
-        proc2.kill()
-        proc2.wait()
-        raise
-    assert proc2.returncode == 0, err2
-    assert "DONE rc=0 ticks=1 finished=1 closed=True" in out2
-    assert "auction_rounds.stopped" in err2
+
+    def in_flight(line: Callable[[], str]) -> None:
+        assert [line(), line()] == ["IN_RUN=1", "WAITS"]
+
+    code, out, err = _run_child(run_script, tmp_path / "sigterm_run", signal_when=in_flight)
+    assert code == 0, err
+    assert "DONE rc=0 ticks=1 finished=1 closed=True" in out
+    assert "auction_rounds.stopped" in err
 
 
 def test_subprocess_hanging_tick_killed_by_watchdog_with_stack_on_stderr(tmp_path: Path) -> None:
-    """With RUN_LIMIT_SECONDS patched to ~1s, a hanging tick terminates non-zero with its stack on stderr."""
+    """The watchdog that a run has armed ends a hanging tick with exit code 1 and its stack on stderr.
+
+    Its time starts to run once the tick hangs, so that a slow start cannot use it up."""
     hang_script = """
 import threading
 from trusted_router.config import Settings
 from trusted_router.token_auction import round_worker
 
 round_worker.init_sentry = lambda _s: None
-round_worker.RUN_LIMIT_SECONDS = 0.8
+round_worker.RUN_LIMIT_SECONDS = 0.125
 cfg = Settings(
     _env_file=None,
     environment="test",
@@ -2570,7 +2585,16 @@ cfg = Settings(
     auction_database_url="postgresql://user:pw@localhost/auction",
 )
 
+class _Watchdog(round_worker._FaultHandlerWatchdog):
+    armed = None
+    def arm(self, seconds):
+        self.armed = seconds
+
+watchdog = _Watchdog()
+
 def _deliberately_hanging_tick():
+    assert watchdog.armed == round_worker.RUN_LIMIT_SECONDS
+    round_worker._FaultHandlerWatchdog.arm(watchdog, watchdog.armed)
     threading.Event().wait()
 
 class _HangingService:
@@ -2582,31 +2606,22 @@ class _HangingService:
 round_worker.main(
     settings=cfg,
     service=_HangingService(),
+    watchdog=watchdog,
     health_server_factory=lambda: round_worker.HealthServer(host="127.0.0.1", port=0),
     heartbeat=lambda *_a, **_k: None,
     pending_pauses=lambda *_a, **_k: 0,
     sender_available=lambda _s: False,
 )
 """
-    empty_dir = tmp_path / "hang_watchdog"
-    empty_dir.mkdir()
-    proc = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", hang_script],
-        cwd=str(empty_dir),
-        env=_cold_subprocess_env(empty_dir),
-        capture_output=True,
-        text=True,
-        timeout=HANG_GUARD_SECONDS,
-        check=False,
-    )
-    assert proc.returncode != 0
-    assert "Timeout (" in proc.stderr
-    assert "_deliberately_hanging_tick" in proc.stderr
+    code, _, err = _run_child(hang_script, tmp_path / "hang_watchdog")
+    assert code == 1, err  # The watchdog's own exit. The hang guard's kill gives another.
+    assert "Timeout (" in err
+    assert "_deliberately_hanging_tick" in err
 
 
 def test_subprocess_idle_does_not_import_storage(tmp_path: Path) -> None:
     """With the market off, a fresh process answers 200 idle and never imports storage."""
-    idle_script = _CHILD_STOP_EVENT + """
+    idle_script = _SIGNALLED_CHILD + """
 import logging, sys
 from trusted_router.config import Settings
 from trusted_router.token_auction import round_worker
@@ -2634,40 +2649,21 @@ def _make_health():
 rc = round_worker.main(
     settings=cfg,
     stop_event=_Stop(),
+    watchdog=_NoWatchdog(),
     health_server_factory=_make_health,
 )
 assert "trusted_router.storage" not in sys.modules
 print("STORAGE_NOT_IMPORTED", flush=True)
 sys.exit(rc)
 """
-    empty_dir = tmp_path / "health_idle"
-    empty_dir.mkdir()
-    proc = subprocess.Popen(  # noqa: S603
-        [sys.executable, "-c", idle_script],
-        cwd=str(empty_dir),
-        env=_cold_subprocess_env(empty_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert proc.stdout is not None
-        port_line = proc.stdout.readline().strip()
-        assert port_line.startswith("PORT=")
-        port = int(port_line.removeprefix("PORT="))
-        idle_line = proc.stdout.readline().strip()
-        assert idle_line == "IDLE_READY"
-        assert proc.stdout.readline().strip() == "WAITS"
 
+    def idle(line: Callable[[], str]) -> None:
+        port = int(line().removeprefix("PORT="))
+        assert [line(), line()] == ["IDLE_READY", "WAITS"]
         status, _, body = _http_request(port, "GET", "/health")
         assert status == 200
         assert json.loads(body) == {"status": "idle"}
 
-        proc.send_signal(signal.SIGTERM)
-        out, err = proc.communicate(timeout=HANG_GUARD_SECONDS)
-    except BaseException:
-        proc.kill()
-        proc.wait()
-        raise
-    assert proc.returncode == 0, err
+    code, out, err = _run_child(idle_script, tmp_path / "health_idle", signal_when=idle)
+    assert code == 0, err
     assert "STORAGE_NOT_IMPORTED" in out
