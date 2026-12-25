@@ -1092,8 +1092,8 @@ except ValueError:
 ```
 
 The three reads of the journal below take us-central1's nodes alone, by their
-zone. Those are the nodes that the balancer sends to and that `--nodes` names,
-and the gate refuses a line of any other node.
+zone. Those are the nodes that the balancer sends to and that `--nodes` names.
+In the span that it judges the gate refuses a line of any other node.
 
 Journal read covering `S - 5 minutes` through `E + 3 minutes` (or through
 `E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read
@@ -4580,7 +4580,8 @@ unchanged until close-off finishes).
    For every gate day and every heartbeat size `[S, E)`:
    - **Include delayed work past `E`.** Run steps 1 and 2 of "Closing off a
      day, or a size" with `E` as the end: `close_off.py age --end E age.json`,
-     for each region with nodes, to find `T` after `E`, then the store close-off query (`closeoff-1.json`,
+     and again with `--region REGION` for every other region with nodes, to find
+     `T` after `E`, then the store close-off query (`closeoff-1.json`,
      `closeoff-2.json`, and so on) after `T` checked with `close_off.py
      waiting` until `undecided = 0` and `still_waiting = 0`. Let `R` be when
      that last store read returned, and wait about 20 minutes after `R` so the
