@@ -2493,13 +2493,41 @@ Where an older one has to serve again, open the port first.
 gcloud compute firewall-rules update tr-fastpath-door-closed --project=quill-cloud-proxy --disabled
 ```
 
-Then set `fastpath_door_closed` to false in that file, or the next apply closes it
-again.
+Any apply of `infra/` closes it again. So merge nothing under `infra/` until a
+change has set `fastpath_door_closed` to false in that file, and
+`test_the_port_is_closed_to_everyone_else` with it.
 
-**To see that it works**, run one Cloud Run job with the tag and one without, on
-the default network with `--vpc-egress=private-ranges-only`, each of which opens
-`http://NODE:8080/owner/ping`. The first gets 204 and the second no connection.
-Delete both jobs.
+**To see that it works**, this asks a node from two jobs on the network, one with
+the tag and one without. Each first waits until it reaches the node's edge port,
+which no rule here is about, so that a job whose network is not up yet does not
+look like a closed port:
+
+```bash
+NODE="$(gcloud compute instances describe tr-fastpath-21 --project=quill-cloud-proxy --zone=us-central1-a --format='value(networkInterfaces[0].networkIP)')"
+IMAGE="$(gcloud run services describe trusted-router --region=us-central1 --project=quill-cloud-proxy --format='value(spec.template.spec.containers[0].image)')"
+PROBE='import time, urllib.error, urllib.request
+def ask(url, tries):
+    for _ in range(tries):
+        try:
+            return urllib.request.urlopen(url, timeout=5).status
+        except urllib.error.HTTPError as error:
+            return error.code
+        except OSError as error:
+            why = error
+            time.sleep(1)
+    return why
+print("edge", ask("http://NODE:8081/internal/gateway/edge/health", 30), "- internal port", ask("http://NODE:8080/owner/ping", 1))'
+for TAG in --network-tags=tr-fastpath-client --clear-network-tags; do
+  gcloud run jobs deploy tr-fastpath-port-probe --project=quill-cloud-proxy --region=us-central1 --image="$IMAGE" \
+    --network=default --subnet=default --vpc-egress=private-ranges-only "$TAG" --tasks=1 --max-retries=0 --task-timeout=5m \
+    --command=/app/.venv/bin/python --args="^@^-c@${PROBE//NODE/$NODE}" --execute-now --wait --quiet
+done
+gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="tr-fastpath-port-probe" AND textPayload:"internal port"' --project=quill-cloud-proxy --freshness=1h --order=asc --format='value(timestamp,textPayload)'
+gcloud run jobs delete tr-fastpath-port-probe --project=quill-cloud-proxy --region=us-central1 --quiet
+```
+
+The job with the tag says `edge 200 - internal port 204`, and the one without it
+`edge 200` and a time-out. An `edge` that is not 200 says nothing of the port.
 
 ## Turning the record comparer on
 
