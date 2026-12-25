@@ -6,7 +6,6 @@ import json
 import re
 from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -18,6 +17,7 @@ from scripts.pricing.model_ids import (
 )
 from scripts.pricing.openai_catalog import ProviderCanaryRateLimited
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 Row = dict[str, Any]
 _NATIVE = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/)?[A-Za-z0-9][A-Za-z0-9_.-]{0,159}")
@@ -199,4 +199,4 @@ def catalog(slug: str, url: str, key: str, *, pricing_url: str | None = None,
         canary_require_usage=True, canary_require_message=True, canary_require_model_match=True,
         canary_batch_limit=8,
         stream_check=lambda url, token, mid, limit: stream_check(url, token, mid, limit, prompt=prompt),
-    ), manifest_path=Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models" / f"{slug}.json")
+    ), manifest_path=refreshed_data.PROVIDER_MODELS / f"{slug}.json")

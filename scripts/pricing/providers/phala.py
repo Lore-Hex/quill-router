@@ -29,7 +29,6 @@ without embedded prices remain blocked.
 from __future__ import annotations
 
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -52,6 +51,7 @@ from scripts.pricing.openai_catalog import (
     discover_openai_chat_catalog,
     openai_model_price,
 )
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import PHALA_QWEN_EMBED, PHALA_QWEN_NATIVE
 from trusted_router.provider_lifecycle import (
     provider_model_retired,
@@ -61,14 +61,7 @@ from trusted_router.provider_lifecycle import (
 SLUG = "phala"
 URL = "https://inference.phala.com/v1/models"
 EMBEDDING_URL = "https://inference.phala.com/v1/embeddings/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "phala.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "phala.json"
 
 EXPECTED_MODELS = [
     "openai/gpt-oss-120b",

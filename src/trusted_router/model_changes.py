@@ -6,10 +6,11 @@ import json
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
-DATA_DIR = Path(__file__).with_name("data")
+from trusted_router import refreshed_data
+
+DATA_DIR = refreshed_data.DIRECTORY
 HISTORY_PATH = DATA_DIR / "model_changes.jsonl"
 STATE_PATH = DATA_DIR / "model_changes_state.json"
 PRICE_TYPES = frozenset({"pricing_schedule_changed"})

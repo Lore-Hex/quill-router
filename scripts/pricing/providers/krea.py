@@ -6,7 +6,6 @@ import logging
 import os
 import time
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -18,6 +17,7 @@ from scripts.pricing.manifest import (
     models_requiring_canary,
     write_discovered_chat_manifest,
 )
+from trusted_router import refreshed_data
 
 SLUG = "krea"
 BASE_URL = "https://api.krea.ai"
@@ -30,9 +30,7 @@ ROUTES = {
     "krea/krea-2-large": ("krea/krea-2/large", "Krea 2 Large"),
     "krea/krea-2-medium-turbo": ("krea/krea-2/medium-turbo", "Krea 2 Medium Turbo"),
 }
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/krea.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "krea.json"
 INCLUDE_IN_PRICE_INDEX = False
 MANIFEST_STALE_FALLBACK = True
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}

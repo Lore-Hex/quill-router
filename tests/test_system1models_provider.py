@@ -704,7 +704,8 @@ def test_existing_account_tariff_applies_only_to_accounts_created_before_its_cut
     assert prices["decisionmodelsio/s1-pro"].prompt_micro_per_m == 97_000
 
 
-def test_refresh_drops_a_stale_manifest_level_deadline(monkeypatch, tmp_path):
+@pytest.mark.parametrize("deadline", ["2026-11-12T00:00:00Z", None])
+def test_refresh_drops_a_stale_manifest_level_deadline(monkeypatch, tmp_path, deadline):
     from scripts.pricing.providers import _system1models
 
     adapter = System1Catalog("global")
@@ -714,7 +715,7 @@ def test_refresh_drops_a_stale_manifest_level_deadline(monkeypatch, tmp_path):
     monkeypatch.setenv(adapter.key_env, "test")
     adapter.write_provider_manifest(adapter.fetch())
     raw = json.loads(adapter.manifest_path.read_text())
-    adapter.manifest_path.write_text(json.dumps({**raw, "pricing_valid_until": "2026-11-12T00:00:00Z"}))
+    adapter.manifest_path.write_text(json.dumps({**raw, "pricing_valid_until": deadline}))
     adapter.write_provider_manifest(adapter.fetch())
     assert "pricing_valid_until" not in json.loads(adapter.manifest_path.read_text())
 

@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "perceptron"
 BASE_URL = "https://perceptron.cloud/api/v1"
 URL = "https://perceptron.cloud/api/models"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/perceptron.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "perceptron.json"
 
 
 def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

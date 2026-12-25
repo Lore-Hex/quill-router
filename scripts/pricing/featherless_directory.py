@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from scripts.pricing.providers import featherless
+from trusted_router import refreshed_data
 from trusted_router.featherless_listing import listing_rates, valid_native
 
 
@@ -77,4 +78,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     main()

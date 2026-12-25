@@ -8,6 +8,7 @@ import pytest
 
 from scripts.pricing.providers import boundless, zro
 from tests.provider_holds import row_taken_down_by_refresh
+from trusted_router import refreshed_data
 
 
 def boundless_product(native="mimo-v2.6-pro"):
@@ -285,7 +286,7 @@ def test_empty_duplicate_catalog_and_new_versions(module, catalog, html):
     assert "z-ai/glm-5.4" in module.discover(catalog(native), new_html)[0]
 
 
-_MANIFEST_DIR = Path(__file__).resolve().parents[1] / "src/trusted_router/data/provider_models"
+_MANIFEST_DIR = refreshed_data.PROVIDER_MODELS
 
 
 def _manifest_rows(slug: str) -> list[dict]:

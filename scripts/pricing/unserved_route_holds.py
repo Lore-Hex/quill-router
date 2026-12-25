@@ -73,6 +73,7 @@ from typing import Any
 
 import httpx
 
+from trusted_router import refreshed_data
 from trusted_router.provider_manifest_policy import (
     UNSERVED_ROUTE_HELD_AT_FIELD,
     UNSERVED_ROUTE_HOLD_COUNT_FIELD,
@@ -97,7 +98,7 @@ from trusted_router.unserved_route_hold_plan import (
 )
 
 SOURCE = "https://trustedrouter.com/route-health/unserved.json"
-MANIFEST_DIR = Path(__file__).resolve().parents[2] / "src/trusted_router/data/provider_models"
+MANIFEST_DIR = refreshed_data.PROVIDER_MODELS
 HELD_AT_FIELD = UNSERVED_ROUTE_HELD_AT_FIELD
 HOLD_COUNT_FIELD = UNSERVED_ROUTE_HOLD_COUNT_FIELD
 LIFTED_AT_FIELD = UNSERVED_ROUTE_LIFTED_AT_FIELD
@@ -360,4 +361,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(main())

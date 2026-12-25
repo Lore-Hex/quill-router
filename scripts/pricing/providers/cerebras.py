@@ -9,7 +9,6 @@ allowlist.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -29,18 +28,12 @@ from scripts.pricing.model_ids import (
     remember_upstream_id,
 )
 from scripts.pricing.openai_catalog import openai_model_price, positive_int
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "cerebras"
 URL = "https://api.cerebras.ai/public/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "cerebras.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "cerebras.json"
 
 _CANONICAL_BY_NATIVE = {
     "gpt-oss-120b": "openai/gpt-oss-120b",

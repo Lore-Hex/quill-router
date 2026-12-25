@@ -1,13 +1,13 @@
 """Aion Labs public priced catalog and keyed route canaries."""
 
-from pathlib import Path
 
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "aion-labs"
 BASE_URL = "https://api.aionlabs.ai/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/aion-labs.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "aion-labs.json"
 MANIFEST_STALE_FALLBACK = True
 CATALOG = DirectOpenAIProvider(
     DirectOpenAIProviderSpec(

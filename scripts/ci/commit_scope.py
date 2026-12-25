@@ -43,10 +43,11 @@ job in SKIPPED_FOR_DATA_ONLY reads none of those files (Go store tests, TLA+
 model checks, the frozen-main settle oracle with its fixture catalog, the BYOK
 write-format diff, the frontend build, the Spanner conformance suites, the
 fault tests beside them, which freeze their own fixture route and prices, and
-the coverage floor over the Python suite). The jobs that do read them run on every
-commit: lint's catalog history check, the production import, the default-clock
-suite and the browser smoke, and the post-cutover suite, whose flag every
-catalog data path sets. tests/test_ci_workflow.py holds the workflow text to
+the coverage floor over the Python suite, and the Python and browser suites,
+which read the frozen catalog in tests/fixtures/catalog). The jobs that do read
+them run on every commit: lint's catalog history check, the production import
+and live-catalog, the tests that must hold for whatever the providers publish.
+tests/test_ci_workflow.py holds the workflow text to
 these lists, and holds DATA_ONLY_PATHS to the files refresh-prices.yml stages.
 
 Path-scoped jobs. Each flag names the files its jobs read; the jobs run on
@@ -195,10 +196,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-# Every file the refresh commits except parser code, Go alias vectors, and
-# model_routing_evidence.json. Model/workload ordering refreshes deliberately
-# require the complete matrix, including Python/Go equivalence tests. The
-# social-card directory admits only what scripts/generate_provider_og.py
+# Every file the refresh commits except parser code. The social-card
+# directory admits only what scripts/generate_provider_og.py
 # writes: one PNG per provider and its manifest.
 DATA_ONLY_PATHS: tuple[str, ...] = (
     "src/trusted_router/data/openrouter_snapshot.json",
@@ -206,6 +205,8 @@ DATA_ONLY_PATHS: tuple[str, ...] = (
     "src/trusted_router/data/speech_pricing.json",
     "src/trusted_router/data/transcription_pricing.json",
     "src/trusted_router/data/provider_routing_evidence.json",
+    "src/trusted_router/data/model_routing_evidence.json",
+    "src/trusted_router/data/featherless_directory.json",
     "src/trusted_router/data/provider_models/*.json",
     "src/trusted_router/data/model_changes.jsonl",
     "src/trusted_router/data/model_changes_state.json",
@@ -217,6 +218,13 @@ DATA_ONLY_PATHS: tuple[str, ...] = (
 # workflow; test_ci_workflow derives the list from the workflow text and
 # compares.
 SKIPPED_FOR_DATA_ONLY: frozenset[str] = frozenset({
+    # These read a frozen catalog (tests/frozen_catalog.py); live-catalog runs
+    # what must hold for the published one.
+    "test",
+    "test-heavy",
+    "test-post-cutover",
+    "browser",
+    "browser-post-cutover",
     "frontend",
     "spanner-emulator",
     "coverage",

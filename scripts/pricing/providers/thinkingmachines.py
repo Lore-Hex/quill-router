@@ -7,13 +7,13 @@ import os
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_json
 from scripts.pricing.manifest import set_manifest_model_canary_states
 from scripts.pricing.openai_catalog import probe_openai_chat
 from scripts.pricing.parsers.thinkingmachines import _SAMPLER_IDS, _SERVERLESS_IDS
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "thinkingmachines"
@@ -39,14 +39,7 @@ ACCESS_HOLD_REASON = "provider-access-unavailable"
 OPERATOR_HOLDS: dict[str, str] = {}
 _ACCESS_CANARY_CHECKED: set[str] = set()
 _ACCESS_CANARY_HEALTHY: set[str] = set()
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "thinkingmachines.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "thinkingmachines.json"
 
 
 # Every key Tinker documents for each feed (tinker/models/, "Machine-Readable
