@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from scripts.smoke_all_providers import REGIONS as SMOKE_REGIONS
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.enclave_regions import (
     ENCLAVE_REGIONS,
@@ -110,7 +111,7 @@ gcloud() {
 """
     run = subprocess.run(  # noqa: S603 - local workflow fragment with fixed service stubs
         ["/bin/bash", "-c", 'BAD="$1"\n' + stubs + regional, "smoke", bad_region],
-        cwd=tmp_path, capture_output=True, text=True, timeout=15, check=False,
+        cwd=tmp_path, capture_output=True, text=True, timeout=HANG, check=False,
     )
     regions = {"us-central1", "us-east4", "europe-west4", "southamerica-east1"}
     assert {p.name.removeprefix("checked-") for p in tmp_path.glob("checked-*")} == regions - {bad_region}

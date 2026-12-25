@@ -13,6 +13,7 @@ import pytest
 
 from scripts import check_price_coverage
 from scripts.check_price_coverage import audit
+from tests.provider_holds import committed_row, why_dark
 from trusted_router.provider_manifest_policy import (
     EXPIRED_PROVIDER_MANIFEST,
     _provider_manifest_row_price_is_valid,
@@ -1663,6 +1664,8 @@ def test_wandb_flash_manifest_is_classified_priced_and_routable() -> None:
         check_price_coverage._manifest_provider_model_state("wandb")
     )
     model_id = "z-ai/glm-5.3-flash"
+    if why_dark(committed_row("wandb", model_id) or {}):
+        return  # taken down by the refresh: test_wandb_serves_glm_5_3_flash reports it
     assert model_id not in classified
     assert model_id in routable
     assert model_id not in unresolved

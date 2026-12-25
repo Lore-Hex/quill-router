@@ -28,6 +28,7 @@ from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG, HOLD, no_waiting
 from trusted_router import catalog_registry
 from trusted_router.config import Settings
 from trusted_router.detached_jws import TrustedKey, b64encode
@@ -402,7 +403,7 @@ def test_a_poll_during_a_compile_answers_compiling_at_once(key) -> None:
 
     def slow() -> CatalogInputs:
         entered.set()
-        assert release.wait(30)
+        assert release.wait(HOLD)
         return good()
 
     settings = _settings(key)
@@ -410,12 +411,19 @@ def test_a_poll_during_a_compile_answers_compiling_at_once(key) -> None:
     results: list[Any] = []
     first = threading.Thread(target=lambda: results.append(publisher.current()))
     first.start()
-    assert entered.wait(30)
-    # A second poll does not wait on the lock: 503 compiling, come back soon.
-    started = time.monotonic()
-    with pytest.raises(SnapshotUnavailable) as busy:
+    assert entered.wait(HANG)
+    # A second poll does not wait on the lock, which is held until `release`:
+    # 503 compiling, come back soon.
+    held = publisher._lock
+
+    class Lock:
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            assert not blocking, "the poll waited for the compile"
+            return held.acquire(blocking=False)
+
+    publisher._lock = Lock()  # type: ignore[assignment]
+    with no_waiting(), pytest.raises(SnapshotUnavailable) as busy:
         publisher.current()
-    assert time.monotonic() - started < 1.0
     assert busy.value.status == "compiling"
     assert busy.value.retry_after == publisher_module.COMPILING_RETRY_SECONDS
     app = _app(settings)
@@ -423,8 +431,9 @@ def test_a_poll_during_a_compile_answers_compiling_at_once(key) -> None:
     response = _get(TestClient(app))
     assert response.status_code == 503 and response.json()["status"] == "compiling"
     assert response.headers["retry-after"] == str(publisher_module.COMPILING_RETRY_SECONDS)
+    publisher._lock = held
     release.set()
-    first.join(30)
+    first.join(HANG)
     # Positive control: the compile finishes, and later polls get its bytes.
     assert results and publisher.current() is results[0] and publisher.compiles == 1
 
@@ -637,7 +646,7 @@ def test_no_secret_appears_in_responses_or_logs(key, caplog: pytest.LogCaptureFi
 # --- the compile's cost ------------------------------------------------------------------------
 
 
-def test_the_live_compile_runs_in_a_worker_within_budget(key) -> None:
+def test_the_live_compile_runs_in_a_worker_within_budget(key, monkeypatch) -> None:
     """The live catalog compiles as of the window's start in a worker process:
     lazily under the publisher's lock, in the threadpool worker of a sync route,
     never on the event loop, once a window, with its CPU outside this process."""
@@ -653,19 +662,21 @@ def test_the_live_compile_runs_in_a_worker_within_budget(key) -> None:
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
         return usage.ru_utime + usage.ru_stime
 
-    started, cpu, worker_cpu = time.monotonic(), time.process_time(), children_cpu()
+    cpu, worker_cpu = time.process_time(), children_cpu()
     publication = publisher.current()
-    elapsed = time.monotonic() - started
     own_cpu, worker_cpu = time.process_time() - cpu, children_cpu() - worker_cpu
     assert len(publication.body) > 1_000_000
-    # About 3 to 6 s end to end on development machines (the worker's import
-    # and compile); the bound catches a runaway, not a slow host.
-    assert elapsed < 120
+    # About 3 to 6 s of processor time (the worker's import and compile); the
+    # bound catches a runaway, and a busy host does not stretch it.
+    assert worker_cpu < 120
     # The compile's CPU is the worker's; this process parses, checks and signs.
     assert own_cpu < worker_cpu, (own_cpu, worker_cpu)
-    started = time.monotonic()
-    assert publisher.current() is publication and publisher.compiles == 1
-    assert time.monotonic() - started < 1.0
+    # From then on it hands out what it has: no lock, no wait, no other work.
+    monkeypatch.setattr(publisher, "_lock", None)
+    monkeypatch.setattr(publisher, "_current_locked", None)
+    with no_waiting():
+        assert publisher.current() is publication
+    assert publisher.compiles == 1
 
 
 def test_the_publisher_module_holds_no_settings_knob_for_the_window() -> None:

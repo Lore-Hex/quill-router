@@ -32,6 +32,7 @@ from hypothesis import strategies as st
 from tests import test_async_settle_handler as async_harness
 from tests import test_fastpath_heartbeat as beat
 from tests import test_fastpath_pilot_route as pilot
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_handler import env  # noqa: F401 - the async harness's fixture
 from tests.test_fastpath_pilot_route import door  # noqa: F401 - the pilot harness's fixture
 from trusted_router.routes.internal import gateway
@@ -149,11 +150,11 @@ def _drain(fd: int) -> bytes:
     return b"".join(chunks)
 
 
-def _read_line_timeout(fd: int, timeout: float = 5.0) -> bytes:
-    """Read one newline-terminated line from `fd` with a hard timeout."""
+def _read_line_timeout(fd: int) -> bytes:
+    """Read one newline-terminated line from `fd`, but do not hang."""
     import time as _time
 
-    deadline = _time.monotonic() + timeout
+    deadline = _time.monotonic() + HANG
     buf = bytearray()
     while True:
         remaining = deadline - _time.monotonic()
@@ -168,11 +169,11 @@ def _read_line_timeout(fd: int, timeout: float = 5.0) -> bytes:
             return bytes(buf)
 
 
-def _read_all_timeout(fd: int, timeout: float = 5.0) -> bytes:
-    """Read all bytes until EOF from `fd` with a hard timeout."""
+def _read_all_timeout(fd: int) -> bytes:
+    """Read all bytes until EOF from `fd`, but do not hang."""
     import time as _time
 
-    deadline = _time.monotonic() + timeout
+    deadline = _time.monotonic() + HANG
     chunks: list[bytes] = []
     while True:
         remaining = deadline - _time.monotonic()
@@ -259,12 +260,12 @@ def test_counts_from_many_threads_are_all_counted_once(logs: list[str]) -> None:
     done_adding = threading.Event()
 
     def adder(index: int) -> None:
-        start.wait(10)
+        start.wait(HANG)
         for _ in range(500):
             counts.add(f"k{index % 3}")
 
     def writer() -> None:
-        start.wait(10)
+        start.wait(HANG)
         while not done_adding.is_set():
             counts.flush()
         counts.flush()
@@ -276,11 +277,11 @@ def test_counts_from_many_threads_are_all_counted_once(logs: list[str]) -> None:
     flusher_thread.start()
     try:
         for thread in adders:
-            thread.join(10)
+            thread.join(HANG)
             assert not thread.is_alive()
     finally:
         done_adding.set()
-        flusher_thread.join(10)
+        flusher_thread.join(HANG)
     assert not flusher_thread.is_alive()
     counts.flush()
     assert counts.pending() == {}
@@ -367,7 +368,7 @@ class _Gated(MinuteCounts):
 
     def flush(self) -> None:
         self.entered.release()
-        assert self.gate.acquire(timeout=10)
+        assert self.gate.acquire(timeout=HANG)
         self.threads.append(threading.get_ident())
         super().flush()
         self.flushed.release()
@@ -387,9 +388,9 @@ def test_the_flusher_writes_from_its_own_thread_and_never_from_a_count(logs: lis
         assert logs == []
         clock.at = 1_060.0
         _wake_flusher(flusher)
-        assert counts.entered.acquire(timeout=10)
+        assert counts.entered.acquire(timeout=HANG)
         counts.gate.release()
-        assert counts.flushed.acquire(timeout=10)
+        assert counts.flushed.acquire(timeout=HANG)
         assert _lines(logs, "things") == [{"a": 1}]
         assert counts.threads == [thread.ident] and thread.ident != threading.get_ident()
 
@@ -400,22 +401,22 @@ def test_the_flusher_writes_from_its_own_thread_and_never_from_a_count(logs: lis
         counts.add("b")
         clock.at = 1_120.0
         _wake_flusher(flusher)
-        assert counts.entered.acquire(timeout=10)
+        assert counts.entered.acquire(timeout=HANG)
         counts.gate.release()
-        assert counts.flushed.acquire(timeout=10)
+        assert counts.flushed.acquire(timeout=HANG)
         assert _lines(logs, "things") == [{"a": 1}, {"b": 2}]
         assert counts.threads == [thread.ident] * 2
 
         # A quiet minute's flush writes nothing.
         clock.at = 1_180.0
         _wake_flusher(flusher)
-        assert counts.entered.acquire(timeout=10)
+        assert counts.entered.acquire(timeout=HANG)
         counts.gate.release()
-        assert counts.flushed.acquire(timeout=10)
+        assert counts.flushed.acquire(timeout=HANG)
         assert len(logs) == 2
     finally:
         counts.gate.release()
-        flusher.stop(timeout=10)
+        flusher.stop(timeout=120.0)
     assert not thread.is_alive()
 
 
@@ -437,13 +438,13 @@ def test_stopping_waits_for_the_thread_and_a_later_start_starts_another(logs: li
     counts.add("a")
     clock.at = 1_060.0
     _wake_flusher(flusher)
-    assert counts.entered.acquire(timeout=10)
+    assert counts.entered.acquire(timeout=HANG)
     counts.gate.release()
-    assert counts.flushed.acquire(timeout=10)
+    assert counts.flushed.acquire(timeout=HANG)
     # Trigger a second pass and hold the thread inside flush while stop() joins.
     clock.at = 1_120.0
     _wake_flusher(flusher)
-    assert counts.entered.acquire(timeout=10)
+    assert counts.entered.acquire(timeout=HANG)
     joining = threading.Event()
     stopped = threading.Event()
     join_timeouts: list[float | None] = []
@@ -455,18 +456,18 @@ def test_stopping_waits_for_the_thread_and_a_later_start_starts_another(logs: li
         real_join(timeout)
 
     first.join = tracked_join  # type: ignore[method-assign]
-    stopper = threading.Thread(target=lambda: (flusher.stop(timeout=30), stopped.set()))
+    stopper = threading.Thread(target=lambda: (flusher.stop(timeout=HANG), stopped.set()))
     stopper.start()
     try:
-        assert joining.wait(10)
+        assert joining.wait(HANG)
         assert not stopped.is_set() and first.is_alive()
         counts.gate.release()
-        assert stopped.wait(10)
+        assert stopped.wait(HANG)
     finally:
         counts.gate.release()
-        stopper.join(10)
-    assert not first.is_alive() and join_timeouts == [30]
-    assert counts.flushed.acquire(timeout=10)
+        stopper.join(HANG)
+    assert not first.is_alive() and join_timeouts == [HANG]
+    assert counts.flushed.acquire(timeout=HANG)
 
     # Stopped is not turned off: an explicit start() starts a fresh thread.
     flusher.start()
@@ -477,9 +478,9 @@ def test_stopping_waits_for_the_thread_and_a_later_start_starts_another(logs: li
         counts.add("b")
         clock.at = 1_180.0
         _wake_flusher(flusher)
-        assert counts.entered.acquire(timeout=10)
+        assert counts.entered.acquire(timeout=HANG)
         counts.gate.release()
-        assert counts.flushed.acquire(timeout=10)
+        assert counts.flushed.acquire(timeout=HANG)
         assert _lines(logs, "things")[-1] == {"b": 1}
         assert second.is_alive()
         real_second_join = second.join
@@ -494,7 +495,7 @@ def test_stopping_waits_for_the_thread_and_a_later_start_starts_another(logs: li
             counts.gate.release()
         flusher.stop()
         if second is not None:
-            second.join(10)
+            second.join(HANG)
     assert second is not None and not second.is_alive()
     assert default_timeouts[:1] == [5.0]
 
@@ -516,7 +517,7 @@ def test_concurrent_starts_start_one_thread(
         start = flusher.start
     else:
         flusher = shape_counts.FLUSHER
-        flusher.stop(5.0)
+        flusher.stop(120.0)
         shape_counts.OUT.close()
         flusher.enabled = True
         start = shape_counts.start
@@ -534,7 +535,7 @@ def test_concurrent_starts_start_one_thread(
     def run(_passes: shape_counts._Passes) -> None:
         runs.append(threading.current_thread())
         ran.set()
-        stop_runs.wait(10)
+        stop_runs.wait(HOLD)
 
     class _BarrierLock:
         def __init__(self, inner: threading.Lock, barrier: threading.Barrier) -> None:
@@ -542,7 +543,7 @@ def test_concurrent_starts_start_one_thread(
             self._barrier = barrier
 
         def __enter__(self) -> None:
-            self._barrier.wait(10)
+            self._barrier.wait(HANG)
             self._inner.acquire()
 
         def __exit__(self, *args: Any) -> None:
@@ -557,9 +558,9 @@ def test_concurrent_starts_start_one_thread(
         for caller in callers:
             caller.start()
         for caller in callers:
-            caller.join(10)
+            caller.join(HANG)
             assert not caller.is_alive()
-        assert ran.wait(10)
+        assert ran.wait(HANG)
         assert len(created) == 1 and runs == created
     finally:
         flusher._lock = real_lock
@@ -567,7 +568,7 @@ def test_concurrent_starts_start_one_thread(
         flusher.stop()
         for thread in created:
             if thread.is_alive():
-                thread.join(5.0)
+                thread.join(HANG)
         if entry == "module":
             shape_counts.OUT.close()
             flusher.enabled = False
@@ -840,7 +841,7 @@ for cmd in ctrl:
     elif cmd == "count_then_log":
         for sig in sigs:
             shape_counts.SETTLES.add(sig)
-        assert shape_counts.FLUSHER.ask(5.0) is True
+        assert shape_counts.FLUSHER.ask(120.0) is True
         os.write(ack_fd, b"count_done\n")
         in_emit.clear()
         tid_ready = threading.Event()
@@ -856,9 +857,9 @@ for cmd in ctrl:
 
         req_thread = threading.Thread(target=do_log, daemon=True)
         req_thread.start()
-        assert tid_ready.wait(5.0) and in_emit.wait(5.0)
+        assert tid_ready.wait(120.0) and in_emit.wait(120.0)
         stat_path = f"/proc/self/task/{tid_box[0]}/stat"
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 120.0
         while time.monotonic() < deadline:
             state = open(stat_path).read().rsplit(")", 1)[1].split()[0]
             if state == "S":
@@ -875,9 +876,9 @@ for cmd in ctrl:
         break
 
 if req_thread is not None:
-    req_thread.join(5.0)
+    req_thread.join(120.0)
     assert not req_thread.is_alive()
-shape_counts.FLUSHER.stop(5.0)
+shape_counts.FLUSHER.stop(120.0)
 '''
     proc = subprocess.Popen(  # noqa: S603 - fixed local test program
         [sys.executable, "-c", script, str(ctrl_r), str(ack_w)],
@@ -903,7 +904,7 @@ shape_counts.FLUSHER.stop(5.0)
         return int(buf[0])
 
     try:
-        sizes = json.loads(_read_line_timeout(ack_r, 15.0).decode())
+        sizes = json.loads(_read_line_timeout(ack_r).decode())
         count_bytes = int(sizes["c"])
         # Drain any import-time stderr output before filling the pipe.
         _drain(err_r)
@@ -915,7 +916,7 @@ shape_counts.FLUSHER.stop(5.0)
         # Phase 1: request log alone fits in the 4,096-byte headroom.
         fill_leaving_one_page(capacity)
         os.write(ctrl_w, b"log_only\n")
-        assert _read_line_timeout(ack_r, 5.0) == b"logged\n"
+        assert _read_line_timeout(ack_r) == b"logged\n"
         phase1_data = _drain(err_r)
         os.set_blocking(err_r, True)
         assert b"m1_2_probe " in phase1_data
@@ -923,21 +924,21 @@ shape_counts.FLUSHER.stop(5.0)
         # Phase 2: count line consumes room; request log waits until drained.
         filled = fill_leaving_one_page(capacity)
         os.write(ctrl_w, b"count_then_log\n")
-        assert _read_line_timeout(ack_r, 5.0) == b"count_done\n"
-        assert _read_line_timeout(ack_r, 5.0) == b"req_blocked\n"
+        assert _read_line_timeout(ack_r) == b"count_done\n"
+        assert _read_line_timeout(ack_r) == b"req_blocked\n"
         assert queued_bytes(err_r) == filled + count_bytes
         ready_ack, _, _ = select.select([ack_r], [], [], 0.0)
         assert ready_ack == [], "request log completed before pipe was drained"
 
         # Drain the pipe so the blocked StreamHandler write completes.
         phase2_chunks = [_drain(err_r)]
-        assert _read_line_timeout(ack_r, 5.0) == b"req_done\n"
+        assert _read_line_timeout(ack_r) == b"req_done\n"
         os.write(ctrl_w, b"quit\n")
         os.close(err_w)
         err_w = -1
         os.set_blocking(err_r, True)
-        phase2_chunks.append(_read_all_timeout(err_r, 5.0))
-        proc.wait(timeout=10.0)
+        phase2_chunks.append(_read_all_timeout(err_r))
+        proc.wait(timeout=HANG)
         assert proc.returncode == 0
         phase2_data = b"".join(phase2_chunks)
         assert b"metric=settle_shapes more=0 counts=" in phase2_data
@@ -951,7 +952,7 @@ shape_counts.FLUSHER.stop(5.0)
                     pass
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=5.0)
+            proc.wait(timeout=HANG)
 
 
 # -- Test 2: Blocked daemon --------------------------------------------------
@@ -991,12 +992,12 @@ def test_blocked_daemon_leaves_additions_locks_and_pre_drain_ask_unblocked_and_r
     flusher = shape_counts.Flusher(lambda: (t1, t2), interval=60.0, clock=observed_clock)
     flusher.start()
     try:
-        assert clock_observed.wait(5.0), "daemon never observed initial clock"
+        assert clock_observed.wait(HANG), "daemon never observed initial clock"
         t1.add("initial")
         # Trigger an ordinary tick so the daemon enters os.write on the full pipe.
         clock.at = 1_060.0
         _wake_flusher(flusher)
-        assert in_write.wait(5.0), "daemon never entered blocking os.write"
+        assert in_write.wait(HANG), "daemon never entered blocking os.write"
 
         # Tally locks are not held during os.write.
         assert t1._lock.acquire(blocking=False)
@@ -1014,14 +1015,14 @@ def test_blocked_daemon_leaves_additions_locks_and_pre_drain_ask_unblocked_and_r
 
         adder = threading.Thread(target=concurrent_adds)
         adder.start()
-        adder.join(5.0)
+        adder.join(HANG)
         assert not adder.is_alive() and added.is_set()
 
         # Pre-drain non-waiting ask returns immediately while daemon is blocked.
         asked_results: list[bool] = []
         asker = threading.Thread(target=lambda: asked_results.append(flusher.ask()))
         asker.start()
-        asker.join(5.0)
+        asker.join(HANG)
         assert not asker.is_alive() and asked_results == [False]
 
         # Drain the pipe so the blocked write finishes and the asked pass runs.
@@ -1031,21 +1032,21 @@ def test_blocked_daemon_leaves_additions_locks_and_pre_drain_ask_unblocked_and_r
         wait_ok: list[bool] = []
 
         def finish_wait() -> None:
-            wait_ok.append(flusher.ask(5.0))
+            wait_ok.append(flusher.ask(120.0))
             wait_done.set()
 
         waiter = threading.Thread(target=finish_wait)
         waiter.start()
         import time as _time
 
-        deadline = _time.monotonic() + 5.0
+        deadline = _time.monotonic() + 120.0
         while not wait_done.is_set():
             remaining = deadline - _time.monotonic()
             assert remaining > 0, "daemon did not recover after pipe drained"
             ready, _, _ = select.select([reader], [], [], min(0.05, remaining))
             if ready:
                 collected.extend(_drain(reader))
-        waiter.join(5.0)
+        waiter.join(HANG)
         assert not waiter.is_alive() and wait_ok == [True]
         collected.extend(_drain(reader))
 
@@ -1066,7 +1067,7 @@ def test_blocked_daemon_leaves_additions_locks_and_pre_drain_ask_unblocked_and_r
     finally:
         # Release the reader before joining the daemon so cleanup can never hang.
         os.close(reader)
-        flusher.stop(timeout=5.0)
+        flusher.stop(timeout=120.0)
         out.close()
         os.close(writer)
 
@@ -1102,7 +1103,7 @@ def test_actual_console_handler_writes_to_stderr_while_daemon_is_held(
     def paused_write(fd: int, data: bytes) -> int:
         if fd == out._fd:
             in_write.set()
-            assert release.wait(10.0)
+            assert release.wait(HOLD)
         return real_write(fd, data)
 
     monkeypatch.setattr(shape_counts.os, "write", paused_write)
@@ -1114,7 +1115,7 @@ def test_actual_console_handler_writes_to_stderr_while_daemon_is_held(
     try:
         tally.add("held_kind")
         flusher.ask()
-        assert in_write.wait(5.0), "daemon never entered os.write on duplicate fd"
+        assert in_write.wait(HANG), "daemon never entered os.write on duplicate fd"
         assert not release.is_set()
 
         # Emit a real application record through the configured console handler
@@ -1126,19 +1127,19 @@ def test_actual_console_handler_writes_to_stderr_while_daemon_is_held(
 
         log_thread = threading.Thread(target=emit_console_record, daemon=True)
         log_thread.start()
-        assert log_done.wait(2.0), "console handler blocked behind daemon _Out write"
-        arrived = _read_line_timeout(reader, 2.0)
+        assert log_done.wait(HANG), "console handler blocked behind daemon _Out write"
+        arrived = _read_line_timeout(reader)
         assert not release.is_set(), "daemon was released before console record arrived"
         assert arrived == b"INFO trusted_router.services.async_settle_handler console_record_live\n"
 
         release.set()
-        count_line = _read_line_timeout(reader, 5.0).decode("ascii")
+        count_line = _read_line_timeout(reader).decode("ascii")
         assert _lines([count_line], "things") == [{"held_kind": 1}]
     finally:
         release.set()
         if log_thread is not None:
-            log_thread.join(5.0)
-        flusher.stop(timeout=5.0)
+            log_thread.join(HANG)
+        flusher.stop(timeout=120.0)
         out.close()
         stderr_stream.close()
         os.close(reader)
@@ -1209,7 +1210,7 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
     def sync_clock() -> float:
         if first_clock_call[0]:
             first_clock_call[0] = False
-            assert install_done.wait(5.0)
+            assert install_done.wait(HANG)
         return clock()
 
     def fake_emit(text: str) -> int:
@@ -1243,9 +1244,9 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
             waited_timeouts.append(timeout)
             daemon_waiting.release()
             return real_wait(None)
-        # Keep the waiting caller on a five-second synchronization guard rather
-        # than the real 0.5 s timeout; separate deadline tests check the bound.
-        return real_wait(5.0)
+        # The waiting caller does not give up after the real 0.5 s; separate
+        # deadline tests check the bound.
+        return real_wait(HANG)
 
     passes.cond.wait = tracked_wait  # type: ignore[method-assign]
     install_done.set()
@@ -1254,13 +1255,13 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
         with passes.cond:
             clock.at = at
             passes.cond.notify_all()
-        assert daemon_waiting.acquire(timeout=5.0)
+        assert daemon_waiting.acquire(timeout=HANG)
         assert len(attempts_per_pass) == expected_passes
         assert waited_timeouts[-1] == pytest.approx(expected_remaining)
 
     try:
         # Initial observation at t=1_000.0 waits the full 60 s interval.
-        assert daemon_waiting.acquire(timeout=5.0)
+        assert daemon_waiting.acquire(timeout=HANG)
         assert waited_timeouts[-1] == pytest.approx(60.0)
 
         # Before 60 s elapses (including at 30 s), waking the daemon causes 0 passes.
@@ -1271,8 +1272,8 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
         with passes.cond:
             clock.at = 1_060.0
             passes.cond.notify_all()
-        assert pass_finished.acquire(timeout=5.0)
-        assert daemon_waiting.acquire(timeout=5.0)
+        assert pass_finished.acquire(timeout=HANG)
+        assert daemon_waiting.acquire(timeout=HANG)
         assert len(attempts_per_pass) == 1 and attempts_per_pass[0] == 3
         assert len(emitted) == 3
         assert all(len(t.encode("ascii")) < shape_counts.LINE_BYTES for t in emitted)
@@ -1287,8 +1288,8 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
         with passes.cond:
             clock.at = 1_120.0
             passes.cond.notify_all()
-        assert pass_finished.acquire(timeout=5.0)
-        assert daemon_waiting.acquire(timeout=5.0)
+        assert pass_finished.acquire(timeout=HANG)
+        assert daemon_waiting.acquire(timeout=HANG)
         assert len(attempts_per_pass) == 2 and len(emitted) == 6
         assert waited_timeouts[-1] == pytest.approx(60.0)
         # Next ordinary pass is scheduled at 1_420 + 60 = 1_480, NOT 1_450 or 5 catch-up passes.
@@ -1298,8 +1299,8 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
         with passes.cond:
             clock.at = 1_480.0
             passes.cond.notify_all()
-        assert pass_finished.acquire(timeout=5.0)
-        assert daemon_waiting.acquire(timeout=5.0)
+        assert pass_finished.acquire(timeout=HANG)
+        assert daemon_waiting.acquire(timeout=HANG)
         assert len(attempts_per_pass) == 3 and len(emitted) == 9
         assert waited_timeouts[-1] == pytest.approx(60.0)
 
@@ -1308,8 +1309,8 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
         with passes.cond:
             clock.at = 1_540.0
             passes.cond.notify_all()
-        assert pass_finished.acquire(timeout=5.0)
-        assert daemon_waiting.acquire(timeout=5.0)
+        assert pass_finished.acquire(timeout=HANG)
+        assert daemon_waiting.acquire(timeout=HANG)
         assert len(attempts_per_pass) == 4 and attempts_per_pass[-1] == 3
         assert len(emitted) == 9  # nothing written on failed pass
         assert waited_timeouts[-1] == pytest.approx(60.0)
@@ -1319,13 +1320,13 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
         # Shutdown allowance: pre-drain (pass 1) + post-drain (pass 2) = 2 passes max.
         before_shutdown = len(emitted)
         assert flusher.ask() is False  # pre-drain ask (no wait) -> shutdown pass 1
-        assert pass_finished.acquire(timeout=5.0)
-        assert daemon_waiting.acquire(timeout=5.0)
+        assert pass_finished.acquire(timeout=HANG)
+        assert daemon_waiting.acquire(timeout=HANG)
         assert passes.asked == 1 and passes.done == 1
 
         assert flusher.ask(shape_counts.SHUTDOWN_SECONDS) is True  # post-drain -> shutdown pass 2
-        assert pass_finished.acquire(timeout=5.0)
-        assert daemon_waiting.acquire(timeout=5.0)
+        assert pass_finished.acquire(timeout=HANG)
+        assert daemon_waiting.acquire(timeout=HANG)
         assert passes.asked == shape_counts.SHUTDOWN_PASSES == 2 and passes.done == 2
 
         # Further asks (both waiting and non-waiting) must be refused without
@@ -1344,7 +1345,7 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
         assert sum(len(t.encode("ascii")) for t in shutdown_lines) < shape_counts.SHUTDOWN_BYTES
     finally:
         install_done.set()
-        flusher.stop(timeout=5.0)
+        flusher.stop(timeout=120.0)
 
     # Also verify a non-waiting third ask directly when the first two asks had no wait.
     second_tally = MinuteCounts("settle_shapes")
@@ -1365,17 +1366,17 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
     assert passes2 is not None
     try:
         assert flusher2.ask() is False
-        assert second_done.acquire(timeout=5.0)
+        assert second_done.acquire(timeout=HANG)
         assert flusher2.ask() is False
-        assert second_done.acquire(timeout=5.0)
+        assert second_done.acquire(timeout=HANG)
         with passes2.cond:
-            assert passes2.cond.wait_for(lambda: passes2.done == 2, timeout=5.0)
+            assert passes2.cond.wait_for(lambda: passes2.done == 2, timeout=HANG)
         # Third non-waiting ask must not be accepted.
         assert flusher2.ask() is False
         assert passes2.asked == shape_counts.SHUTDOWN_PASSES == 2
         assert passes2.done == 2 and second_passes_ran[0] == 2
     finally:
-        flusher2.stop(timeout=5.0)
+        flusher2.stop(timeout=120.0)
 
 
 # -- Test 5: Fair carry-over -------------------------------------------------
@@ -1489,14 +1490,14 @@ def test_concurrent_additions_during_write_preserve_counts_order_and_bound(
     def paused_emit(text: str) -> int:
         written.append(text)
         in_emit.set()
-        assert release_emit.wait(10.0)
+        assert release_emit.wait(HOLD)
         return len(text)
 
     monkeypatch.setattr(shape_counts, "emit", paused_emit)
     flusher = threading.Thread(target=tally.flush)
     flusher.start()
     try:
-        assert in_emit.wait(5.0)
+        assert in_emit.wait(HANG)
         ((more, selected),) = _records(written, "things")
         assert more == 1
         selected_names = list(selected)
@@ -1517,7 +1518,7 @@ def test_concurrent_additions_during_write_preserve_counts_order_and_bound(
         assert len(tally.pending()) == 27 == tally._max_names + 1
     finally:
         release_emit.set()
-        flusher.join(5.0)
+        flusher.join(HANG)
     assert not flusher.is_alive()
 
     remaining = tally.pending()
@@ -1547,11 +1548,11 @@ def test_concurrent_additions_during_write_preserve_counts_order_and_bound(
     flusher2 = threading.Thread(target=other_tally.flush)
     flusher2.start()
     try:
-        assert in_emit.wait(5.0)
+        assert in_emit.wait(HANG)
         other_tally.add("e")  # folds into `other` while `other` is in flight
     finally:
         release_emit.set()
-        flusher2.join(5.0)
+        flusher2.join(HANG)
     assert not flusher2.is_alive()
     assert _lines(written, "things") == [{"a": 1, "b": 1, "other": 2}]
     assert other_tally.pending() == {"other": 1}
@@ -1660,9 +1661,9 @@ def test_write_outcomes_complete_zero_error_short_and_permanent_epipe(
         epipe_flusher.start()
         try:
             # ask() returns True when the pass completed, even though emit wrote 0 bytes.
-            assert epipe_flusher.ask(5.0) is True
+            assert epipe_flusher.ask(120.0) is True
         finally:
-            epipe_flusher.stop(timeout=5.0)
+            epipe_flusher.stop(timeout=120.0)
         assert dead_tally.pending() == {"stuck": 1}
     finally:
         dead_out.close()
@@ -1760,8 +1761,8 @@ def test_descriptor_behavior_regular_file_flags_dup2_closed_reader_and_failed_du
         "os.dup2(new_fd, 2)\n"
         "os.write(2, b'after-dup2-ordinary\\n')\n"
         "shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)\n"
-        "assert shape_counts.FLUSHER.ask(5.0) is True\n"
-        "shape_counts.FLUSHER.stop(5.0)\n"
+        "assert shape_counts.FLUSHER.ask(120.0) is True\n"
+        "shape_counts.FLUSHER.stop(120.0)\n"
         "shape_counts.OUT.close()\n"
     )
     proc = subprocess.Popen(  # noqa: S603 - fixed local test program
@@ -1774,10 +1775,10 @@ def test_descriptor_behavior_regular_file_flags_dup2_closed_reader_and_failed_du
     os.close(orig_w)
     os.close(new_w)
     try:
-        proc.wait(timeout=15.0)
+        proc.wait(timeout=HANG)
         assert proc.returncode == 0
-        orig_data = _read_all_timeout(orig_r, 5.0).decode("ascii")
-        new_data = _read_all_timeout(new_r, 5.0).decode("ascii")
+        orig_data = _read_all_timeout(orig_r).decode("ascii")
+        new_data = _read_all_timeout(new_r).decode("ascii")
         assert "metric=settle_shapes more=0" in orig_data
         assert "after-dup2-ordinary" not in orig_data
         assert new_data == "after-dup2-ordinary\n"
@@ -1786,7 +1787,7 @@ def test_descriptor_behavior_regular_file_flags_dup2_closed_reader_and_failed_du
         os.close(new_r)
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=5.0)
+            proc.wait(timeout=HANG)
 
     # 4. Closed reader returns 0 and raises nothing.
     dead_r, dead_w = os.pipe()
@@ -1859,7 +1860,7 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
             daemons = [t for t in threading.enumerate() if t.name == "minute-counts"]
             worker_saw_ready.append(len(daemons) == 1 and daemons[0].is_alive() and len(built) == 3)
             worker_started.set()
-            stop.wait(5.0)
+            stop.wait(HOLD)
         monkeypatch.setattr(worker, "run_worker", fake_run_worker)
 
     extra_cfg: dict[str, Any] = {}
@@ -1878,7 +1879,7 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
         service_surface=surface,  # type: ignore[arg-type]
         **extra_cfg,
     )
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER.enabled = True
     try:
@@ -1903,7 +1904,7 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
             assert shape_counts.FLUSHER._thread is first_daemon
 
             if surface == "settle-drain":
-                assert worker_started.wait(5.0)
+                assert worker_started.wait(HANG)
             else:
                 assert client.get("/health").status_code == 200
                 assert shape_counts.FLUSHER._thread is first_daemon
@@ -1927,14 +1928,34 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
         # zero lazy imports and completes cleanly within the shutdown wait.
         written: list[str] = []
         monkeypatch.setattr(shape_counts, "emit", lambda text: (written.append(text), len(text))[1])
+        asked = _give_callers_time(monkeypatch)
         assert shape_counts.FLUSHER.ask(shape_counts.SHUTDOWN_SECONDS) is True
+        assert all(timeout is not None and timeout <= shape_counts.SHUTDOWN_SECONDS for timeout in asked)
         assert _lines(written, "settle_shapes") == [{shape_counts.OLDER_NOT_ADMITTED: 1}]
         assert _lines(written, "heartbeat_verdicts") == [{"accepted": 1}]
         assert _lines(written, "leased_wire") == [{"authorize async=ticket": 1}]
     finally:
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER.enabled = False
+
+
+def _give_callers_time(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
+    """A busy machine may take longer for a pass than its caller waits. Let the
+    callers of the started flusher wait on; what they ask for is in the list."""
+    passes, daemon = shape_counts.FLUSHER._passes, shape_counts.FLUSHER._thread
+    assert passes is not None and daemon is not None
+    real_wait = passes.cond.wait
+    asked: list[float | None] = []
+
+    def wait(timeout: float | None = None) -> bool:
+        if threading.get_ident() != daemon.ident:
+            asked.append(timeout)
+            timeout = HANG
+        return real_wait(timeout)
+
+    monkeypatch.setattr(passes.cond, "wait", wait)
+    return asked
 
 
 def _serving_subprocess_env(surface: str, *, fast_drain: bool = False) -> dict[str, str]:
@@ -2035,7 +2056,7 @@ if sc is not None:
         env=_serving_subprocess_env(surface, fast_drain=fast_drain),
         capture_output=True,
         text=True,
-        timeout=30.0,
+        timeout=HANG,
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
@@ -2096,7 +2117,7 @@ if surface == "settle-drain":
             and len(dup_calls) == 1
         )
         worker_started.set()
-        stop.wait(10.0)
+        stop.wait(120.0)
 
     worker.run_worker = fake_run_worker
 
@@ -2115,7 +2136,7 @@ async def run_lifespan():
     assert os.fstat(shape_counts.OUT._fd).st_ino == os.fstat(2).st_ino
 
     if surface == "settle-drain":
-        assert worker_started.wait(10.0)
+        assert worker_started.wait(120.0)
         assert worker_saw_ready == [True]
 
     # Repeated start() does not add another thread or duplicate another descriptor.
@@ -2130,7 +2151,7 @@ async def run_lifespan():
 try:
     asyncio.run(run_lifespan())
 finally:
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
 """
     proc = subprocess.run(  # noqa: S603 - fixed local test program
@@ -2138,7 +2159,7 @@ finally:
         env=_serving_subprocess_env(surface, fast_drain=fast_drain),
         capture_output=True,
         text=True,
-        timeout=30.0,
+        timeout=HANG,
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
@@ -2159,7 +2180,7 @@ def test_absent_startup_counts_bounded_in_memory_without_thread_or_validators(
             raise AssertionError(f"{label} must not run without start()")
         return forbidden
 
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER.enabled = True
     try:
@@ -2184,7 +2205,7 @@ def test_absent_startup_counts_bounded_in_memory_without_thread_or_validators(
         assert shape_counts.FLUSHER._started is False
         assert shape_counts.FLUSHER._thread is None
     finally:
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER.enabled = False
 
@@ -2221,7 +2242,7 @@ def test_failed_startup_leaves_serving_and_bounded_counting_untouched(
 
         monkeypatch.setattr(shape_counts.threading, "Thread", _BrokenThread)
 
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER.enabled = True
     try:
@@ -2234,7 +2255,7 @@ def test_failed_startup_leaves_serving_and_bounded_counting_untouched(
             shape_counts.SETTLES.add(f"k-{idx}")
         assert len(shape_counts.SETTLES.pending()) == shape_counts.MAX_NAMES + 1
     finally:
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER.enabled = False
 
@@ -2248,7 +2269,7 @@ def test_second_start_returns_immediately_while_first_start_is_in_flight(
         start = flusher.start
     else:
         flusher = shape_counts.FLUSHER
-        flusher.stop(5.0)
+        flusher.stop(120.0)
         shape_counts.OUT.close()
         flusher.enabled = True
         start = shape_counts.start
@@ -2278,17 +2299,17 @@ def test_second_start_returns_immediately_while_first_start_is_in_flight(
     try:
         first.start()
         started_threads.append(first)
-        assert paused.wait(5.0)
+        assert paused.wait(HANG)
         second.start()
         started_threads.append(second)
-        assert second_started.wait(5.0)
-        assert asked.get(timeout=5.0) is False
+        assert second_started.wait(HANG)
+        assert asked.get(timeout=HANG) is False
         assert flusher._passes is not None and flusher._passes.asked == 0
     finally:
         release.set()
         for thread in started_threads:
-            thread.join(5.0)
-        flusher.stop(5.0)
+            thread.join(HANG)
+        flusher.stop(120.0)
         if entry == "module":
             shape_counts.OUT.close()
             flusher.enabled = False
@@ -2299,14 +2320,14 @@ def test_module_start_accepts_tally_without_validator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(shape_counts, "ALL", (MinuteCounts("things"),))
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER.enabled = True
     try:
         shape_counts.start()
-        assert shape_counts.FLUSHER.ask(5.0) is True
+        assert shape_counts.FLUSHER.ask(120.0) is True
     finally:
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER.enabled = False
 
@@ -2358,7 +2379,7 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
         writers.append(threading.get_ident())
         if not first_in_write.is_set():
             first_in_write.set()
-            assert release_first.wait(10.0)
+            assert release_first.wait(HOLD)
         written.append(text)
         return len(text)
 
@@ -2369,7 +2390,7 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
 
     @app.on_event("shutdown")
     async def _during_drain() -> None:
-        assert await asyncio.to_thread(first_in_write.wait, 10.0)
+        assert await asyncio.to_thread(first_in_write.wait, HANG)
         seen_during_drain.append((release_first.is_set(), list(written)))
         shape_counts.SETTLES.add("other")
         release_first.set()
@@ -2384,17 +2405,19 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
         shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)
         await server.shutdown()
 
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER.enabled = True
     try:
         shape_counts.start()
         daemon = shape_counts.FLUSHER._thread
         assert daemon is not None and daemon.is_alive()
+        asked = _give_callers_time(monkeypatch)
         asyncio.run(run())
+        assert asked and all(timeout is not None and timeout <= shape_counts.SHUTDOWN_SECONDS for timeout in asked)
     finally:
         release_first.set()
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER.enabled = False
     assert seen_during_drain == [(False, [])]
@@ -2492,7 +2515,7 @@ def test_shutdown_skips_last_lines_after_real_uvicorn_graceful_timeout(
             assert task in server.server_state.tasks
         finally:
             release_task.set()
-            await asyncio.wait_for(task, timeout=5.0)
+            await asyncio.wait_for(task, timeout=HANG)
 
     asyncio.run(run())
     assert calls == ["ask_for_lines"]
@@ -2595,20 +2618,20 @@ def test_shutdown_skips_last_lines_when_lifespan_returns_without_shutdown_comple
             return
 
     real_clock = shape_counts.FLUSHER._clock
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.FLUSHER._clock = observed_clock
     shape_counts.FLUSHER.enabled = True
     try:
         shape_counts.start()
         passes = shape_counts.FLUSHER._passes
         assert passes is not None
-        assert clock_observed.wait(5.0), "daemon never observed initial clock"
+        assert clock_observed.wait(HANG), "daemon never observed initial clock"
 
         # Block the real count daemon on the full pipe before shutdown.
         shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)
         clock.at = 1_060.0
         _wake_flusher(shape_counts.FLUSHER)
-        assert in_write.wait(5.0), "daemon never entered blocking os.write"
+        assert in_write.wait(HANG), "daemon never entered blocking os.write"
         assert passes.asked == 0 and passes.deadline is None
 
         async def run() -> None:
@@ -2620,7 +2643,7 @@ def test_shutdown_skips_last_lines_when_lifespan_returns_without_shutdown_comple
             await server.lifespan.startup()
             assert isinstance(server.lifespan, LifespanOn)
             # Wait until LifespanOn.main()'s finally block has set shutdown_event.
-            await asyncio.wait_for(server.lifespan.shutdown_event.wait(), timeout=5.0)
+            await asyncio.wait_for(server.lifespan.shutdown_event.wait(), timeout=HANG)
             assert server.lifespan.startup_event.is_set()
             assert server.lifespan.shutdown_event.is_set()
             await server.shutdown()
@@ -2639,7 +2662,7 @@ def test_shutdown_skips_last_lines_when_lifespan_returns_without_shutdown_comple
         assert passes.deadline is None
     finally:
         os.close(reader)
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         out.close()
         shape_counts.FLUSHER._clock = real_clock
         shape_counts.FLUSHER.enabled = False
@@ -2709,20 +2732,20 @@ def test_shutdown_skips_last_lines_when_lifespan_completes_before_shutdown_reque
             return
 
     real_clock = shape_counts.FLUSHER._clock
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.FLUSHER._clock = observed_clock
     shape_counts.FLUSHER.enabled = True
     try:
         shape_counts.start()
         passes = shape_counts.FLUSHER._passes
         assert passes is not None
-        assert clock_observed.wait(5.0), "daemon never observed initial clock"
+        assert clock_observed.wait(HANG), "daemon never observed initial clock"
 
         # Block the real count daemon on the full pipe before shutdown.
         shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)
         clock.at = 1_060.0
         _wake_flusher(shape_counts.FLUSHER)
-        assert in_write.wait(5.0), "daemon never entered blocking os.write"
+        assert in_write.wait(HANG), "daemon never entered blocking os.write"
         assert passes.asked == 0 and passes.deadline is None
 
         async def run() -> None:
@@ -2753,7 +2776,7 @@ def test_shutdown_skips_last_lines_when_lifespan_completes_before_shutdown_reque
         assert passes.deadline is None
     finally:
         os.close(reader)
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         out.close()
         shape_counts.FLUSHER._clock = real_clock
         shape_counts.FLUSHER.enabled = False
@@ -2833,8 +2856,8 @@ def test_shutdown_skips_last_lines_when_graceful_timeout_cancelled_task_unwinds_
 
         @app.on_event("shutdown")
         async def _wait_for_cancelled_task_to_unwind() -> None:
-            await asyncio.wait_for(task_cancelled.wait(), timeout=5.0)
-            await asyncio.wait_for(task_unwound.wait(), timeout=5.0)
+            await asyncio.wait_for(task_cancelled.wait(), timeout=HANG)
+            await asyncio.wait_for(task_unwound.wait(), timeout=HANG)
 
         config = uvicorn.Config(app, timeout_graceful_shutdown=0.05)
         config.load()
@@ -2899,7 +2922,7 @@ def test_shutdown_skips_last_lines_when_dedicated_settle_worker_outlives_join(
     def stuck_worker(settings: Any, stop: threading.Event, *, cadence: Any = None) -> None:
         worker_threads.append(threading.current_thread())
         entered.set()
-        assert release.wait(10.0)
+        assert release.wait(HOLD)
         shape_counts.LEASED.add("settle wire=async-v1 age=live seq=1")
         added_after.set()
 
@@ -2925,7 +2948,7 @@ def test_shutdown_skips_last_lines_when_dedicated_settle_worker_outlives_join(
         server.lifespan = config.lifespan_class(config)
         server.servers = []
         await server.lifespan.startup()
-        assert entered.wait(10.0)
+        assert entered.wait(HANG)
         await server.shutdown()
         assert not server.force_exit
         assert not server.server_state.connections
@@ -2940,12 +2963,12 @@ def test_shutdown_skips_last_lines_when_dedicated_settle_worker_outlives_join(
         asyncio.run(run())
         assert calls == ["ask_for_lines"]
         release.set()
-        assert added_after.wait(10.0)
+        assert added_after.wait(HANG)
         assert shape_counts.LEASED.pending() == {"settle wire=async-v1 age=live seq=1": 1}
     finally:
         release.set()
         for t in worker_threads:
-            t.join(10.0)
+            t.join(HANG)
             assert not t.is_alive()
     assert worker.all_workers_finished() is True
 
@@ -2970,7 +2993,7 @@ def test_shutdown_runs_last_lines_when_dedicated_settle_worker_finishes_within_j
 
     def responsive_worker(settings: Any, stop: threading.Event, *, cadence: Any = None) -> None:
         entered.set()
-        stop.wait(10.0)
+        stop.wait(HOLD)
 
     monkeypatch.setattr(worker, "run_worker", responsive_worker)
 
@@ -2993,7 +3016,7 @@ def test_shutdown_runs_last_lines_when_dedicated_settle_worker_finishes_within_j
         server.lifespan = config.lifespan_class(config)
         server.servers = []
         await server.lifespan.startup()
-        assert entered.wait(10.0)
+        assert entered.wait(HANG)
         assert worker.all_workers_finished() is False
         await server.shutdown()
 
@@ -3097,7 +3120,7 @@ def test_shutdown_waiting_calls_share_one_absolute_deadline_and_no_atexit_hook(
             "from trusted_router.services import shape_counts\n"
             "assert seen == [], seen\n",
         ],
-        env=_subprocess_env(), capture_output=True, text=True, timeout=15.0, check=True,
+        env=_subprocess_env(), capture_output=True, text=True, timeout=HANG, check=True,
     )
     assert check_atexit.returncode == 0
 
@@ -3116,20 +3139,20 @@ def test_shutdown_waiting_calls_share_one_absolute_deadline_and_no_atexit_hook(
         counts.add("a")
         # Non-waiting ask does not set the deadline, even if time advances.
         assert flusher.ask() is False
-        assert counts.entered.acquire(timeout=10)
+        assert counts.entered.acquire(timeout=HANG)
         assert passes.deadline is None
         clock.at = 200.0
         counts.gate.release()
-        assert counts.flushed.acquire(timeout=10)
+        assert counts.flushed.acquire(timeout=HANG)
         with passes.cond:
-            assert passes.cond.wait_for(lambda: passes.done >= 1, 10)
+            assert passes.cond.wait_for(lambda: passes.done >= 1, HANG)
 
         real_wait = passes.cond.wait
 
         def call1_finishes(_timeout: float | None) -> bool:
             counts.gate.release()
             clock.at = 200.3
-            return real_wait(10)
+            return real_wait(HANG)
 
         def call2_early_wakeup(_timeout: float | None) -> bool:
             clock.at = 200.4
@@ -3152,7 +3175,7 @@ def test_shutdown_waiting_calls_share_one_absolute_deadline_and_no_atexit_hook(
         # Call 1 sets deadline = 200.5 and completes at 200.3.
         assert flusher.ask(0.5) is True
         assert passes.deadline == pytest.approx(200.5)
-        assert counts.entered.acquire(timeout=10) and counts.flushed.acquire(timeout=10)
+        assert counts.entered.acquire(timeout=HANG) and counts.flushed.acquire(timeout=HANG)
 
         # Call 2 at 200.35 waits 0.15, wakes at 200.4, waits 0.10, times out at 200.5.
         clock.at = 200.35
@@ -3169,7 +3192,7 @@ def test_shutdown_waiting_calls_share_one_absolute_deadline_and_no_atexit_hook(
         flusher.stop(timeout=0)
         for _ in range(5):
             counts.gate.release()
-        thread.join(10)
+        thread.join(HANG)
     assert not thread.is_alive()
     assert waits_seen == [pytest.approx(0.5), pytest.approx(0.15), pytest.approx(0.1)]
 
@@ -3227,7 +3250,7 @@ def test_flusher_start_failure_ask_and_timeout_boundary(
             return True
         counts.gate.release()
         while passes3.done < 1:
-            assert real_wait(10.0)
+            assert real_wait(HANG)
         return False
 
     passes3.cond.wait = fake_wait  # type: ignore[method-assign]
@@ -3235,7 +3258,7 @@ def test_flusher_start_failure_ask_and_timeout_boundary(
         counts.add("a")
         assert flusher3.ask(0.5) is True
         assert wait_calls == 2
-        assert counts.flushed.acquire(timeout=5.0)
+        assert counts.flushed.acquire(timeout=HANG)
     finally:
         counts.gate.release()
         flusher3.stop()
@@ -3255,13 +3278,13 @@ def test_production_last_lines_wrapper_waits_at_most_shutdown_seconds(
 
     def gated_emit(text: str) -> int:
         in_write.set()
-        assert release.wait(10.0)
+        assert release.wait(HOLD)
         written.append(text)
         return len(text)
 
     monkeypatch.setattr(shape_counts, "emit", gated_emit)
     real_clock = shape_counts.FLUSHER._clock
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER._clock = clock
     shape_counts.FLUSHER.enabled = True
@@ -3276,11 +3299,11 @@ def test_production_last_lines_wrapper_waits_at_most_shutdown_seconds(
         # and does not start the shutdown deadline.
         shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)
         shape_counts.ask_for_lines()
-        assert in_write.wait(5.0)
+        assert in_write.wait(HANG)
         assert passes.asked == 1 and passes.deadline is None
         release.set()
         with passes.cond:
-            assert passes.cond.wait_for(lambda: passes.done == 1, timeout=5.0)
+            assert passes.cond.wait_for(lambda: passes.done == 1, timeout=HANG)
 
         # Post-drain production last_lines() with daemon held in emit must wait
         # exactly SHUTDOWN_SECONDS (0.5 s) and return without waiting longer.
@@ -3299,7 +3322,7 @@ def test_production_last_lines_wrapper_waits_at_most_shutdown_seconds(
 
         passes.cond.wait = tracked_caller_wait  # type: ignore[method-assign]
         shape_counts.last_lines()
-        assert in_write.wait(5.0)
+        assert in_write.wait(HANG)
         assert not release.is_set()
         assert passes.asked == 2
         assert passes.deadline == pytest.approx(500.0 + shape_counts.SHUTDOWN_SECONDS)
@@ -3307,7 +3330,7 @@ def test_production_last_lines_wrapper_waits_at_most_shutdown_seconds(
         assert clock.at == pytest.approx(500.0 + shape_counts.SHUTDOWN_SECONDS)
     finally:
         release.set()
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER._clock = real_clock
         shape_counts.FLUSHER.enabled = False
@@ -3349,10 +3372,10 @@ def test_subprocess_exits_cleanly_with_daemon_blocked_on_full_pipe() -> None:
     os.close(ack_w)
     os.close(go_r)
     try:
-        assert _read_line_timeout(ack_r, 10.0) == b"entering_write\n"
+        assert _read_line_timeout(ack_r) == b"entering_write\n"
         os.write(go_w, b"exit\n")
         # Wait for subprocess exit WITHOUT draining err_r.
-        proc.wait(timeout=10.0)
+        proc.wait(timeout=HANG)
         assert proc.returncode == 0
         os.close(err_w)
         err_w = -1
@@ -3370,7 +3393,7 @@ def test_subprocess_exits_cleanly_with_daemon_blocked_on_full_pipe() -> None:
             proc.stdout.close()
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=5.0)
+            proc.wait(timeout=HANG)
 
 
 # -- Test 11: Reader and validation ------------------------------------------
@@ -3559,7 +3582,7 @@ def test_emitted_format_passes_sampling_rules_and_drain_logging_boundary(
         app_logger.removeHandler(console_handler)
         out.close()
         os.close(writer)
-    raw = _read_all_timeout(reader, 5.0).decode("ascii")
+    raw = _read_all_timeout(reader).decode("ascii")
     os.close(reader)
 
     assert caplog.records == []
@@ -4493,7 +4516,7 @@ def test_once_builds_once_under_contention_and_skips_lock_on_fast_path(
         nonlocal calls
         calls += 1
         in_make.set()
-        assert release_make.wait(10)
+        assert release_make.wait(HOLD)
         return lambda name: name == "ok"
 
     with monkeypatch.context() as scoped:
@@ -4504,17 +4527,17 @@ def test_once_builds_once_under_contention_and_skips_lock_on_fast_path(
     second = threading.Thread(target=lambda: results.append(once()))
     first.start()
     try:
-        assert in_make.wait(10)
+        assert in_make.wait(HANG)
         second.start()
-        assert waiting_second.wait(10)
+        assert waiting_second.wait(HANG)
         release_make.set()
-        first.join(10)
-        second.join(10)
+        first.join(HANG)
+        second.join(HANG)
         assert not first.is_alive() and not second.is_alive()
     finally:
         release_make.set()
-        first.join(10)
-        second.join(10)
+        first.join(HANG)
+        second.join(HANG)
 
     assert calls == 1
     assert len(results) == 2 and results[0] is results[1]

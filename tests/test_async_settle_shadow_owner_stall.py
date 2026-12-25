@@ -14,6 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.patience import HANG, HOLD, async_until
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_expiry import pins
 from tests.test_async_settle_shadow_health_watchdog import accounting
@@ -24,15 +25,11 @@ from trusted_router.services import async_settle_shadow_health as shell
 from trusted_router.storage_gcp_shadow_io import Sessions, configure
 
 
-async def until(predicate, seconds=10.):
+async def until(predicate):
     # A hang guard, not a latency bound: every caller waits for progress while
     # the logical clock is held, and budgets run on that clock. At 2 s a loaded
-    # CI runner timed out waiting for the owner's first checkpoint. Callers keep
-    # this default rather than a shorter one, even where the product paces
-    # itself in real time.
-    async with asyncio.timeout(seconds):
-        while not predicate():
-            await asyncio.sleep(.005)
+    # CI runner timed out waiting for the owner's first checkpoint.
+    await async_until(predicate)
 
 
 class Attachments:
@@ -200,7 +197,7 @@ def harness(monkeypatch, mode='lands', *, unfixed=False, kind=CLAIM_KIND):
         # finishes on the clock it started under, as a fast RPC would in real
         # time; commits that start after the jump see the new clock throughout.
         with fault.idle:
-            assert fault.idle.wait_for(lambda: fault.inflight == 0, timeout=10.), 'commit never returned'
+            assert fault.idle.wait_for(lambda: fault.inflight == 0, timeout=HANG), 'commit never returned'
             at[0] = seconds
             db.server_ns = int(store.wall()*1e9)
     return svc, db, fault, ticks, reasons, advance
@@ -306,7 +303,7 @@ async def test_recovery_clock_does_not_expire_the_intermediate_cycle(monkeypatch
     def pending_cycle(*args, **kwargs):
         if args[4].slot == (NOW_US+4_000_000)//2_000_000:
             entered.set()
-            assert release.wait(2.)
+            assert release.wait(HOLD)
         return publish(*args, **kwargs)
 
     async def wait_with_pending_cycle(*args, **kwargs):

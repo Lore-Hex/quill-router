@@ -19,6 +19,7 @@ import pytest
 
 from clickhouse.ingest_operational_outbox import OperationalOutboxRow, drain_once
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
+from tests.patience import HANG, HOLD, no_waiting
 from tests.test_operational_analytics import _Source, _Writer
 from tests.test_settle_outbox_drain import (
     _make_key,
@@ -263,7 +264,7 @@ def test_stalled_or_failing_writes_do_not_hold_the_reply(
 
     def blocked(*args: Any, **kwargs: Any) -> Any:
         entered.set()
-        assert release.wait(30), "test did not release stalled write"
+        assert release.wait(HOLD), "test did not release stalled write"
         if fail:
             raise TimeoutError("simulated write deadline")
         return original(*args, **kwargs)
@@ -275,14 +276,14 @@ def test_stalled_or_failing_writes_do_not_hold_the_reply(
     with ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(asyncio.run, _request(app, body, replied.set, refund=target.startswith("refund")))
         try:
-            assert replied.wait(10), "settle reply waited for optional write"
-            assert entered.wait(10)
+            assert replied.wait(HANG), "settle reply waited for optional write"
+            assert entered.wait(HANG)
             assert optional_executor.in_flight == 1, "optional write must still be stalled"
-            assert future.result(timeout=10)["data"]["disposition"] == "finalized"
+            assert future.result(timeout=HANG)["data"]["disposition"] == "finalized"
             assert len(db.operational_analytics_outbox) == (0 if target.startswith("refund") else 1)
         finally:
             release.set()
-        response = future.result(timeout=10)
+        response = future.result(timeout=HANG)
     assert optional_executor.wait_idle()
     assert response["data"]["disposition"] == "finalized"
     assert db.reservations[auth.credit_reservation_id]["settled"] is True
@@ -496,21 +497,16 @@ def test_full_executor_submission_does_not_wait_for_a_slot(
     release = threading.Event()
 
     def stalled() -> None:
-        assert release.wait(30)
+        assert release.wait(HOLD)
 
     try:
         for _ in range(post_commit.MAX_IN_FLIGHT):
             optional_executor.submit(stalled)
-        with ThreadPoolExecutor(max_workers=1) as reply_thread:
-            future = reply_thread.submit(optional_executor.submit, stalled)
-            try:
-                future.result(timeout=1)
-                for _ in range(10):
-                    optional_executor.submit(stalled)
-                assert optional_executor.drops == {"stalled": 11}
-                assert caplog.text.count("post_commit_dropped kind=stalled") == 1
-            finally:
-                release.set()
+        with no_waiting():
+            for _ in range(11):
+                optional_executor.submit(stalled)
+        assert optional_executor.drops == {"stalled": 11}
+        assert caplog.text.count("post_commit_dropped kind=stalled") == 1
     finally:
         release.set()
 
@@ -543,22 +539,31 @@ def test_saturated_executor_does_not_delay_exit_or_atexit(close: bool) -> None:
     code = """
 import atexit
 import threading
+import time
 from trusted_router.post_commit import PostCommitExecutor, WORKERS, MAX_IN_FLIGHT
 pool = PostCommitExecutor()
 entered = threading.Barrier(WORKERS + 1)
 release = threading.Event()
 def blocked():
-    entered.wait(timeout=5)
+    entered.wait(timeout=120)
     release.wait()
 for _ in range(WORKERS):
     pool.submit(blocked)
-entered.wait(timeout=5)
+entered.wait(timeout=120)
 for _ in range(MAX_IN_FLIGHT - WORKERS):
     pool.submit(release.wait)
 assert pool.in_flight == MAX_IN_FLIGHT
 atexit.register(lambda: print("ATEXIT_FLUSHED", flush=True))
 print("READY", flush=True)
 input()
+never = threading.Lock()
+never.acquire()
+def wait(*args, **kwargs):
+    # The exit is the main thread's. A worker may get to its own wait only now.
+    if threading.current_thread() is not threading.main_thread():
+        never.acquire()
+    print("WAITED", flush=True)
+threading.Condition.wait = threading.Event.wait = threading.Thread.join = time.sleep = wait
 """
     if close:
         code += "pool.close()\n"
@@ -569,13 +574,14 @@ input()
     ) as process:
         try:
             assert process.stdout is not None
-            assert select.select([process.stdout], [], [], 20)[0], "child never became ready"
+            assert select.select([process.stdout], [], [], HANG)[0], "child never became ready"
             assert process.stdout.readline().strip() == "READY"
-            # Startup/import time is unrelated to exit latency. Only now let
-            # the saturated child reach close and ordinary finalization.
-            stdout, stderr = process.communicate(input="\n", timeout=0.5)
+            # Only now let the saturated child reach close and ordinary
+            # finalization. Its workers never end, so an exit that joined them
+            # would hang; one that waited a while for them prints WAITED.
+            stdout, stderr = process.communicate(input="\n", timeout=HANG)
             assert process.returncode == 0, stderr
-            assert "ATEXIT_FLUSHED" in stdout
+            assert stdout.split() == ["ATEXIT_FLUSHED"]
         finally:
             if process.poll() is None:
                 process.kill()
@@ -591,8 +597,8 @@ def test_app_shutdown_drops_queue_and_rejects_later_submissions(
     ran: list[str] = []
 
     def blocked() -> None:
-        entered.wait(timeout=5)
-        assert release.wait(10)
+        entered.wait(timeout=HANG)
+        assert release.wait(HOLD)
 
     def queued() -> None:
         ran.append("queued")
@@ -607,7 +613,7 @@ def test_app_shutdown_drops_queue_and_rejects_later_submissions(
     try:
         for _ in range(post_commit.WORKERS):
             optional_executor.submit(blocked)
-        entered.wait(timeout=5)
+        entered.wait(timeout=HANG)
         for _ in range(post_commit.MAX_IN_FLIGHT - post_commit.WORKERS):
             optional_executor.submit(queued)
         asyncio.run(shutdown())
@@ -635,4 +641,4 @@ def test_task_failure_keeps_worker_available(optional_executor: Any) -> None:
     assert optional_executor.wait_idle()
     completed = threading.Event()
     optional_executor.submit(completed.set)
-    assert completed.wait(1)
+    assert completed.wait(HANG)

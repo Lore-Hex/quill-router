@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.patience import HANG, HOLD, async_until
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.console import credits as console_credits
@@ -250,11 +251,7 @@ def test_no_async_function_builds_the_mail_service_on_the_event_loop() -> None:
 
 
 async def _wait_until_started(started: threading.Event) -> None:
-    for _ in range(400):
-        if started.is_set():
-            return
-        await asyncio.sleep(0.005)
-    raise AssertionError("blocked operation never started")
+    await async_until(started.is_set, "blocked operation never started")
 
 
 async def _five_heartbeats() -> None:
@@ -290,7 +287,7 @@ def test_sync_console_handler_runs_storage_off_loop_and_keeps_heartbeat_alive(
     def blocking_list_api_keys_with_usage(self: InMemoryStore, workspace_id: str) -> Any:
         storage_thread["id"] = threading.get_ident()
         started.set()
-        assert release.wait(timeout=2.0), "console storage ran on the blocked event loop"
+        assert release.wait(timeout=HOLD), "console storage ran on the blocked event loop"
         return original(self, workspace_id)
 
     monkeypatch.setattr(
@@ -314,10 +311,10 @@ def test_sync_console_handler_runs_storage_off_loop_and_keeps_heartbeat_alive(
                 assert storage_thread["id"] != loop_thread
             finally:
                 release.set()
-            response = await asyncio.wait_for(request, timeout=5.0)
+            response = await asyncio.wait_for(request, timeout=HANG)
             assert response.status_code == 200
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    asyncio.run(asyncio.wait_for(scenario(), timeout=HANG))
 
 
 def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive(
@@ -344,7 +341,7 @@ def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive
     def blocking_render(*args: Any, **kwargs: Any) -> str:
         render_thread["id"] = threading.get_ident()
         started.set()
-        assert release.wait(timeout=2.0), "Stripe template blocked the event loop"
+        assert release.wait(timeout=HOLD), "Stripe template blocked the event loop"
         return original_render(*args, **kwargs)
 
     monkeypatch.setattr(console_credits, "render_template", blocking_render)
@@ -364,10 +361,10 @@ def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive
                 assert render_thread["id"] != loop_thread
             finally:
                 release.set()
-            response = await asyncio.wait_for(request, timeout=5.0)
+            response = await asyncio.wait_for(request, timeout=HANG)
             assert response.status_code == 200
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    asyncio.run(asyncio.wait_for(scenario(), timeout=HANG))
 
 
 def test_http_rate_limit_never_schedules_durable_store_work(

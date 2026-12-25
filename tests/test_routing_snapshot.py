@@ -936,13 +936,13 @@ def test_a_catalog_imported_after_a_retirement_cannot_compile_before_it() -> Non
 
 
 def test_size_and_compile_time_bounds(settings, catalog_clock) -> None:
-    start = time.monotonic()
+    start = time.process_time()
     snapshot = _compile(settings, CatalogInputs.live(settings))
-    elapsed = time.monotonic() - start
+    spent = time.process_time() - start
     body = canonical_snapshot_bytes(snapshot)
     # Today about 3 MB and 1-2 s; the bounds catch a runaway, not a slow host.
     assert len(body) < 8 * 1024 * 1024
-    assert elapsed < 120
+    assert spent < 120
 
 
 # Every field the snapshot may carry. A new field fails here until it is added,

@@ -19,6 +19,7 @@ from google.cloud.spanner_v1.session import Session
 from google.cloud.spanner_v1.types import CommitResponse, PartialResultSet, Transaction
 from google.rpc.error_details_pb2 import RetryInfo
 
+from tests.patience import HANG, HOLD
 from trusted_router import storage_gcp_io as io
 from trusted_router.storage_gcp_async_settle_shadow import (
     COUNTER,
@@ -802,14 +803,14 @@ def test_a_maintenance_flush_is_budgeted_from_when_it_runs(sdk_database):
 
     def hold():
         held.set()
-        release.wait(10)
+        release.wait(HOLD)
 
     async def run():
         stopped = asyncio.Event()
         loop = asyncio.get_running_loop()
         blocker = loop.run_in_executor(rt.executor, hold)
         maintenance = asyncio.ensure_future(rt.maintain_counters(stopped))
-        await loop.run_in_executor(None, held.wait, 10)
+        await loop.run_in_executor(None, held.wait, HANG)
         clock.now += 30  # the flush waits in the queue while the worker is held
         stopped.set()
         release.set()

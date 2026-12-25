@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.patience import HANG
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_credit_shards import (
@@ -250,15 +251,15 @@ def test_shard_count_cache_singleflights_same_workspace_miss() -> None:
         return 16
 
     def worker() -> None:
-        start.wait(timeout=5)
+        start.wait(timeout=HANG)
         results.append(cache.get("hot-workspace", loader))
 
     threads = [threading.Thread(target=worker) for _ in range(8)]
     for thread in threads:
         thread.start()
-    start.wait(timeout=5)
+    start.wait(timeout=HANG)
     for thread in threads:
-        thread.join(timeout=5)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
 
     assert results == [16] * 8
@@ -311,7 +312,7 @@ def test_concurrent_sharded_reserves_never_exceed_global_cap() -> None:
             shard_count,
             rng=random.Random(index),  # noqa: S311 - deterministic test distribution
         )
-        start.wait(timeout=10)
+        start.wait(timeout=HANG)
         result = _authorize(
             store,
             workspace_id="ws-sharded",
@@ -326,9 +327,9 @@ def test_concurrent_sharded_reserves_never_exceed_global_cap() -> None:
     threads = [threading.Thread(target=worker, args=(index,)) for index in range(64)]
     for thread in threads:
         thread.start()
-    start.wait(timeout=10)
+    start.wait(timeout=HANG)
     for thread in threads:
-        thread.join(timeout=15)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
 
     capacity = shard_count * per_shard_credit // estimate

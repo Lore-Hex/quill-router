@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from tests.patience import HANG, no_waiting
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
 from tests.test_async_settle_shadow_release_accounting import BASE, CollisionGuard
@@ -55,24 +56,29 @@ def test_refund_returns_while_guard_held_and_next_admission_recovers_capacity():
     real = shell.guard
     probe = CollisionGuard(real)
     shell.guard = probe
+
+    def release():
+        with no_waiting():
+            shell.release(128 * 1024)
+
     try:
         assert shell.admit(128 * 1024) is None
         with ThreadPoolExecutor(max_workers=1) as pool:
             with real:
-                future = pool.submit(shell.release, 128 * 1024)
-                assert probe.collided.wait(2)
+                future = pool.submit(release)
+                assert probe.collided.wait(HANG)
                 # Evaluate while held, but always unlock before joining the
                 # executor so the round-1 blocking implementation fails cleanly.
                 returned = threading.Event()
                 future.add_done_callback(lambda _: returned.set())
-                nonblocking = returned.wait(.1)
+                nonblocking = returned.wait(HANG)
                 if nonblocking:
                     assert list(shell.refunds) == [128 * 1024]
                     # This admission, while the idle worker still cannot own
                     # the guard, must apply the entire refund before its check.
                     assert shell.admit(128 * 1024) is None
                     assert not shell.refunds
-            future.result(timeout=2)
+            future.result(timeout=HANG)
         assert nonblocking, 'refund waited on the request path'
         assert (shell.pending, shell.queued_bytes) == (1, 256 * 1024)
         shell.release(128 * 1024)
@@ -80,7 +86,7 @@ def test_refund_returns_while_guard_held_and_next_admission_recovers_capacity():
     finally:
         shell.guard = real
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
 
 
 class PortCollision:
@@ -188,26 +194,20 @@ def test_port_wait_is_explicit_and_bounded(worker):
         event = event_for(reservation)
         service.lock = probe
         def call():
-            started = time.perf_counter()
-            result = (service.port.finalize(reservation, event, worker=True) if worker else
-                      service.port.finalize(reservation, event))
-            return result, time.perf_counter()-started
+            with no_waiting():  # for anything but the lock, which the probe sees
+                return (service.port.finalize(reservation, event, worker=True) if worker else
+                        service.port.finalize(reservation, event))
         with ThreadPoolExecutor(max_workers=1) as pool:
             with real:
-                result, elapsed = pool.submit(call).result(timeout=1)
-                assert result is None  # Still held: timeout never invents a receipt.
-        assert elapsed < .75
-        if worker:
-            assert elapsed >= .2
-            assert probe.calls == [((), {'timeout': .25})]
-        else:
-            assert elapsed < .1
-            assert probe.calls == [((), {'blocking': False})]
+                # Still held: timeout never invents a receipt.
+                assert pool.submit(call).result(timeout=HANG) is None
+        # How the lock was asked for says how long that can take.
+        assert probe.calls == [((), {'timeout': .25} if worker else {'blocking': False})]
         assert service.journal.slot(reservation).body is None
     finally:
         service.lock = real
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
 
 
 @pytest.mark.parametrize('replay', [False, True])
@@ -350,4 +350,4 @@ def test_worker_authorize_recovery_cannot_bypass_receipt_validation(failure):
         assert (shell.pending, shell.queued_bytes) == (0, BASE)
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)

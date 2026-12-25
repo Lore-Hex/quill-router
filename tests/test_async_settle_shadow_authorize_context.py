@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.fixture_routes import bypass_catalog_caches
+from tests.patience import HANG
 from tests.test_async_settle_shadow import NOW
 from tests.test_async_settle_shadow_cohort_differential import registered_apps  # noqa: F401
 from tests.test_async_settle_shadow_cohort_http import enclave_handoff
@@ -97,7 +98,7 @@ def probe_context(monkeypatch, app_factory, name, *, echo=True, changes=None,
             headers=headers, key=key, provider=provider, mapped=mapped, events=events, save=save, restore=restore)
     finally:
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG)
         client.close()
 
 

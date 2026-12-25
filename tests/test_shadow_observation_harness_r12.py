@@ -3,13 +3,13 @@ import io
 import socket
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 import pytest
 
+from tests.patience import HANG, until
 from tests.shadow_observation_diagnostics import NativeLiveness
 from tests.shadow_observation_fixtures import (
     NATIVE_RPC_SECONDS,
@@ -22,16 +22,18 @@ from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_observation_r11 import SocketPairListener
 
 
-def test_closed_port_names_previous_test_within_two_seconds(monkeypatch):
+def test_closed_port_names_previous_test_and_asks_for_one_second(monkeypatch):
     # Port 1 has no service on CI; restricted sandboxes may instead deny the
     # connection. Both must fail promptly through the same OSError path.
     monkeypatch.setenv("SPANNER_EMULATOR_HOST", "127.0.0.1:1")
     state = NativeLiveness()
     state.previous = "native::previous-history"
-    started = time.monotonic()
+    limits, connect = [], socket.create_connection
+    monkeypatch.setattr(socket, "create_connection",
+                        lambda address, timeout=None: limits.append(timeout) or connect(address, timeout=HANG))
     with pytest.raises(AssertionError, match="emulator not reachable; previous native test: native::previous-history"):
         state.check()
-    assert time.monotonic()-started < 2
+    assert limits == [1]
 
 
 @pytest.mark.parametrize("outcome", ["passed", "failed", "skipped"])
@@ -129,8 +131,9 @@ def test_provisioning_ceiling_is_scoped_to_schema_setup():
     assert NATIVE_RPC_SECONDS < PROVISIONING_RPC_SECONDS < 30  # Below the native module's test watchdog.
 
 
-def test_operation_polling_has_total_deadline():
+def test_operation_polling_has_total_deadline(monkeypatch):
     from google.api_core.future.polling import PollingFuture
+    from google.api_core.retry import retry_base, retry_unary
     class NeverDone(PollingFuture):
         def cancel(self):
             return False
@@ -138,10 +141,12 @@ def test_operation_polling_has_total_deadline():
             return False
         def done(self, retry=None):
             return False
-    started = time.monotonic()
+    waited = []
+    for module in (retry_base, retry_unary):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: sum(waited), sleep=waited.append))
     with native_rpc_deadlines(), pytest.raises(TimeoutError):
         NeverDone().result(timeout=.04)
-    assert time.monotonic()-started < .5
+    assert waited and sum(waited) <= .04
 
 
 def frame(kind, flags, stream, data):
@@ -168,7 +173,7 @@ def test_complete_http2_continuation_and_fake_store(deliver):
             chunk = upstream_socket.recv(size)
             drained.extend(chunk)
             return chunk
-    gate = CommitGate("127.0.0.1:1", timeout=3, listener=SocketPairListener(downstream),
+    gate = CommitGate("127.0.0.1:1", drain=HANG, listener=SocketPairListener(downstream),
                       connect=lambda *a, **kw: ObservedUpstream())
     preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
     settings = frame(4, 0, 0, b"")
@@ -179,7 +184,7 @@ def test_complete_http2_continuation_and_fake_store(deliver):
     received = bytearray()
     def fake_server():
         with server:
-            server.settimeout(2)
+            server.settimeout(HANG)
             while chunk := server.recv(65536):
                 received.extend(chunk)
                 if received == preface+settings:
@@ -194,15 +199,15 @@ def test_complete_http2_continuation_and_fake_store(deliver):
         try:
             with client:
                 client.sendall(preface+settings)
-                assert prefix_seen.wait(1)
+                assert prefix_seen.wait(HANG)
                 gate.arm()
                 client.sendall(headers+data[:-1])
                 assert not gate.pending.wait(.03), "partial DATA must not signal pending"
                 client.sendall(data[-1:])
-                assert gate.pending.wait(1)
+                assert gate.pending.wait(HANG)
                 assert not eof_seen.is_set()
             gate.close(deliver=deliver)
-            future.result(timeout=2)
+            future.result(timeout=HANG)
         finally:
             gate.close()
     assert eof_seen.is_set() and reply_drained.is_set()
@@ -217,21 +222,52 @@ def test_complete_http2_continuation_and_fake_store(deliver):
     svc.evidence_executor.shutdown(wait=True)
 
 
-def test_gate_forwarding_and_orderly_drain_have_hard_deadlines():
-    for finish in (False, True):
-        client, downstream = socket.socketpair()
-        server, upstream = socket.socketpair()
-        gate = CommitGate("127.0.0.1:1", timeout=.1, listener=SocketPairListener(downstream),
-                          connect=lambda *a, _upstream=upstream, **kw: _upstream)
-        started = time.monotonic()
-        with client, server:
-            if finish:
-                gate.close()  # Server deliberately never replies/closes.
-            else:
-                gate.thread.join(timeout=1)
-                with pytest.raises(AssertionError, match="gate forwarding deadline"):
-                    gate.close()
-        assert time.monotonic()-started < 1
+class TimedUpstream(socket.socket):
+    """Notes how long it was asked to wait, and waits no longer than it must."""
+    def settimeout(self, timeout):
+        self.asked = timeout
+        super().settimeout(min(timeout, .01))
+
+
+@contextmanager
+def forwarding_gate(now):
+    client, downstream = socket.socketpair()
+    server, upstream = socket.socketpair()
+    timed = TimedUpstream(fileno=upstream.detach())
+    connected, reads = threading.Event(), []
+    def connect(address, timeout):
+        assert timeout == 2
+        connected.set()
+        return timed
+    def clock():
+        reads.append(now[0])
+        return now[0]
+    gate = CommitGate("127.0.0.1:1", timeout=3, listener=SocketPairListener(downstream),
+                      connect=connect, clock=clock)
+    with client, server:
+        assert connected.wait(HANG)
+        yield gate, timed, reads
+
+
+def test_gate_forwarding_has_a_hard_deadline():
+    now = [100.]
+    with forwarding_gate(now) as (gate, _, reads):
+        now[0] = 102.99
+        until(lambda: reads.count(102.99) > 3 or not gate.thread.is_alive())
+        assert gate.thread.is_alive()
+        now[0] = 103.
+        gate.thread.join(timeout=HANG)
+        with pytest.raises(AssertionError, match="gate forwarding deadline"):
+            gate.close()
+
+
+@pytest.mark.parametrize(("closed_at", "drain"), [(100., .5), (102.75, .25)])
+def test_gate_drains_for_half_a_second_and_never_past_its_deadline(closed_at, drain):
+    now = [100.]
+    with forwarding_gate(now) as (gate, timed, _):
+        now[0] = closed_at
+        gate.close()  # Server deliberately never replies/closes.
+        assert timed.asked == drain
 
 
 def test_connection_refused_probe_uses_one_second_timeout(monkeypatch):
@@ -243,11 +279,9 @@ def test_connection_refused_probe_uses_one_second_timeout(monkeypatch):
         calls.append((address, timeout))
         raise ConnectionRefusedError("closed port")
     monkeypatch.setattr(socket, "create_connection", refused)
-    started = time.monotonic()
     with pytest.raises(AssertionError, match="emulator not reachable; previous native test: native::culprit"):
         state.check()
     assert calls == [(("127.0.0.1", 1), 1)]
-    assert time.monotonic()-started < 2
 
 
 def test_serial_native_budget_cannot_pass_after_five_minutes(monkeypatch):

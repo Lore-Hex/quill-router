@@ -17,8 +17,9 @@ from tests.pinned_manifests import (
     FIREWORKS_KIMI_K3,
     serve_manifest_rows,
 )
+from tests.provider_holds import assert_still_served
 from trusted_router import provider_lifecycle
-from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, Model, endpoints_for_model
+from trusted_router.catalog import MODELS, Model, endpoints_for_model
 from trusted_router.provider_lifecycle import (
     BASETEN_DECEMBER_2026_RETIREMENT_AT,
     FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT,
@@ -682,7 +683,7 @@ async def test_wafer_live_adapter_omits_zdr_header_for_non_zdr_model(tmp_path, m
     "qwen/qwen3.7-flash-2026-07-15@alibaba/prepaid",
 ])
 def test_provider_still_serves_the_contract_route(endpoint_id: str) -> None:
-    assert endpoint_id in MODEL_ENDPOINTS
+    assert_still_served(endpoint_id)
 
 
 def test_fireworks_catalog_exposes_provider_specific_endpoints(

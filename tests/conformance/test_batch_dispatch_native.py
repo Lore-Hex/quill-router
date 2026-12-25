@@ -19,6 +19,7 @@ from tests.conformance.test_spanner_sql_acceptance import (
     execute_dml,
     rolled_back,
 )
+from tests.patience import HANG
 from trusted_router import sealed_assigned, sealed_budget, sealed_pending
 from trusted_router import storage_batch_runs as br
 from trusted_router.services.batch_booking import Booking, consume_held, route_digest
@@ -198,7 +199,7 @@ def test_single_dispatch_across_native_sessions(isolated_draft, backend):
         def attempt(nonce):
             api = connect(first)
             item = replace(query, nonce=nonce)
-            start.wait(timeout=10)
+            start.wait(timeout=HANG)
             try:
                 reply, proof = case.dispatch(item, runs=api, consume=consume)
             except RunRefused:

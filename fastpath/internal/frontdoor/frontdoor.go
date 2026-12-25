@@ -137,6 +137,11 @@ type Config struct {
 	Node           States
 	WithdrawWithin time.Duration
 	ProbeEvery     time.Duration
+	// Topics are what this node publishes to, which the front door watches.
+	// While one does not take its records the front door is withdrawn too, the
+	// node's owner admits nothing for a peer, and Run probes the topic every
+	// ProbeEvery: no heartbeat or terminal of a hold taken then could be recorded.
+	Topics []Topic
 	// A lease whose owner neither this front door nor its peer has reached
 	// for RevokeAfter is revoked, at most one lease a RevokeEvery; a
 	// withdrawn front door revokes none (§4.3). Zero RevokeAfter revokes
@@ -185,6 +190,18 @@ func (c Config) publishMax() time.Duration {
 	return c.PublishMax
 }
 
+// Topic is one that the node publishes to; *settlelog.Log and
+// *settlelog.Records are.
+type Topic interface {
+	// Watch has it keep whether it takes this node's records, and call changed,
+	// which does not wait, each time that turns.
+	Watch(changed func())
+	// Lost is why it does not take them; nil while it does.
+	Lost() error
+	// Probe tries whether it takes them again, for as long as a record may take.
+	Probe(ctx context.Context) error
+}
+
 // States sets a node's state in the ring; *ring.Node is one.
 type States interface {
 	SetState(ctx context.Context, state string) error
@@ -195,9 +212,9 @@ type FrontDoor struct {
 	cfg Config
 
 	mu sync.Mutex
-	// withdrawn is set while the front door is withdrawn; want is the
-	// state its ring row should say, and handed the last Run handed the
-	// node. seq numbers the reaches and failures the front door sees, so
+	// withdrawn is set while the front door is withdrawn for its owners;
+	// handed is the state that Run last handed the node, which starts out
+	// serving. seq numbers the reaches and failures the front door sees, so
 	// their order is known whatever the clock says. unreached are the
 	// owners whose calls last failed here while a peer reached them; here,
 	// when a call to each owner last failed here, whatever the peer did;
@@ -205,15 +222,15 @@ type FrontDoor struct {
 	// for one; failing, each lease's failures since its owner last
 	// answered; revoked, the leases revoked, with when, and lastRevoke when
 	// the last revocation ended.
-	withdrawn    bool
-	want, handed string
-	seq          uint64
-	unreached    map[string]seen
-	here         map[string]seen
-	reachedAt    map[string]seen
-	failing      map[store.LeaseRef]failure
-	revoked      map[store.LeaseRef]time.Time
-	lastRevoke   time.Time
+	withdrawn  bool
+	handed     string
+	seq        uint64
+	unreached  map[string]seen
+	here       map[string]seen
+	reachedAt  map[string]seen
+	failing    map[store.LeaseRef]failure
+	revoked    map[store.LeaseRef]time.Time
+	lastRevoke time.Time
 	// kick wakes Run for a state to hand the node or a lease to revoke.
 	kick chan struct{}
 
@@ -247,10 +264,11 @@ func New(cfg Config) (*FrontDoor, error) {
 		}
 	}
 	if (cfg.Peers != nil && (cfg.Self == "" || cfg.PeerWait <= 0)) ||
-		(cfg.Node != nil && (cfg.WithdrawWithin <= 0 || cfg.ProbeEvery <= 0)) || cfg.RevokeAfter < 0 ||
+		(cfg.Node != nil && (cfg.WithdrawWithin <= 0 || cfg.ProbeEvery <= 0)) ||
+		(cfg.Node == nil && len(cfg.Topics) > 0) || cfg.RevokeAfter < 0 ||
 		(cfg.RevokeAfter > 0 && (cfg.RevokeEvery <= 0 || cfg.HoldLife <= 0)) {
-		return nil, errors.New("frontdoor: peers need this node's address and a wait, withdrawing a window and " +
-			"a probe interval, and revoking an interval and the holds' life")
+		return nil, errors.New("frontdoor: peers need this node's address and a wait, withdrawing a row, a window " +
+			"and a probe interval, and revoking an interval and the holds' life")
 	}
 	if cfg.PublishMax != 0 && cfg.PublishMax < cfg.PublishWait {
 		return nil, errors.New("frontdoor: a publish's longest wait at least its share")
@@ -264,8 +282,12 @@ func New(cfg Config) (*FrontDoor, error) {
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
-	return &FrontDoor{cfg: cfg, unreached: map[string]seen{}, here: map[string]seen{}, reachedAt: map[string]seen{},
-		failing: map[store.LeaseRef]failure{}, revoked: map[store.LeaseRef]time.Time{}, kick: make(chan struct{}, 1)}, nil
+	f := &FrontDoor{cfg: cfg, handed: store.Serving, unreached: map[string]seen{}, here: map[string]seen{}, reachedAt: map[string]seen{},
+		failing: map[store.LeaseRef]failure{}, revoked: map[store.LeaseRef]time.Time{}, kick: make(chan struct{}, 1)}
+	for _, t := range cfg.Topics {
+		t.Watch(f.wake)
+	}
+	return f, nil
 }
 
 // AuthorizeOf is a gateway's authorize.

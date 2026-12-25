@@ -38,7 +38,7 @@ An incompatible provider-only pin returns an error rather than widening access.
 | Kimi K3 | Moonshot, Novita, Together |
 | DeepSeek V4.1 Flash | Novita, Together |
 | MiniMax M3 | MiniMax, Novita |
-| Qwen3.8 2.4T-A95B | Novita, Together |
+| Qwen3.8 2.4T-A95B | Novita, SiliconFlow, Together |
 | GPT-6 Astra | OpenAI |
 | Claude Fable 5.1 | Anthropic |
 | Gemini 3.8 Flash | Google AI Studio, Vertex AI |
@@ -47,6 +47,10 @@ Qwen and MiniMax each have two independently operated 1M-capable routes. This
 is not a claim that every reseller supports that window. Together's authenticated
 models API reports Qwen at 1,010,000 but MiniMax M3 at 524,288, so Together is
 eligible for Qwen and deliberately excluded for MiniMax in these graphs.
+Together stopped listing Qwen3.8 2.4T on November 4, 2026. SiliconFlow, whose
+model library states a window of 1,049K for it, joined on December 25, so that
+Novita has a second host beside it again. StreamLake is not used: its default
+limit of 300,000 tokens a minute is less than one full prompt.
 DeepInfra is excluded from every route in these new graphs, including fallbacks.
 
 ## Sources reviewed September 22, 2026
@@ -63,6 +67,7 @@ DeepInfra is excluded from every route in these new graphs, including fallbacks.
 * [Qwen3.8 model card](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B)
 * [Qwen3.8 on Novita](https://blogs.novita.ai/qwen3-8-2-4t-a95b-on-novita-ai/)
 * [Together models API](https://docs.together.ai/reference/models-1)
+* [SiliconFlow model library](https://www.siliconflow.com/models) (reviewed December 25, 2026)
 * [GPT-6 Astra limits](https://developers.openai.com/api/docs/models/gpt-6-astra)
 * [Claude context windows](https://platform.claude.com/docs/en/build-with-claude/context-windows)
 * [Gemini 3.8 Flash](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash)

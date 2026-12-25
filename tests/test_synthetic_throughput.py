@@ -8,6 +8,8 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.loop_clock import skip_waits
+from tests.patience import HANG
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.config import Settings
@@ -622,7 +624,9 @@ async def test_throughput_probe_errors_keep_separate_provenance() -> None:
 
 
 @pytest.mark.asyncio
-async def test_throughput_probe_has_a_total_wall_clock_deadline() -> None:
+async def test_throughput_probe_has_a_total_wall_clock_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    skip_waits(monkeypatch)
+
     class _SlowStream(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             await asyncio.sleep(1)
@@ -763,7 +767,7 @@ async def test_throughput_batch_is_concurrent_and_retains_successful_siblings(
 
     monkeypatch.setattr(cli_module, "provider_throughput_probe", probe)
     failures: list[BaseException] = []
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(HANG):
         results = await cli_module._throughput_pass(
             settings=Settings(environment="test", sentry_dsn=None),
             monitor_region="us-central1", api_key="sk-test",  # noqa: S106
@@ -947,7 +951,7 @@ async def test_concurrent_throughput_failure_preserves_other_samples(monkeypatch
         started.add(model)
         if len(started) == 4:
             all_started.set()
-        await asyncio.wait_for(all_started.wait(), timeout=2)
+        await asyncio.wait_for(all_started.wait(), timeout=HANG)
         if model == "0":
             raise RuntimeError("fixture failure")
         from dataclasses import replace

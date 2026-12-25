@@ -56,6 +56,11 @@ func Handler(fd *FrontDoor, local *Local) http.Handler {
 	}
 	if local != nil {
 		mux.HandleFunc("POST /owner/authorize", serve(func(_ context.Context, req OwnerAuthorize) (OwnerAdmitted, error) {
+			if fd != nil && fd.unpublished() {
+				// A hold taken for a peer could be recorded no more than one
+				// of this node's own front door's (Config.Topics).
+				return OwnerAdmitted{Status: Busy}, nil
+			}
 			return local.Authorize(req), nil
 		}))
 		mux.HandleFunc("POST /owner/heartbeat", serve(func(ctx context.Context, req OwnerHeartbeat) (HeartbeatAnswer, error) {

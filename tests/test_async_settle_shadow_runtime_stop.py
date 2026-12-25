@@ -9,6 +9,7 @@ import pytest
 from google.api_core.exceptions import Aborted, Cancelled, DeadlineExceeded
 
 from scripts.async_settle.shadow_v2_stop import execute
+from tests.patience import HANG, async_until
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_expiry import owner, pins
 from trusted_router import async_settle_shadow_lifecycle as lifecycle
@@ -214,10 +215,7 @@ async def test_retry_task_survives_optout(monkeypatch):
             pass
         monkeypatch.setattr(svc, 'close', close)
         await svc.run()
-        for _ in range(100):
-            if svc.runtime_stop.persisted:
-                break
-            await asyncio.sleep(.01)
+        await async_until(lambda: svc.runtime_stop.persisted)
         assert svc.runtime_stop.persisted
     finally:
         await svc.runtime_stop.close()
@@ -248,7 +246,7 @@ def test_create_app_and_cohort_gate_are_dormant_with_marker(monkeypatch):
     finally:
         if "app" in locals():
             app.state.async_settle_shadow_cohort.close()
-            app.state.async_settle_shadow_cohort.worker.join(timeout=1)
+            app.state.async_settle_shadow_cohort.worker.join(timeout=HANG)
             assert not app.state.async_settle_shadow_cohort.worker.is_alive()
         cleanup(svc)
 
@@ -329,10 +327,7 @@ async def test_breaker_during_optout_drain_still_writes_marker():
                 yield lambda: transport(svc, 'execute_streaming_sql', Cancelled, stream=True)
         await svc.drive_async(drain())
         assert svc.counters[lifecycle.day_name(int(svc.store.wall()*1e6))]['diagnostics']['runtime_breaker_trips'] == 1
-        for _ in range(100):
-            if svc.runtime_stop.persisted:
-                break
-            await asyncio.sleep(.01)
+        await async_until(lambda: svc.runtime_stop.persisted)
         assert svc.runtime_stop.persisted and not svc.policy_enabled()
     finally:
         await svc.runtime_stop.close()

@@ -18,6 +18,7 @@ from typing import Any, Literal
 from google.api_core.exceptions import Aborted, GoogleAPICallError
 from google.rpc.status_pb2 import Status
 
+from tests.patience import HANG
 from trusted_router.storage_gcp_settle_outbox import (
     _GUARD_STATUS_SQL,
     AUTO_REFILL_COLUMNS,
@@ -860,7 +861,7 @@ class FakeSpannerDatabase:
                     raise
                 if attempt == 0 and self._ready_barrier is not None:
                     try:
-                        self._ready_barrier.wait(timeout=10)
+                        self._ready_barrier.wait(timeout=HANG)
                     except threading.BrokenBarrierError:
                         pass
                 if self._try_commit(txn):

@@ -18,7 +18,6 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -34,6 +33,7 @@ from tests.deploy_script_harness import (
     HarnessRun,
     summarise,
 )
+from tests.patience import until
 from trusted_router.config import Settings, validate_auction_ca_pem
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2660,17 +2660,9 @@ exit "${WARM_ROLLOUT_RC:-0}"
 def _wait_for_warm_status_files(
     runner_temp: Path,
     regions: list[str],
-    *,
-    timeout: float = 30.0,
 ) -> dict[str, str]:
     status_paths = {region: runner_temp / f"warmup-status-{region}" for region in regions}
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if all(path.is_file() for path in status_paths.values()):
-            break
-        time.sleep(0.05)
-    missing = [region for region, path in status_paths.items() if not path.is_file()]
-    assert not missing, f"timed out waiting for warm status files: {missing}"
+    until(lambda: all(path.is_file() for path in status_paths.values()), "a warm status file is missing")
     return {region: path.read_text(encoding="utf-8").strip() for region, path in status_paths.items()}
 
 

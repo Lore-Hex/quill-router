@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts.deploy import cloud_rollout as rollout
+from tests.patience import HANG
 
 QR = "https://github.com/Lore-Hex/quill-router/actions/runs/{}"
 QCP = "https://github.com/Lore-Hex/quill-cloud-proxy/actions/runs/{}"
@@ -148,7 +149,7 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(sy
 
     def waiter(item):
         cloud, ticket = item
-        start.wait(timeout=10)
+        start.wait(timeout=HANG)
         while True:
             try:
                 lease = admit(system, ticket)

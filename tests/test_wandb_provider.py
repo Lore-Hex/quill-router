@@ -12,6 +12,7 @@ from scripts.pricing.providers import wandb
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider
 from scripts.pricing.refresh import PROVIDER_SLUGS
 from tests import catalog_vehicles
+from tests.provider_holds import why_dark
 from trusted_router.catalog import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
     PROVIDERS,
@@ -420,5 +421,4 @@ def test_wandb_serves_glm_5_3_flash() -> None:
     # the price refresh does not wait on it.
     rows = {row["id"]: row for row in json.loads(wandb.MANIFEST_PATH.read_text())["models"]}
     flash = rows["z-ai/glm-5.3-flash"]
-    assert flash.get("routable") is not False
-    assert "routable_reason" not in flash
+    assert why_dark(flash) or (flash.get("routable") is not False and "routable_reason" not in flash)

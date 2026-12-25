@@ -14,7 +14,7 @@ from tests.pinned_manifests import (
     serve_committed_route,
     serve_manifest_rows,
 )
-from tests.provider_holds import row_taken_down_by_refresh
+from tests.provider_holds import assert_still_served, row_taken_down_by_refresh
 from trusted_router import provider_lifecycle
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, PROVIDERS
 
@@ -597,7 +597,7 @@ def test_committed_live_rows_carry_chat_model_type_and_writer_keeps_it(
 def test_tinker_still_serves_glm_5_3() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert "z-ai/glm-5.3@thinkingmachines/prepaid" in MODEL_ENDPOINTS
+    assert_still_served("z-ai/glm-5.3@thinkingmachines/prepaid")
 
 
 def test_tinker_glm_5_3_sampler_route_is_published_with_verified_contract(

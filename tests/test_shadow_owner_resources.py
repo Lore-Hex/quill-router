@@ -11,13 +11,14 @@ from google.auth.credentials import AnonymousCredentials
 from google.cloud.spanner_v1 import Client
 from google.cloud.spanner_v1.session import Session
 
+from tests.patience import HANG
 from tests.test_async_settle_shadow_expiry import pins
 from tests.test_async_settle_shadow_observation import NOW_US, fake_store
 from tests.test_async_settle_shadow_owner_stall import until
 from trusted_router import async_settle_shadow_lifecycle as lifecycle
 from trusted_router.services import async_settle_shadow_health as shell
 from trusted_router.storage_gcp_shadow_io import rpc_scope
-from trusted_router.storage_gcp_shadow_observation import ObservationStore
+from trusted_router.storage_gcp_shadow_observation import FLUSH_SECONDS, ObservationStore
 
 
 @pytest.fixture
@@ -210,29 +211,42 @@ async def test_sigterm_interrupts_startup_and_preserves_final_flush(monkeypatch,
     monkeypatch.setattr(svc.observer, 'close', observer_close)
     flushed = []
     def final_flush(deadline):
-        flushed.append(deadline)
+        flushed.append(deadline-time.monotonic())
         yield from ()
     monkeypatch.setattr(svc, '_flush', final_flush)
     svc.start()
     try:
         if phase in ('long_retry', 'blocked_preparation_retried'):
-            await asyncio.wait_for(sleeping.wait(), 2)
+            await asyncio.wait_for(sleeping.wait(), HANG)
             assert delays == [1, 2, 4, 8, 16]
         else:
             await until(entered.is_set)
         if phase == 'blocked_preparation_retried':
             assert len(attempts) == 1
             assert len(svc.startup_job._done_callbacks) == 1  # One async bridge across five timeouts.
-        start = time.monotonic()
+        waits, wait = [], asyncio.wait
+        async def noted(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+            waits.append(timeout)
+            return await wait(tasks, timeout=timeout, return_when=return_when)
+        monkeypatch.setattr(asyncio, 'wait', noted)
+        pauses, pausing = [], asyncio.sleep
+        async def watched(delay, *args):
+            if delay and asyncio.current_task() is svc.close_task:
+                pauses.append(delay)
+            return await pausing(delay, *args)
+        monkeypatch.setattr(asyncio, 'sleep', watched)
         svc.signal_handler(shell.signal.SIGTERM, None)
         await until(lambda: svc.close_task is not None)
-        await asyncio.wait_for(asyncio.shield(svc.close_task), 1)
-        elapsed = time.monotonic()-start
-        assert elapsed < 1  # Well inside the real nine-second SIGTERM grace.
+        await asyncio.wait_for(asyncio.shield(svc.close_task), HANG)
+        # The interrupted startup gets a quarter of a second to end, and the
+        # final flush gets its whole budget (it is told until when, so what is
+        # left is a little less): four of the nine seconds of the SIGTERM grace.
+        # Nothing is in flight, so it polls for nothing in between.
+        assert waits == [.25] and pauses == []
+        assert flushed and FLUSH_SECONDS-1 < flushed[0] <= FLUSH_SECONDS
         assert svc.task.done() and svc.close_finished
         observer_close.assert_awaited_once()
         previous.assert_called_once()
-        assert flushed
         diagnostics = next(iter(svc.counters.values()))['diagnostics']
         assert diagnostics['startup_worker_outstanding'] == int(phase != 'long_retry')
         assert not release.is_set()  # close never joins the blocked native call.

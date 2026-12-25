@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from tests import shadow_v2_a2_fixture_generator as generator
+from tests.patience import HANG
 from trusted_router import async_settle_shadow_v2_a1_evidence as a1
 from trusted_router import async_settle_shadow_v2_a2_contract as c
 from trusted_router import async_settle_shadow_v2_a2_evidence as e
@@ -255,7 +256,7 @@ for p in pathlib.Path("src/trusted_router").glob("async_settle_shadow_v2_a2_*.py
 assert "trusted_router.async_settle_shadow_binding" not in sys.modules
 assert not any(n.startswith(("trusted_router.storage", "trusted_router.services", "trusted_router.routes")) or n == "trusted_router.main" for n in sys.modules)
 '''
-    result = subprocess.run([sys.executable, '-c', script], cwd=root, env={**os.environ, 'PYTHONPATH': str(root / 'src')}, capture_output=True, text=True, timeout=30)  # noqa: S603
+    result = subprocess.run([sys.executable, '-c', script], cwd=root, env={**os.environ, 'PYTHONPATH': str(root / 'src')}, capture_output=True, text=True, timeout=HANG)  # noqa: S603
     assert result.returncode == 0, result.stderr
     for path in (root / 'src/trusted_router').glob('async_settle_shadow_v2_a2_*.py'):
         tree = ast.parse(path.read_text())

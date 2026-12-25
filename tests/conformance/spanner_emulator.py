@@ -15,6 +15,7 @@ from uuid import uuid4
 import pytest
 
 from tests.conformance.spanner_ddl import DDL
+from tests.patience import HANG
 
 NULL_FILTERED_INDEXES = {
     match[1].lower() for ddl in DDL
@@ -166,7 +167,7 @@ def require_emulators() -> None:
         address, port = host.rsplit(":", 1)
         assert address in {"localhost", "127.0.0.1", "[::1]"}, f"{name}: loopback emulator required"
         # Opted-in but unavailable is a FAILURE, never a green skipped CI job.
-        with socket.create_connection((address.strip("[]"), int(port)), timeout=5):
+        with socket.create_connection((address.strip("[]"), int(port)), timeout=HANG):
             pass
     assert not os.environ.get("GCP_SERVICE_ACCOUNT_KEY_JSON"), "emulator tests must not use service-account keys"
 

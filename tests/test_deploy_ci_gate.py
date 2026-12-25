@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.patience import HANG
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/deploy.yml"
 WORKFLOWS = (WORKFLOW, ROOT / ".github/workflows/deploy-production.yml")
@@ -68,7 +70,7 @@ jq -c "${12}" <<<"$row"
     calls = tmp_path / "calls"
     sleeps = tmp_path / "sleeps"
     result = subprocess.run(  # noqa: S603 - workflow shell with fake gh; no network
-        [shutil.which("bash") or "/bin/bash", "-c", script], check=False, capture_output=True, text=True, timeout=10,
+        [shutil.which("bash") or "/bin/bash", "-c", script], check=False, capture_output=True, text=True, timeout=HANG,
         env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_SHA": "abc123",
              "GITHUB_REPOSITORY": "o/r", "ANSWERS": json.dumps(answers),
              "CALLS": str(calls), "SLEEPS": str(sleeps)},
