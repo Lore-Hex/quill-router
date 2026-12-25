@@ -53,11 +53,13 @@ gives back what no open request holds, at the next checkpoint. The same rule ser
 when an operator lowers K.
 
 **4. What a sharded workspace is told when no owner has room is left open**, until step
-1 below shows how often it happens. Today the front door asks a second shard, and then
-the request goes to Python, which asks a front door again and holds the money in the
-credit rows if that fails. That is right about the money and slow: at the rate that made
-the workspace sharded, it is the storm at one row that the shards are there to prevent.
-4.4 says 503 with `Retry-After` instead. A rule that does so has to hold these:
+1 below shows how often a front door answers that it found none. It counts more than the
+cases meant here: the front door asks two shards, while a third may have room, and it
+answers the same when an owner is out of reach. Today the request then goes to Python,
+which asks a front door again and holds the money in the credit rows if that fails. That
+is right about the money and slow: at the rate that made the workspace sharded, it is
+the storm at one row that the shards are there to prevent. 4.4 says 503 with
+`Retry-After` instead. A rule that does so has to hold these:
 
 - A repeat of a request that was admitted finds its admission, and a repeat with another
   body gets its 409. Both come from the path in Python that also makes the hold, so the
@@ -67,9 +69,9 @@ the workspace sharded, it is the storm at one row that the shards are there to p
   the two dollars that a grant has to leave. Every repeat ends the same way, and only
   the synchronous path can admit it.
 - The same when the money lies in leases of several owners, each with too little room
-  for the request. An owner closes its small leases for such a request today, but it
-  counts those of its own shard alone, so each of two can find that closing them would
-  not help.
+  for the request. Today an owner writes such a case to its log. Closing its small leases
+  for it is built and switched off, and it counts the leases of its own shard alone, so
+  each of two owners can find that closing them would not help.
 - A request that needs more than the largest lease, ten dollars, takes the synchronous
   path, sharded or not. No owner can hold it.
 - A process of Python whose copy of the switch is empty or old does not know the number.
