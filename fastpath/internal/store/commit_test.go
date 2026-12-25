@@ -2902,18 +2902,23 @@ func TestRefillCommitLeavesAndClearsGap(t *testing.T) {
 	at := time.Date(2026, 10, 8, 12, 30, 0, 0, time.UTC)
 	final := commitOne(t, s, CommitRequest{
 		Ref: ref, ReadVersion: 2, AppliedSeq: 5, LastTick: 9, Gap: ptr(gap),
-		Boundary: &Boundary{S: 5, T: at},
-		Money:    []MoneyOp{Book(25, 0)},
-		Winners:  []Winner{{AuthorizationID: "a5", Kind: "settle", Charge: 25, RecordID: "o5"}},
+		Boundary:       &Boundary{S: 5, T: at},
+		HoldsListedSeq: ptr(int64(5)),
+		AuditFault:     ptr(int64(4)),
+		Money:          []MoneyOp{Book(25, 0)},
+		Winners:        []Winner{{AuthorizationID: "a5", Kind: "settle", Charge: 25, RecordID: "o5"}},
 	})
-	if final.Refused != "" || final.NewVersion != 3 || final.State != "draining" {
+	if final.Refused != "" || final.NewVersion != 3 || final.State != "draining" ||
+		final.AuditFault == nil || *final.AuditFault != 4 {
 		t.Fatalf("final refill commit: %+v", final)
 	}
 	afterFinal := readLease(t, s, ref)
 	if afterFinal.CommitVersion != 3 || afterFinal.AppliedSeq != 5 || afterFinal.LastTick != 9 ||
 		afterFinal.Consumed != 40 || afterFinal.GapSeq.Valid ||
 		!afterFinal.BoundarySeq.Valid || afterFinal.BoundarySeq.Int64 != 5 ||
-		!afterFinal.BoundaryPublishTime.Valid || !afterFinal.BoundaryPublishTime.Time.Equal(at) {
+		!afterFinal.BoundaryPublishTime.Valid || !afterFinal.BoundaryPublishTime.Time.Equal(at) ||
+		!afterFinal.Revoked || afterFinal.AuditFaultSeq != (spanner.NullInt64{Int64: 4, Valid: true}) ||
+		afterFinal.HoldsListedSeq != (spanner.NullInt64{Int64: 5, Valid: true}) {
 		t.Fatalf("lease after final refill commit: %+v", afterFinal)
 	}
 	identityHolds(t, s, ref.Workspace)
@@ -2932,6 +2937,39 @@ func TestRefillCommitLeavesAndClearsGap(t *testing.T) {
 	if late.Refused != RefusedGap {
 		t.Fatalf("late refill commit after gap cleared: %+v", late)
 	}
+
+	t.Run("final refill overrun books fault usage", func(t *testing.T) {
+		overRef := grantLease(t, s, 100, 200)
+		if got := commitOne(t, s, CommitRequest{Ref: overRef, AppliedSeq: 1}); got.Refused != "" {
+			t.Fatalf("seed commit: %+v", got)
+		}
+		if ok, _, err := s.StopForGap(ctx, overRef, 1, gap); err != nil || !ok {
+			t.Fatalf("StopForGap: %v %v", ok, err)
+		}
+		if ok, _, err := s.OwnerMarkDraining(ctx, owner, overRef); err != nil || !ok {
+			t.Fatalf("OwnerMarkDraining: %v %v", ok, err)
+		}
+		beforeRows := readRows(t, overRef.Workspace)
+		got := commitOne(t, s, CommitRequest{
+			Ref: overRef, ReadVersion: 1, AppliedSeq: 5, LastTick: 9, Gap: ptr(gap),
+			Boundary: &Boundary{S: 5, T: at},
+			Money:    []MoneyOp{Book(130, 0)},
+			Winners:  []Winner{{AuthorizationID: "a5", Kind: "settle", Charge: 130, RecordID: "o5"}},
+		})
+		if got.Refused != "" || got.NewVersion != 2 || got.State != "draining" || !slices.Equal(got.Faults, []int64{30}) {
+			t.Fatalf("overrun final refill commit: %+v", got)
+		}
+		l := readLease(t, s, overRef)
+		if l.Consumed != 100 || l.FaultUsage != 30 || l.GapSeq.Valid ||
+			!l.BoundarySeq.Valid || l.BoundarySeq.Int64 != 5 {
+			t.Fatalf("lease after overrun refill: %+v", l)
+		}
+		afterRows := readRows(t, overRef.Workspace)
+		if len(afterRows) != 1 || afterRows[0].usage-beforeRows[0].usage != 130 {
+			t.Fatalf("credit rows after overrun refill: before %+v, after %+v", beforeRows, afterRows)
+		}
+		identityHolds(t, s, overRef.Workspace)
+	})
 }
 
 func TestTwoRefillsAtSameVersionOneWinsOneRefused(t *testing.T) {
