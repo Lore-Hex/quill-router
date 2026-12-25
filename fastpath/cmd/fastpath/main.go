@@ -4,7 +4,7 @@
 //
 //	fastpath -roles admission -address 10.0.0.7:8080 -region us-central1 \
 //	    -database projects/P/instances/I/databases/spike -project P -key key.bin
-//	fastpath -roles auditor -region us-central1 \
+//	fastpath -roles auditor -address auditor-1 -region us-central1 \
 //	    -database projects/P/instances/I/databases/spike -project P
 //
 // With SPANNER_EMULATOR_HOST and PUBSUB_EMULATOR_HOST set, the clients
@@ -58,7 +58,6 @@ func run() error {
 	flag.StringVar(&cfg.Address, "address", "", "an admission node's host and port, as other nodes reach it; an auditor member's own names its row")
 	flag.StringVar(&cfg.Region, "region", "", "the settle log's region")
 	database := flag.String("database", "", "the spike's database: projects/P/instances/I/databases/D")
-	project := flag.String("project", "", "the Pub/Sub project")
 	keyPath := flag.String("key", "", "a file with the fleet's envelope key, at least 32 bytes")
 	keySecret := flag.String("key-secret", "",
 		"the fleet's envelope key as a Secret Manager version pinned by its number: projects/P/secrets/S/versions/N")
@@ -66,7 +65,7 @@ func run() error {
 		"keys also accepted when verifying, a rotation's other key, as pinned secret versions, separated by commas; "+
 			"see docs/runbooks/fastpath-key-rotation.md")
 	flag.Int64Var(&cfg.Shards, "shards", cfg.Shards, "every workspace's shard count")
-	name := logFlags(flag.CommandLine)
+	project, name := logFlags(flag.CommandLine)
 	flag.DurationVar(&cfg.Store.Window, "window", cfg.Store.Window, "a lease's expiry window")
 	flag.DurationVar(&cfg.SpannerKeepaliveTimeout, "spanner-keepalive-timeout", cfg.SpannerKeepaliveTimeout,
 		"how long a Spanner gRPC connection waits for a keepalive ping reply (also Linux TCP_USER_TIMEOUT) before closing, "+
@@ -179,7 +178,7 @@ func run() error {
 	if *database == "" || *project == "" {
 		return errors.New("-database and -project")
 	}
-	if err := name(&cfg, *project); err != nil {
+	if err := name(&cfg); err != nil {
 		return err
 	}
 	// From here to service.Run the process reads its secrets and makes its
@@ -264,13 +263,14 @@ func run() error {
 	return err
 }
 
-// logFlags declares the settle log's names on fs. What it returns gives a
-// configuration them, once fs is parsed.
-func logFlags(fs *flag.FlagSet) func(cfg *service.Config, project string) error {
+// logFlags declares the settle log's project and names on fs. It returns the
+// project, and what gives a configuration the names once fs is parsed.
+func logFlags(fs *flag.FlagSet) (*string, func(cfg *service.Config) error) {
+	project := fs.String("project", "", "the Pub/Sub project")
 	topics := fs.String("topics", "", "the settle log's topic and the record topic; empty is the region's own (settlelog.Names)")
 	subs := fs.String("subscriptions", "",
 		"the auditor's subscriptions to the two topics; empty is the region's own (settlelog.Names)")
-	return func(cfg *service.Config, project string) error { return nameLogs(cfg, project, *topics, *subs) }
+	return project, func(cfg *service.Config) error { return nameLogs(cfg, *project, *topics, *subs) }
 }
 
 // nameLogs gives cfg its topics and subscriptions: the region's own, or the

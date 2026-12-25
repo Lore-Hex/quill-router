@@ -206,13 +206,13 @@ def _assert_command_takes_the_units_flags(source: str) -> None:
     # with logFlags declares the settle log's names there, and run gives it the command's own line.
     assert "/*" not in source and "*/" not in source, "a block comment in the command's source"
     apart = "logFlags(" in source
-    assert not apart or len(re.findall(r"^\tname := logFlags\(flag\.CommandLine\)$", source, re.MULTILINE)) == 1, (
+    assert not apart or len(re.findall(r"^\tproject, name := logFlags\(flag\.CommandLine\)$", source, re.MULTILINE)) == 1, (
         "the command's line does not have the settle log's names once"
     )
     for name in VALUE_FLAGS:
         assert source.count(f'"{name}"') == 1, f'"{name}" is not in the command\'s source once'
         declared = re.findall(
-            rf'^\t(?:\w+ := )?{"fs" if apart and name == "topics" else "flag"}\.String(?:Var)?\((?:&[\w.]+, )?"{re.escape(name)}",',
+            rf'^\t(?:\w+ := )?{"fs" if apart and name in ("project", "topics") else "flag"}\.String(?:Var)?\((?:&[\w.]+, )?"{re.escape(name)}",',
             source, re.MULTILINE)
         assert len(declared) == 1, f"-{name} is not declared once as a flag that takes a value"
     assert source.count('"write-settles"') == 1, '"write-settles" is not in the command\'s source once'
@@ -339,8 +339,8 @@ def test_the_commands_flags_are_read_as_main_declares_them() -> None:
         main.replace('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 'flag.BoolVar(&cfg.WriteSettles, "write-settles", true,', 1),
         main.replace('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 'flag.StringVar(&cfg.WriteSettles, "write-settles", "",', 1),
         main.replace('topics := fs.String("topics",', 'topics := fs.String("topic",', 1),
-        main.replace("\tname := logFlags(flag.CommandLine)\n",
-                     '\tname := logFlags(flag.NewFlagSet("", flag.ExitOnError))\n', 1),
+        main.replace("\tproject, name := logFlags(flag.CommandLine)\n",
+                     '\tproject, name := logFlags(flag.NewFlagSet("", flag.ExitOnError))\n', 1),
         # The reviewed declaration in a comment, and the flag given to nothing that the service reads.
         main.replace('\tflag.BoolVar(&cfg.WriteSettles, "write-settles", false,',
                      '\t// flag.BoolVar(&cfg.WriteSettles, "write-settles", false,\n'
