@@ -73,8 +73,9 @@ crash, so an intent younger than three hours is asked again after as
 long as it has already waited (one second at the soonest, five minutes
 at the longest). An older one is asked every five minutes. It spends no
 attempt either, but its note is another, its age counts from its
-creation, and the overdue alert reports it. While a row younger than
-that is parked, its age is the fast path's time and not drain lag, so
+creation, and the overdue alert reports it. One with no creation time,
+which that alert cannot report, spends its attempts instead. While a row
+younger than three hours is parked, its age is the fast path's time and not drain lag, so
 the drain's health (whose p95 age closes async admission for every
 workspace past five seconds) leaves it out of its percentiles until the
 park falls due and counts it from then. That holds while at most 100

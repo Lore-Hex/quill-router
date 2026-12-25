@@ -738,7 +738,8 @@ def _provider_slug_from_endpoint_id(endpoint_id: str | None) -> str:
 
 def _row_age_seconds(row: SettleOutboxRow) -> float | None:
     """How long ago the intent was enqueued; None for a row with no readable
-    creation time, which is then treated as aged."""
+    creation time, or one that no row can have (at the epoch or before it), which
+    is then treated as aged."""
     if not row.created_at:
         return None
     try:
@@ -747,6 +748,8 @@ def _row_age_seconds(row: SettleOutboxRow) -> float | None:
         return None
     if created.tzinfo is None:
         created = created.replace(tzinfo=dt.UTC)
+    if created.timestamp() <= 0:
+        return None
     return (dt.datetime.now(dt.UTC) - created).total_seconds()
 
 

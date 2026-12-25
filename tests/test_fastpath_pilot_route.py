@@ -1033,16 +1033,43 @@ def test_a_leased_intent_is_asked_with_the_charge_it_has_once_claimed(
     row = database.settle_outbox[(auth_id, "settle")]
     assert (row["status"], row["attempts"], row["lease_owner"]) == ("pending", 0, None)
 
+    # The next drain can have it at once.
     door.answers["/v1/settle"] = {"Status": "won", "Kind": "settle", "Charge": corrected}
-    row["next_attempt_at"] = "2020-01-01T00:00:00Z"
     settle_outbox_drain.drain_settle_outbox(10)
     assert door.seen[-1][1]["Charge"] == corrected
     auth = store.get_gateway_authorization(auth_id)
     assert auth is not None and auth.finalized_cost_microdollars == corrected
 
 
-def test_an_undecided_intent_with_no_creation_time_spends_its_attempts(
+def test_a_lease_is_not_asked_for_an_intent_that_another_drain_has_claimed(
     door: _Door, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.services import settle_outbox_drain
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    _store, database, key = _seed()
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    auth_id = authorized["authorization_id"]
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
+    database.settle_outbox[(auth_id, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    claim = SpannerSettleOutbox._claim_one
+
+    def claimed_after_it(outbox: Any, candidate: Any, **kwargs: Any) -> bool:
+        won = claim(outbox, candidate, **kwargs)
+        database.settle_outbox[(auth_id, "settle")]["lease_owner"] = "another"
+        return won
+
+    monkeypatch.setattr(SpannerSettleOutbox, "_claim_one", claimed_after_it)
+    asked = len(door.seen)
+    assert settle_outbox_drain.drain_settle_outbox(10)["outcomes"] == {"candidate_superseded": 1}
+    assert len(door.seen) == asked
+    assert database.settle_outbox[(auth_id, "settle")]["lease_owner"] == "another"
+
+
+@pytest.mark.parametrize("created", [None, "1970-01-01T00:00:00Z", "1969-12-31T00:00:00Z"])
+def test_an_undecided_intent_with_no_creation_time_spends_its_attempts(
+    door: _Door, monkeypatch: pytest.MonkeyPatch, created: str | None,
 ) -> None:
     """The overdue alert goes by a row's age and cannot report one that has none, so
     such a row is not kept waiting: its eighth try makes it dead, which is told of."""
@@ -1054,7 +1081,7 @@ def test_an_undecided_intent_with_no_creation_time_spends_its_attempts(
     door.answers["/v1/settle"] = {"Status": "recorded"}
     gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
     row = database.settle_outbox[(auth_id, "settle")]
-    row["created_at"] = None
+    row["created_at"] = created
     alerts: list[Any] = []
     monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda _text, **kw: alerts.append(kw["fingerprint"]))
 
