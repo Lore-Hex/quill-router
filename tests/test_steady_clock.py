@@ -7,12 +7,13 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from tests import steady_clock
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.steady_clock import (
     CAP_SECONDS,
     SECOND,
@@ -258,17 +259,78 @@ def test_a_stop_counts_where_a_test_says_that_every_second_does() -> None:
     assert clock.now() - started == (14 + CAP_SECONDS) * SECOND
 
 
-FORKED = """
-import os, time
+@pytest.mark.parametrize("stopped", ["before it looked at the machine's clock", "after it looked"])
+@pytest.mark.parametrize("who", ["the one that reads", "the one that restores the cap"])
+def test_the_clock_never_goes_back_when_the_cap_returns(who: str, stopped: str) -> None:
+    # One thread is stopped on its way, before or after its look at the
+    # machine's clock, and the other gets all of its work done meanwhile.
+    readings: list[int] = []
+    meanwhile: list[Callable[[], None]] = []
+
+    class Interrupted(Machine):
+        def __call__(self) -> int:
+            looked = self.now
+            if meanwhile:
+                meanwhile.pop()()
+            return looked if stopped == "after it looked" else self.now
+
+    machine = Interrupted()
+    clock = SteadyClock(machine)
+    every_second_counts = clock.every_second_counts()
+
+    def read() -> None:
+        readings.append(clock.now())
+
+    def restore() -> None:
+        every_second_counts.__exit__(None, None, None)
+
+    def other() -> None:
+        if who == "the one that reads":
+            restore()
+            machine.passes(7)
+        else:
+            machine.passes(7)
+            read()
+
+    every_second_counts.__enter__()
+    machine.passes(1)
+    read()
+    meanwhile.append(other)
+    if who == "the one that reads":
+        read()
+    else:
+        restore()
+    assert not meanwhile
+    read()
+    machine.passes(0.1)
+    read()
+    assert len(readings) == 4
+    assert readings == sorted(readings)
+    # The cap is back, whoever was stopped.
+    machine.passes(7)
+    read()
+    assert readings[-1] - readings[-2] <= CAP_SECONDS * SECOND
+
+
+# The ticker is a thread, and only the thread that forks lives on in the child.
+# Native waits: the steady clock may stand still there.
+FORKED = f"""
+import _thread, os
 from tests import steady_clock
 
 child = os.fork()
 if child == 0:
-    started = time.monotonic()
-    for _ in range(20):
-        time.sleep(steady_clock.TICK_SECONDS)
-    # Without a ticker it would have stood still after CAP_SECONDS.
-    os._exit(0 if time.monotonic() - started > 2 * steady_clock.CAP_SECONDS else 1)
+    tickers, ticked, tick = [], _thread.allocate_lock(), steady_clock._clock.tick
+    ticked.acquire()
+
+    def counted():
+        tick()
+        tickers.append(_thread.get_ident())
+        if len(tickers) == 3:
+            ticked.release()
+
+    steady_clock._clock.tick = counted
+    os._exit(0 if ticked.acquire(True, {HANG}) and _thread.get_ident() not in tickers else 1)
 assert os.waitpid(child, 0)[1] == 0
 """
 
@@ -276,7 +338,7 @@ assert os.waitpid(child, 0)[1] == 0
 def test_a_forked_child_keeps_a_clock_that_moves() -> None:
     root = Path(__file__).resolve().parents[1]
     subprocess.run(  # noqa: S603 - this interpreter and a fixed script
-        [sys.executable, "-c", FORKED], cwd=root, check=True, timeout=HANG)
+        [sys.executable, "-c", FORKED], cwd=root, check=True, timeout=HOLD)
 
 
 def test_the_suite_and_production_read_it() -> None:

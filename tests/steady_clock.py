@@ -64,7 +64,13 @@ class SteadyClock:
 
     There is no lock: a thread stopped while it held one would hold up the
     clock. Whoever ticks adds to the end of the chain in one step
-    (dict.setdefault), so a thread stopped at any point delays nobody."""
+    (dict.setdefault), so a thread stopped at any point delays nobody.
+
+    A reading may be up to its tick's cap after that tick. With no cap that is
+    any time at all, and the cap may come back from an earlier moment: by a
+    thread stopped on its way, or behind the back of the one that reads. So
+    while there is no cap every reading is a tick, the next one starts there,
+    and the clock never goes back."""
 
     def __init__(self, real: Callable[[], int]) -> None:
         self._real = real
@@ -77,27 +83,32 @@ class SteadyClock:
             tick = tick.after["tick"]
         return tick
 
-    def _add(self, last: _Tick, now: int, cap: int) -> bool:
-        """Whether this is the tick after LAST, and not another thread's."""
+    def _add(self, last: _Tick, now: int, cap: int) -> _Tick | None:
+        """The tick after LAST, unless another thread's got there first."""
         mine = _Tick(now, last.left_out + max(0, now - last.seen - last.cap), cap)
         self._tick = after = last.after.setdefault("tick", mine)
-        return after is mine
+        return mine if after is mine else None
 
-    def now(self) -> int:
+    def _read(self) -> tuple[int, int]:
+        """The real clock, and how much of it is left out."""
         while True:
             last = self._last()  # before the real clock
             now = self._real()
-            if now - last.seen <= last.cap:
-                return now - last.left_out
+            if now - last.seen <= last.cap != _NO_CAP:
+                return now, last.left_out
             # Whoever reads first after a stop ends it there. Until the ticker
             # runs, the clock would stand still, and what one measured would
             # take no time.
-            self._add(last, now, last.cap)
+            if mine := self._add(last, now, last.cap):
+                return now, mine.left_out
+
+    def now(self) -> int:
+        now, left_out = self._read()
+        return now - left_out
 
     def left_out(self) -> int:
         """How far this clock is behind the real one: the stops so far."""
-        last = self._last()
-        return last.left_out + max(0, self._real() - last.seen - last.cap)
+        return self._read()[1]
 
     def tick(self, cap: int | None = None) -> None:
         while True:
