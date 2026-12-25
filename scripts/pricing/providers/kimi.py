@@ -16,7 +16,6 @@ import json
 import os
 import re
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import (
@@ -32,6 +31,7 @@ from scripts.pricing.base import (
 from scripts.pricing.base import (
     fetch_catalog_json as fetch_json,
 )
+from trusted_router import refreshed_data
 
 SLUG = "kimi"
 DOC_INDEX_URL = "https://platform.kimi.ai/docs/llms.txt"
@@ -48,14 +48,7 @@ FALLBACK_SUBPAGES = (
     "https://platform.kimi.ai/docs/pricing/chat-v1.md",
 )
 URL = DOC_INDEX_URL
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "kimi.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "kimi.json"
 
 EXPECTED_MODELS = [
     "moonshotai/kimi-k3",

@@ -147,6 +147,15 @@ def registry_endpoints() -> dict[str, ModelEndpoint]:
     }
 
 
+def registry_routes(model_id: str, provider: str) -> list[ModelEndpoint]:
+    """The routes the catalog built for a model at a provider, also when the
+    provider's file is too old to serve: endpoints_for_model() leaves those
+    out. An expired file is a warning about one provider and may not fail a
+    test of what its rows become."""
+    return [endpoint for endpoint in registry_endpoints().values()
+            if endpoint.model_id == model_id and endpoint.provider == provider]
+
+
 def registry_models() -> dict[str, Model]:
     """MODELS without the vehicle models this session put back: the models the
     catalog built from the data, for the same tests as registry_endpoints()."""

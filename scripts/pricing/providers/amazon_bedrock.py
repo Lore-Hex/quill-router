@@ -11,7 +11,6 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -27,6 +26,7 @@ from scripts.pricing.manifest import (
 from scripts.pricing.model_ids import mapped_or_canonical_model_id
 from scripts.pricing.openai_catalog import probe_openai_chat
 from scripts.pricing.providers import amazon_bedrock_runtime as runtime
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import bedrock_gateway_regions
 
 SLUG = "amazon-bedrock"
@@ -34,7 +34,7 @@ REGION = "us-east-1"
 BASE_URL = f"https://bedrock-mantle.{REGION}.api.aws/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = f"https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/{REGION}/index.json"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/amazon-bedrock.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "amazon-bedrock.json"
 MANIFEST_STALE_FALLBACK = True
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}

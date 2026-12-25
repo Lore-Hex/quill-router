@@ -165,6 +165,7 @@ def test_provider_count_monitor_skips_only_caller_supplied_overrides(
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.live_catalog
 def test_every_provider_has_current_social_card() -> None:
     manifest = json.loads((STATIC_DIR / "og" / "providers" / "manifest.json").read_text())
     facts = {row.slug: row for row in all_provider_og_facts()}

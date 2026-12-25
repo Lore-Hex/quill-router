@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
 
 from scripts.pricing.base import ProviderPricingResult, fetch_provider
 from scripts.pricing.manifest import write_embedding_provider_manifest
+from trusted_router import refreshed_data
 
 SLUG = "voyage"
 URL = "https://docs.voyageai.com/docs/pricing.md"
@@ -33,14 +33,7 @@ EXPECTED_MODELS = [
     "voyage/voyage-code-2",
     "voyage/voyage-3-large",
 ]
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "voyage.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "voyage.json"
 
 
 def fetch() -> ProviderPricingResult:

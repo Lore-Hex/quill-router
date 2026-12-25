@@ -21,11 +21,11 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast
 
 from pydantic import Field, model_validator
 
+from trusted_router import refreshed_data
 from trusted_router.billing_snapshot import (
     MAX_INT,
     Frozen,
@@ -495,15 +495,13 @@ class CatalogInputs:
 
     @classmethod
     def live(cls, settings: Settings) -> CatalogInputs:
-        from trusted_router import catalog_data, model_ranking, provider_ranking, routing
+        from trusted_router import catalog_data, model_ranking, routing
         from trusted_router.catalog_registry import CATALOG_RESOLVED_AT, MODEL_ENDPOINTS, MODELS
 
         before = _floor_seconds(catalog_data._utc_now())
         requested = live_requested_models(settings)
         after = _floor_seconds(catalog_data._utc_now())
-        evidence_path = Path(provider_ranking.__file__).with_name("data") / (
-            "provider_routing_evidence.json"
-        )
+        evidence_path = refreshed_data.DIRECTORY / "provider_routing_evidence.json"
         rerank_ids = {model.id for model in MODELS.values() if model.supports_rerank}
         return cls(
             providers=dict(catalog_data.PROVIDERS),

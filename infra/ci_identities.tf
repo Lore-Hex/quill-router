@@ -131,6 +131,8 @@ locals {
     "trustedrouter-doubleword-api-key",
     "trustedrouter-hetzner-api-key",
     "trustedrouter-lithosai-api-key",
+    "trustedrouter-river-api-key",
+    "trustedrouter-subquadratic-api-key",
     "trustedrouter-cloudflare-workers-ai-api-token",
     "trustedrouter-inceptron-api-key",
     "trustedrouter-morph-api-key",

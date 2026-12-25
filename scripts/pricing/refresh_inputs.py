@@ -88,7 +88,6 @@ IMPORT_ROOTS: tuple[str, ...] = ("", "src")
 #     recomputation (runs 44782888255 and 44800370604, 2026-11-20).
 #     tests/test_refresh_inputs.py fails if a closure module starts reading
 #     another static path.
-#   * fastpath/testdata/model_alias_vectors_v1.json: a refresh output.
 #   * pyproject.toml, uv.lock: the interpreter environment the scripts ran in.
 #   * The workflow: the steps, their order and arguments.
 STATIC_INPUTS: tuple[str, ...] = (
@@ -97,7 +96,6 @@ STATIC_INPUTS: tuple[str, ...] = (
     "src/trusted_router/static/og/providers/",
     "src/trusted_router/static/provider-logos/",
     "src/trusted_router/static/fonts/archivo-latin.woff2",
-    "fastpath/testdata/model_alias_vectors_v1.json",
     "pyproject.toml",
     "uv.lock",
     ".github/workflows/refresh-prices.yml",
@@ -304,6 +302,21 @@ def lift_tests() -> list[str] | None:
     return sorted({test for entry in current for test in entry.tests})
 
 
+def live_tests() -> list[str]:
+    """The tests every snapshot must pass (ci.yml's live-catalog job), with
+    tests/conftest.py and the modules in tests/ that they import. When main
+    changes one, the snapshot has not passed the new one yet. The workflow
+    looks for tests that main has marked since. A change further away does not
+    stop a carry: the carried commit's own CI run, which every deploy waits
+    for, tests it."""
+    tests = [path.relative_to(ROOT) for path in (ROOT / "tests").rglob("test_*.py")
+             if "mark.live_catalog" in path.read_text(encoding="utf-8")]
+    tests.append(Path("tests/conftest.py"))
+    helpers = {found for path in tests for name in imported_modules(path)
+               if name.startswith("tests.") and (found := resolve_module(name)) is not None}
+    return sorted(path.as_posix() for path in {*tests, *helpers})
+
+
 def input_lists(workflow: Path, replay: list[str] | None) -> tuple[list[str], list[str]]:
     if replay is None:
         return list(QUARANTINE_INPUTS), []
@@ -311,7 +324,7 @@ def input_lists(workflow: Path, replay: list[str] | None) -> tuple[list[str], li
     entries = entry_points(text)
     modules = sorted(path.as_posix() for path in closure(entries, checked=False))
     extra = [path for path in modules if not covered(path, STATIC_INPUTS)]
-    inputs = [*STATIC_INPUTS, *extra]
+    inputs = [*STATIC_INPUTS, *extra, *live_tests()]
     if replay:
         # The tests can read any file. Check every nonempty diff, not just
         # changes under src/. Never let a replacement test vouch for a lift.

@@ -506,6 +506,7 @@ def test_a_defect_in_the_raw_checks_propagates() -> None:
         billing.raw_prices_valid(base)
 
 
+@pytest.mark.live_catalog
 def test_raw_prices_valid_matches_build_snapshot_on_every_live_endpoint() -> None:
     from trusted_router.catalog import effective_endpoint
     from trusted_router.catalog_registry import CATALOG_RESOLVED_AT, MODEL_ENDPOINTS

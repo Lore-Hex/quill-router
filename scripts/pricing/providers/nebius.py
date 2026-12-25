@@ -6,7 +6,6 @@ import json
 import os
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -25,19 +24,13 @@ from scripts.pricing.model_ids import (
     remember_upstream_id,
 )
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "nebius"
 BASE_URL = "https://api.tokenfactory.nebius.com/v1"
 URL = f"{BASE_URL}/models?verbose=true"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "nebius.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "nebius.json"
 
 EXPECTED_MODELS = [
     "openai/gpt-oss-120b",

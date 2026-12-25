@@ -100,12 +100,12 @@ func pubSub(t *testing.T) *pubsub.Client {
 }
 
 // fakePubSub is pubSub with its server.
-func fakePubSub(t *testing.T) (*pubsub.Client, *pstest.Server) {
+func fakePubSub(t *testing.T, dial ...grpc.DialOption) (*pubsub.Client, *pstest.Server) {
 	t.Helper()
 	ctx := context.Background()
 	srv := pstest.NewServer()
 	t.Cleanup(func() { _ = srv.Close() })
-	conn, err := grpc.NewClient(srv.Addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(srv.Addr, append(dial, grpc.WithTransportCredentials(insecure.NewCredentials()))...)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -97,9 +97,10 @@
         "example_input": "{\n  \"text\": \"Acme launched Monday.\",\n  \"entities\": {\n    \"company\": \"The company name\"\n  }\n}",
         "example_output": "{\n  \"entities\": [\n    {\n      \"text\": \"Acme\",\n      \"type\": \"company\",\n      \"confidence\": 1.0,\n      \"start\": 0,\n      \"end\": 4\n    }\n  ]\n}"
       },
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 50000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "routable_reason": "provider-canary-failed"
     },
     {
       "display_name": "ScaleDown Summarize",
@@ -136,7 +137,7 @@
   ],
   "source": "https://docs.scaledown.ai/quickstart",
   "pricing_source": "https://scaledown.ai/#pricing",
-  "generated_at": "2026-12-25T17:45:22Z",
+  "generated_at": "2026-12-25T20:46:32Z",
   "price_scale": "microdollars_per_million",
   "model_count": 4
 }

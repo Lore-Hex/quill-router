@@ -4,7 +4,7 @@ The hourly refresh (.github/workflows/refresh-prices.yml) may publish a
 data-only snapshot on the strength of its CI run on an earlier main: the
 snapshot commit is carried onto main's newer head and pushed at once instead
 of starting a new 20-minute CI run that main's next merge would cancel again
-(the publication step's comment lists the five rules). The carried SHA itself
+(the publication step's comment lists the rules). The carried SHA itself
 has had no CI run yet, so right after the push the step dispatches one on the
 refresh branch, and this step waits for it:
 
@@ -68,7 +68,8 @@ from pathlib import Path
 
 CI_WORKFLOW = "ci.yml"
 POLL_SECONDS: float = 15
-# The accepted SHA is on main, so its run is the complete matrix: 31 minutes
+# The accepted SHA is on main, so its run is the complete matrix, unless the
+# commit under it has passed its own (.github/workflows/ci.yml): 31 minutes
 # at the median and 55 at most on 2026-12-21/25; a rerun of one shard about 12 more.
 TIMEOUT_SECONDS: float = 90 * 60
 # The dispatch was made just before this step: a run not listed by then never will be.

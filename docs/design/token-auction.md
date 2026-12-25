@@ -55,7 +55,7 @@ What is new is the part that decides who runs where, when, and at what price.
 
 | Term | Rule |
 | --- | --- |
-| Instrument | Work on one capability grade. Plain grades (`advanced`, `professional`, `efficient`) run in confidential compute only. Open grades (`advanced-open`, `professional-open`, `efficient-open`) share the same index and model list, and accept any provider of a listed model. Frontier joins when one of its members can be served. |
+| Instrument | Work on one capability grade. Plain grades (`advanced`, `professional`, `efficient`) run in confidential compute only. Open grades (`advanced-open`, `professional-open`, `efficient-open`) share the same index and model list, and accept any provider of a listed model. SOTA (`frontier`) joins when one of its members can be served. |
 | Deliverable | Any model on the grade's published, dated list. The grade is a floor (quality, context length, output length, features), not a model. An order that needs more than the floor is refused at entry, so every offer in a grade can serve every order in it. |
 | Quantity | Requests. One request occupies one slot of a provider's capacity until it finishes. |
 | Unit of charge | The weighted token: a cached input token counts 1, an uncached input token 10, an output token 40. |
@@ -1311,7 +1311,7 @@ that code lives in the gateway's repository and is not checked here.
 
 `POST /api/beta/batches` on the gateway, as for any batch, with two
 differences. `model` is a grade: `advanced`, `professional` or `efficient`,
-with or without the `trustedrouter/` prefix (Frontier is not traded). And
+with or without the `trustedrouter/` prefix (SOTA, `frontier`, is not traded). And
 the body carries a `pool` block:
 
     "pool": {

@@ -186,6 +186,7 @@ def test_together_credits_follow_started_serverless_manifest() -> None:
     assert "meta-llama/llama-3.1-70b-instruct" not in together_credits
 
 
+@pytest.mark.live_catalog
 def test_dark_authoritative_manifest_rows_cannot_return_through_shared_snapshot() -> None:
     endpoint_pairs = {
         (endpoint.provider, endpoint.model_id)
@@ -214,6 +215,7 @@ def test_dark_authoritative_manifest_rows_cannot_return_through_shared_snapshot(
         }
 
 
+@pytest.mark.live_catalog
 def test_dark_manifest_rows_cannot_return_as_prepaid_snapshot_routes() -> None:
     dark = _provider_manifest_dark_model_ids()
     endpoint_pairs = {
@@ -305,6 +307,7 @@ def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None
     assert set(_filter_unserved_provider_endpoints(routes)) == set()
 
 
+@pytest.mark.live_catalog
 def test_cerebras_native_routes_use_verified_upstream_ids() -> None:
     raw = json.loads((_PROVIDER_MODELS_DIR / "cerebras.json").read_text(encoding="utf-8"))
     live_rows = [
@@ -456,6 +459,7 @@ def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_53() -> None:
         assert endpoint_id in built or _delisted(endpoint_id), endpoint_id
 
 
+@pytest.mark.live_catalog
 def test_route_health_first_sweep_dead_routes_are_not_routable() -> None:
     flagged_routes = {
         ("openai/gpt-5.6-sol", "lightning"),

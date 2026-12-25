@@ -53,6 +53,7 @@ def july_catalog(monkeypatch: pytest.MonkeyPatch) -> dict[str, Model]:
     return models
 
 
+@pytest.mark.live_catalog
 def test_non_confidential_phala_qwen_route_is_not_published() -> None:
     assert endpoint_for_id("qwen/qwen-2.5-7b-instruct@phala/prepaid") is None
     assert all(

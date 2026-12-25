@@ -184,6 +184,7 @@ def test_every_name_the_retired_rule_admitted_is_still_admitted() -> None:
             assert not names_program_model(spelling), spelling
 
 
+@pytest.mark.live_catalog
 def test_the_program_namespace_holds_every_program_the_catalog_knows() -> None:
     """The rule reads a name; the catalog says which models are programs. Every
     meta-router, orchestration program, private alias and internal model the

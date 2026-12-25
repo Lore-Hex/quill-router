@@ -334,6 +334,7 @@ def test_wave2_provider_privacy_and_gateway_registration() -> None:
         assert PROVIDERS[slug].provider_zero_data_retention is not True
 
 
+@pytest.mark.live_catalog
 def test_wave2_manifests_publish_only_live_eligible_routes() -> None:
     manifests = {
         provider.SLUG: json.loads(provider.MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -395,6 +396,7 @@ def test_wave2_providers_serve_routes() -> None:
     assert {"inceptron", "morph", "atlas-cloud"} - set(PREPAID_PROVIDER_HOLD_REASONS) <= route_providers
 
 
+@pytest.mark.live_catalog
 def test_wave2_exact_upstream_ids_are_committed() -> None:
     inceptron_rows = {
         row["id"]: row

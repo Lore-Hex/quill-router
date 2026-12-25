@@ -2,22 +2,19 @@
 
 import re
 from decimal import Decimal
-from pathlib import Path
 
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, fetch_html
 from scripts.pricing.model_ids import canonicalize_native_model_id
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "sail-research"
 BASE_URL = "https://api.sailresearch.com/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://docs.sailresearch.com/pricing"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src/trusted_router/data/provider_models/sail-research.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "sail-research.json"
 MANIFEST_STALE_FALLBACK = True
 EXPLICIT_MODEL_MAP = {
     "zai-org/GLM-5.2-FP8": "z-ai/glm-5.2",

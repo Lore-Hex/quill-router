@@ -53,7 +53,8 @@ These need no run to be seen.
   it does not show. The settle queue has the known way out: a column that spreads
   the rows over a number of ranges comes first in the index. Each change is one to
   production's schema and is designed and asked for by itself, with what was
-  measured.
+  measured. `fast-admission-time-ordered-indexes.md` has the designs, and a fifth
+  index, on the settle queue, which this test does not use.
 - **Python writes most settles today.** The auditors write a settle's rows only for
   a stream that froze its prices when it was admitted
   (`fast-admission-terminals.md`, 4.1). For a request that does not stream Python

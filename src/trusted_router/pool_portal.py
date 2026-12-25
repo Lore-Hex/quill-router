@@ -55,6 +55,7 @@ _PRICE_RE = re.compile(r"^[0-9]+(?:\.[0-9]{1,8})?$", re.ASCII)
 _CAPACITY_RE = re.compile(r"^[0-9]+$", re.ASCII)
 
 _GRADE_TITLES: dict[str, str] = {
+    "frontier": "SOTA",
     "advanced": "Advanced",
     "professional": "Professional",
     "efficient": "Efficient",

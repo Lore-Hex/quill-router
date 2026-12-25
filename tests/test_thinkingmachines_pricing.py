@@ -343,6 +343,7 @@ def test_discount_note_without_all_original_prices_is_refused(monkeypatch, origi
         thinkingmachines.fetch()
 
 
+@pytest.mark.live_catalog
 def test_committed_manifest_upstream_ids_are_the_exact_priced_ids() -> None:
     # A refresh writes prices onto manifest rows by catalog id. Each priced
     # row's upstream_id must be the exact Tinker ID the price was read for,

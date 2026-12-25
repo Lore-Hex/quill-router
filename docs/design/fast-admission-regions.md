@@ -180,11 +180,17 @@ has it.
    region, leaves its records in the log, and pages. A read of one lease by its
    key is not bound by this: a front door that takes a terminal, the drain
    log's append and the stager of records all read leases of either region.
-   What a person does about that page with two cells is written, and reviewed
-   as this is, before the second cell's first node starts. A subscription on the other cell's topic leaves its own cell's
-   records unread with no page about them. Once it is put right it has only
-   what comes from then on, and a lease that is closed after that lacks what
-   came before.
+   A node with `-region-range` opens its own region's topics and subscriptions
+   and no others, or does not start. What is left is a subscription that was
+   made on the other cell's topic. It leaves its own cell's records unread, and
+   the page about those is not the one above. An auditor's gives
+   `leased_reap_overdue`, some hours later. A stager's gives
+   `pending_work_overdue` after about ten minutes, as the packs wait for records
+   that were never staged. Once the subscription is put right it has only what
+   comes from then on: a lease that is closed after that lacks what came before,
+   and so do the records of its winners. What a person does about each of the
+   three pages with two cells is written, and reviewed as this is, before the
+   second cell's first node starts.
 4. **The two audits that look at the whole database run in one cell**, the first
    of the configured ones: the fleet audit and the record comparison, each a
    setting of the node's (`-fleet-audit`, off unless set, and
@@ -204,13 +210,24 @@ has it.
    longer lists, which its owner alone can check. That one fails, and the
    gateway sends it again.
 6. **A node that cannot publish withdraws**, as one that cannot reach the
-   owners does today: its member row says so, and its health check fails, until
-   a publish succeeds. That covers each topic it needs. So the balancer and
-   Python both leave it. Python also takes an answer that says a publish failed
-   for a failure of that front door, and asks the next. It keeps its list of
-   front doors for up to 30 seconds. When a whole cell withdraws, a call in that
-   time can spend both its tries there, and is then answered as when two nodes
-   die today.
+   owners does today: its member row says so until a publish succeeds. Its
+   health check fails as well, for either reason. That covers the settle log and
+   the record topic, each by its own calls: a topic is lost once the calls of two
+   leases, or of two requests, have failed that both began after the last call
+   that was answered. A record that is refused for itself counts for neither. While a topic is lost the
+   node publishes a marked message to it every two seconds, which both
+   subscriptions acknowledge and hand to no one, and an answer brings it back.
+   So the balancer and Python both leave the node, and the others give its
+   shards to owners that can publish. Until they have, its own owner answers
+   what they send it that it has no room, and the node revokes no lease. Only a node with `-region-range` does so:
+   with one cell, a fault of the topics leaves every node, and the work has
+   nowhere else to go. The range is given only once every node of the cell has
+   a release with this rule: an older auditor or stager takes a marked message
+   for a record that it cannot place, and pages. Python also takes an answer that says a
+   publish failed for a failure of that front door, and asks the next. It keeps
+   its list of front doors for up to 30 seconds. When a whole cell withdraws, a
+   call in that time can spend both its tries there, and is then answered as
+   when two nodes die today.
 7. **Two settings, and not one.** *Which edge admits* is in the policy of each
    region, and us-east4's allows its own edge from the first day. That lets
    nobody in by itself: until step 10 no balancer leads to that edge, and the
@@ -335,9 +352,9 @@ front door published there may be the one that the other cell's work waits for.
 | 5 | Section 5's code, with one cell configured | a full review of each change | the release before |
 | 6 | The hourly gates, `close_off.py` and the alerts take cells. The firewall and the second release bucket | 5 on every node, read from each process | nothing uses them yet |
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |
-| 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, the runbook's part for two cells of `record_of_other_region` (section 5, 3), and the rule below | the cell is given up as section 7 says |
+| 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, the runbook's part for two cells of the three pages of section 5, 3, the two policies below, and the rule below | the cell is given up as section 7 says |
 | 9 | The load run | a week of 8 with nothing paged | stop it |
-| 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, and the balancer's behaviour measured | out of both |
+| 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both |
 | 11 | The first planned day | a week of 10 | turn it round |
 
 **Before a node of the second cell is made**, since it finishes the other
@@ -346,6 +363,24 @@ the release and the settings that the script renders now, and a test shows that
 what the script renders for the two cells differs in the region's facts alone.
 The new node's own answer is read as well, but that comes too late to be the
 only check.
+
+**Two policies page when nothing is compared**, `TR Fast path: no settle
+compared` and `TR Fast path: no heartbeat compared`, and each sums the points of
+all nodes. The program of section 6 has the second cell compare something now and
+then: a hundredth of what it sends, once the edge answers settles and heartbeats.
+That alone could keep both from saying that the first cell has stopped. So before
+the second cell's first node each counts the nodes of the region that the balancer
+sends to, by their zone. From step 10 on it can send to either. One policy for each
+region would then page where no customer is, since that hundredth can be silent for
+hours with nothing wrong. How the two follow the traffic is settled before step 10.
+
+The hourly gates, a counted day and the edge's report (`fastpathwatch edge`)
+read the lines of us-central1's nodes alone, by their zone. The hourly gate also
+names the nodes that it expects, and refuses a line of any other. The counted
+day has no such list: it takes every node whose lines it is given, so there the
+zone in the read is all that keeps the other cell's out. From step 10 on the
+balancer can send to both cells. The reads then take both, and the gate's list
+names the nodes of both.
 
 Steps 1 to 4 are worth doing whatever becomes of the rest. Part two starts when
 the first cell's own rollout is done, so that two things do not change at once.

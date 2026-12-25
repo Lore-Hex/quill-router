@@ -2,9 +2,10 @@
 
 fastpath/internal/gwauth checks every entry of
 fastpath/testdata/model_alias_vectors_v1.json; this test holds the file to
-scripts/fastpath/model_alias_vectors.py's output over the live catalog and
-model_aliases.py, so a new alias, rule or catalog model fails here until the
-vectors, and with them the Go port, follow.
+scripts/fastpath/model_alias_vectors.py's output over the tests' frozen
+catalog and model_aliases.py, so a new alias or rule fails here until the
+vectors, and with them the Go port, follow. The rules do not depend on which
+models are for sale.
 """
 
 from __future__ import annotations
