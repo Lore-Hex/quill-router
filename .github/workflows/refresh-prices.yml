@@ -726,13 +726,17 @@ jobs:
           #      going, not one that failed. Waiting for green cost 12 of 27
           #      runs on 2026-12-24/25 one to three more half-hour rounds, and
           #      6 of them then lost the checked snapshot to a new refresh
-          #      input. A pending parent that fails later (6 of 299 main runs)
-          #      turns the run of rule 5 red: its base-ci job waits for it;
+          #      input. If the parent's run then fails (6 of 299 on main did),
+          #      rule 5 still decides on the same code: its run does not wait
+          #      for the parent's, it runs every test itself;
           #   5. after the push, the carried SHA's own exact-SHA ci.yml run is
-          #      dispatched. deploy.yml's gate-on-ci deploys no SHA without a
-          #      green run of that exact SHA, and the job's next step waits for
-          #      this run and fails the refresh loudly unless it is green. The
-          #      combination is fully tested before it can reach production.
+          #      dispatched. The SHA is on main by then, its own merge base, so
+          #      ci.yml runs the complete matrix and takes no skip that stands
+          #      on the parent (31 minutes, 55 at most, on 2026-12-21/25).
+          #      deploy.yml's gate-on-ci deploys no SHA without a green run of
+          #      that exact SHA, and the job's next step waits for this run and
+          #      fails the refresh loudly unless it is green. The combination
+          #      is fully tested before it can reach production.
           # So a merge during snapshot CI no longer cancels the run: it
           # finishes, and the snapshot is carried onto main's head and pushed,
           # its statuses naming the run that checked its data.

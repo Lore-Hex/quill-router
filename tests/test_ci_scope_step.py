@@ -285,6 +285,30 @@ def test_a_refresh_dispatch_on_a_base_whose_push_run_is_running_takes_the_data_o
     assert output_value(scope_repo, "base_pending") == "false"
 
 
+@pytest.mark.parametrize("parent", [("in_progress", None), ("completed", "failure"), ("completed", "success")])
+@pytest.mark.parametrize("merged_since", [False, True])
+def test_a_snapshot_already_on_main_runs_the_complete_matrix_whatever_its_parent_did(
+    scope_repo: ScopeRepo, parent: tuple[str, str | None], merged_since: bool,
+) -> None:
+    # The price refresh publishes a checked snapshot onto a main commit whose
+    # own run may still be running, or fail before this step runs, and then
+    # dispatches the published SHA. No skip may stand on that parent: the run
+    # tests all of its code, so the deploy gate can act on it alone.
+    b = scope_repo.commit("B", {GO: "package store // b\n"})
+    d = scope_repo.commit("D", {SNAPSHOT: '{"v": 2}\n'})
+    scope_repo.push("automation/price-refresh-42")
+    scope_repo.push()
+    if merged_since:
+        scope_repo.commit("E", {DOC: "notes 2\n"})
+        scope_repo.push()
+    status, conclusion = parent
+    runs = [run_record(scope_repo.shas["A"]), run_record(b, status=status, conclusion=conclusion)]
+    assert scope_repo.run(event="workflow_dispatch", head=d, runs=runs) == "false"
+    assert output_value(scope_repo, "base_pending") == "false"
+    assert "is its own base" in scope_repo.last.stdout
+    assert scope_repo.flags == ALL
+
+
 @pytest.mark.parametrize(("event", "runs"), [
     # A push never waits: its run is the one main's deploy gate reads.
     ("push", [run_record("B", status="in_progress", conclusion=None)]),

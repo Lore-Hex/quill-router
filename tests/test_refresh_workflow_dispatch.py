@@ -3088,7 +3088,8 @@ def test_snapshot_ci_failure_after_a_kept_run_still_withholds(publication_repo: 
 @pytest.mark.parametrize("status", ["queued", "pending", "in_progress"])
 def test_a_main_still_in_ci_needs_no_other_snapshot_round(publication_repo: PublicationRepo, status: str) -> None:
     # Only the newest run counts, and one that has not failed is enough: the
-    # accepted SHA's own run waits for it (base-ci) before anything deploys.
+    # accepted SHA's own run tests all of the code again before anything
+    # deploys (test_ci_scope_step.py: a snapshot already on main).
     main_ci = [{"status": status, "conclusion": None, "event": "push"},
                {"status": "completed", "conclusion": "failure", "event": "push"}]
     result = publication_repo.run(advance_main={"dispatches": 1, "path": None}, main_ci=main_ci)
