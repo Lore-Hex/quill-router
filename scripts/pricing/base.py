@@ -41,8 +41,8 @@ from bs4 import BeautifulSoup
 
 from scripts.pricing.catalog_pages import collect_catalog, collect_text_pages
 from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD
-from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import BASETEN_SYSTEMONE_HOLD_REASON
+from trusted_router.provider_manifest_policy import provider_manifest_row_price_is_valid
 
 log = logging.getLogger("pricing")
 
@@ -318,7 +318,7 @@ def read_stale_provider_manifest(
             continue
         if not row.get("routable", True):
             continue
-        if not provider_manifest_price_profile_is_valid(row):
+        if not provider_manifest_row_price_is_valid(row):
             invalid_rows += 1
             continue
         raw_tiers = row.get("price_tiers")

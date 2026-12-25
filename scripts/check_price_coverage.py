@@ -124,6 +124,7 @@ from trusted_router.provider_manifest_policy import (
     EXPIRED_PROVIDER_MANIFEST,
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
     provider_manifest_canary_quarantine_valid_until,
+    provider_manifest_row_pricing_deadlines,
     provider_manifest_valid_until,
 )
 
@@ -1252,6 +1253,18 @@ def _audit_fallback_manifest(
             f"{slug}: {source_label} fresh; all priced routes remain safely "
             "quarantined after provider canaries ✓",
         )
+    row_deadlines = provider_manifest_row_pricing_deadlines(slug, raw)
+    if row_deadlines:
+        routable_ids = [
+            row["id"]
+            for row in raw.get("models") or ()
+            if isinstance(row, dict)
+            and row.get("routable", True)
+            and isinstance(row.get("id"), str)
+            and row["id"]
+        ]
+        if routable_ids and all(model_id in row_deadlines for model_id in routable_ids):
+            deadline = min(deadline, max(row_deadlines[model_id] for model_id in routable_ids))
     remaining_days = (deadline - now).total_seconds() / 86_400
     age = max_age_days - remaining_days
     if deadline <= now:

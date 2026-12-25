@@ -1,19 +1,25 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
+import shutil
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
-from scripts import check_price_spike
-from scripts.pricing.base import ModelPrice
+from scripts import check_price_coverage, check_price_spike
+from scripts.pricing import base as pricing_base
+from scripts.pricing import manifest as pricing_manifest
+from scripts.pricing.base import ModelPrice, read_stale_provider_manifest
 from scripts.pricing.providers import _direct_openai, river, subquadratic
+from trusted_router import catalog_data, catalog_ingest, pricing_approvals
 from trusted_router.catalog import (
     MODEL_ENDPOINTS,
     MODELS,
@@ -24,6 +30,7 @@ from trusted_router.catalog import (
 from trusted_router.catalog_data import (
     MODEL_ORIGINS,
     PROVIDER_JURISDICTION_US,
+    ModelEndpoint,
     model_origin_for_model_id,
 )
 from trusted_router.catalog_privacy import (
@@ -34,6 +41,7 @@ from trusted_router.catalog_privacy import (
     PRIVACY_TIER_ZERO_RETENTION,
     endpoint_meets_privacy_requirement,
     endpoint_privacy_tier,
+    endpoint_retention_metadata,
     endpoint_stores_content,
     endpoint_zero_data_retention,
     endpoint_zero_data_retention_scope,
@@ -53,11 +61,26 @@ from trusted_router.provider_contracts import (
     provider_model_operator_held,
 )
 from trusted_router.provider_locations import provider_inference_locations
+from trusted_router.provider_manifest_policy import (
+    EXPIRED_PROVIDER_MANIFEST,
+    decision_manifest_price_is_valid,
+    provider_manifest_row_price_is_valid,
+    provider_manifest_row_pricing_deadlines,
+    provider_manifest_valid_until,
+)
 from trusted_router.provider_og import provider_og_facts
 from trusted_router.provider_precision import endpoint_quantization
 from trusted_router.request_capabilities import endpoint_capabilities
 from trusted_router.routing import chat_route_endpoint_candidates, decide_route_endpoint_candidates
 from trusted_router.routing_candidates import zdr_candidate_models
+from trusted_router.synthetic.probes import (
+    SyntheticTarget,
+    _rotation_max_tokens,
+    _rotation_omits_temperature,
+    _rotation_sampling_parameters,
+    provider_rotation_probe,
+    provider_throughput_probe,
+)
 
 _GCP_REGIONS = {"us-central1", "us-east4", "us-west1", "europe-west4"}
 
@@ -161,7 +184,9 @@ def test_river_and_subquadratic_managed_inventories_and_contracts() -> None:
     subq_manifest = json.loads(subquadratic.MANIFEST_PATH.read_text())
     assert subq_manifest["model_count"] == len(subq_manifest["models"]) == 3
     assert {r["upstream_id"]: r["id"] for r in subq_manifest["models"]} == SUBQ_MODELS
-    assert subq_manifest["pricing_valid_until"] == subquadratic.SALE_ENDS_AT.isoformat()
+    assert "pricing_valid_until" not in subq_manifest
+    for row in subq_manifest["models"]:
+        assert row["pricing_valid_until"] == subquadratic.SALE_ENDS_AT.isoformat()
 
     for slug, models in (("river", RIVER_MODELS), ("subquadratic", SUBQ_MODELS)):
         provider = PROVIDERS[slug]
@@ -293,12 +318,21 @@ def test_river_refresh_holds_unpriced_priced_unreviewed_unknown_and_failed_canar
         streamed.append(model)
         return model != "GLM-5.3"
 
+    pinned_now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        _direct_openai,
+        "hourly_canary_window",
+        lambda model_ids, *, limit: pricing_manifest.hourly_canary_window(
+            model_ids, limit=limit, now=pinned_now,
+        ),
+    )
     monkeypatch.setattr(_direct_openai, "probe_openai_chat", fake_probe)
     monkeypatch.setattr(river, "stream_check", fake_stream)
     result = cat.fetch()
 
     assert len(probed) == 8
     assert streamed == probed
+    assert "GLM-5.3" in streamed
     assert set(result.prices) == set(RIVER_MODELS.values())
     assert "qwen/qwen3.5-9b" not in result.prices
     assert "river/river-code-reviewer-v1" not in result.prices
@@ -319,9 +353,8 @@ def test_river_refresh_holds_unpriced_priced_unreviewed_unknown_and_failed_canar
     assert provider_model_operator_held("river", "qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B")
     assert provider_model_operator_held("river", "river/river-code-reviewer-v1", "river-code-reviewer-v1")
     assert not provider_model_operator_held("river", "z-ai/glm-5.3", "GLM-5.3")
-    if "GLM-5.3" in streamed:
-        assert written["z-ai/glm-5.3"]["routable"] is False
-        assert written["z-ai/glm-5.3"]["routable_reason"] == "provider-canary-failed"
+    assert written["z-ai/glm-5.3"]["routable"] is False
+    assert written["z-ai/glm-5.3"]["routable_reason"] == "provider-canary-failed"
     deferred = [r for r in written.values() if r.get("routable_reason") == "awaiting-canary"]
     assert len(deferred) == 2
 
@@ -334,36 +367,40 @@ def test_river_refresh_holds_unpriced_priced_unreviewed_unknown_and_failed_canar
     assert len(probed) == before_count
 
 
-def test_subquadratic_zdr_scope_eligibility_and_savant_snap_contracts(client) -> None:
+def test_subquadratic_no_store_scope_eligibility_and_savant_snap_contracts(client) -> None:
     provider = PROVIDERS["subquadratic"]
     assert provider.name == "Subquadratic"
     assert provider.provider_headquarters_country == PROVIDER_JURISDICTION_US
     assert provider.stores_content is True
     assert provider.provider_zero_data_retention is False
-    assert provider.prepaid_zero_data_retention is True
-    assert provider.prepaid_zero_data_retention_effective_on == "2026-12-25"
+    assert provider.prepaid_zero_data_retention is False
+    assert provider.prepaid_zero_data_retention_effective_on is None
     assert provider.provider_policy_url == "https://docs.subq.ai/using-the-api/data-retention/"
+    assert "not strict ZDR" in provider.provider_policy
+    assert "2026-12-25" in provider.provider_policy
     assert "403 zero_data_retention" in provider.provider_policy
     assert "Chat Completions and Decisions" in provider.provider_policy
     assert "not other accounts" in provider.provider_policy
     assert "model, token counts and timing" in provider.provider_policy
+    assert "flagged" in provider.provider_policy
     assert "violation" in provider.provider_policy
     assert "law requires" in provider.provider_policy
     assert "not used for training" in provider.provider_policy
+    assert "https://subq.ai/terms" in provider.provider_policy
     assert provider_privacy_tier(provider) == PRIVACY_TIER_STANDARD
-    assert provider_og_facts("subquadratic").privacy == "TR-funded ZDR"
+    assert provider_og_facts("subquadratic").privacy == "Policy documented"
 
     shape = provider_to_openrouter_shape(provider)
-    assert shape["prepaid_zero_data_retention"] is True
-    assert shape["prepaid_zero_data_retention_effective_on"] == "2026-12-25"
+    assert shape["prepaid_zero_data_retention"] is False
+    assert shape["prepaid_zero_data_retention_effective_on"] is None
     assert shape["provider_zero_data_retention"] is False
-    assert shape["zero_data_retention_scope"] == "trustedrouter_prepaid"
+    assert shape["zero_data_retention_scope"] is None
 
     origin = model_origin_for_model_id("subquadratic/subq-savant-1.5")
     assert origin is MODEL_ORIGINS["subquadratic"]
     assert origin is not None and origin.country == PROVIDER_JURISDICTION_US and origin.lab_name == "Subquadratic"
 
-    # Savant: text-only, 4M context, tools, reasoning always on, temperature omitted.
+    # Savant: text-only, 4M context, tools, reasoning always on, temperature omitted, No-store (not strict ZDR).
     for version in ("1.4", "1.5"):
         mid = f"subquadratic/subq-savant-{version}"
         model = MODELS[mid]
@@ -382,22 +419,36 @@ def test_subquadratic_zdr_scope_eligibility_and_savant_snap_contracts(client) ->
             "vision": False,
             "confidential": False,
         }
-        assert endpoint_privacy_tier(ep) == PRIVACY_TIER_ZERO_RETENTION
-        assert endpoint_zero_data_retention(ep) is True
-        assert endpoint_zero_data_retention_scope(ep) == "trustedrouter_prepaid"
+        assert endpoint_privacy_tier(ep) == PRIVACY_TIER_NO_STORE
+        assert endpoint_zero_data_retention(ep) is False
+        assert endpoint_zero_data_retention_scope(ep) is None
         assert endpoint_stores_content(ep) is False
+        assert endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_NO_STORE)
+        assert not endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_ZERO_RETENTION)
+        meta = endpoint_retention_metadata(ep)
+        assert meta is not None
+        assert meta["mode"] == "no_store"
+        assert meta["strict_zdr_eligible"] is False
+        assert "ZDR" not in str(meta["label"])
+        assert "No-store" in str(meta["label"])
         assert ep.catalog_valid_until == subquadratic.SALE_ENDS_AT
         assert ep.catalog_is_current(at=subquadratic.SALE_ENDS_AT - timedelta(seconds=1))
         assert not ep.catalog_is_current(at=subquadratic.SALE_ENDS_AT)
         model_shape = model_to_openrouter_shape(model)
         assert "temperature" not in model_shape["supported_parameters"]
 
-        # BYOK or unreviewed upstream must never inherit ZDR.
+        # BYOK or unreviewed upstream must never inherit No-store or ZDR.
         for other in (replace(ep, usage_type="BYOK"), replace(ep, upstream_id="subq-savant-2.0")):
             assert endpoint_privacy_tier(other) == PRIVACY_TIER_STANDARD
+            assert endpoint_stores_content(other) is True
+            assert not endpoint_meets_privacy_requirement(other, PRIVACY_TIER_NO_STORE)
             assert not endpoint_meets_privacy_requirement(other, PRIVACY_TIER_ZERO_RETENTION)
+            other_meta = endpoint_retention_metadata(other)
+            assert other_meta is not None
+            assert other_meta["mode"] == "unverified"
+            assert "No-store" not in str(other_meta["label"])
 
-    # Snap: System One decision route, text-only, 393,216 context, output not billed, ZDR on Credits.
+    # Snap: System One decision route, text-only, 393,216 context, output not billed, No-store (not strict ZDR).
     assert SYSTEM_ONE_ROUTES[SUBQ_SNAP_1_3] == ("subquadratic", SUBQ_SNAP_NATIVE)
     snap_model = MODELS[SUBQ_SNAP_1_3]
     snap_ep = MODEL_ENDPOINTS[f"{SUBQ_SNAP_1_3}@subquadratic/prepaid"]
@@ -407,15 +458,22 @@ def test_subquadratic_zdr_scope_eligibility_and_savant_snap_contracts(client) ->
     assert snap_model.context_length == snap_ep.context_length == 393_216
     assert snap_ep.completion_price_microdollars_per_million_tokens == 0
     assert snap_ep.prompt_price_microdollars_per_million_tokens > 0
-    assert endpoint_privacy_tier(snap_ep) == PRIVACY_TIER_ZERO_RETENTION
-    assert endpoint_zero_data_retention_scope(snap_ep) == "trustedrouter_prepaid"
+    assert endpoint_privacy_tier(snap_ep) == PRIVACY_TIER_NO_STORE
+    assert endpoint_zero_data_retention(snap_ep) is False
+    assert endpoint_zero_data_retention_scope(snap_ep) is None
+    assert endpoint_stores_content(snap_ep) is False
     assert snap_ep.catalog_valid_until == subquadratic.SALE_ENDS_AT
     assert snap_ep.catalog_is_current(at=subquadratic.SALE_ENDS_AT - timedelta(seconds=1))
     assert not snap_ep.catalog_is_current(at=subquadratic.SALE_ENDS_AT)
+    for other_snap in (replace(snap_ep, usage_type="BYOK"), replace(snap_ep, upstream_id="subq-snap-1.4")):
+        assert endpoint_privacy_tier(other_snap) == PRIVACY_TIER_STANDARD
+        assert not endpoint_meets_privacy_requirement(other_snap, PRIVACY_TIER_NO_STORE)
+        other_snap_meta = endpoint_retention_metadata(other_snap)
+        assert other_snap_meta is not None and "No-store" not in str(other_snap_meta["label"])
 
     # Routing eligibility for min_privacy filters and trustedrouter/zdr.
     settings = Settings(environment="test", storage_backend="memory")
-    for floor in (None, "open", "no_store", "zdr"):
+    for floor in (None, "open", "no_store"):
         req = {
             "model": "subquadratic/subq-savant-1.5",
             "provider": {"only": ["subquadratic"], "allow_fallbacks": False, **({"min_privacy": floor} if floor else {})},
@@ -428,7 +486,7 @@ def test_subquadratic_zdr_scope_eligibility_and_savant_snap_contracts(client) ->
         }
         d_cands = decide_route_endpoint_candidates(d_req, settings)
         assert [e.id for _, e in d_cands] == [f"{SUBQ_SNAP_1_3}@subquadratic/prepaid"]
-    for floor in ("confidential", "trusted"):
+    for floor in ("zdr", "confidential", "trusted"):
         with pytest.raises(HTTPException) as exc:
             chat_route_endpoint_candidates(
                 {"model": "subquadratic/subq-savant-1.5",
@@ -444,13 +502,40 @@ def test_subquadratic_zdr_scope_eligibility_and_savant_snap_contracts(client) ->
             )
         assert exc.value.status_code == 400
 
+    with pytest.raises(HTTPException) as exc:
+        chat_route_endpoint_candidates(
+            {"model": "trustedrouter/zdr", "provider": {"only": ["subquadratic"], "allow_fallbacks": False}},
+            settings,
+        )
+    assert exc.value.status_code == 400
+
     zdr_pool_ids = {m.id for m in zdr_candidate_models(limit=200)}
-    assert {"subquadratic/subq-savant-1.4", "subquadratic/subq-savant-1.5"} <= zdr_pool_ids
-    assert SUBQ_SNAP_1_3 not in zdr_pool_ids
+    assert zdr_pool_ids.isdisjoint(SUBQ_MODELS.values())
+    zdr_api_providers = {item["provider"] for item in client.get("/v1/endpoints/zdr").json()["data"]}
+    assert "subquadratic" not in zdr_api_providers
     assert managed_retention_policy("subquadratic", "subquadratic/subq-savant-2.0", "subq-savant-2.0", "Credits").mode == "unverified"
     assert client.get("/providers/river").status_code == 200
-    assert client.get("/providers/subquadratic").status_code == 200
-    assert client.get(f"/models/{SUBQ_SNAP_1_3}").status_code == 200
+    subq_page = client.get("/providers/subquadratic")
+    assert subq_page.status_code == 200
+    assert 'data-privacy="zdr"' not in subq_page.text
+    assert 'data-retention="no_store"' in subq_page.text
+    for mid in SUBQ_MODELS.values():
+        model_page = client.get(f"/models/{mid}")
+        assert model_page.status_code == 200
+        assert 'data-privacy="zdr"' not in model_page.text
+        assert 'data-retention="no_store"' in model_page.text
+
+    doc = " ".join(
+        (Path(__file__).resolve().parents[1] / "docs" / "providers" / "subquadratic.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+    assert "https://subq.ai/terms" in doc
+    assert "not used to train" in doc
+    assert "2026-12-25" in doc
+    assert "flagged" in doc and "not strict ZDR" in doc
+    assert '"min_privacy": "no_store"' in doc
+    assert '"min_privacy": "zdr"' not in doc
 
 
 def test_subquadratic_sale_deadline_switch_and_spike_guard_with_fixed_clock(
@@ -500,6 +585,15 @@ def test_subquadratic_sale_deadline_switch_and_spike_guard_with_fixed_clock(
     before_dir.mkdir()
     after_dir.mkdir()
 
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = clock_now[0]
+            return instant if tz is None else instant.astimezone(tz)
+
+    monkeypatch.setattr(pricing_approvals, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_manifest, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_base, "datetime", FixedDateTime)
     monkeypatch.setenv("SUBQ_API_KEY", "fixture")
     monkeypatch.setattr(_direct_openai, "fetch_json", lambda url, **kw: {"data": _subq_inventory_rows()})
     monkeypatch.setattr(subquadratic, "fetch_html", lambda url: _SUBQ_SALE_MD)
@@ -513,8 +607,11 @@ def test_subquadratic_sale_deadline_switch_and_spike_guard_with_fixed_clock(
     res_before = cat_before.fetch()
     cat_before.write_provider_manifest(res_before)
     raw_before = json.loads((before_dir / "subquadratic.json").read_text())
-    assert raw_before["pricing_valid_until"] == subquadratic.SALE_ENDS_AT.isoformat()
+    assert "pricing_valid_until" not in raw_before
+    for row in raw_before["models"]:
+        assert row["pricing_valid_until"] == subquadratic.SALE_ENDS_AT.isoformat()
 
+    shutil.copyfile(before_dir / "subquadratic.json", after_dir / "subquadratic.json")
     clock_now[0] = at_deadline
     cat_after = subquadratic.SubquadraticCatalog(
         subquadratic.CATALOG.spec, manifest_path=after_dir / "subquadratic.json", clock=lambda: clock_now[0],
@@ -523,9 +620,16 @@ def test_subquadratic_sale_deadline_switch_and_spike_guard_with_fixed_clock(
     cat_after.write_provider_manifest(res_after)
     raw_after = json.loads((after_dir / "subquadratic.json").read_text())
     assert "pricing_valid_until" not in raw_after
+    for row in raw_after["models"]:
+        assert row.get("pricing_valid_until") is None
+    assert provider_manifest_row_pricing_deadlines("subquadratic", raw_after) == {}
 
     empty_snap = tmp_path / "snap.json"
     empty_snap.write_text(json.dumps({"models": []}))
+    # Verify check_price_spike uses the fixed clock (before launch date it rejects the doubling).
+    clock_now[0] = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    assert "subquadratic" in check_price_spike.spiking_providers(empty_snap, empty_snap, before_dir, after_dir)
+    clock_now[0] = at_deadline
     assert check_price_spike.spiking_providers(empty_snap, empty_snap, before_dir, after_dir) == {}
 
     # A subsequent unapproved doubling from list price still fails closed.
@@ -601,3 +705,386 @@ def test_subquadratic_snap_probe_sends_store_false_and_validates_reply(monkeypat
     body["model"] = "wrong-model"
     assert not subquadratic._probe_snap("fixture")
     assert Decimal("0.02") > 0  # sanity
+
+
+def _subq_endpoints_from_dir(monkeypatch: pytest.MonkeyPatch, manifest_dir: Path) -> dict[str, ModelEndpoint]:
+    monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", manifest_dir)
+    _, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints(
+        at=datetime(2026, 12, 25, 20, 0, tzinfo=UTC),
+    )
+    return catalog_ingest._apply_provider_manifest_expiry(endpoints)
+
+
+def _subq_row_fixture(model_id: str, *, sale: bool, deadline: object = "DEFAULT") -> dict:
+    if model_id == SUBQ_SNAP_1_3:
+        row: dict = {
+            "id": SUBQ_SNAP_1_3,
+            "upstream_id": SUBQ_SNAP_NATIVE,
+            "display_name": "SubQ Snap 1.3",
+            "title": SUBQ_SNAP_NATIVE,
+            "model_type": "decision",
+            "endpoints": ["decide"],
+            "input_modalities": ["text"],
+            "output_modalities": ["decision"],
+            "context_length": 393_216,
+            "pricing_source": subquadratic.PRICING_URL,
+            "input_token_price_per_m": 20_000 if sale else 40_000,
+            "output_token_price_per_m": 0,
+            "routable": True,
+        }
+    else:
+        native = model_id.removeprefix("subquadratic/")
+        row = {
+            "id": model_id,
+            "upstream_id": native,
+            "display_name": native,
+            "title": native,
+            "model_type": "chat",
+            "endpoints": ["chat/completions"],
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+            "context_length": 4_000_000,
+            "input_token_price_per_m": 50_000 if sale else 100_000,
+            "output_token_price_per_m": 250_000 if sale else 500_000,
+            "cached_input_token_price_per_m": 5_000 if sale else 10_000,
+            "routable": True,
+        }
+    if deadline == "DEFAULT":
+        row["pricing_valid_until"] = subquadratic.SALE_ENDS_AT.isoformat() if sale else None
+    elif deadline != "OMIT":
+        row["pricing_valid_until"] = deadline
+    return row
+
+
+@pytest.mark.parametrize("bad_deadline", ["OMIT", None, "2026-12-28T07:59:00", "2026-12-28T07:59:01+00:00", "2026-12-29T00:00:00Z"])
+@pytest.mark.parametrize("model_id", tuple(SUBQ_MODELS.values()))
+def test_subquadratic_policy_and_price_checks_refuse_sale_without_valid_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model_id: str, bad_deadline: object,
+) -> None:
+    bad_row = _subq_row_fixture(model_id, sale=True, deadline=bad_deadline)
+    if model_id == SUBQ_SNAP_1_3:
+        assert not decision_manifest_price_is_valid(bad_row)
+    assert not provider_manifest_row_price_is_valid(bad_row)
+
+    other_rows = [_subq_row_fixture(mid, sale=False) for mid in SUBQ_MODELS.values() if mid != model_id]
+    manifest = {
+        "provider": "subquadratic",
+        "generated_at": "2026-12-25T20:00:00Z",
+        "models": [bad_row, *other_rows],
+    }
+    assert provider_manifest_valid_until("subquadratic", manifest) == EXPIRED_PROVIDER_MANIFEST
+    assert provider_manifest_row_pricing_deadlines("subquadratic", manifest)[model_id] == EXPIRED_PROVIDER_MANIFEST
+
+    path = tmp_path / "subquadratic.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    if model_id != SUBQ_SNAP_1_3:
+        stale_res, stale_err = read_stale_provider_manifest(
+            slug="subquadratic", manifest_path=path, include_in_price_index=True,
+        )
+        assert stale_res is None and stale_err is not None
+    monkeypatch.setattr(check_price_coverage, "MANIFEST_DIR", tmp_path)
+    warning, covered = check_price_coverage._audit_fallback_manifest(
+        "subquadratic", max_age_days=14, now=datetime(2026, 12, 26, 0, 0, tzinfo=UTC),
+    )
+    assert warning is not None and covered is None
+
+    endpoints = _subq_endpoints_from_dir(monkeypatch, tmp_path)
+    ep = endpoints.get(f"{model_id}@subquadratic/prepaid")
+    assert ep is None or not ep.catalog_is_current(at=datetime(2026, 12, 26, 0, 0, tzinfo=UTC))
+
+
+def test_subquadratic_valid_sale_and_list_rows_respect_deadline_in_policy_and_coverage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    snap_sale = _subq_row_fixture(SUBQ_SNAP_1_3, sale=True)
+    snap_list = _subq_row_fixture(SUBQ_SNAP_1_3, sale=False)
+    assert decision_manifest_price_is_valid(snap_sale)
+    assert decision_manifest_price_is_valid(snap_list)
+    assert decision_manifest_price_is_valid(_subq_row_fixture(SUBQ_SNAP_1_3, sale=False, deadline="OMIT"))
+    for mid in SUBQ_MODELS.values():
+        assert provider_manifest_row_price_is_valid(_subq_row_fixture(mid, sale=True))
+        assert provider_manifest_row_price_is_valid(_subq_row_fixture(mid, sale=False))
+
+    # All-sale manifest fails closed at/after SALE_ENDS_AT in both runtime and coverage audit.
+    all_sale = {
+        "provider": "subquadratic",
+        "generated_at": "2026-12-25T20:00:00Z",
+        "models": [_subq_row_fixture(mid, sale=True) for mid in SUBQ_MODELS.values()],
+    }
+    (tmp_path / "subquadratic.json").write_text(json.dumps(all_sale), encoding="utf-8")
+    monkeypatch.setattr(check_price_coverage, "MANIFEST_DIR", tmp_path)
+    before_warn, before_ok = check_price_coverage._audit_fallback_manifest(
+        "subquadratic", max_age_days=14, now=datetime(2026, 12, 24, 0, 0, tzinfo=UTC),
+    )
+    assert before_warn is None and before_ok is not None
+    near_warn, near_ok = check_price_coverage._audit_fallback_manifest(
+        "subquadratic", max_age_days=14, now=datetime(2026, 12, 27, 0, 0, tzinfo=UTC),
+    )
+    assert near_warn is not None and "expires in" in near_warn and near_ok is None
+    after_warn, after_ok = check_price_coverage._audit_fallback_manifest(
+        "subquadratic", max_age_days=14, now=subquadratic.SALE_ENDS_AT,
+    )
+    assert after_warn is not None and "quarantined" in after_warn and after_ok is None
+
+    # List-price manifest stays current after SALE_ENDS_AT.
+    all_list = {
+        "provider": "subquadratic",
+        "generated_at": "2026-12-28T08:05:00Z",
+        "models": [_subq_row_fixture(mid, sale=False) for mid in SUBQ_MODELS.values()],
+    }
+    (tmp_path / "subquadratic.json").write_text(json.dumps(all_list), encoding="utf-8")
+    endpoints = _subq_endpoints_from_dir(monkeypatch, tmp_path)
+    after = datetime(2026, 12, 28, 8, 5, tzinfo=UTC)
+    for mid in SUBQ_MODELS.values():
+        ep = endpoints[f"{mid}@subquadratic/prepaid"]
+        assert ep.catalog_is_current(at=after)
+
+
+@pytest.mark.parametrize("missing_native", ("subq-savant-1.4", "subq-savant-1.5", "subq-snap-1.3"))
+@pytest.mark.parametrize(
+    ("scenario", "refresh_at", "markdown"),
+    [
+        ("at_deadline", datetime(2026, 12, 28, 7, 59, tzinfo=UTC), _SUBQ_SALE_MD),
+        ("after_deadline", datetime(2026, 12, 28, 8, 5, tzinfo=UTC), _SUBQ_SALE_MD),
+        ("early_list_switch", datetime(2026, 12, 26, 12, 0, tzinfo=UTC), _SUBQ_LIST_MD),
+    ],
+    ids=["at_deadline", "after_deadline", "early_list_switch"],
+)
+def test_subquadratic_first_miss_preserves_sale_deadline_and_list_rows_stay_live(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    missing_native: str,
+    scenario: str,
+    refresh_at: datetime,
+    markdown: str,
+) -> None:
+    clock_now = [datetime(2026, 12, 25, 20, 0, tzinfo=UTC)]
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = clock_now[0]
+            return instant if tz is None else instant.astimezone(tz)
+
+    monkeypatch.setattr(pricing_manifest, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_base, "datetime", FixedDateTime)
+    monkeypatch.setenv("SUBQ_API_KEY", "fixture")
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: True)
+    monkeypatch.setattr(subquadratic, "stream_check", lambda *a, **kw: True)
+    monkeypatch.setattr(subquadratic, "_probe_snap", lambda key: True)
+
+    manifest_path = tmp_path / "subquadratic.json"
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda url, **kw: {"data": _subq_inventory_rows()})
+    monkeypatch.setattr(subquadratic, "fetch_html", lambda url: _SUBQ_SALE_MD)
+    cat = subquadratic.SubquadraticCatalog(
+        subquadratic.CATALOG.spec, manifest_path=manifest_path, clock=lambda: clock_now[0],
+    )
+    cat.write_provider_manifest(cat.fetch())
+
+    # Second refresh: omit one model (1st miss) while the other two switch to list prices.
+    clock_now[0] = refresh_at
+    partial_rows = [r for r in _subq_inventory_rows() if r["id"] != missing_native]
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda url, **kw: {"data": partial_rows})
+    monkeypatch.setattr(subquadratic, "fetch_html", lambda url: markdown)
+    cat_after = subquadratic.SubquadraticCatalog(
+        subquadratic.CATALOG.spec, manifest_path=manifest_path, clock=lambda: clock_now[0],
+    )
+    cat_after.write_provider_manifest(cat_after.fetch())
+
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "pricing_valid_until" not in raw
+    by_id = {row["id"]: row for row in raw["models"]}
+    missing_mid = SUBQ_MODELS[missing_native]
+    kept = by_id[missing_mid]
+    assert kept["routable"] is True
+    assert kept["missing_since"] == refresh_at.date().isoformat()
+    assert kept["pricing_valid_until"] == subquadratic.SALE_ENDS_AT.isoformat()
+    expected_sale_input = 20_000 if missing_mid == SUBQ_SNAP_1_3 else 50_000
+    assert kept["input_token_price_per_m"] == expected_sale_input
+
+    for mid in set(SUBQ_MODELS.values()) - {missing_mid}:
+        present = by_id[mid]
+        assert present["routable"] is True
+        assert present.get("pricing_valid_until") is None
+        expected_list_input = 40_000 if mid == SUBQ_SNAP_1_3 else 100_000
+        assert present["input_token_price_per_m"] == expected_list_input
+
+    assert provider_manifest_row_pricing_deadlines("subquadratic", raw) == {
+        missing_mid: subquadratic.SALE_ENDS_AT,
+    }
+    endpoints = _subq_endpoints_from_dir(monkeypatch, tmp_path)
+    after_deadline = datetime(2026, 12, 28, 8, 5, tzinfo=UTC)
+    before_deadline = subquadratic.SALE_ENDS_AT - timedelta(seconds=1)
+    kept_ep = endpoints[f"{missing_mid}@subquadratic/prepaid"]
+    assert kept_ep.catalog_valid_until == subquadratic.SALE_ENDS_AT
+    assert kept_ep.catalog_is_current(at=before_deadline)
+    assert not kept_ep.catalog_is_current(at=subquadratic.SALE_ENDS_AT)
+    assert not kept_ep.catalog_is_current(at=after_deadline)
+
+    for mid in set(SUBQ_MODELS.values()) - {missing_mid}:
+        live_ep = endpoints[f"{mid}@subquadratic/prepaid"]
+        assert live_ep.catalog_is_current(at=subquadratic.SALE_ENDS_AT)
+        assert live_ep.catalog_is_current(at=after_deadline)
+
+    # Verify runtime routing actually refuses the kept sale route and accepts list routes after deadline.
+    settings = Settings(environment="test", storage_backend="memory")
+    for mid in SUBQ_MODELS.values():
+        ep_id = f"{mid}@subquadratic/prepaid"
+        monkeypatch.setitem(MODEL_ENDPOINTS, ep_id, endpoints[ep_id])
+    monkeypatch.setattr(catalog_data, "_utc_now", lambda: after_deadline)
+    route_fn = decide_route_endpoint_candidates if missing_mid == SUBQ_SNAP_1_3 else chat_route_endpoint_candidates
+    with pytest.raises(HTTPException) as exc:
+        route_fn({"model": missing_mid, "provider": {"only": ["subquadratic"], "allow_fallbacks": False}}, settings)
+    assert exc.value.status_code == 400
+    for mid in set(SUBQ_MODELS.values()) - {missing_mid}:
+        ok_fn = decide_route_endpoint_candidates if mid == SUBQ_SNAP_1_3 else chat_route_endpoint_candidates
+        cands = ok_fn({"model": mid, "provider": {"only": ["subquadratic"], "allow_fallbacks": False}}, settings)
+        assert [e.id for _, e in cands] == [f"{mid}@subquadratic/prepaid"]
+
+
+@pytest.mark.parametrize(
+    ("refresh_at", "markdown"),
+    [
+        (datetime(2026, 12, 28, 8, 5, tzinfo=UTC), _SUBQ_SALE_MD),
+        (datetime(2026, 12, 26, 12, 0, tzinfo=UTC), _SUBQ_LIST_MD),
+    ],
+    ids=["after_deadline", "early_list_switch"],
+)
+@pytest.mark.parametrize("legacy_top_level", [False, True])
+def test_subquadratic_operator_hold_only_write_preserves_sale_row_deadlines(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    refresh_at: datetime,
+    markdown: str,
+    legacy_top_level: bool,
+) -> None:
+    clock_now = [datetime(2026, 12, 25, 20, 0, tzinfo=UTC)]
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = clock_now[0]
+            return instant if tz is None else instant.astimezone(tz)
+
+    monkeypatch.setattr(pricing_manifest, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_base, "datetime", FixedDateTime)
+    monkeypatch.setenv("SUBQ_API_KEY", "fixture")
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda url, **kw: {"data": _subq_inventory_rows()})
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: True)
+    monkeypatch.setattr(subquadratic, "stream_check", lambda *a, **kw: True)
+    monkeypatch.setattr(subquadratic, "_probe_snap", lambda key: True)
+
+    manifest_path = tmp_path / "subquadratic.json"
+    monkeypatch.setattr(subquadratic, "fetch_html", lambda url: _SUBQ_SALE_MD)
+    cat = subquadratic.SubquadraticCatalog(
+        subquadratic.CATALOG.spec, manifest_path=manifest_path, clock=lambda: clock_now[0],
+    )
+    cat.write_provider_manifest(cat.fetch())
+    if legacy_top_level:
+        legacy = json.loads(manifest_path.read_text(encoding="utf-8"))
+        legacy["pricing_valid_until"] = subquadratic.SALE_ENDS_AT.isoformat()
+        for row in legacy["models"]:
+            row.pop("pricing_valid_until", None)
+        manifest_path.write_text(json.dumps(legacy, indent=2) + "\n", encoding="utf-8")
+
+    # Holding 2 of 3 baseline routes trips guard_manifest_prune with operator_hold_changes == 2,
+    # exercising the operator_hold_only write path that keeps old sale rows on disk.
+    clock_now[0] = refresh_at
+    monkeypatch.setattr(subquadratic, "fetch_html", lambda url: markdown)
+    held_spec = replace(
+        subquadratic.CATALOG.spec,
+        operator_hold_reasons={
+            "subquadratic/subq-savant-1.4": "manual-review-hold",
+            "subquadratic/subq-savant-1.5": "manual-review-hold",
+        },
+    )
+    cat_held = subquadratic.SubquadraticCatalog(
+        held_spec, manifest_path=manifest_path, clock=lambda: clock_now[0],
+    )
+    notes = cat_held.write_provider_manifest(cat_held.fetch())
+    assert any("operator hold(s); kept all other old rows" in note for note in notes)
+
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "pricing_valid_until" not in raw
+    by_id = {row["id"]: row for row in raw["models"]}
+    assert by_id["subquadratic/subq-savant-1.4"]["routable"] is False
+    assert by_id["subquadratic/subq-savant-1.5"]["routable"] is False
+    snap = by_id[SUBQ_SNAP_1_3]
+    assert snap["routable"] is True
+    assert snap["input_token_price_per_m"] == 20_000
+    assert snap["pricing_valid_until"] == subquadratic.SALE_ENDS_AT.isoformat()
+    for row in raw["models"]:
+        assert row["pricing_valid_until"] == subquadratic.SALE_ENDS_AT.isoformat()
+
+    endpoints = _subq_endpoints_from_dir(monkeypatch, tmp_path)
+    snap_ep = endpoints[f"{SUBQ_SNAP_1_3}@subquadratic/prepaid"]
+    assert snap_ep.catalog_valid_until == subquadratic.SALE_ENDS_AT
+    assert not snap_ep.catalog_is_current(at=subquadratic.SALE_ENDS_AT)
+
+
+def test_synthetic_probes_savant_and_qwen4_parameters_and_budgets() -> None:
+    for version in ("1.4", "1.5"):
+        mid = f"subquadratic/subq-savant-{version}"
+        assert _rotation_omits_temperature("subquadratic", mid) is True
+        assert _rotation_sampling_parameters("subquadratic", mid) == {}
+        assert _rotation_max_tokens("subquadratic", mid) == 512
+
+    for provider, model in (
+        ("river", "qwen/qwen4-35b-a3b"),
+        ("deepinfra", "qwen/qwen4-35b-a3b"),
+        ("alibaba", "qwen/qwen4-max"),
+        ("venice", "qwen/qwen-4-35b-a3b"),
+        ("venice", "qwen/qwen-4-max"),
+        ("other", "qwen/qwen4-35b-a3b"),
+    ):
+        assert _rotation_max_tokens(provider, model) == 512
+        assert _rotation_omits_temperature(provider, model) is False
+        assert _rotation_sampling_parameters(provider, model) == {"temperature": 0}
+
+    # Unrelated providers and models remain unchanged.
+    assert _rotation_max_tokens("together", "meta-llama/llama-3.1-8b-instruct") == 16
+    assert _rotation_sampling_parameters("together", "meta-llama/llama-3.1-8b-instruct") == {"temperature": 0}
+    assert _rotation_max_tokens("anthropic", "anthropic/claude-haiku-4.5") == 16
+    assert _rotation_sampling_parameters("deepseek", "deepseek/deepseek-v4-pro") == {"temperature": 0}
+
+    # Verify both rotation and throughput probes actually omit temperature and send reasoning budget.
+    seen_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
+        sse = (
+            'data: {"id":"c1","model":"subq-savant-1.5","choices":[{"delta":{"content":"PONG"},"finish_reason":"stop"}],'
+            '"usage":{"prompt_tokens":8,"completion_tokens":32,"total_tokens":40}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(
+            200,
+            headers={
+                "content-type": "text/event-stream",
+                "x-trustedrouter-provider": "subquadratic",
+                "x-trustedrouter-served-model": "subquadratic/subq-savant-1.5",
+            },
+            content=sse.encode("utf-8"),
+        )
+
+    async def _run() -> None:
+        target = SyntheticTarget("canonical", "https://api.trustedrouter.com/v1", "us-central1")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            for version in ("1.4", "1.5"):
+                mid = f"subquadratic/subq-savant-{version}"
+                rot = await provider_rotation_probe(
+                    http_client, target, monitor_region="us-central1",
+                    api_key="test-key", provider="subquadratic", model=mid,
+                )
+                assert rot.status == "success"
+                thr = await provider_throughput_probe(
+                    http_client, target, monitor_region="us-central1",
+                    api_key="test-key", provider="subquadratic", model=mid,
+                )
+                assert thr.status == "success"
+
+    asyncio.run(_run())
+    assert len(seen_bodies) == 4
+    for body in seen_bodies:
+        assert "temperature" not in body
+        assert body["max_tokens"] == 512

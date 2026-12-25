@@ -38,6 +38,7 @@
         "response-format"
       ],
       "supports_reasoning": true,
+      "pricing_valid_until": "2026-12-28T07:59:00+00:00",
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 250000,
       "cached_input_token_price_per_m": 5000
@@ -79,6 +80,7 @@
         "response-format"
       ],
       "supports_reasoning": true,
+      "pricing_valid_until": "2026-12-28T07:59:00+00:00",
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 250000,
       "cached_input_token_price_per_m": 5000
@@ -103,6 +105,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "pricing_source": "https://docs.subq.ai/markdown/using-the-api/models.md",
+      "pricing_valid_until": "2026-12-28T07:59:00+00:00",
       "routable": true,
       "input_token_price_per_m": 20000,
       "output_token_price_per_m": 0
@@ -112,6 +115,5 @@
   "pricing_source": "https://docs.subq.ai/markdown/using-the-api/models.md",
   "generated_at": "2026-12-25T21:10:48Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 3,
-  "pricing_valid_until": "2026-12-28T07:59:00+00:00"
+  "model_count": 3
 }

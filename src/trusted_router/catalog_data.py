@@ -2228,16 +2228,16 @@ PROVIDERS: dict[str, Provider] = {
         slug="subquadratic", name="Subquadratic", supports_prepaid=True, supports_byok=False,
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
         stores_content=True, provider_zero_data_retention=False,
-        prepaid_zero_data_retention=True, prepaid_zero_data_retention_effective_on="2026-12-25",
         provider_confidential_compute=False, provider_e2ee=False,
         provider_policy=(
+            "Tracked as no-store for reviewed managed routes, not strict ZDR. "
             "Zero data retention is enabled on TrustedRouter's managed Subquadratic organization "
             "since 2026-12-25 (confirmed by 403 zero_data_retention when attempting to create a "
-            "stored conversation). It covers our managed Chat Completions and Decisions routes, "
+            "stored conversation), covering our managed Chat Completions and Decisions routes, "
             "not other accounts. SubQ always records model, token counts and timing; content "
-            "flagged for a possible violation of its terms may be kept while it investigates, "
-            "or longer when the law requires; and content is not used for training. "
-            "No confidential compute, provider E2EE or inference residency claim."
+            "flagged for a possible violation of its terms or usage policy may be kept while it "
+            "investigates, or longer when the law requires; and content is not used for training "
+            "(https://subq.ai/terms). No confidential compute, provider E2EE or inference residency claim."
         ),
         provider_policy_url="https://docs.subq.ai/using-the-api/data-retention/",
     ),

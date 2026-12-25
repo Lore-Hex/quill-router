@@ -15,7 +15,7 @@ from trusted_router.doubleword import REVIEWED_MODELS as DOUBLEWORD_MODELS
 from trusted_router.provider_contracts import BEDROCK_RUNTIME_PROFILES, SUBQ_MODELS
 
 RetentionMode = Literal[
-    "zero_retention", "private_safety_processing", "safety_retention",
+    "zero_retention", "no_store", "private_safety_processing", "safety_retention",
     "durable_cache", "unverified",
 ]
 
@@ -51,6 +51,10 @@ class RetentionPolicy:
     @property
     def permits_strict_zdr(self) -> bool:
         return self.mode == "zero_retention"
+
+    @property
+    def permits_no_store(self) -> bool:
+        return self.mode in {"zero_retention", "no_store"}
 
     def metadata(self) -> dict[str, object]:
         return {**asdict(self), "permits_strict_zdr": self.permits_strict_zdr}
@@ -174,6 +178,16 @@ _AZURE_REVIEWED_ROUTES = {
     "x-ai/grok-4.20-reasoning": "grok-4-20-reasoning",
 }
 
+SUBQ_NO_STORE = RetentionPolicy(
+    "no_store", "No-store - flagged content exception",
+    "Zero data retention is enabled on TrustedRouter's managed Subquadratic organization "
+    "since 2026-12-25, covering our managed Chat Completions and Decisions routes, not "
+    "other accounts. Content flagged for a potential violation of SubQ's terms or usage "
+    "policy may be kept while it investigates, or longer when the law requires, and SubQ "
+    "always records model, token counts and timing. Tracked as no-store, not strict ZDR.",
+    SUBQ_DATA_URL, reviewed_on="2026-12-25",
+)
+
 # Exact canonical/upstream pairs prevent a catalog alias from changing the
 # deployed model while retaining its predecessor's privacy approval.
 REVIEWED_ROUTES: dict[tuple[str, str, str], RetentionPolicy] = {
@@ -183,15 +197,8 @@ REVIEWED_ROUTES: dict[tuple[str, str, str], RetentionPolicy] = {
         "Transient memory caches and operational metadata are permitted; batch is excluded.",
         DOUBLEWORD_DATA_URL, reviewed_on="2026-12-09",
     ) for native, model in DOUBLEWORD_MODELS.items()},
-    **{("subquadratic", model, native): RetentionPolicy(
-        "zero_retention", "ZDR - TR-funded",
-        "Zero data retention is enabled on TrustedRouter's managed Subquadratic organization "
-        "since 2026-12-25, covering our managed Chat Completions and Decisions routes, not "
-        "other accounts. SubQ always records model, token counts and timing; content flagged "
-        "for a possible violation of its terms may be kept while it investigates, or longer "
-        "when the law requires.",
-        SUBQ_DATA_URL, reviewed_on="2026-12-25",
-    ) for native, model in SUBQ_MODELS.items()},
+    **{("subquadratic", model, native): SUBQ_NO_STORE
+       for native, model in SUBQ_MODELS.items()},
     **{("cohere", f"cohere/{name}", upstream): COHERE_ZDR
        for name, upstream in _COHERE_REVIEWED_ROUTES.items()},
     **{("azure", model, upstream): AZURE_FOUNDRY_ZDR

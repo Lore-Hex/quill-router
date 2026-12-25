@@ -22,6 +22,7 @@ from scripts.pricing.providers._metered_chat import stream_check
 from scripts.pricing.providers._reviewed_catalog import ReviewedCatalog, usd_per_million
 from trusted_router import refreshed_data
 from trusted_router.provider_contracts import SUBQ_MODELS, SUBQ_SNAP_1_3, SUBQ_SNAP_NATIVE
+from trusted_router.provider_manifest_policy import SUBQ_SALE_ENDS_AT, is_subq_sale_row
 
 SLUG = "subquadratic"
 MANIFEST_STALE_FALLBACK = True
@@ -48,12 +49,27 @@ RETIRED_IDS = frozenset({
 })
 
 # 50% off launch sale runs until 2026-12-27 23:59 PST (UTC-8) = 2026-12-28T07:59:00Z.
-SALE_ENDS_AT = datetime(2026, 12, 28, 7, 59, tzinfo=UTC)
+SALE_ENDS_AT = SUBQ_SALE_ENDS_AT
 
 _SAVANT_SALE = (50_000, 5_000, 250_000)
 _SAVANT_LIST = (100_000, 10_000, 500_000)
 _SNAP_SALE = 20_000
 _SNAP_LIST = 40_000
+
+
+def _is_savant_sale_price(price: ModelPrice | None) -> bool:
+    if price is None or not price.tiers:
+        return False
+    tier = price.tiers[0]
+    return (
+        tier.prompt_micro_per_m < _SAVANT_LIST[0]
+        or (tier.prompt_cached_micro_per_m is not None and tier.prompt_cached_micro_per_m < _SAVANT_LIST[1])
+        or tier.completion_micro_per_m < _SAVANT_LIST[2]
+    )
+
+
+def _is_snap_sale_price(price: ModelPrice | None) -> bool:
+    return price is not None and price.prompt_micro_per_m < _SNAP_LIST
 
 _CANARY_PROMPT = "Reply with only PONG."
 # Savant rejects any temperature other than 1; omit temperature from advertised parameters.
@@ -284,6 +300,9 @@ class SubquadraticCatalog(ReviewedCatalog):
             row_out["supported_parameters"] = list(_SAVANT_PARAMETERS)
             row_out["supported_features"] = list(_SAVANT_FEATURES)
             row_out["supports_reasoning"] = True
+            row_out["pricing_valid_until"] = (
+                SALE_ENDS_AT.isoformat() if _is_savant_sale_price(result.prices.get(mid)) else None
+            )
         if has_snap and self._snap_price is not None:
             result.price_index_model_ids = frozenset(result.prices)
             result.prices[SNAP_MODEL] = self._snap_price
@@ -300,6 +319,9 @@ class SubquadraticCatalog(ReviewedCatalog):
                 "supported_features": [],
                 "supported_sampling_parameters": [],
                 "pricing_source": PRICING_URL,
+                "pricing_valid_until": (
+                    SALE_ENDS_AT.isoformat() if _is_snap_sale_price(self._snap_price) else None
+                ),
                 "status": 1,
                 "routable": True,
             }
@@ -330,11 +352,24 @@ class SubquadraticCatalog(ReviewedCatalog):
             # A guarded/no-op write must not extend an old promotion's lifetime.
             return notes
         raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-        if self._pricing_valid_until is None:
-            raw.pop("pricing_valid_until", None)
-        else:
-            raw["pricing_valid_until"] = self._pricing_valid_until.isoformat()
-        self.manifest_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+        # Sale deadlines are row-scoped: each sale row carries its own
+        # pricing_valid_until, each list-price row has none, and kept rows
+        # (1st-miss or operator-hold-only) keep their own. If an older manifest
+        # had a top-level deadline, copy it onto any kept sale row lacking one
+        # before removing the top-level key.
+        if "pricing_valid_until" in raw:
+            top_deadline = raw.pop("pricing_valid_until")
+            for row in raw.get("models") or ():
+                if (
+                    isinstance(row, dict)
+                    and is_subq_sale_row(row)
+                    and row.get("pricing_valid_until") is None
+                ):
+                    row["pricing_valid_until"] = top_deadline
+            self.manifest_path.write_text(
+                json.dumps(raw, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
         return notes
 
 
