@@ -64,6 +64,7 @@ from scripts.pricing.base import (
     safe_exception_message,
     safe_exception_summary,
 )
+from scripts.pricing.checkout import require_own_data
 from scripts.pricing.quarantine import (
     MAX_RECHECKS,
     PROBE_TIMEOUT_SECONDS,
@@ -2162,4 +2163,5 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
 
 
 if __name__ == "__main__":
+    require_own_data()
     raise SystemExit(main())

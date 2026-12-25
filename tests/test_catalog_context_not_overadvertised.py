@@ -111,6 +111,7 @@ def test_minimax_m3_advertises_its_first_hosts_window() -> None:
     assert model.context_length == 524_288
 
 
+@pytest.mark.live_catalog
 def test_every_ingested_model_keeps_a_usable_context() -> None:
     """Narrowing must never zero a model out."""
     models, _ = _ingested_models_and_endpoints()

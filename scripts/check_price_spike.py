@@ -16,7 +16,9 @@ Fails (exit 1) when the same stable provider endpoint:
   * increases prompt OR completion cost by ≥ 2×; OR
   * cuts prompt OR completion cost by ≥ 100×, including to 0 (a misread
     unit: per-1K or per-token prices read as per-1M); OR
-  * changes both prompt and completion to literal 0.
+  * changes both prompt and completion to literal 0; OR
+  * stops stating a cached-input price, when cached input then costs ≥ 2× what
+    it did.
 
 A verified real change of either size is approved per route, dimension and
 exact old and new value in APPROVED_ENDPOINT_PRICE_TRANSITIONS. Both prices
@@ -44,7 +46,7 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 
-from trusted_router.pricing import cache_token_prices_microdollars
+from trusted_router.pricing import _PRICE_FLOOR_MICRODOLLARS_PER_M, cache_token_prices_microdollars
 from trusted_router.pricing_approvals import approved_dated_price_transition
 
 DEFAULT_SPIKE_RATIO = 2.0  # 100% increase = ≥2× the previous value
@@ -1075,7 +1077,12 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
 )
 
 
+RoutePrices = dict[str, dict[str, str]]
+PricePair = tuple[RoutePrices, RoutePrices]
 CACHED_SUFFIX = " cached-input"
+MICRODOLLARS_PER_M = Decimal(10**12)  # in dollars per token
+# What a customer pays for cached input that the provider gives away.
+LEAST_CHARGE = _PRICE_FLOOR_MICRODOLLARS_PER_M / MICRODOLLARS_PER_M
 
 
 def _load(path: Path) -> dict[str, dict[str, str]]:
@@ -1126,6 +1133,16 @@ def _load_endpoints(path: Path) -> dict[str, dict[str, str]]:
                 "prompt": str(pricing.get("prompt") or "0"),
                 "completion": str(pricing.get("completion") or "0"),
             }
+            if pricing.get("input_cache_read") is not None:
+                out[key + CACHED_SUFFIX] = {"prompt": str(pricing["input_cache_read"]), "completion": "0"}
+            tiers = zip(pricing.get("prompt_tiers") or (), pricing.get("completion_tiers") or (), strict=False)
+            for prompt, completion in tiers:
+                label = _manifest_tier_label(prompt.get("max_prompt_tokens"), location=key)
+                tier = f"{key} tier[{label}]"
+                out[tier] = {"prompt": str(prompt.get("prompt") or "0"),
+                             "completion": str(completion.get("completion") or "0")}
+                if prompt.get("input_cache_read") is not None:
+                    out[tier + CACHED_SUFFIX] = {"prompt": str(prompt["input_cache_read"]), "completion": "0"}
     return out
 
 
@@ -1344,7 +1361,7 @@ def _cached_price_without_a_rate(
     sold = after.get(route.removesuffix(CACHED_SUFFIX)) if route.endswith(CACHED_SUFFIX) else None
     if sold is None:
         return None
-    unit = Decimal("1000000000000")
+    unit = MICRODOLLARS_PER_M
     read, _write = cache_token_prices_microdollars(
         route_provider(route) or "", int(_to_decimal(sold["prompt"]) * unit))
     return {"prompt": str(read / unit), "completion": "0"}
@@ -1388,7 +1405,8 @@ def check(
             ("prompt", prev_p, cur_p),
             ("completion", prev_c, cur_c),
         ):
-            if prv > 0 and curv >= prv * spike:
+            paid = prv or (LEAST_CHARGE if model_id.endswith(CACHED_SUFFIX) else prv)
+            if paid > 0 and curv >= paid * spike:
                 if (
                     model_id,
                     dim,
@@ -1396,7 +1414,7 @@ def check(
                     curv,
                 ) in APPROVED_ENDPOINT_PRICE_TRANSITIONS or approved_pair:
                     continue
-                ratio = curv / prv
+                ratio = curv / paid
                 failures.append(
                     f"{model_id} {dim}: {prv} → {curv} (×{ratio:.2f} ≥ ×{spike})"
                 )
@@ -1481,6 +1499,24 @@ class SpikingRoute(str):
         return value
 
 
+def _once(snapshot: PricePair, manifests: PricePair) -> PricePair:
+    """The snapshot pair without the cached and long-prompt rates whose change
+    a manifest shows too. It spells the upstream id differently, so one change
+    would need two approvals."""
+    def change(pair: PricePair, route: str) -> tuple[object, ...]:
+        seller, _, rest = route.partition(":")
+        rate = rest.partition(" tier[")[2] or rest.endswith(CACHED_SUFFIX)
+        return seller, rate, *(
+            tuple(_to_decimal(price) for price in side[route].values()) if route in side else None for side in pair)
+
+    shown = {change(manifests, route) for side in manifests for route in side}
+    before, after = (
+        {route: price for route, price in side.items()
+         if not (route.endswith(CACHED_SUFFIX) or " tier[" in route) or change(snapshot, route) not in shown}
+        for side in snapshot)
+    return before, after
+
+
 def failing_route_reasons(
     before: dict[str, dict[str, str]],
     after: dict[str, dict[str, str]],
@@ -1490,9 +1526,7 @@ def failing_route_reasons(
     """Each route that fails on its own, with check()'s failure lines for it."""
     out: dict[str, list[str]] = {}
     for route, prev in before.items():
-        if route in after and (
-            failures := check({route: prev}, {route: after[route]}, spike_ratio, drop_ratio)[0]
-        ):
+        if failures := check({route: prev}, after, spike_ratio, drop_ratio)[0]:
             out[route] = failures
     return out
 
@@ -1513,15 +1547,12 @@ def route_provider(route: str) -> str | None:
     return rest.split(":", 1)[0] if bracketed else None
 
 
-RoutePrices = dict[str, dict[str, str]]
-
-
 def route_pairs(
     before: Path,
     after: Path,
     before_provider_manifests: Path | None = None,
     after_provider_manifests: Path | None = None,
-) -> tuple[tuple[RoutePrices, RoutePrices], tuple[RoutePrices, RoutePrices] | None]:
+) -> tuple[PricePair, PricePair | None]:
     """The before/after price maps whose spikes fail the gate.
 
     Snapshot prices are compared per endpoint when both snapshots carry endpoint
@@ -1549,10 +1580,11 @@ def route_pairs(
         raise ValueError(
             "provider manifests disappeared after refresh: " + ", ".join(missing_manifests)
         )
-    return snapshot_pair, (
+    manifests = (
         _load_provider_manifests(before_provider_manifests),
         _load_provider_manifests(after_provider_manifests),
     )
+    return _once(snapshot_pair, manifests), manifests
 
 
 def spiking_providers(

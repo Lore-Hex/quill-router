@@ -28,6 +28,7 @@ from typing import Any
 
 import httpx
 
+from scripts.pricing.checkout import require_own_data
 from trusted_router.model_aliases import merge_openrouter_model_rows
 
 if not __package__:
@@ -338,10 +339,6 @@ def main() -> int:
         help="exit 1 if the snapshot would change (CI guard)",
     )
     args = parser.parse_args()
-    if not SNAPSHOT_PATH.is_relative_to(REPO_ROOT):
-        print(f"ERROR: the installed trusted_router is another checkout's ({SNAPSHOT_PATH}); "
-              "run this with `uv run`", file=sys.stderr)
-        return 1
 
     snapshot = build_snapshot()
     text = json.dumps(snapshot, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
@@ -367,4 +364,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    require_own_data()
     raise SystemExit(main())

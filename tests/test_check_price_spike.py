@@ -977,6 +977,64 @@ def test_a_route_that_loses_its_cached_price_is_judged_by_what_cached_input_cost
     assert check(before, {}) == ([], [], list(before))
 
 
+@pytest.mark.parametrize(("cached", "fails"), [
+    (None, True), ("0.00000002", True), ("0.000000019", False), ("0", False)])
+def test_cached_input_that_was_free_is_judged_from_the_least_a_customer_pays(
+    cached: str | None, fails: bool,
+) -> None:
+    # A customer pays $0.01 a million for what the provider gives away.
+    route = "a/b [reka:reka:a/b]"
+    kept = {route: {"prompt": "0.0000001", "completion": "0.0000002"}}
+    before = {**kept, f"{route} cached-input": {"prompt": "0", "completion": "0"}}
+    after = kept if cached is None else {
+        **kept, f"{route} cached-input": {"prompt": cached, "completion": "0"}}
+    assert bool(check(before, after)[0]) is fails
+    # The refresh holds the provider by the same rule.
+    assert check_price_spike.failing_routes(before, after) == ({f"{route} cached-input"} if fails else set())
+
+
+def _sold(tmp_path: Path, name: str, *, snapshot: str | None, manifest: str | None) -> tuple[Path, Path]:
+    """A snapshot and a manifest directory whose one route states these cached
+    prices, in dollars per million."""
+    root = tmp_path / name
+    (root / "manifests").mkdir(parents=True)
+    pricing = {"prompt": "0.0000013", "completion": "0.000004"}
+    if snapshot is not None:
+        pricing["input_cache_read"] = str(Decimal(snapshot) / 10**6)
+    (root / "snapshot.json").write_text(json.dumps({"models": [{"id": "a/b", "endpoints": [
+        {"tr_provider_slug": "parasail", "model_id": "a/b", "tag": "parasail", "pricing": pricing}]}]}))
+    row = {"id": "a/b", "upstream_id": "A/B", "input_token_price_per_m": 1300000, "output_token_price_per_m": 4000000}
+    if manifest is not None:
+        row["cached_input_token_price_per_m"] = int(Decimal(manifest) * 10**6)
+    other = {"id": "c/d", "input_token_price_per_m": 1, "output_token_price_per_m": 1}
+    (root / "manifests" / "parasail.json").write_text(json.dumps(
+        {"provider": "parasail", "models": [other if manifest == "0" else row]}))
+    return root / "snapshot.json", root / "manifests"
+
+
+@pytest.mark.parametrize(("before", "after", "held"), [
+    # (snapshot, manifest) cached prices; "0": the manifest does not sell it.
+    (("0.5", "0"), ("1.2", "0"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    (("0.5", "0"), (None, "0"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    # The same change in both files is one change, and takes one approval.
+    (("0.5", "0.5"), ("1.2", "1.2"), ["a/b [parasail:parasail:A/B] cached-input"]),
+    (("0.5", "0.5"), (None, None), ["a/b [parasail:parasail:A/B] cached-input"]),
+    (("0.5", "1.2"), ("1.2", "1.2"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    (("0.5", "0.5"), ("0.6", "0.6"), None),
+])
+def test_a_snapshot_routes_cached_price_is_compared_once(
+    tmp_path: Path, before: tuple[str | None, str | None], after: tuple[str | None, str | None],
+    held: list[str] | None,
+) -> None:
+    old = _sold(tmp_path, "before", snapshot=before[0], manifest=before[1])
+    new = _sold(tmp_path, "after", snapshot=after[0], manifest=after[1])
+    grouped = check_price_spike.spiking_providers(old[0], new[0], old[1], new[1])
+    assert grouped == ({"parasail": held} if held else {})
+    assert check_price_spike.main([
+        str(old[0]), str(new[0]), "--before-provider-manifests", str(old[1]),
+        "--after-provider-manifests", str(new[1])]) == (1 if held else 0)
+
+
 def test_mass_model_removal_fails_the_gate(tmp_path: Path, capsys) -> None:
     """2026-11-19: an OpenRouter /endpoints outage dropped 95 of 174 models."""
     from scripts.check_price_spike import main

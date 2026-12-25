@@ -488,18 +488,26 @@ _FAILED_COLLECTOR = re.compile(r"^tests/[\w./-]+$")
 
 
 def shards_without_record(failed_jobs: Iterable[str], records: Path) -> list[str]:
-    """Failed shards whose failure record was not among the downloads: one
+    """Failed shards with no record of a failure among the downloads: one
     upload can fail while the others arrive. live-catalog runs under the name
-    "test (N)" on a commit that changes only data."""
+    "test (N)" on a commit that changes only data, and as itself beside a
+    "test (N)" that may have passed otherwise."""
+    def names_a_failure(path: Path) -> bool:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            return bool(record["failed"] or record["collection_errors"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
     missing = []
     for job in failed_jobs:
         shard = _SHARD_JOB.match(job)
         if shard is None:
             continue
         number = job[job.index("(") + 1:-1]
-        names = (f"test-failures-heavy-{number}",) if job.startswith("test-heavy") else (
-            f"test-failures-{number}", f"live-failures-{number}")
-        if not any(any(records.rglob(f"{name}/failures.json")) for name in names):
+        names = {"test-heavy": (f"test-failures-heavy-{number}",), "live-catalog": (f"live-failures-{number}",)}.get(
+            job[:job.index(" ")], (f"test-failures-{number}", f"live-failures-{number}"))
+        if not any(names_a_failure(path) for name in names for path in records.rglob(f"{name}/failures.json")):
             missing.append(job)
     return missing
 

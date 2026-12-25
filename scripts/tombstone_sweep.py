@@ -192,7 +192,7 @@ def delist(providers: list[str]) -> dict[str, int]:
         model["endpoints"] = remaining
         kept.append(model)
     snapshot["models"] = kept
-    SNAPSHOT.write_text(json.dumps(snapshot), encoding="utf-8")
+    SNAPSHOT.write_text(json.dumps(snapshot) + "\n", encoding="utf-8")
     return counts
 
 
@@ -324,7 +324,7 @@ def perturb(providers: list[str], *, down: bool = False, skew: bool = False) -> 
             if changed:
                 counts["endpoints"] += 1
                 counts["fields"] += changed
-    SNAPSHOT.write_text(json.dumps(snapshot), encoding="utf-8")
+    SNAPSHOT.write_text(json.dumps(snapshot) + "\n", encoding="utf-8")
     return counts
 
 
@@ -449,7 +449,7 @@ def delist_rows(routes: list[list[str]]) -> dict[str, int]:
         model["endpoints"] = remaining
         kept.append(model)
     snapshot["models"] = kept
-    SNAPSHOT.write_text(json.dumps(snapshot), encoding="utf-8")
+    SNAPSHOT.write_text(json.dumps(snapshot) + "\n", encoding="utf-8")
     return counts
 
 
@@ -737,7 +737,7 @@ def delist_model(model_id: str) -> dict[str, int]:
     counts["snapshot_models"] = len(snapshot.get("models", [])) - len(kept)
     if counts["snapshot_models"]:
         snapshot["models"] = kept
-        SNAPSHOT.write_text(json.dumps(snapshot), encoding="utf-8")
+        SNAPSHOT.write_text(json.dumps(snapshot) + "\n", encoding="utf-8")
     return counts
 
 

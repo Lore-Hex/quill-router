@@ -187,9 +187,9 @@ rules keep the race winnable without ever pushing an untested tree:
   when the snapshot changes only data (no self-healed parser). The run
   finishes, and the snapshot commit is carried onto main's head and pushed at
   once. Its statuses name the run that checked its data. That happens only
-  when the run concluded success, main gained no refresh input, and main's
-  head has no ci.yml run
-  that concluded without success. After the push, the carried SHA gets its
+  when the run concluded success, main gained no refresh input (nor a test of
+  today's catalog), and the newest push or dispatch run of ci.yml on main's
+  head, if it has concluded, was a success. After the push, the carried SHA gets its
   own exact-SHA ci.yml run. deploy.yml's `gate-on-ci` deploys nothing without
   a green run of that exact SHA. The job's "Wait for the accepted snapshot's
   own CI run" step (`scripts/pricing/accepted_snapshot_ci.py`) waits for it.

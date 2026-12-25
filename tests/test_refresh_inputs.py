@@ -15,6 +15,8 @@ import yaml
 
 from scripts.pricing import quarantine
 from scripts.pricing import refresh_inputs as module
+from scripts.pricing.checkout import require_own_data
+from trusted_router import refreshed_data
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/refresh-prices.yml"
@@ -456,3 +458,19 @@ def test_carry_replays_the_full_plan_after_model_changes(
     monkeypatch.setattr(quarantine, "tests_pass", replay)
     assert module.main(["--verify-carry", str(plan)]) == (0 if result == "pass" else 1)
     assert checks == ([] if result == "stale" else ["model"] if result == "model_change" else ["model", "lift"])
+
+
+def test_the_scripts_that_write_the_catalog_refuse_another_ones_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(refreshed_data, "DIRECTORY", refreshed_data.directory("live"))
+    require_own_data()
+    for elsewhere in (refreshed_data.directory("frozen"), Path("/elsewhere/site-packages/trusted_router/data")):
+        monkeypatch.setattr(refreshed_data, "DIRECTORY", elsewhere)
+        with pytest.raises(SystemExit, match="refusing to run"):
+            require_own_data()
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    writers = {path for path in (ROOT / "scripts").rglob("*.py")
+               if "refreshed_data" in path.read_text(encoding="utf-8")
+               and (f"-m {'.'.join(path.relative_to(ROOT).with_suffix('').parts)}" in workflow)}
+    assert {path.stem for path in writers} >= {"refresh", "speech", "transcription", "openrouter_reasoning"}
+    for path in writers:
+        assert '__main__":\n    require_own_data()\n' in path.read_text(encoding="utf-8"), path

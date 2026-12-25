@@ -864,6 +864,16 @@ jobs:
               git diff --name-only "${REFRESH_BASE}" "${target}" -- "${refresh_inputs[@]}"
               return 1
             fi
+            # A test of today's catalog that main has gained since: the
+            # snapshot's CI run did not have it.
+            # (An empty pathspec would compare the whole tree.)
+            local live found=0
+            live=$(git grep -l --fixed-strings mark.live_catalog "${target}" -- 'tests/*.py') || found=$?
+            if [ "${found}" -gt 1 ] || { [ "${found}" = 0 ] && \
+               ! git diff --quiet "${REFRESH_BASE}" "${target}" -- ${live//"${target}:"/}; }; then
+              echo "main gained a test of today's catalog"
+              return 1
+            fi
           }
 
           # Verify the model-change record and any quarantine lifts in a

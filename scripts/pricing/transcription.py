@@ -13,6 +13,7 @@ from bs4 import BeautifulSoup
 
 from scripts.pricing.base import safe_exception_summary
 from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
+from scripts.pricing.checkout import require_own_data
 from scripts.pricing.currency import ECB_FX_URL, eur_microdollars_per_million, usd_per_eur
 from scripts.pricing.deepinfra_native import tariff as deepinfra_tariff
 from scripts.pricing.mistral_media import audio_input_rate
@@ -311,4 +312,5 @@ def refresh() -> int:
 
 
 if __name__ == "__main__":
+    require_own_data()
     raise SystemExit(refresh())

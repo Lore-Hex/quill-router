@@ -22,6 +22,7 @@ from typing import Any
 
 import httpx
 
+from scripts.pricing.checkout import require_own_data
 from trusted_router import refreshed_data
 
 SOURCE = "https://openrouter.ai/api/v1/models"
@@ -107,4 +108,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    require_own_data()
     raise SystemExit(main())

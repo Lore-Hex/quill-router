@@ -55,8 +55,8 @@ concurrency:
 # queued runs, and merges and deploys stalled. The `scope` job classifies the
 # commit by its changed paths against the commit before it. Jobs that read
 # the catalog data run on every commit: lint's history check, the production
-# import, the default-clock suite and the browser smoke, with the post-cutover
-# suite whenever data changes (see below). The others carry
+# import and live-catalog, the tests of today's catalog. Every other suite
+# reads the frozen copy in tests/fixtures/catalog. They carry
 #   if: needs.scope.outputs.data_only != 'true'
 # and skip only when EVERY changed path is catalog data AND the base commit
 # has a completed ci.yml run that concluded success. That second condition is

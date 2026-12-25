@@ -439,11 +439,18 @@ def test_a_dispatch_compares_with_the_merge_base_of_main(scope_repo: ScopeRepo) 
     scope_repo.commit("E", {GO: "package store // e\n"})
     scope_repo.push()
     assert scope_repo.run(event="workflow_dispatch", head=d, runs=[run_record(a)]) == "true"
-    # A dispatch on main's own tip is its own base: nothing to compare.
+    # A dispatch on main's own tip compares with the commit before it, as the
+    # tip's push run does. Here that is code.
     e = scope_repo.shas["E"]
-    assert scope_repo.run(event="workflow_dispatch", head=e, runs=[run_record(a), run_record(e)]) == "false"
-    assert "is its own base" in scope_repo.last.stdout
-    assert scope_repo.flags == ALL
+    assert scope_repo.run(event="workflow_dispatch", head=e, runs=[run_record(a)]) == "false"
+    assert scope_repo.flags["run_fastpath"] is True
+    # And here a price snapshot the refresh pushed there: data over a commit
+    # that passed.
+    s = scope_repo.commit("S", {SNAPSHOT: '{"v": 9}\n'})
+    scope_repo.push()
+    assert scope_repo.run(event="workflow_dispatch", head=s, runs=[run_record(e)]) == "true"
+    assert scope_repo.flags == CATALOG
+    assert scope_repo.run(event="workflow_dispatch", head=s, runs=[]) == "false"
     # A dispatched branch carrying unmerged code and a final data commit.
     scope_repo.git("checkout", "-q", a)
     scope_repo.commit("F", {GO: "package store // f\n"})

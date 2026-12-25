@@ -530,6 +530,8 @@ class PublicationRepo:
                 self.moved = self.git("rev-parse", "HEAD", cwd=peer)
             if advance_main is not None:
                 scenario["advance_main"] = {"clone": str(peer), **advance_main}
+                if advance_main["path"]:
+                    (peer / str(advance_main["path"])).parent.mkdir(parents=True, exist_ok=True)
         inputs_path = self.root / "refresh-inputs.txt"
         listing = list(QUARANTINE_INPUTS) if quarantined else REFRESH_INPUTS
         inputs_path.write_text("".join(f"{spec}\n" for spec in listing) if inputs else "")
@@ -2362,6 +2364,21 @@ def test_snapshot_is_recomputed_when_main_changes_a_refresh_input(
 
 def covered_by_refresh_inputs(path: str) -> bool:
     return any(path == spec or (spec.endswith("/") and path.startswith(spec)) for spec in REFRESH_INPUTS)
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_new_test_of_todays_catalog_stops_the_carry(publication_repo: PublicationRepo, marked: bool) -> None:
+    # The list of inputs was written before main had the test, so it cannot
+    # name it, and the snapshot's CI run did not run it.
+    path = "tests/test_added_meanwhile.py"
+    assert not covered_by_refresh_inputs(path)
+    result = publication_repo.run(advance_main={
+        "dispatches": 1, "path": path, "text": "@pytest.mark.live_catalog  #" if marked else "# a test"})
+    if marked:
+        assert_snapshot_withheld(publication_repo, result, rounds=1)
+        assert "main gained a test of today's catalog" in result.stdout
+    else:
+        assert_snapshot_accepted(publication_repo, result)
 
 
 def test_snapshot_is_recomputed_without_the_refresh_input_list(publication_repo: PublicationRepo) -> None:

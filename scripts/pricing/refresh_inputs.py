@@ -303,10 +303,19 @@ def lift_tests() -> list[str] | None:
 
 
 def live_tests() -> list[str]:
-    """The tests every snapshot must pass (ci.yml's live-catalog job). When
-    main changes one, the snapshot has not passed the new one yet."""
-    return sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").glob("test_*.py")
-                  if "mark.live_catalog" in path.read_text(encoding="utf-8"))
+    """The tests every snapshot must pass (ci.yml's live-catalog job), with
+    tests/conftest.py and the helpers in tests/ that they import. When main
+    changes one, the snapshot has not passed the new one yet. The workflow
+    looks for tests that main has marked since. A change further away does not
+    stop a carry: the carried commit's own CI run, which every deploy waits
+    for, tests it."""
+    tests = [path.relative_to(ROOT) for path in (ROOT / "tests").rglob("test_*.py")
+             if "mark.live_catalog" in path.read_text(encoding="utf-8")]
+    tests.append(Path("tests/conftest.py"))
+    helpers = {found for path in tests for name in imported_modules(path)
+               if name.startswith("tests.") and (found := resolve_module(name)) is not None
+               and not found.name.startswith("test_")}
+    return sorted(path.as_posix() for path in {*tests, *helpers})
 
 
 def input_lists(workflow: Path, replay: list[str] | None) -> tuple[list[str], list[str]]:
