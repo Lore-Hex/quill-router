@@ -107,14 +107,14 @@
         "reasoning-effort"
       ],
       "pricing_source": "https://api-docs.deepseek.com/quick_start/pricing/",
-      "pricing_valid_until": "2026-12-26T18:59:54+00:00",
+      "pricing_valid_until": "2026-12-26T19:42:17+00:00",
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 3000
     }
   ],
   "source": "https://api.deepseek.com/models",
-  "generated_at": "2026-12-25T19:04:10Z",
+  "generated_at": "2026-12-25T19:45:27Z",
   "price_scale": "microdollars_per_million",
   "model_count": 4
 }
