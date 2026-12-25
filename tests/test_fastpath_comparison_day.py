@@ -3315,14 +3315,22 @@ def test_a_word_for_what_a_node_did_not_tell_apart_fails_a_size(word: str) -> No
     assert any(f"more settle words than it counts, {word!r}" in fault for fault in found["first_of_them"]), found
 
 
-def test_a_size_of_settles_is_four_hours_or_more(capsys: pytest.CaptureFixture[str]) -> None:
-    served = _served_for(_settle_size(), "settle")
-    with pytest.raises(ValueError, match="four hours or more"):
-        _judge(_settle_size(), "settle", START, START + 4 * HOUR - MINUTE, served, size=True)
-    words = ["--of", "settle", "--size", "--served", "served.txt", "--passes", "passes.log", "--start", _iso(START)]
+@pytest.mark.parametrize("of", ["settle", "heartbeat"])
+def test_a_size_is_four_hours_or_more(of: str, capsys: pytest.CaptureFixture[str]) -> None:
+    lines = _settle_size() if of == "settle" else _hb_size_lines()
+    with pytest.raises(ValueError, match="a size's window is four hours or more"):
+        _judge(lines, of, START, START + 4 * HOUR - 1, _served_for(lines, of), size=True)
+    words = ["--of", of, "--size", "--served", "served.txt", "--start", _iso(START)]
+    words += ["--passes", "passes.log"] if of == "settle" else []
     with pytest.raises(SystemExit):
         comparison_day.main([*words, "--end", _iso(START + 4 * HOUR - MINUTE)])
-    assert "four hours or more" in capsys.readouterr().err
+    assert "a size's window is four hours or more" in capsys.readouterr().err
+
+
+def test_a_size_of_heartbeats_counts_after_four_hours() -> None:
+    lines = _hb_size_lines(end=START + 4 * HOUR)
+    found, _ = _judge(lines, "heartbeat", START, START + 4 * HOUR, _served_for(lines, "heartbeat"), size=True)
+    assert found["counts"], found
 
 
 @pytest.mark.parametrize(("until", "whole"), [(-5, True), (-11, False)])
@@ -3437,7 +3445,7 @@ def test_heartbeat_held_back_is_validated_strictly() -> None:
     assert any("admission hours" in f for f in found_many["first_of_them"])
 
     # Decreasing held_back between lines is a fault even when totals stay monotonic.
-    end = START + 2 * HOUR
+    end = START + 4 * HOUR
     hour = _hour_at_or_after(START)
     lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10)
     assert f'held_back={{"same@{hour}":10}}' in lines[-2]
@@ -3452,7 +3460,7 @@ def test_held_back_increment_must_be_bounded_by_totals_increment() -> None:
     """Start with 20 same and no held_back; finish with 20 same, 1,000 more
     heartbeat_marked, and 10 held_back same. Even though cumulative 10 <= 20,
     the held_back increment (10) exceeds the totals increment (0) and must fail."""
-    end = START + 2 * HOUR
+    end = START + 4 * HOUR
     hour = _hour_at_or_after(START)
     hour_ms = comparison_day.milliseconds(hour + ":00:00Z")
     t0 = {"arrived": 20, "same": 20}

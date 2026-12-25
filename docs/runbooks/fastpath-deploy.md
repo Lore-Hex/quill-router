@@ -2023,13 +2023,12 @@ Before deploying:
   `TR_FASTPATH_EDGE_HEARTBEATS=true` without
   `TR_FASTPATH_MARKED_HEARTBEATS=true` (`src/trusted_router/config.py`), and
   the edge compares only second-marked streams and tells owner refusals apart
-  by the `X-TR-Heartbeat-Refusal-By` header that step 12 turns on. To share
-  step 12's second (all-workspaces) day without adding an extra day
-  (`docs/design/fast-admission-terminals.md`, sections 8 and 8.1), step 13's
-  code and route at weight `100` must be live before step 12's all-workspaces
-  day starts; otherwise step 13's gate takes a window of its own
-  once step 12 covers all eligible workspaces (a single-workspace or 10%
-  pilot does not satisfy step 13's gate).
+  by the `X-TR-Heartbeat-Refusal-By` header that step 12 turns on. Step 13's
+  gate is read in the window of step 12's last size, which marks every
+  workspace that it can (`docs/design/fast-admission-terminals.md`, sections 8
+  and 8.1), if step 13's code and route at weight `100` are live before that
+  size starts; otherwise it takes a window of its own after it. A tenth does not
+  satisfy step 13's gate.
 
 After deploying:
 
@@ -2200,7 +2199,7 @@ What is left out of it, for this route:
 
 The comparison's window for step 14 is one at weight `100` in which step 12 marks
 every workspace that it can, from its start on: within step 12's last size, or
-after it. One workspace or a tenth is not enough, however busy. The synthetic
+after it. A tenth is not enough, however busy. The synthetic
 match, the calendar and the faults have passed on the releases it runs, and
 one that changes the path compared starts them and the window again
 (`docs/design/fast-admission-terminals.md`, section 8.1).
@@ -4307,10 +4306,13 @@ its settles marked; any non-zero percent requires
      99 percent of timed full records ready and written under 30 seconds, and
      zero `over_2m` and zero `untimed` in `close_off.py windows`).
 
-**Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
-its deploy to every `trusted-router` region: one workspace by name and then a
-tenth (`10`, with the name kept, requiring `TR_FASTPATH_SETTLE_MARK_PERCENT=100`)
-in the first day, and all (`100`) in the second day. At every size, a hundredth
+**Then mark**, each size by a change of `TR_FASTPATH_HEARTBEAT_MARK_PERCENT` in
+`scripts/deploy/fastpath_lists.sh` and its deploy to every `trusted-router`
+region: a tenth (`10`), and then all (`100`), with
+`TR_FASTPATH_SETTLE_MARK_PERCENT=100` at both. No size is one workspace by name,
+since that file and this one are public. Each has a window of its own, four
+hours or more of the standing comparison (section 8.1 of the design), and all
+are marked only after the tenth's window is closed off. At both sizes, a hundredth
 of the marked stream authorizations that step 12 would give the second mark is
 left with `lease_mark = 'settle'` on Python's row path as the reference
 (`fastpath_shares.held_back(authorization_id, 12)`), and its compared heartbeat
@@ -4323,34 +4325,18 @@ credited admission hour is 12:00), excluding streams admitted before the size
 began and failing closed if `created_at` cannot be read. Every node
 takes the new signed edge policy within two minutes of the last region's deploy
 (the policy's 60 s lifetime plus refresh margin): a size begins then, and S is
-written down. Choose the first size's workspace busy enough to serve at least
-1,000 second-marked owner verdicts (`heartbeat_marked`) and compare at least 10
-of its post-S hundredth on its own.
+written down. E is four hours or more after S, and is written down before
+anything is read for it. A size needs at least 1,000 second-marked owner verdicts
+(`heartbeat_marked`) and at least 10 compared of its post-S hundredth. A window
+with fewer gets a later E, and everything is read again for that one.
 
-**The first two sizes share a day only if the tenth begins in the day's first
-twelve hours, and every size transition keeps continuous 24-hour coverage.**
-The tenth begins two minutes after the last region's deploy of its list has
-ended, and that time is what the twelfth hour is held to. Close off the one
-workspace's size `[S1, E1)` early enough for the tenth's deploy, verifying its
-`--size` counts, `heartbeat-apart`, zero alerts, and section 4.6 latency checks
-(step 4 below: closing off delayed work past `E1` to find `R`, covering windows
-from `floor_10m(S1)` through `window_of(R)`, and verifying 99 percent of timed
-full records under 30 seconds, zero `over_2m`, and zero `untimed` via
-`close_off.py windows --size-end`) before advancing to the tenth. Once the
-tenth starts at S2 (within the first twelve hours of Day 1 `[D0, D0 + 24h)`),
-close off the tenth over `[S2, D0 + 24h)` with `--size` and `heartbeat-apart`,
-and also run `comparison_day.py --of heartbeat --size` (with `heartbeat-apart`)
-over the full unbroken 24 hours `[D0, D0 + 24h)` so the transition interval
-`[E1, S2)` between the first size's close-off and the tenth's start is checked
-with no gap. Check section 4.6 latency bounds over Day 1 (step 4 below) before
-advancing to all (`100`). Similarly, across any transition between the end of
-Day 1 (`D1`) and the start of Day 2 at `100` (`S3 > D1`), close off Day 2 over
-`[S3, S3 + 24h)` for its own size counts and also verify the continuous span
-`[D1, S3 + 24h)` (zero errors, zero `differs`, continuous ten-minute
-reporting, and `heartbeat-apart`) so no failure during `[D1, S3)` can escape.
-If the tenth cannot begin by the twelfth hour, the first day is the workspace's
-alone, the tenth takes the next day, and all takes the day after that, keeping
-continuous coverage across each transition the same way.
+Before all are marked, the tenth's `[S, E)` has passed every step of "Closing off
+a heartbeat gate day, or a size" below: its `--size` counts, `heartbeat-apart`,
+no page, and section 4.6's latency checks through `window_of(R)`: 99 percent of
+timed full records under 30 seconds, zero `over_2m` and zero `untimed`. What comes
+between one window's end and the next one's start is in neither. The alerts on
+`fastpath.heartbeat_rules_differ` and `fastpath.heartbeat_divergence` watch
+all the time, and one that fires then stops the step as one within a window does.
 
 ### Closing off a heartbeat gate day, or a size
 

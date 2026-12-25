@@ -316,7 +316,7 @@ def test_the_sizes_are_a_tenth_and_then_all_as_the_design_has_them() -> None:
     assert "`--size-end` with E in place of `--day-end`" in text
     design = " ".join((ROOT / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8").split())
     assert "Go answers settles, 10%, then all (§8: step 11 has no size of one workspace)" in design
-    assert "Steps 8 and 11 are the exceptions" in design
+    assert "Steps 8, 11, 12 and 14 each have two sizes, a tenth and then all" in design
 
 
 def test_the_policies_that_stop_a_size_are_deployed() -> None:

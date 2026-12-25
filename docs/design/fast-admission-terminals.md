@@ -1707,17 +1707,15 @@ it (step 5).
 Steps 1 to 4 and 7a can be built at once. The rest are turned on in order,
 and each one's code is written, reviewed and merged ahead of its turn, off
 behind its switch, while the step before it is held. Steps 8, 11, 12 and 14
-each take two days that count: one workspace and then a tenth in the first,
-and all in the second, with a hundredth of their authorizations left on the
-path before them as the reference (§8.1). The gates of steps 11 and 14 read
-the second day of the step before: step 10's comparison runs on step 8's, and
-step 13's on step 12's, so that each adds no day. Steps 8 and 11 are the
-exceptions, step 8 by the owner's choice of 2026-12-22 and step 11 after it:
-they have no size of one workspace, whose id would stand in a public file. The
-first day of step 8 is a tenth's alone and its second all's, and each of step
-11's two sizes has a window of the standing comparison (§8.1)
-(`docs/runbooks/fastpath-deploy.md`, "Marking settles" and "Answering
-settles").
+each have two sizes, a tenth and then all, with a hundredth of their
+authorizations left on the path before them as the reference (§8.1). None has
+a size of one workspace, whose id would stand in a public file: step 8 by the
+owner's choice of 2026-12-22, and the others after it. Step 8's two took a day
+each. Each of the others' has a window of the standing comparison (§8.1). The
+gates of steps 11 and 14 are read while the last size of the step before runs:
+step 10's comparison on step 8's, and step 13's on step 12's
+(`docs/runbooks/fastpath-deploy.md`, "Marking settles", "Answering settles"
+and "Marking heartbeats").
 
 **Match** means the synthetic match (§8.1) passes on the releases being
 gated, and then a day that counts (§8.1), in production, with no unexplained
@@ -1912,6 +1910,9 @@ the corpus nor the hundredth shows reaches a tenth after some hours, where it
 had a day to show itself at one workspace. No step goes from one workspace to
 everyone in a day.
 
+Since 2026-12-24 a size from step 11 on has a window in place of a day (the
+standing comparison, below), and none of them is one workspace (§8).
+
 #### The corpus
 
 A set of cases, each run through both sides of what a gate compares:
@@ -2075,7 +2076,7 @@ busy hour to show it.
   it can happen.
 - **Too slow:** a backlog at the auditor or the stager, a database near its
   CPU alarm. That is capacity, not a difference between two sides, and the
-  sizes are for it: one workspace, a tenth, all, each under §4.6's pages
+  sizes are for it: a tenth and then all, each under §4.6's pages
   and the 5xx gate, each with its way back. The generator that exists
   (`fastpath/cmd/loadgen`) still loads the front doors, the owner and the
   auditor under the watch (`docs/runbooks/fastpath-watch.md`). It brings
@@ -2154,8 +2155,8 @@ It does not see a fault only in the new path's answering or writing, which
 a shadow does not do, and step 8's keeps what an unmarked `async-v1`
 settle risks today: the memory handoff's 202, which a crash can lose
 (§4.2). Four things hold the first: the corpus, which runs the new
-path answering and writing; the first two sizes, at which such a fault
-reaches one workspace, then a tenth, with the way back a switch; the daily
+path answering and writing; the first size, at which such a fault
+reaches a tenth, with the way back a switch; the daily
 check of the lease's books against the rows (§9), for every settle that
 reached the lease; and §4.6's pages.
 
@@ -2186,8 +2187,8 @@ its own:
 A release that changes nothing on the path compared, or a node replaced, starts
 nothing again. What a window gives up is the hours of the day that are not in
 it: a fault that only those show is not seen before the step.
-`scripts/fastpath/comparison_day.py` reads a gate, and a size of step 11, over four
-hours or more, and a size of step 12 over any window.
+`scripts/fastpath/comparison_day.py` reads a gate, and a size of step 11 or 12, over
+four hours or more, and refuses a shorter one.
 
 #### A day that counts
 
@@ -2272,23 +2273,15 @@ day is twenty-four hours in a row, and it counts when:
   size, the new path itself (the auditor's writes, the edge's answers,
   the owner's second-marked heartbeats) served at least a thousand
   requests across the size's workspaces together, and its hundredth
-  compared at least ten (steps 8 and 11 begin at a tenth, as §8 says). The first
-  size's one workspace is chosen busy
-  enough for that alone; no workspace of a later size has to be, most of
-  them being quiet (`scripts/deploy/fastpath_enabler_job.sh`). In the day
-  that a step's first two sizes share, each reaches these numbers by itself:
-  the tenth is marked once the one workspace has, with nothing paged, no
-  difference and the latencies of §4.6 within their bounds so far, and it has
-  the rest of the day, twelve hours at least. If the one workspace is not there
-  in the day's first twelve hours, the day is its own, and the tenth has the
-  next;
+  compared at least ten. No workspace has to by itself, most of
+  them being quiet (`scripts/deploy/fastpath_enabler_job.sh`);
 - nothing in §4.6 that pages did, and no latency it bounds was passed.
 
 What a day then adds is what nothing above has: the customers' own mix and
 timing over a daily cycle. What is given up is whatever only many days of
 real traffic would show and neither the corpus, the clock, the faults, the
 hundredth nor one day does, a weekday's own peak among them. Against that,
-a size is still one workspace, then a tenth, then all, under the pages;
+a step still has a tenth before all, under the pages;
 the hundredth runs for as long as the step is on; and the corpus grows by
 every difference production finds.
 

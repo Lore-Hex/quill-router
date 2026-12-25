@@ -125,9 +125,8 @@ What is checked:
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
 - With --size, for --of heartbeat and --of settle (and optional --end, defaulting
-  to 24 hours after --start), the window [start, end) may be any positive length
-  for --of heartbeat and four hours or more for --of settle, --earlier is not
-  accepted, and the size counts when it is whole with no wrong ends, the step's
+  to 24 hours after --start), the window [start, end) is four hours or more,
+  --earlier is not accepted, and the size counts when it is whole with no wrong ends, the step's
   new path served at least 1,000 strictly within the window, and at least 10 of
   the step's hundredth were compared strictly within it. For --of settle a
   difference that the totals show within ten minutes of either end is a wrong
@@ -920,8 +919,8 @@ def day(
             raise ValueError(f"--size is not for --of {of}")
         if end <= start:
             raise ValueError("a size end must be after its start")
-        if of == "settle" and end - start < WINDOW_MS:
-            raise ValueError("a size of settles is four hours or more")
+        if end - start < WINDOW_MS:
+            raise ValueError("a size's window is four hours or more")
         if earlier:
             raise ValueError("--earlier does not apply to a size")
         least = LEAST
@@ -1219,8 +1218,8 @@ def main(argv: list[str] | None = None) -> int:
     end = args.end if args.end is not None else args.start + DAY_MS
     if args.size and end <= args.start:
         parser.error("--end must be after --start")
-    if args.size and args.of == "settle" and end - args.start < WINDOW_MS:
-        parser.error("a size of settles is four hours or more")
+    if args.size and end - args.start < WINDOW_MS:
+        parser.error("a size's window is four hours or more")
     if args.end is not None and not args.size:
         if end - args.start < WINDOW_MS:
             parser.error("a gate's window is four hours or more")

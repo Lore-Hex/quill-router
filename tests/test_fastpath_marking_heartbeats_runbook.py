@@ -3,7 +3,7 @@ terminal counts.
 
 Holds docs/runbooks/fastpath-deploy.md ("Marking heartbeats"),
 docs/runbooks/fastpath-alerts.md, and docs/runbooks/fastpath-terminal-counts.md
-to the prerequisites, sizes, gate commands, continuous coverage, latency checks,
+to the prerequisites, sizes, gate commands, latency checks,
 load generator verification, and unconditional rollback census required by
 docs/design/fast-admission-terminals.md (sections 4.1, 4.6, 5.2, 8, and 8.1).
 """
@@ -91,9 +91,9 @@ def test_marking_heartbeats_prerequisites_step_11_and_loadgen_check() -> None:
         assert f"trusted-router/{region}" in router_blocks[0]
 
 
-def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> None:
-    """Sizes cover one workspace, a tenth, and all with continuous 24-hour
-    coverage across transitions, section 4.6 latency checks, admission-hour
+def test_marking_heartbeats_sizes_and_gate_commands() -> None:
+    """Sizes are a tenth and then all, each a window of four hours or more, with
+    section 4.6 latency checks, admission-hour
     held-back counts, safe primary-key/indexed Spanner queries, pack and winner
     coverage columns, and --comparison binding on heartbeat-apart."""
     section = _section(DEPLOY_RUNBOOK.read_text(encoding="utf-8"), "Marking heartbeats")
@@ -103,17 +103,19 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
     flat_gate = " ".join(gate.split())
 
     for required in (
-        "one workspace by name",
+        "a tenth (`10`), and then all (`100`)",
+        "No size is one workspace by name",
+        "four hours or more of the standing comparison (section 8.1 of the design)",
+        "only after the tenth's window is closed off",
+        "E is four hours or more after S",
+        "A window with fewer gets a later E",
         "TR_FASTPATH_SETTLE_MARK_PERCENT=100",
         "fastpath_shares.held_back(authorization_id, 12)",
         "<word>@YYYY-MM-DDTHH",
         "at least 60 seconds after S",
         "HELD_BACK_CLOCK_SKEW_MS",
         "12:00",
-        "twelve hours",
-        "continuous 24-hour coverage",
-        "[E1, S2)",
-        "[D1, S3)",
+        "`fastpath.heartbeat_rules_differ` and `fastpath.heartbeat_divergence` watch all the time",
         "section 4.6",
         "30 seconds",
         "over_2m",
@@ -123,6 +125,7 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
     ):
         assert required in flat_sizes, required
     assert "UTC hours at or after S" not in flat_sizes
+    assert not re.search(r"\b(?:first|second|next|24-hour) (?:day|coverage)\b|\bDay [12]\b", flat_sizes)
 
     for required in (
         "comparison_day.py --of heartbeat",
