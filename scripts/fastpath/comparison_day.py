@@ -754,7 +754,7 @@ def differed_near(said: list[Line], start: int, end: int) -> tuple[int, int, int
     whether it started since or its totals are not here."""
     before = [line for line in said if line.at < start - SILENT]
     after = next((line for line in said if line.at >= end + SILENT), said[-1])
-    after = max(after, of_the_day(said, start, end)[1], key=lambda line: line.at)
+    after = max(after, of_the_day(said, start, end)[1], key=said.index)  # as written: two can have one time
     had = before[-1].totals.get("differs", 0) if before else 0
     return after.totals.get("differs", 0) - had, before[-1].at if before else start - SILENT, after.at
 

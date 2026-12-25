@@ -2719,14 +2719,15 @@ def test_the_totals_of_a_size_go_on_for_ten_minutes_after_it(
     assert found["ended_by_force"] == ({} if ended or until == 10 else {"b2": E + until * MINUTE})
 
 
-@pytest.mark.parametrize(("differs", "ended"), [(1, True), (1, False), (0, True)])
-def test_a_settle_that_ends_long_after_a_size_is_still_of_it(differs: int, ended: bool) -> None:
-    """It arrived in the size's last minute, and is open ten minutes after it."""
+@pytest.mark.parametrize(("differs", "ended", "at"), [(1, True, 11), (1, False, 11), (0, True, 11), (1, True, 10)])
+def test_a_settle_that_ends_long_after_a_size_is_still_of_it(differs: int, ended: bool, at: int) -> None:
+    """It arrived in the size's last minute, and is open ten minutes after it.
+    Its end is on a later line, which can have the same time."""
     def line(at: int, open_: int, last: int = 0, **ends: int) -> str:
         return _line(E + at * MINUTE, "b2", last=last, of="settle", open_=open_, held_back={}, **ends)
 
     lines = [*_settle_size(), line(-5, 0, answered=1), line(-1, 1, answered=1), line(10, 1, answered=1),
-             line(11, 0, int(ended), answered=1, **({"differs": 1} if differs else {"same": 1}))]
+             line(at, 0, int(ended), answered=1, **({"differs": 1} if differs else {"same": 1}))]
     passes = {"a1": A1_PASSES, "b2": _passes(E - 5 * MINUTE, E - 5 * MINUTE, E)}
     served = _served_for(_settle_size(), "settle")
     found, _ = comparison_day.day(lines, "settle", S, E, served, size=True, passes=passes)

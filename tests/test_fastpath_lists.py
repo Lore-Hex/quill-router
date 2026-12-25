@@ -144,10 +144,11 @@ def _every_region() -> dict[str, str]:
 
 
 def _every_region_with_the_plan_on() -> dict[str, str]:
-    """As once steps 11 to 13 have all, whichever of their switches is off now:
-    a way back starts from there."""
+    """As once steps 9 to 13 have all, whichever of the switches is off now: a
+    way back starts from there."""
     return _every_region() | {f"TR_FASTPATH_{name}": "true" for name in (
-        "MARKED_SETTLES", "SETTLE_FOLLOWUPS", "MARKED_HEARTBEATS", "EDGE_SETTLES", "EDGE_HEARTBEATS",
+        "FULL_RECORD", "HEARTBEAT_FIELDS", "HEARTBEAT_RULES", "MARKED_SETTLES", "SETTLE_FOLLOWUPS",
+        "MARKED_HEARTBEATS", "EDGE_SETTLES", "EDGE_HEARTBEATS",
     )} | {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "100"}
 
 
