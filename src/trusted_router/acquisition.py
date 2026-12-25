@@ -142,9 +142,11 @@ def prepare_request_attribution(
     now = iso_now()
     if context is None:
         anonymous_id = uuid.uuid4().hex
-        # Console entries reach the home page next, so they stay in the experiment.
-        if ((request.url.path == '/' or request.url.path in _CONSOLE_ENTRY_PATHS)
-                and not _has_explicit_campaign_touch(request)):
+        # Console entries reach the home page next, without their query, so they stay in the experiment.
+        joins_onboarding = request.url.path in _CONSOLE_ENTRY_PATHS or (
+            request.url.path == '/' and 'tr_exp' not in request.query_params and 'tr_cell' not in request.query_params
+        )
+        if joins_onboarding and not _has_explicit_campaign_touch(request):
             touch['experiment_id'] = ONBOARDING_EXPERIMENT_ID
             touch['experiment_cell_id'] = assigned_onboarding_cell(anonymous_id)
         context = AttributionContext(

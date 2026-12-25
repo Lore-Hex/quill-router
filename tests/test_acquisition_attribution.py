@@ -920,6 +920,18 @@ def test_keys_page_arrivals_stay_in_the_onboarding_experiment(client: TestClient
     )
 
 
+@pytest.mark.parametrize(("path", "joins"), [
+    ("/", True), ("/?tr_exp=", False), ("/?tr_cell=", False),
+    # The console's redirect drops the query, so the home page would have enrolled these.
+    ("/console", True), ("/console/api-keys?tr_exp=", True), ("/console/api-keys?tr_cell=", True),
+])
+def test_which_first_visits_join_the_onboarding_experiment(client: TestClient, path: str, joins: bool) -> None:
+    response = client.get(path, follow_redirects=False)
+    context = decode_attribution_cookie(response.cookies.get(ATTRIBUTION_COOKIE_NAME), client.app.state.settings)
+    assert context is not None
+    assert ("experiment_id" in context.first_touch) is joins
+
+
 def test_keys_page_arrival_records_the_site_that_linked_to_it(client: TestClient) -> None:
     arrival = _open_keys_page(client, {"referer": "https://github.com/example/app"})
     assert arrival is not None
