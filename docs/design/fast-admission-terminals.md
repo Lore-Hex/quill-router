@@ -1713,8 +1713,9 @@ path before them as the reference (§8.1). The gates of steps 11 and 14 read
 the second day of the step before: step 10's comparison runs on step 8's, and
 step 13's on step 12's, so that each adds no day. Steps 8 and 11 are the
 exceptions, step 8 by the owner's choice of 2026-12-22 and step 11 after it:
-they have no size of one workspace, whose id would stand in a public file, and
-the first day of each is a tenth's alone, its second all's
+they have no size of one workspace, whose id would stand in a public file. The
+first day of step 8 is a tenth's alone and its second all's, and each of step
+11's two sizes has a window of the standing comparison (§8.1)
 (`docs/runbooks/fastpath-deploy.md`, "Marking settles" and "Answering
 settles").
 
@@ -2185,8 +2186,8 @@ its own:
 A release that changes nothing on the path compared, or a node replaced, starts
 nothing again. What a window gives up is the hours of the day that are not in
 it: a fault that only those show is not seen before the step. The step that uses a window first
-gives its reader one (`scripts/fastpath/comparison_day.py` reads a gate's day);
-until then its runbook's text says a day.
+gives its reader one: `scripts/fastpath/comparison_day.py` reads a size over any
+window, and a gate over its day.
 
 #### A day that counts
 

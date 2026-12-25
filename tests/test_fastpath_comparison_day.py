@@ -916,6 +916,15 @@ def test_totals_line_after_last_is_a_fault() -> None:
     assert not found_pre["whole"] and not found_pre["counts"]
     assert any("process b2 has a totals line" in fault and "after its last=1 line" in fault for fault in found_pre["first_of_them"])
 
+    # And at a size of step 11, whether the later line is a last one or not.
+    for last in (0, 1):
+        after = [*_settle_size(), _line(START + 5 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=5),
+                 _line(START + 6 * MINUTE, "b2", last=last, of="settle", held_back={}, answered=5)]
+        passes = {"a1": A1_PASSES, "b2": _passes(START + 4 * MINUTE, START + 4 * MINUTE, START + 6 * MINUTE)}
+        found_size = _read_settle_size(after, passes=passes)
+        assert not found_size["whole"] and not found_size["counts"]
+        assert any("process b2 has a totals line" in fault for fault in found_size["first_of_them"]), found_size
+
     # Finding 6 / C9: on an unsampled instance, a pre-day last=1 line with one
     # open request followed by a pre-day last=0 line closing it must still fault
     # (never skipped by early return).
@@ -2632,6 +2641,36 @@ def test_an_export_of_passes_that_lacks_some_leaves_a_size_unread(
     found = _read_settle_size(lines, passes=passes)
     assert not found["whole"] and not found["counts"]
     assert any(said in fault for fault in found["first_of_them"]), found["first_of_them"]
+
+
+@pytest.mark.parametrize(("began", "whole"), [(-5, True), (-4, True), (1, False)])
+def test_a_process_says_nothing_of_what_was_served_before_it_started(began: int, whole: bool) -> None:
+    """Node b served four minutes before the size's end, and its next totals are
+    from two minutes after it. A process that started in between is not the one
+    that served, which nothing else in the files shows."""
+    lines = [*_settle_size(), _line(SETTLE_SIZE_END + 2 * MINUTE, "b2", of="settle", held_back={}, answered=3)]
+    served = {**_served_for(_settle_size(), "settle"), "inst-b2": [SETTLE_SIZE_END - 4 * MINUTE]}
+    passes = {"a1": A1_PASSES,
+              "b2": _passes(SETTLE_SIZE_END + began * MINUTE, SETTLE_SIZE_END + began * MINUTE, SETTLE_SIZE_END + 3 * MINUTE)}
+    found, _ = comparison_day.day(lines, "settle", START, SETTLE_SIZE_END, served, size=True, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    said = f"instance inst-b2 served at {SETTLE_SIZE_END - 4 * MINUTE} with no totals line"
+    assert (said in found["first_of_them"]) is not whole
+
+
+@pytest.mark.parametrize(("until", "whole"), [(-5, True), (-11, False)])
+def test_totals_that_go_on_past_a_size_are_not_of_it(until: int, whole: bool) -> None:
+    """What a process leaves unsaid after a size's end is no fault of it, in its
+    totals as in its passes; ten minutes within it are."""
+    lines = [*_settle_size(), _line(SETTLE_SIZE_END + (until - 1) * MINUTE, "b2", of="settle", held_back={}, answered=1),
+             _line(SETTLE_SIZE_END + until * MINUTE, "b2", of="settle", held_back={}, answered=2),
+             _line(SETTLE_SIZE_END + 6 * MINUTE, "b2", of="settle", held_back={}, answered=2)]
+    passes = {"a1": A1_PASSES,
+              "b2": _passes(SETTLE_SIZE_END + (until - 1) * MINUTE, SETTLE_SIZE_END + (until - 1) * MINUTE, SETTLE_SIZE_END + 7 * MINUTE)}
+    served = _served_for(_settle_size(), "settle")
+    found, _ = comparison_day.day(lines, "settle", START, SETTLE_SIZE_END, served, size=True, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    assert any("process b2 has no totals within ten minutes" in fault for fault in found["first_of_them"]) is not whole
 
 
 def _pass_line(

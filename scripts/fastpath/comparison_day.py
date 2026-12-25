@@ -76,7 +76,8 @@ What is checked:
   on that instance must have a valid totals line (including one with last=1) at
   or after t and no later than ten minutes after t. The --served file must name
   at least one request within [start, end); an empty or out-of-window --served
-  file is a fault. Missing coverage is reported
+  file is a fault. With --passes, a process that started after t says nothing of
+  it. Missing coverage is reported
   once per instance and ten minutes. An instance that served within the day with
   no process at all is reported as such and counts among the five ended by force;
   it may be explained by its instance word. An instance with totals lines that is
@@ -794,8 +795,11 @@ def last_line_faults(process: str, lines: list[Line]) -> list[str]:
     ]
 
 
-def faults_of(process: str, lines: list[Line], start: int, end: int, *, of: str = "heartbeat") -> list[str]:
-    """What its lines leave unsaid between the day's start and its end."""
+def faults_of(
+    process: str, lines: list[Line], start: int, end: int, *, of: str = "heartbeat", gaps: bool = True
+) -> list[str]:
+    """What its lines leave unsaid between the day's start and its end. With
+    `gaps` False another reader looks for the times it says nothing."""
     found = []
     for one, after in zip(lines, lines[1:], strict=False):
         if any(after.totals.get(word, 0) < n for word, n in one.totals.items()):
@@ -839,7 +843,7 @@ def faults_of(process: str, lines: list[Line], start: int, end: int, *, of: str 
                         f"process {process} held_back increment for {word} at {after.at} "
                         f"exceeds totals increment since {one.at}"
                     )
-        if after.at - one.at > SILENT and after.at > start and one.at < end:
+        if gaps and after.at - one.at > SILENT and after.at > start and one.at < end:
             found.append(f"process {process} says nothing from {one.at} to {after.at}")
     return found
 
@@ -903,9 +907,12 @@ def day(
         faults += passes_faults(passes, totals, start, end)
 
     lines_by_instance: dict[str, list[Line]] = defaultdict(list)
-    for said in totals.values():
+    reports: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for process, said in totals.items():
+        began = passes[process].began if passes is not None and process in passes else 0
         for line in said:
             lines_by_instance[line.instance].append(line)
+            reports[line.instance].append((line.at, began))
 
     within_differs_by_instance: Counter[str] = Counter()
     totals_differs_by_instance: Counter[str] = Counter()
@@ -934,7 +941,7 @@ def day(
             if not close.last:
                 forced[process] = close.at
                 forced_by_instance[inst].append((process, close.at))
-            faults += faults_of(process, said, start, end, of=of)
+            faults += faults_of(process, said, start, end, of=of, gaps=passes is None)
             continue
 
         within = [line for line in said if start <= line.at < end]
@@ -948,7 +955,7 @@ def day(
         if not whole and close.at < end:
             forced[process] = close.at
             forced_by_instance[inst].append((process, close.at))
-        faults += faults_of(process, said, start, end, of=of)
+        faults += faults_of(process, said, start, end, of=of, gaps=passes is None)
         compared += surely_within(said, start, end)
         if size:
             size_served += surely_within(said, start, end, words=SERVED[of])
@@ -1042,12 +1049,13 @@ def day(
             forced[inst] = times[-1]
         if no_process and inst in explained_set:
             continue
-        report_times = sorted(line.at for line in inst_lines)
+        said_at = sorted(reports.get(inst, ()))
         explained_stops = [at for process, at in forced_by_instance.get(inst, ()) if process in explained_set]
         uncovered: dict[int, int] = {}
         for t in times:
-            idx = bisect.bisect_left(report_times, t)
-            if idx < len(report_times) and report_times[idx] <= t + SILENT:
+            # A process says nothing of what was served before it started.
+            in_time = said_at[bisect.bisect_left(said_at, (t, 0)) : bisect.bisect_left(said_at, (t + SILENT + 1, 0))]
+            if any(began <= t for _, began in in_time):
                 continue
             # An explained forced stop may have served requests after its last line
             # within the ten-minute reporting window before it died.

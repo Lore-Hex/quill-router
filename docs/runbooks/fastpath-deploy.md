@@ -2892,11 +2892,13 @@ with S the start and E the end:
 
    ```bash
    E=2026-12-21T12:00:00Z
-   curl -fsS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+   token=$(gcloud auth print-access-token) \
+     && now=$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))') \
+     && curl -fsS -G -H "Authorization: Bearer $token" \
      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
      --data-urlencode 'filter=resource.type = "pubsub_subscription" AND metric.type = "pubsub.googleapis.com/subscription/oldest_unacked_message_age" AND resource.labels.project_id = "quill-cloud-proxy" AND resource.labels.subscription_id = "auditor"' \
      --data-urlencode "interval.startTime=$E" \
-     --data-urlencode "interval.endTime=$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
+     --data-urlencode "interval.endTime=$now" \
      > age.json \
      && python3 scripts/fastpath/close_off.py age --end "$E" age.json
    ```
@@ -3276,9 +3278,10 @@ Whose settles those are is `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
 `TR_FASTPATH_EDGE_SETTLES`.
 
 A settle that the edge asks about and gets no win for (`asked.<reason>`) goes
-on to Python, which answers it, as it does every settle that the edge passes. One settle in a hundred of those that the edge would
-answer is Python's at every size, and is compared as in step 10; so is every
-settle of a workspace that the edge does not answer yet.
+on to Python, which answers it, as it does every settle that the edge passes.
+One settle in a hundred of those that the edge would answer is Python's at every
+size, and is compared as in step 10; so is every settle of a workspace that the
+edge does not answer yet.
 
 **Before the first size**, all of these hold:
 
@@ -3318,21 +3321,25 @@ settle of a workspace that the edge does not answer yet.
 `TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`, and of the
 test that holds it (`tests/test_fastpath_lists.py`), and its deploy to every
 region. No size is one workspace by name, since this file and that one are
-public. Each has a day of its own, and all is answered only after the tenth's
-day is closed off.
+public. Each has a window of its own, four hours or more of the standing
+comparison (section 8.1 of the design), and all is answered only after the
+tenth's window is closed off.
 
 **A size starts at S.** Every node has logged `fastpath edge policy: poll
 status=200 outcome=installed` with an `issued_at` later than the end of the last
 region's deploy: S is the first tenth minute (the start of one of the comparer's
 windows) two minutes or more after the last of those lines, and is written down
 before anything is read. A deploy that failed or was made again has another S,
-after it. E is 24 hours after S.
+after it. E is a tenth minute four hours or more after S, and is written down
+before anything is read for it. A window whose numbers in 2 below are too low
+gets a later E, and everything is read again for that one.
 
-**Within the size's day**, look at it each hour, and stop (below) at once when
-any of these is so:
+**While a size runs**, look at it each hour, and stop (below) at once when any of
+these is so:
 
 - a `fastpath.settle_differs` line, which pages (`fastpath-alerts.md`). It
-  blocks the next size and restarts the day;
+  blocks the next size, and the size's window begins again, with a new S, once
+  its cause is mended on every node and router;
 - a page of a policy whose name begins `TR Fast path`, or of `TR Gateway:
   settle unavailable surge`, `TR Gateway: billing path 5xx` or `TR Gateway:
   settle 503 not marked retryable`;
@@ -3343,7 +3350,7 @@ any of these is so:
 **A size is closed off** ten minutes or more after E:
 
 1. Take `settles.log`, `nodes.txt` and `served.txt` by the reads of "Raising the
-   settle route weight", step 5, with this day's times, and hold each to its
+   settle route weight", step 5, with this window's times, and hold each to its
    limit as there. Take what each process passed too, over the times of
    `settles.log`. One that ended before its first totals is in none of those, but
    wrote its passes' first line before it served anything:
@@ -3352,7 +3359,7 @@ any of these is so:
    (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
      AND labels."unit"="fastpath.service"
      AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
-     AND timestamp>="2026-12-26T13:50:00Z" AND timestamp<"2026-12-27T14:10:00Z"' \
+     AND timestamp>="2026-12-26T13:50:00Z" AND timestamp<"2026-12-26T18:10:00Z"' \
      --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
    lines=$(wc -l < passes.log) && test "$lines" -lt 1000000 || exit 1
    ```
@@ -3361,7 +3368,7 @@ any of these is so:
 
    ```bash
    python3 scripts/fastpath/comparison_day.py --of settle --size \
-     --start 2026-12-26T14:00:00Z --end 2026-12-27T14:00:00Z \
+     --start 2026-12-26T14:00:00Z --end 2026-12-26T18:00:00Z \
      --served served.txt --passes passes.log --apart apart.txt settles.log
    ```
 
@@ -3371,14 +3378,14 @@ any of these is so:
    (`served`); and ten or more of the hundredth were compared
    (`held_back_compared`). A process whose totals stop without `last=1` is
    explained as in step 10. One whose passes and totals do not go on together
-   fails the day, whatever is known of how it ended.
+   fails the window, whatever is known of how it ended.
 3. In what it printed, the `asked.<reason>` ends together are no more than one
    in a hundred of `answered`. More is no wrong answer, since Python gave each
    of those its own, but the edge is not doing what the step is for: find out
    why before the next size.
-4. The day's records are closed off as step 8's are, by all four numbered steps
-   of "Closing off a day, or a size", with this S and E and `--day-end` in the
-   third. That holds what the edge's settles booked to what they were charged,
+4. The window's records are closed off as step 8's are, by all four numbered
+   steps of "Closing off a day, or a size", with this S and E and, in the third,
+   `--size-end` with E in place of `--day-end`. That holds what the edge's settles booked to what they were charged,
    and to section 4.6's bound: 99 of a hundred records written in 30 seconds.
 5. `tr_lease_quarantine` is read whole again, as 3 above had it read before the
    first size, and has no entry but those whose cause is mended and written

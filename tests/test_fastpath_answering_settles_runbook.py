@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -130,10 +131,10 @@ def _iso(at: int) -> str:
 MINUTE = 60_000
 
 
-def _a_day(
+def _a_window(
     tmp_path: Path, start: int, end: int, *, answered: int = 1000, held: int = 10, more: dict[str, int] | None = None
 ) -> None:
-    """What the two exports have of a day in which each of two nodes answered
+    """What the two exports have of a window in which each of two nodes answered
     `answered` settles, and compared `held` of the hundredth and 200 others."""
     lines, served = [], []
     for instance, process in zip(NODES, ("aa11", "bb22"), strict=True):
@@ -156,7 +157,7 @@ def _read_the_size(tmp_path: Path) -> tuple[int, dict[str, object]]:
     words = shlex.split(_block("--of settle --size").replace("\\\n", " "))
     assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
     start, end = (comparison_day.milliseconds(words[words.index(name) + 1]) for name in ("--start", "--end"))
-    assert end - start == comparison_day.DAY_MS
+    assert end - start == 240 * MINUTE  # what the design asks of a window
     names = [word for word in words if word.endswith((".log", ".txt"))]
     assert names == ["served.txt", "passes.log", "apart.txt", "settles.log"]
     done = subprocess.run(  # noqa: S603
@@ -164,13 +165,13 @@ def _read_the_size(tmp_path: Path) -> tuple[int, dict[str, object]]:
     return done.returncode, json.loads(done.stdout)
 
 
-def _written_day() -> tuple[int, int]:
+def _written_window() -> tuple[int, int]:
     words = shlex.split(_block("--of settle --size").replace("\\\n", " "))
     return tuple(comparison_day.milliseconds(words[words.index(name) + 1]) for name in ("--start", "--end"))  # type: ignore[return-value]
 
 
 def test_a_size_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:
-    _a_day(tmp_path, *_written_day())
+    _a_window(tmp_path, *_written_window())
     code, found = _read_the_size(tmp_path)
     assert code == 0, found
     # The names that the text tells an operator to look at.
@@ -193,7 +194,7 @@ def test_a_size_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:
 def test_a_size_fails_and_passes_on_what_the_text_says(
     tmp_path: Path, answered: int, held: int, more: dict[str, int], code: int
 ) -> None:
-    _a_day(tmp_path, *_written_day(), answered=answered, held=held, more=more)
+    _a_window(tmp_path, *_written_window(), answered=answered, held=held, more=more)
     got, found = _read_the_size(tmp_path)
     assert got == code, found
 
@@ -207,8 +208,8 @@ def _pass_total(process: str, started: int, at: int) -> str:
 
 def test_a_process_that_ended_before_its_first_totals_fails_the_size(tmp_path: Path) -> None:
     """Its passes' first line is all that there is of it."""
-    start, end = _written_day()
-    _a_day(tmp_path, start, end)
+    start, end = _written_window()
+    _a_window(tmp_path, start, end)
     with (tmp_path / "passes.log").open("a", encoding="utf-8") as passes:
         passes.write(_pass_total("cc33", start + 20 * MINUTE, start + 20 * MINUTE))
     code, found = _read_the_size(tmp_path)
@@ -223,7 +224,7 @@ def test_the_passes_are_read_for_the_whole_size_and_no_part_of_a_read_is_taken(t
     may have ended before its next line. A read that failed, or that reached its limit and has
     only the newest lines, stops the commands."""
     block = _block("fastpath edge settle pass total: ")
-    start, end = _written_day()
+    start, end = _written_window()
     [first] = re.findall(r'timestamp>="([^"]+)"', block)
     [last] = re.findall(r'timestamp<"([^"]+)"', block)
     assert (comparison_day.milliseconds(first), comparison_day.milliseconds(last)) == (
@@ -246,10 +247,41 @@ def test_the_passes_are_read_for_the_whole_size_and_no_part_of_a_read_is_taken(t
     assert (run(2, 0), run(3, 0), run(2, 1), run(2, 0, 1)) == (0, 1, 1, 1)
 
 
+@pytest.mark.parametrize(("flag", "refused"), [("--day-end", True), ("--size-end", False)])
+def test_a_window_is_closed_off_by_the_flag_that_takes_one(tmp_path: Path, flag: str, refused: bool) -> None:
+    """`--day-end` refuses four hours, which is why the text names the other."""
+    start, end = (_iso(at) for at in _written_window())
+    (tmp_path / "windows.txt").write_text("", encoding="utf-8")
+    done = _run([sys.executable, str(READER.with_name("close_off.py")), "windows", "--from", start, "--through", end,
+                 flag, end, str(tmp_path / "windows.txt")])
+    assert done.returncode != 0  # no line of any window
+    assert ("is not 24 hours after" in done.stdout + done.stderr) is refused, done
+
+
+@pytest.mark.parametrize("failing", [None, "gcloud", "python3", "curl"])
+def test_the_age_of_the_oldest_record_is_read_only_after_whole_answers(tmp_path: Path, failing: str | None) -> None:
+    """A login or a clock that prints something and then fails is no answer."""
+    [block] = [one for one in re.findall(r"```bash\n(.*?)```", RUNBOOK, re.S)
+               if "close_off.py age" in one and 'token=$(' in one]
+    for name in ("gcloud", "curl", "python3"):
+        stub = tmp_path / name
+        # python3 is the clock and the reader both, and the reader leaves a mark.
+        said = 'case "$1" in *close_off.py) echo read > read.txt; exit 0;; esac\n' if name == "python3" else ""
+        stub.write_text(f"#!/bin/sh\n{said}echo {name}\nexit {int(name == failing)}\n", encoding="utf-8")
+        stub.chmod(0o755)
+    path = os.pathsep.join([str(tmp_path), "/usr/bin", "/bin"])
+    done = subprocess.run(  # noqa: S603
+        ["/bin/bash", "-c", textwrap.dedent(block)], cwd=tmp_path, env={"PATH": path}, capture_output=True, check=False)
+    assert (done.returncode == 0) is (failing is None)
+    assert (tmp_path / "read.txt").exists() is (failing is None)
+
+
 def test_the_sizes_are_a_tenth_and_then_all_as_the_design_has_them() -> None:
     text = " ".join(SECTION.split())
     assert "**Then the sizes**: a tenth (`10`), and then all (`100`)" in text
-    assert "all is answered only after the tenth's day is closed off" in text
+    assert "all is answered only after the tenth's window is closed off" in text
+    assert "E is a tenth minute four hours or more after S" in text
+    assert "`--size-end` with E in place of `--day-end`" in text
     design = " ".join((ROOT / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8").split())
     assert "Go answers settles, 10%, then all (§8: step 11 has no size of one workspace)" in design
     assert "Steps 8 and 11 are the exceptions" in design
