@@ -1251,6 +1251,16 @@ resource "google_storage_bucket_iam_member" "fastpath_archive_writer" {
   member = local.fastpath_pubsub_agent
 }
 
+# The operators' account reads the settle log's archive, and nothing writes or
+# deletes there but Pub/Sub: `fastpathctl refill` replays a lease stopped at a
+# gap from it (docs/design/fast-admission-and-batched-settlement.md section
+# 4.8, Retention). The records' archive stays closed to it.
+resource "google_storage_bucket_iam_member" "fastpath_settle_log_archive_reader" {
+  bucket = google_storage_bucket.fastpath_archive["settle-log"].name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:tr-ops-local@${local.gcp_project_id}.iam.gserviceaccount.com"
+}
+
 resource "google_pubsub_subscription" "fastpath_archive" {
   # Each keeps an unacknowledged message 31 days (Pub/Sub's most). The settle
   # log's archive is the only way back for a lease stopped at a gap
