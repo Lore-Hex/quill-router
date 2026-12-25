@@ -148,3 +148,13 @@ import {
   to = google_secret_manager_secret.partner_inquiry_email
   id = "projects/quill-cloud-proxy/secrets/trustedrouter-partner-inquiry-email"
 }
+
+# Filed by hand on 2026-12-25, to see whether Google takes such a request, under
+# the name that gateway_attestation_quotas.tf has for it. With that file's switch
+# off there is nothing to import to, and a plan would fail.
+import {
+  for_each = local.gateway_attestation_quotas_enabled ? toset(["create_challenge-us-west1"]) : toset([])
+
+  to = google_cloud_quotas_quota_preference.gateway_attestation[each.key]
+  id = "projects/quill-cloud-proxy/locations/global/quotaPreferences/gateway-${each.key}"
+}
