@@ -82,6 +82,7 @@ from trusted_router.storage import (
     OAuthApp,
     configure_store,
 )
+from trusted_router.storage_errors import StoreUnavailable
 from trusted_router.typed_balance import live_credit_summary
 from trusted_router.types import UsageType
 
@@ -790,6 +791,21 @@ def test_agent_signup_starter_credit_no_management_key_all_backends(
         assert store.get_social_reward_enrollment(first_user.id) is not None
         assert first_login.attribution == (first_ws.id, DEFAULT_SIGNUP_CREDIT_MICRODOLLARS)
 
+        # The balance is read only for a statistic: without it the sign-in goes on.
+        with monkeypatch.context() as unreadable:
+
+            def unavailable(_workspace_id: str) -> Any:
+                raise StoreUnavailable("down")
+
+            unreadable.setattr(oauth_routes, "live_credit_summary", unavailable)
+            unread = _persist_login(
+                provider,
+                settings,
+                OAuthUserInfo(sub="g-other", email="user@other-domain.com", email_verified=True, display_name="Other"),
+                agent_next,
+            )
+        assert unread.raw_token and unread.attribution is not None and unread.attribution[1] == 0
+
         # Second Google sign-up on the same domain hits the domain limit: 0 credit, no rewards,
         # no management key, and attribution records the 0 credit really granted.
         second_login = _persist_login(
@@ -1275,12 +1291,26 @@ def test_low_cost_enforced_at_every_execution_path(
         r = _gw_authorize(client, low_hash, model=mid)
         assert r.status_code == 403 and r.json()["error"]["type"] == "insufficient_scope", mid
 
-    # Idempotency replay re-checks low-cost eligibility if the frozen endpoint's
-    # price rises while other cheap endpoints remain for the requested alias.
+    # A retry keeps its authorization when a price rises in between, for an alias
+    # with other cheap endpoints and for a model without; a new request does not.
     first = _gw_authorize(
         client, low_hash, idempotency_key="idem-1", model=AGENT_KEY_DEFAULT_MODEL
     )
     assert first.status_code == 200
+    single = _gw_authorize(client, low_hash, idempotency_key="idem-2", model=cheap_model)
+    assert single.status_code == 200
+    with monkeypatch.context() as dearer:
+        for endpoint in catalog.endpoints_for_model(cheap_model):
+            price = LOW_COST_MAX_INPUT_MICRODOLLARS_PER_MILLION + 1
+            dearer.setitem(
+                catalog_registry.MODEL_ENDPOINTS,
+                endpoint.id,
+                replace(endpoint, prompt_price_microdollars_per_million_tokens=price),
+            )
+        again = _gw_authorize(client, low_hash, idempotency_key="idem-2", model=cheap_model)
+        assert again.status_code == 200, again.text
+        assert again.json()["data"]["authorization_id"] == single.json()["data"]["authorization_id"]
+        assert _gw_authorize(client, low_hash, idempotency_key="idem-3", model=cheap_model).status_code == 403
     ep_id = first.json()["data"]["route_candidates"][0]["endpoint_id"]
     orig_ep = catalog_registry.MODEL_ENDPOINTS[ep_id]
     monkeypatch.setitem(
@@ -1296,7 +1326,8 @@ def test_low_cost_enforced_at_every_execution_path(
     replay = _gw_authorize(
         client, low_hash, idempotency_key="idem-1", model=AGENT_KEY_DEFAULT_MODEL
     )
-    assert replay.status_code == 403 and replay.json()["error"]["type"] == "insufficient_scope"
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["data"]["authorization_id"] == first.json()["data"]["authorization_id"]
     monkeypatch.setitem(catalog_registry.MODEL_ENDPOINTS, ep_id, orig_ep)
 
     # Keys without the restriction behave identically to regular keys.
@@ -1749,7 +1780,11 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
             if preseed_no_newline:
                 assert (work / ".env").read_text(encoding="utf-8") == "EXISTING_VAR=keep-me"
             else:
-                assert not (work / ".env").exists()
+                assert (work / ".env").read_text(encoding="utf-8") == ""
+
+            # Without a place for the verifier there is no link to show.
+            no_home = subprocess.run([shell_path, "-c", start_cmd], cwd=work, env={**shell_env, "HOME": str(work / "missing")}, capture_output=True, text=True, check=False)  # noqa: S603
+            assert no_home.returncode != 0 and no_home.stdout == ""
 
             # User signs in and approves the exact printed link over real HTTP.
             with httpx.Client(cookies={"tr_session": session_raw}, trust_env=False) as http:
@@ -1766,6 +1801,14 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
                     follow_redirects=False,
                 )
                 assert approve.status_code == 302
+
+            # Where .env is a folder, the approval is not used up.
+            blocked = tmp_path / f"blocked_{idx}" / work.name
+            (blocked / ".env").mkdir(parents=True)
+            blocked_cmd = finish_cmd.replace("$(pwd | cksum", f"$(echo '{work.resolve()}' | cksum")
+            refused = subprocess.run([shell_path, "-c", blocked_cmd], cwd=blocked, env=shell_env, capture_output=True, text=True, check=False)  # noqa: S603
+            assert refused.returncode == 1 and "No key yet" in refused.stdout
+            assert verifier_file.is_file()
 
             # Step 2 after approval: writes .env, removes verifier, prints ZERO key material.
             step2_after = subprocess.run(  # noqa: S603

@@ -1833,16 +1833,6 @@ def _authorize_gateway_sync_impl(
             ),
         )
         _workspace_origin_candidates(workspace, api_key, settings, existing_candidates, replay=True)
-        if key_low_cost_only:
-            if existing_authorization.additional_cost_reservation_microdollars:
-                raise low_cost_scope_error(requested_model_id, control_origin=control_origin)
-            replay_allowed = filter_low_cost_candidates(
-                existing_candidates,
-                at=dt.datetime.now(dt.UTC),
-                service_tier=body.service_tier,
-            )
-            if not replay_allowed or len(replay_allowed) != len(existing_candidates):
-                raise low_cost_scope_error(requested_model_id, control_origin=control_origin)
         byok_configs = _byok_configs_for_candidates(
             existing_candidates, workspace.id, folded_rows=folded_byok,
         )
@@ -2012,6 +2002,10 @@ def _authorize_gateway_sync_impl(
             service_tier=body.service_tier,
         )
         if not endpoint_candidates:
+            # A price that rose since does not take back what was authorized.
+            replay = _lookup_replay()
+            if replay is not None:
+                return replay
             raise low_cost_scope_error(requested_model_id, control_origin=control_origin)
     byok_configs = _byok_configs_for_candidates(
         endpoint_candidates, workspace.id,

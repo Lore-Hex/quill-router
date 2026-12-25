@@ -54,8 +54,8 @@ class _Receipt(_Input):
 def _key(
     body: _Key,
     *,
-    request: Request | None = None,
-    settings: Settings | None = None,
+    request: Request,
+    settings: Settings,
     existing_job: bool = False,
 ) -> ApiKey:
     key = STORE.get_key_by_lookup_hash(body.api_key_lookup_hash)
@@ -63,12 +63,7 @@ def _key(
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     _assert_gateway_key_scope(key)
     if low_cost_only(key):
-        origin = (
-            request_control_origin(request, settings)
-            if request is not None and settings is not None
-            else None
-        )
-        raise low_cost_scope_error(control_origin=origin)
+        raise low_cost_scope_error(control_origin=request_control_origin(request, settings))
     workspace = (
         STORE.get_workspace_for_owner_check(key.workspace_id)
         if existing_job else STORE.get_workspace(key.workspace_id)

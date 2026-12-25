@@ -49,27 +49,18 @@ def test_claude_code_uses_anthropic_base_url_and_auth_token(client: TestClient) 
             assert "https://api.trustedrouter.com/v1" not in text
 
 
-def test_messages_model_limit_matches_catalog_and_endpoint(client: TestClient) -> None:
+def test_messages_model_limit_is_told_and_local_endpoint_follows_the_catalog(client: TestClient) -> None:
     response = client.get("/docs/agent-setup")
     assert response.status_code == 200
     soup = BeautifulSoup(response.text, "html.parser")
     limit = soup.find(id="messages-model-limit")
     assert limit is not None
-    supported = {model.id for model in MODELS.values() if model.supports_messages}
-    published = {model.id for model in MODELS.values() if model.provider == "anthropic"}
-    aliases = sorted(supported - published)
-    assert supported
-    assert supported == published | set(aliases)
-    alias_copy = (
-        "plus the catalog-marked aliases " + ", ".join(aliases)
-        if aliases else "no TrustedRouter routing aliases are currently marked"
-    )
-    assert limit.get_text(" ", strip=True) == (
-        "The Anthropic Messages endpoint accepts only models the catalog marks as "
-        f"supporting Messages: Anthropic-published models ({alias_copy}); "
-        "use the OpenAI-compatible endpoints for every other model."
-    )
+    # The gateway translates Messages for other chat models and refuses only orchestration models.
+    named = [span.get_text() for span in limit.select(".mono")]
+    assert named == ["trustedrouter/cheap", "trustedrouter/fusion"]
+    assert all(model_id in MODELS for model_id in named)
     assert limit.find_parent(class_="panel").find("h2").get_text() == "Model aliases"
+    # Without the gateway (local use), only models with a Messages API of their own are answered.
     for model in MODELS.values():
         if model.supports_messages:
             assert _require_messages_model({"model": model.id}) is model

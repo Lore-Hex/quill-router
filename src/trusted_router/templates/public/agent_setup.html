@@ -90,7 +90,7 @@ export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"</code></pre>
     <div class="panel">
       <div class="panel-head"><h2>Model aliases</h2><span class="pill good">recommended</span></div>
       <div class="panel-body">
-        <p id="messages-model-limit">The Anthropic Messages endpoint accepts only models the catalog marks as supporting Messages: Anthropic-published models (no TrustedRouter routing aliases are currently marked); use the OpenAI-compatible endpoints for every other model.</p>
+        <p id="messages-model-limit">The Anthropic Messages endpoint works with other chat models too, for example <span class="mono">trustedrouter/cheap</span>: TrustedRouter translates the request. Models that combine several others, such as <span class="mono">trustedrouter/fusion</span>, need the OpenAI-compatible endpoints.</p>
         <ul class="plain-list">
           <li><span class="mono">trustedrouter/zdr</span>: routes only to eligible zero-data-retention providers and keeps that requirement during fallback.</li>
           <li><span class="mono">trustedrouter/e2e</span> or <span class="mono">trustedrouter/confidential</span>: verified confidential compute, provider-side E2EE, and explicit ZDR on every eligible route.</li>
