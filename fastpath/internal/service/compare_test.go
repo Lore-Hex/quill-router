@@ -6,11 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -198,7 +200,7 @@ func TestOnlyANodeWithARangeGoesByItsTopics(t *testing.T) {
 // TestANodeThatCannotPublishLeavesTheBalancer: a whole node with a range, for
 // each of its topics. Its calls to one are refused, its health check fails once
 // two leases' or two requests' were, and it serves again by its probe alone:
-// the topic takes nothing else until it has taken one.
+// the topic answers nothing else until the node has.
 func TestANodeThatCannotPublishLeavesTheBalancer(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
@@ -206,14 +208,18 @@ func TestANodeThatCannotPublishLeavesTheBalancer(t *testing.T) {
 	ctx := context.Background()
 	for _, name := range []string{"settle-log", "records"} {
 		t.Run(name, func(t *testing.T) {
-			var refused, probes atomic.Bool // the topic refuses; it takes a probe, and then refuses no more
+			var refused, probes atomic.Bool // the topic refuses all; it takes a probe
+			serves := make(chan struct{})   // the node serves again, so the topic takes every call
+			taken := sync.OnceFunc(func() { close(serves) })
 			ps, _ := fakePubSub(t, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any,
 				cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 				if p, ok := req.(*pubsubpb.PublishRequest); ok && refused.Load() && p.Topic == "projects/spike/topics/"+name {
-					if p.Messages[0].Attributes[settlelog.ProbeAttr] == "" || !probes.Load() {
+					if !probes.Load() {
 						return status.Error(codes.PermissionDenied, "refused")
 					}
-					refused.Store(false)
+					if p.Messages[0].Attributes[settlelog.ProbeAttr] == "" {
+						<-serves
+					}
 				}
 				return invoker(ctx, method, req, reply, cc, opts...)
 			}))
@@ -222,6 +228,7 @@ func TestANodeThatCannotPublishLeavesTheBalancer(t *testing.T) {
 			cfg.Auditor, cfg.RegionRange, cfg.FrontDoor.ProbeEvery = false, netip.MustParsePrefix("127.0.0.0/8"), 50*time.Millisecond
 			cfg.Edge = EdgeConfig{Address: edgeLn.Addr().String(), Listener: edgeLn, Upstream: "http://python.invalid", Token: "token-1"}
 			start(t, cfg, Clients{Spanner: shared, PubSub: ps})
+			t.Cleanup(taken) // before the node stops, which waits for its calls
 			client := &http.Client{Timeout: 10 * time.Second}
 			gw := frontdoor.Gateway{Client: client, Base: "http://" + ln.Addr().String()}
 			var sealed []string
@@ -234,7 +241,10 @@ func TestANodeThatCannotPublishLeavesTheBalancer(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer resp.Body.Close()
+				_, err = io.Copy(io.Discard, resp.Body) // so the next asks on the same connection
+				if resp.Body.Close(); err != nil {
+					t.Fatal(err)
+				}
 				return resp.StatusCode == http.StatusOK
 			}
 			if !healthy() {

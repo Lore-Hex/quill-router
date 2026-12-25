@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
@@ -47,6 +49,7 @@ type publisher interface {
 	Watch(changed func())
 	Lost() error
 	Probe(ctx context.Context) error
+	Stop()
 }
 
 // bothTopics are a settle log and a record topic, watched unless the test
@@ -120,6 +123,93 @@ func TestATopicIsLostOnceTwoKeysFail(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestACallThatAnAnswerOvertookSaysNothing: a record's, or a probe's. The calls
+// were out when it came, and fail after it: the topic stays, or is back.
+func TestACallThatAnAnswerOvertookSaysNothing(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		down := errors.New("no answer")
+		for _, w := range bothTopics(t, true) {
+			// out has a call each for two keys out, until the test fails them.
+			out := func(keys ...string) (fail func()) {
+				let := make(chan struct{})
+				w.topic.call = func(context.Context) error {
+					<-let
+					return down
+				}
+				var said sync.WaitGroup
+				for _, key := range keys {
+					said.Go(func() { w.say(key) })
+				}
+				synctest.Wait()
+				w.topic.call = nil
+				return func() {
+					close(let)
+					said.Wait()
+				}
+			}
+			now := func(when string, lost bool, turns int64) {
+				t.Helper()
+				if (w.Lost() != nil) != lost || w.turns.Load() != turns {
+					t.Errorf("%s: %s: lost %v, turned %d times; want %v, %d", w.name, when, w.Lost(), w.turns.Load(), lost, turns)
+				}
+			}
+			fail := out("a", "b")
+			w.say("c")
+			fail()
+			now("two fail that a record's answer overtook", false, 0)
+			w.topic.err = down
+			w.say("a")
+			now("one fails that began after it", false, 0)
+			w.say("b")
+			now("a second one", true, 1)
+			fail = out("c", "d")
+			w.topic.err = nil
+			if err := w.Probe(context.Background()); err != nil {
+				t.Errorf("%s: the probe: %v", w.name, err)
+			}
+			now("a probe answered", false, 2)
+			fail()
+			now("two fail that the probe's answer overtook", false, 2)
+		}
+	})
+}
+
+// TestStopWaitsForAProbeAndTakesNoMore: as with a record, so that nothing is
+// sent on a client that is closed once its publishers are stopped.
+func TestStopWaitsForAProbeAndTakesNoMore(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		for _, w := range bothTopics(t, true) {
+			let, calls := make(chan struct{}), 0
+			w.topic.call = func(context.Context) error {
+				calls++
+				<-let
+				return nil
+			}
+			probed, stopped := make(chan error, 1), make(chan struct{})
+			go func() { probed <- w.Probe(context.Background()) }()
+			synctest.Wait()
+			go func() {
+				defer close(stopped)
+				w.Stop()
+			}()
+			synctest.Wait()
+			select {
+			case <-stopped:
+				t.Errorf("%s: stopped with a probe out", w.name)
+			default:
+			}
+			close(let)
+			<-stopped
+			if err := <-probed; err != nil {
+				t.Errorf("%s: the probe that was out: %v", w.name, err)
+			}
+			if err := w.Probe(context.Background()); !errors.Is(err, ErrStopped) || calls != 1 {
+				t.Errorf("%s: a probe once stopped: %v, %d calls; want none", w.name, err, calls-1)
+			}
+		}
+	})
 }
 
 // TestATopicThatNoOneWatchesKeepsNothing: a node with no range publishes as it
@@ -206,7 +296,8 @@ func TestAProbeBringsATopicBack(t *testing.T) {
 }
 
 // TestAProbeThatFailsIsNoFailureOfALease: a record is answered while the probe
-// is out, which then is not. The next lease's failure is the first.
+// is out, which then is not. The next lease's failure is the first, after
+// another probe that fails too.
 func TestAProbeThatFailsIsNoFailureOfALease(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		down := errors.New("no answer")
@@ -222,6 +313,9 @@ func TestAProbeThatFailsIsNoFailureOfALease(t *testing.T) {
 			}
 			if err := w.Probe(context.Background()); !errors.Is(err, down) || w.Lost() != nil {
 				t.Errorf("%s: the probe: %v, lost %v; want it not answered, and the topic back", w.name, err, w.Lost())
+			}
+			if err := w.Probe(context.Background()); !errors.Is(err, down) { // and one that nothing overtook
+				t.Errorf("%s: a second probe: %v", w.name, err)
 			}
 			w.say("a")
 			if w.Lost() != nil {

@@ -367,16 +367,8 @@ func (f *FrontDoor) probeTopic(ctx context.Context, topic Topic) {
 	t := time.NewTicker(f.cfg.ProbeEvery)
 	defer t.Stop()
 	var said error
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
+	say := func() {
 		lost := topic.Lost()
-		if lost != nil {
-			_ = topic.Probe(ctx)
-		}
 		switch {
 		case lost != nil && said == nil:
 			log.Printf("fastpath front door: withdrawn, since it cannot publish: %v", lost)
@@ -384,6 +376,20 @@ func (f *FrontDoor) probeTopic(ctx context.Context, topic Topic) {
 			log.Printf("fastpath front door: it can publish again; it could not: %v", said)
 		}
 		said = lost
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if ctx.Err() != nil { // both were ready
+			return
+		}
+		if say(); said != nil {
+			_ = topic.Probe(ctx)
+			say()
+		}
 	}
 }
 

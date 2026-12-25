@@ -21,22 +21,33 @@ const ProbeAttr = "probe"
 const probeKey = "probe"
 
 // reach is whether a topic takes what this node publishes. It does not once
-// the calls for two keys have failed with none answered since the first of
-// them: one lease's failures, however many, say nothing of the topic. It does
-// again once any call is answered. A publisher that no one watches has none
-// (nil), and keeps nothing.
+// the calls for two keys have failed that both began after the last one that
+// was answered: one lease's failures, however many, say nothing of the topic,
+// nor does a call that an answer overtook. It does again once any call is
+// answered. A publisher that no one watches has none (nil), and keeps nothing.
 type reach struct {
 	topic   string
 	changed func()
 
-	mu     sync.Mutex
-	failed string // the key of a call that failed since the last answered one
-	lost   error
+	mu      sync.Mutex
+	answers int    // the calls answered so far
+	failed  string // the key of a call that began and failed since the last of them
+	lost    error
 }
 
-// ended notes how a call for key ended. One that the topic refused for what it
-// carried says neither.
-func (r *reach) ended(key string, err error) {
+// begin is what a call that begins now hands to ended.
+func (r *reach) begin() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.answers
+}
+
+// ended notes how a call for key ended, which began when so many had been
+// answered. One that the topic refused for what it carried says neither.
+func (r *reach) ended(key string, answers int, err error) {
 	if r == nil || status.Code(err) == codes.InvalidArgument {
 		return
 	}
@@ -44,7 +55,9 @@ func (r *reach) ended(key string, err error) {
 	was := r.lost
 	switch {
 	case err == nil:
+		r.answers++
 		r.failed, r.lost = "", nil
+	case answers != r.answers:
 	case r.failed == "":
 		r.failed = key
 	case r.failed != key:
@@ -71,14 +84,26 @@ func (r *reach) why() error {
 // record has. Answered, the topic takes this node's records again; if not, it
 // says nothing: a record's call may have been answered meanwhile.
 func (r *reach) probe(ctx context.Context, publish publishFunc, topic, key string, within time.Duration) error {
+	began := r.begin()
 	ctx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
 	_, err := publish(ctx, &pubsubpb.PublishRequest{Topic: topic, Messages: []*pubsubpb.PubsubMessage{
 		{Attributes: map[string]string{ProbeAttr: "1"}, OrderingKey: key}}})
 	if err == nil {
-		r.ended(key, nil)
+		r.ended(key, began, nil)
 	}
 	return err
+}
+
+// join counts a call among those that Stop waits for, unless it has begun.
+func join(mu *sync.Mutex, stopped *bool, calls *sync.WaitGroup) error {
+	mu.Lock()
+	defer mu.Unlock()
+	if *stopped {
+		return ErrStopped
+	}
+	calls.Add(1)
+	return nil
 }
 
 // Watch has the log keep, from now on, whether it takes this node's records
@@ -91,6 +116,10 @@ func (l *Log) Lost() error { return l.reach.Load().why() }
 
 // Probe tries whether the settle log takes this node's records again.
 func (l *Log) Probe(ctx context.Context) error {
+	if err := join(&l.mu, &l.stopped, &l.senders); err != nil {
+		return err
+	}
+	defer l.senders.Done()
 	return l.reach.Load().probe(ctx, l.publish, l.topic, probeKey, l.deadline)
 }
 
@@ -102,5 +131,9 @@ func (r *Records) Lost() error { return r.reach.Load().why() }
 
 // Probe is Log.Probe for the record topic.
 func (r *Records) Probe(ctx context.Context) error {
+	if err := join(&r.mu, &r.stopped, &r.calls); err != nil {
+		return err
+	}
+	defer r.calls.Done()
 	return r.reach.Load().probe(ctx, r.publish, r.topic, "", r.deadline)
 }

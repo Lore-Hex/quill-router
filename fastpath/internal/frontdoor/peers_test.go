@@ -847,6 +847,8 @@ func TestRunFollowsATopicAtOnce(t *testing.T) {
 		records.set(errTopic)
 		row("the records lost, the settle log's probe out", store.Withdrawn)
 		<-records.began
+		// A tick waits for each as Run ends, and has it probe no more.
+		time.Sleep(f.door.cfg.ProbeEvery)
 		cancel()
 		for _, topic := range []*lostTopic{settle, records} {
 			synctest.Wait()

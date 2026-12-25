@@ -382,9 +382,11 @@ func (l *Log) send(lease string, k *key) {
 		}
 		batch := takeBatch(&k.queue)
 		l.mu.Unlock()
+		reach := l.reach.Load()
+		began := reach.begin()
 		ids, err := l.sendBatch(batch)
 		if !errors.Is(err, ErrDeadline) { // which made no call
-			l.reach.Load().ended(lease, err)
+			reach.ended(lease, began, err)
 		}
 		if err == nil {
 			for i, p := range batch {
@@ -600,11 +602,13 @@ func (r *Records) PublishWithOrigin(authorization, kind, origin string, data []b
 		defer r.calls.Done()
 		ctx, cancel := context.WithDeadline(context.Background(), p.deadline)
 		defer cancel()
+		reach := r.reach.Load()
+		began := reach.begin()
 		resp, err := r.publish(ctx, &pubsubpb.PublishRequest{Topic: r.topic, Messages: []*pubsubpb.PubsubMessage{p.msg}})
 		if err == nil && len(resp.GetMessageIds()) != 1 {
 			err = fmt.Errorf("settlelog: %d message IDs for one record", len(resp.GetMessageIds()))
 		}
-		r.reach.Load().ended(authorization, err)
+		reach.ended(authorization, began, err)
 		if err != nil {
 			p.finish("", err)
 			return
