@@ -1,0 +1,170 @@
+# Fast admission step 17: requests that do not stream, and requests with an image
+
+Status: design, 2026-12-25. Nothing of it is built. It comes before step 15
+(`fast-admission-messages.md`); steps are numbers that the code has, so this one
+takes the next free number and not a place in the row.
+
+It adds one step to `fast-admission-terminals.md` (section 8), whose words it
+uses: a leased row is *marked* when the auditor writes its settle's records, and
+the edge *answers* a settle when it settles it without Python.
+
+## 1. What steps 8 to 14 leave with Python
+
+They take a chat or responses **stream** whose settle comes with a **ticket**.
+Two kinds of leased request fall out, and both are common:
+
+| Request | What it misses | Why |
+|---|---|---|
+| does not stream | the mark, so Python writes its records, two commits or more a settle | a row is marked only when it has its prices (terminals, 4.1), and only Stage D's streams freeze them |
+| has an image | the ticket, so its settle comes on the older wire, which the edge passes to Python | `authorize_additions` gives none to a body that has `input_modalities` |
+
+The gateway sends `input_modalities` for one case only, a message with an image,
+and then as `["text", "image"]` (`RequestInputModalities`). #1609 brought the
+field in for routing and left tickets as they were on purpose. Nothing about the
+price asks for that: a chat settle charges the reported tokens at the endpoint's
+rates and never reads the field.
+
+`/v1/messages` is a far smaller part of the settles, and needs a gateway release
+besides.
+
+## 2. What changes
+
+**Prices.** A leased chat or responses request that does not stream freezes its
+candidates' prices on its row at admission, as a stream does, and is priced by
+them. It is the rule that such a request with a ticket goes by already: the ticket
+has the prices of its admission. The price differs from today's only when the
+catalog's entry was replaced between authorize and settle.
+
+**The row.** It gets `pricing_snapshot`, `heartbeat_seq` 0 as every row with frozen
+prices has, and a reason of its own in `stage_d_reason`:
+`leased_not_streaming`. `not_streaming` can not serve. It is what every such
+request gets, the ones that are not leased, not paid with credits or have a fee
+among them, so it would not say that the row was let in here; and it depends on
+the heartbeats' switches, which have nothing to do with this.
+
+**The mark.** `settle`, and never the second one: there are no heartbeats.
+
+**The answer to authorize** stays as it is, byte for byte: `stage_d` says
+`{"eligible": false, "reason": "not_streaming"}`, `candidate_cost_reporting` is
+false, and there are no `candidate_prices` or `cap_micro`. So no gateway has to
+know, and a gateway that is older or newer behaves as before.
+
+**A heartbeat** for such a row is refused, `out_of_cohort`. Today Python takes one
+for any row with frozen prices when the call says that it streams
+(`storage_gcp_stage_d.py`), so this has to come first: a heartbeat would write on
+a row that nobody expects one on. The reaper gets the same condition.
+
+**Who is let in.** One rule, the same in Python and at the edge: leased; route
+`chat.completions` or `responses`; does not stream; every candidate paid with
+credits at standard prices; no receipt fee, markup, extra cost, partner or batch
+price, and no `priority` or `auto` tier; an accepted boot. Of these only "leased"
+and "does not stream" are new. A key with a strict budget and no limit is let in
+too: what keeps its streams out is the heartbeat.
+
+**Images.** `input_modalities` with nothing but `text` and `image` no longer keeps
+a ticket from a request. Audio, video and `null` do, as today.
+
+**What stays out**: `/v1/messages` (step 15), decide, embeddings, speech,
+transcription, fetch, video, and streams of strict keys.
+
+## 3. What a customer can notice
+
+What a stream's customer can since step 8 (terminals, 4.6), and nothing else. The
+settle's answer has the cost at once. The generation, the activity and the key's
+usage show when the auditor has written them, seconds later, where Python writes
+them before it answers today. `/v1/settlements` asks the lease in between.
+
+A hold whose settle never comes ends as today: uncharged. It has no heartbeat, so
+no snapshot to charge it by, and neither the owner, the auditor nor the reaper may
+take the frozen prices for one.
+
+A charge above the hold is taken whole, as today, by the owner, the drain log and
+the auditor alike.
+
+## 4. Settings
+
+All absent or off at first, and then no byte changes, on a row, in an answer or in
+the policy.
+
+| Setting | What it does |
+|---|---|
+| `TR_FASTPATH_NOT_STREAMING_PERCENT` | the workspaces, by their share at step 17, whose leased requests that do not stream freeze their prices and are marked, all but a hundredth of them |
+| `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` | the edge answers their settles where step 11's settings have it answer; without it the edge prices every one beside Python and compares |
+| `TR_ASYNC_SETTLE_IMAGE_INPUT` | a request with an image can get a ticket |
+
+There is no setting for frozen prices without marks. The auditor compares each
+unmarked leased settle with Python's rows already, whether it streamed or not, and
+goes on for the hundredth, which has its prices frozen and no mark.
+
+A percent above 0 is refused unless every workspace is marked for its streams
+(step 8 at 100): the admission digest that a marked row needs is sent for those.
+
+## 5. Order
+
+Readers first. The first release of the nodes and routers can read such a row and
+such a policy and write neither: `billing_pricing_snapshot`, `not_admitted_so`,
+the heartbeat's and the reaper's condition, `parseOpenMarkedRow`, `frozen` and
+`holdCandidates` of the auditor, the policy's three members. In it `lease_mark`
+and `Staged.Finish` ask whether the row is a stream's before they mark it as one.
+Without that, a row that only has frozen prices would be marked at once, since
+every workspace is, and with the second mark from step 12 on.
+
+The writers follow in the next change, off. Then, each in production before the
+next, and none before step 11 answers for all:
+
+1. a tenth, a half, all of the percent, the edge comparing every settle that has a
+   ticket;
+2. images get tickets. Not before 1 is at all: a settle with a ticket that is not
+   marked costs Python more commits than one on the older wire, and a marked one
+   costs none either way;
+3. the edge answers.
+
+Steps 12 to 14 are about heartbeats, which these requests have none of, so this step
+does not wait for them. One of the two moves at a time, so that a difference has
+one cause.
+
+## 6. What each size is read by
+
+The gates of step 8 and step 10 (terminals, 8.1), counted apart. Streams alone
+would fill them: they share the hundredth's count, the auditor's `compared` and the
+edge's totals.
+
+- The hundredth is by step 17's number, for the workspace's share and for the
+  authorization's, and Python counts it as `step=17`.
+- The edge adds to its line of totals `not_streaming={...}`, the ends of those
+  settles, which stay in `totals` too, as `held_back` is written.
+- `close_off.py held-back` and `comparison_day.py --of settle --size` take
+  `--not-streaming`, and then hold these counts to the same numbers: 1,000 compared,
+  ten of the hundredth, nothing that differs. What differs anywhere in the totals
+  stops a size as today.
+
+The alerts need nothing new: a difference, a quarantined settle and a hold that is
+overdue page whichever kind of request it was.
+
+## 7. The way back
+
+Each setting back to what it was, and a deploy. A mark does not change, so requests
+that are under way keep theirs and are settled by it; the release that reads them
+stays until the last lease with one has closed. The nodes are not rolled back
+below that release before then.
+
+## 8. Tests
+
+- The shared cases of authorize, the policy, the marked rows, the settles and the
+  full records get such a request, with the settings on, in Python and in Go. The
+  files of today stay as they are, byte for byte, with them off.
+- Each guard of section 5 has a test that fails without it: a row with frozen
+  prices that does not stream gets no mark while the percent is 0, never the second
+  one, and no heartbeat.
+- A hold that is never settled ends uncharged on the three ways that section 3
+  names.
+- `edge_settles_v1.json` has a case that refuses a row with the reason
+  `not_streaming`. It stays, since that reason still marks nothing.
+
+## 9. Looked at and left
+
+- **Streams of strict keys without a limit.** Python keeps every strict key out of
+  Stage D, so their streams are not leased at the edge. Why a key without a limit
+  should be kept out is not written down; it is the next thing to look at.
+- **Workspaces below the trust tier that leases ask for** stay on Python. That is
+  a decision about risk and not a gap.
