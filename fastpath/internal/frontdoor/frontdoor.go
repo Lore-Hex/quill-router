@@ -137,9 +137,10 @@ type Config struct {
 	Node           States
 	WithdrawWithin time.Duration
 	ProbeEvery     time.Duration
-	// Topics are what this node publishes to. While one does not take its
-	// records the front door is withdrawn too, and probes it every ProbeEvery:
-	// no heartbeat or terminal of a lease taken here could be recorded.
+	// Topics are what this node publishes to, which the front door watches.
+	// While one does not take its records the front door is withdrawn too, the
+	// node's owner admits nothing for a peer, and Run probes the topic every
+	// ProbeEvery: no heartbeat or terminal of a hold taken then could be recorded.
 	Topics []Topic
 	// A lease whose owner neither this front door nor its peer has reached
 	// for RevokeAfter is revoked, at most one lease a RevokeEvery; a
@@ -192,9 +193,12 @@ func (c Config) publishMax() time.Duration {
 // Topic is one that the node publishes to; *settlelog.Log and
 // *settlelog.Records are.
 type Topic interface {
-	// Lost reports whether the topic no longer takes this node's records.
-	Lost() bool
-	// Probe has it take them again, if it can.
+	// Watch has it keep whether it takes this node's records, and call changed,
+	// which does not wait, each time that turns.
+	Watch(changed func())
+	// Lost is why it does not take them; nil while it does.
+	Lost() error
+	// Probe tries whether it takes them again, for as long as a record may take.
 	Probe(ctx context.Context) error
 }
 
@@ -278,8 +282,12 @@ func New(cfg Config) (*FrontDoor, error) {
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
-	return &FrontDoor{cfg: cfg, handed: store.Serving, unreached: map[string]seen{}, here: map[string]seen{}, reachedAt: map[string]seen{},
-		failing: map[store.LeaseRef]failure{}, revoked: map[store.LeaseRef]time.Time{}, kick: make(chan struct{}, 1)}, nil
+	f := &FrontDoor{cfg: cfg, handed: store.Serving, unreached: map[string]seen{}, here: map[string]seen{}, reachedAt: map[string]seen{},
+		failing: map[store.LeaseRef]failure{}, revoked: map[store.LeaseRef]time.Time{}, kick: make(chan struct{}, 1)}
+	for _, t := range cfg.Topics {
+		t.Watch(f.wake)
+	}
+	return f, nil
 }
 
 // AuthorizeOf is a gateway's authorize.

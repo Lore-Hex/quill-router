@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/pubsub/v2"
@@ -216,7 +217,7 @@ type Log struct {
 	senders sync.WaitGroup
 
 	calls hedgeBudget
-	reach reach
+	reach atomic.Pointer[reach] // while someone watches (Watch)
 }
 
 // Calls are a Log's Publish calls over a period: the batches sent (each
@@ -303,7 +304,7 @@ func openLog(publish publishFunc, topic string, s Settings, clock func() time.Ti
 		return nil, fmt.Errorf("settlelog: a hedge of %v", s.Hedge)
 	}
 	return &Log{publish: publish, topic: topic, deadline: s.Deadline, hedge: s.Hedge, clock: clock,
-		keys: map[string]*key{}, calls: newHedgeBudget(), reach: reach{topic: topic}}, nil
+		keys: map[string]*key{}, calls: newHedgeBudget()}, nil
 }
 
 // Publish hands a record to its lease's key without waiting. Records handed
@@ -382,7 +383,7 @@ func (l *Log) send(lease string, k *key) {
 		l.mu.Unlock()
 		ids, err := l.sendBatch(batch)
 		if !errors.Is(err, ErrDeadline) { // which made no call
-			l.reach.ended(lease, err)
+			l.reach.Load().ended(lease, err)
 		}
 		if err == nil {
 			for i, p := range batch {
@@ -542,7 +543,7 @@ type Records struct {
 	mu      sync.Mutex
 	stopped bool
 	calls   sync.WaitGroup
-	reach   reach
+	reach   atomic.Pointer[reach] // while someone watches (Watch)
 }
 
 // OpenRecords opens the record topic for publishing.
@@ -554,7 +555,7 @@ func openRecords(publish publishFunc, topic string, s Settings, clock func() tim
 	if s.Deadline <= 0 || topic == "" {
 		return nil, fmt.Errorf("settlelog: a topic %q and a deadline of %v", topic, s.Deadline)
 	}
-	return &Records{publish: publish, topic: topic, deadline: s.Deadline, clock: clock, reach: reach{topic: topic}}, nil
+	return &Records{publish: publish, topic: topic, deadline: s.Deadline, clock: clock}, nil
 }
 
 // The record topic's attributes: the authorization a message is keyed by,
@@ -602,7 +603,7 @@ func (r *Records) PublishWithOrigin(authorization, kind, origin string, data []b
 		if err == nil && len(resp.GetMessageIds()) != 1 {
 			err = fmt.Errorf("settlelog: %d message IDs for one record", len(resp.GetMessageIds()))
 		}
-		r.reach.ended(authorization, err)
+		r.reach.Load().ended(authorization, err)
 		if err != nil {
 			p.finish("", err)
 			return

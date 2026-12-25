@@ -25,6 +25,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -151,9 +152,10 @@ func TestAnOwnerOutsideTheRangeIsElsewhere(t *testing.T) {
 }
 
 // lostTopic is a topic of the node's that takes its records or not.
-type lostTopic struct{ lost bool }
+type lostTopic struct{ lost error }
 
-func (l *lostTopic) Lost() bool                  { return l.lost }
+func (l *lostTopic) Watch(func())                {}
+func (l *lostTopic) Lost() error                 { return l.lost }
 func (l *lostTopic) Probe(context.Context) error { return nil }
 
 // TestOnlyANodeWithARangeGoesByItsTopics: with the range the node does not
@@ -181,11 +183,11 @@ func TestOnlyANodeWithARangeGoesByItsTopics(t *testing.T) {
 			if door.Withdrawn() || !p.serving() {
 				t.Errorf("within %q: withdrawn %v, serving %v, with both topics", within, door.Withdrawn(), p.serving())
 			}
-			topic.lost = true
+			topic.lost = context.DeadlineExceeded
 			if ranged := within != ""; door.Withdrawn() != ranged || p.serving() == ranged {
 				t.Errorf("within %q, a topic lost: withdrawn %v, serving %v", within, door.Withdrawn(), p.serving())
 			}
-			topic.lost = false
+			topic.lost = nil
 		}
 		if ranged := within != ""; (p.door.Load() == door) != ranged {
 			t.Errorf("within %q: the health check goes by the front door %v", within, !ranged)
@@ -195,7 +197,8 @@ func TestOnlyANodeWithARangeGoesByItsTopics(t *testing.T) {
 
 // TestANodeThatCannotPublishLeavesTheBalancer: a whole node with a range, for
 // each of its topics. Its calls to one are refused, its health check fails once
-// two leases' or two requests' were, and it serves again once they are taken.
+// two leases' or two requests' were, and it serves again by its probe alone:
+// the topic takes nothing else until it has taken one.
 func TestANodeThatCannotPublishLeavesTheBalancer(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
@@ -203,11 +206,14 @@ func TestANodeThatCannotPublishLeavesTheBalancer(t *testing.T) {
 	ctx := context.Background()
 	for _, name := range []string{"settle-log", "records"} {
 		t.Run(name, func(t *testing.T) {
-			var refused atomic.Bool
+			var refused, probes atomic.Bool // the topic refuses; it takes a probe, and then refuses no more
 			ps, _ := fakePubSub(t, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any,
 				cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 				if p, ok := req.(*pubsubpb.PublishRequest); ok && refused.Load() && p.Topic == "projects/spike/topics/"+name {
-					return status.Error(codes.PermissionDenied, "refused")
+					if p.Messages[0].Attributes[settlelog.ProbeAttr] == "" || !probes.Load() {
+						return status.Error(codes.PermissionDenied, "refused")
+					}
+					refused.Store(false)
 				}
 				return invoker(ctx, method, req, reply, cc, opts...)
 			}))
@@ -242,7 +248,7 @@ func TestANodeThatCannotPublishLeavesTheBalancer(t *testing.T) {
 				}
 				return !healthy(), nil
 			})
-			refused.Store(false)
+			probes.Store(true)
 			eventually(t, time.Minute, "the node serving again", func() (bool, error) { return healthy(), nil })
 		})
 	}

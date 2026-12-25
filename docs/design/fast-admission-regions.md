@@ -207,7 +207,8 @@ has it.
    node publishes a marked message to it every two seconds, which both
    subscriptions acknowledge and hand to no one, and an answer brings it back.
    So the balancer and Python both leave the node, and the others give its
-   shards to owners that can publish. Only a node with `-region-range` does so:
+   shards to owners that can publish. Until they have, its own owner answers
+   what they send it that it has no room, and the node revokes no lease. Only a node with `-region-range` does so:
    with one cell, a fault of the topics leaves every node, and the work has
    nowhere else to go. The range is given only once every node of the cell has
    a release with this rule: an older auditor takes a marked message for a
