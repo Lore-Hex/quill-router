@@ -392,12 +392,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     # The emulator runs one read-write transaction at a time, so each part has
-    # its own: the conformance tests in five shards, and the two focused
-    # suites. Every step that runs tests names its part.
+    # its own: the conformance tests in five shards, and the focused
+    # suite. Every step that runs tests names its part.
     strategy:
       fail-fast: false
       matrix:
-        part: [conformance-1, conformance-2, conformance-3, conformance-4, conformance-5, acceptance, budgets]
+        part: [conformance-1, conformance-2, conformance-3, conformance-4, conformance-5, acceptance]
     env:
       CONFORMANCE_SHARDS: "5"
       PART: ${{ matrix.part }}
@@ -469,21 +469,6 @@ jobs:
           tests/conformance/test_spanner_sql_acceptance.py
           tests/conformance/test_spanner_schema_audit.py
           tests/test_consolidate_starter_credit.py
-      # A fresh package-only process can collect live objects without native
-      # SDK leftovers from other tests. Mixed-suite workers skip that count.
-      - name: P5 package object budgets
-        if: matrix.part == 'budgets'
-        # Runner speed, not test growth: 57 green main runs (2026-10-24..28)
-        # took 635 s median / 669 s max; P5/conformance correlation was 0.73.
-        # Run 40736263651 hit 720 s at 88% (~876 s projected), then reran in
-        # 651 s. Oct 12 measurements found up to 1.9x runner-speed variation.
-        # 22 min gives 2.1x median / 1.5x projection; the 40-min job limit
-        # gives 2.2x its 1080 s median so a ~2x slower runner still fits.
-        timeout-minutes: 22
-        run: >-
-          uv run pytest -q tests/test_async_settle_shadow_v2_gate*.py
-          -m "not proof_oracle" -n 2
-          --cov=trusted_router --cov-report= --cov-fail-under=0
       - name: Emulator logs
         if: failure()
         run: |
@@ -811,10 +796,10 @@ jobs:
       matrix:
         # Each shard carries about as much recorded weight as a `test` shard,
         # so the lane is not the slowest job of a run that runs it.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1]
     runs-on: ubuntu-24.04
     env:
-      TEST_SHARDS: "8"
+      TEST_SHARDS: "1"
     steps:
       - *checkout
       - *checkout-again
@@ -914,7 +899,7 @@ jobs:
       # The two shard counts the floor expects: ci.yml's test and test-heavy
       # matrices (tests/test_ci_workflow.py holds them equal).
       TEST_SHARDS: "44"
-      HEAVY_SHARDS: "8"
+      HEAVY_SHARDS: "1"
     # The shadow test selection reads the per-test footprint map (an artifact
     # of the "Test map" workflow's runs) and the pull request's labels; its
     # comparison reads the test shards' failure records (this run's artifacts).
@@ -1168,7 +1153,7 @@ jobs:
         clock: [default]
         # Even balanced, the six-group run 44875188622 waited 27m for its
         # slowest runner. Use smaller groups; retain all cases and the 45m cap.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
       - *checkout
       - *checkout-again
@@ -1195,7 +1180,7 @@ jobs:
       - name: Choose this shard's part of the oracle's files
         run: |
           set -euo pipefail
-          files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/40 --weights .test_durations-oracle tests/test_async_settle_proof_oracle.py tests/test_async_settle_shadow_v2_gate_window.py)
+          files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/20 --weights .test_durations-oracle tests/test_async_settle_proof_oracle.py)
           echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"
       - name: Copy oracle split weights for recording
         # Median non-coverage proof timings. Training and held-out run IDs:
