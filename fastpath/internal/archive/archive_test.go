@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -158,6 +159,8 @@ func (b *memBucket) List(_ context.Context, prefix, startOffset, endOffset strin
 			CRC32C:     crc32cOf(obj.data),
 		})
 	}
+	// The newest first, so that a reader which goes by the listing's order is seen.
+	slices.SortFunc(out, func(a, b Object) int { return strings.Compare(b.Name, a.Name) })
 	return out, nil
 }
 

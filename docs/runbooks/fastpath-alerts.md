@@ -987,13 +987,13 @@ nodes run.
        curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
          --data-urlencode "filter=metric.type=\"pubsub.googleapis.com/${M%% *}\" AND resource.labels.${M#* }" \
          --data-urlencode "interval.startTime=FROM" --data-urlencode "interval.endTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" |
-         jq -r '.error.message // (.timeSeries[]? | (.metric.labels.operation_type // "seek") as $what | select($what != "get" and $what != "get_iam_policy") | .points[] | select(.value.int64Value != "0") | "\(.interval.endTime) \($what)")'
+         jq -r '.error.message // if [.executionErrors, .unreachable, .nextPageToken] | any(. != null and . != [] and . != "") then "incomplete" else empty end, (.timeSeries[]? | (.metric.labels.operation_type // "seek") as $what | select($what != "get" and $what != "get_iam_policy") | .points[] | select(.value.int64Value != "0") | "\(.interval.endTime) \($what)")'
      done
      ```
 
      Anything else that either prints makes the answer no, whatever the change was
      for. A longer retention, say, does not bring back what had expired before it.
-     It is also no while https://status.cloud.google.com shows an incident of Cloud
+     `incomplete` is no answer: ask again. It is also no while https://status.cloud.google.com shows an incident of Cloud
      Logging, Cloud Monitoring or Pub/Sub that is not over: an empty answer proves
      nothing then. Run the refill again when it is.
    - **Nobody deleted or replaced an object of the archive.** The bucket refuses

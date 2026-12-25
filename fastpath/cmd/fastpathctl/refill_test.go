@@ -616,6 +616,31 @@ func TestRefillOperatorDeclinesWritesNothing(t *testing.T) {
 	}
 }
 
+// The tick is ten minutes older than the sample here, so an archive that is seven
+// minutes behind has not passed it by the margin, and one with no lag has.
+func TestRefillCountsTheArchivesLag(t *testing.T) {
+	open := onShared(t)
+	f := newRefillFixture(t, open)
+	var stderr, stdout bytes.Buffer
+	env := runEnv{
+		now:    func() time.Time { return f.readEndAt },
+		getenv: func(string) string { return "" },
+		in:     strings.NewReader("yes\n"),
+		errOut: &stderr,
+		sampleMetric: func(context.Context, string, string, time.Time) (time.Time, time.Duration, error) {
+			return f.sampledAt, 7 * time.Minute, nil
+		},
+		openBucket: func(context.Context, string) (archive.Bucket, error) { return f.bucket, nil },
+	}
+	code, err := env.run(context.Background(), []string{"-database", refillTestDB, "refill", f.ws, f.ref.LeaseID}, &stdout, open)
+	if code != notDone || err != nil || !strings.Contains(stdout.String(), auditor.ErrRefillArchiveIncomplete.Error()) {
+		t.Fatalf("code=%d err=%v stdout=%q, want the refusal of an archive that is behind", code, err, stdout.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("the operator was asked: %q", stderr.String())
+	}
+}
+
 // A node may run with any skew allowance up to store.MaxSkew, and the command
 // cannot know which.
 func TestRefillTakesNoTickThatANodesOwnSkewMightRefuse(t *testing.T) {
