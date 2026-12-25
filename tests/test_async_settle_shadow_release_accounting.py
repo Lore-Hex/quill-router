@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort import additions
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
@@ -173,7 +173,7 @@ def test_dead_worker_returns_queued_charges_and_fails_fold(monkeypatch):
     entered, die = threading.Event(), threading.Event()
     def fatal():
         entered.set()
-        assert die.wait(HANG)
+        assert die.wait(HOLD)
         raise SystemExit('injected worker death')
     try:
         assert shell.dispatch(fatal)

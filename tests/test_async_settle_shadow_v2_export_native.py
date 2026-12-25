@@ -13,7 +13,7 @@ import pytest
 from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 
 from scripts.async_settle.shadow_v2_live_export import native_io
-from tests.patience import HANG
+from tests.patience import HOLD
 from trusted_router.async_settle_shadow_journal import HEALTH_KIND
 from trusted_router.async_settle_shadow_v2_export import (
     DAY_KINDS,
@@ -427,7 +427,7 @@ def test_object_deadline_still_bounds_a_stalled_worker(monkeypatch):
 
     def exchange(self, method, url, body, headers):
         clock[0] += .3  # The source call outlives the deadline on the reader's clock.
-        release.wait(HANG)
+        release.wait(HOLD)
         return reply()
     monkeypatch.setattr(Lifetime, 'exchange', exchange)
     reader = NativeGenerationRead('bucket', {key: '7'}, io=native_io(), clock=lambda: clock[0],

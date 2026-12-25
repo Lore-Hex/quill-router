@@ -14,7 +14,7 @@ import pytest
 from fastapi import FastAPI
 
 from tests.async_settle_startup_clock import StartupClock
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_shadow_cohort import config
 from tests.test_async_settle_shadow_startup_harness import descriptor, fake_harness
 from trusted_router.services import async_settle_shadow_startup_harness as h
@@ -136,7 +136,7 @@ async def test_client_setup_keeps_listener_available(monkeypatch, setup):
     def stalled(*args, **kwargs):
         worker_ids.append(threading.get_ident())
         entered.set()
-        assert release.wait(HANG), "listener did not answer while setup was blocked"
+        assert release.wait(HOLD), "listener did not answer while setup was blocked"
         raise ValueError("unfinished setup")
     async def begin():
         with pytest.raises(ValueError, match="unfinished setup"):
@@ -175,7 +175,7 @@ async def test_whole_setup_deadline_and_single_worker(monkeypatch):
     def stalled(*args):
         entered.set()
         try:
-            assert release.wait(HANG), "setup deadline did not fire"
+            assert release.wait(HOLD), "setup deadline did not fire"
             raise ValueError("unfinished target")
         finally:
             finished.set()

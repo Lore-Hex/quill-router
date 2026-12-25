@@ -11,7 +11,7 @@ from unittest.mock import Mock, call
 import pytest
 from fastapi import FastAPI
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_drain import healthy
 from trusted_router import async_settle_timing as timing
 from trusted_router.config import Settings
@@ -182,7 +182,7 @@ def test_blocked_refresh_does_not_hold_request_lock(rig, field):
     reader = rig.health if field == 'health' else rig.read
     def blocked(*args):
         entered.set()
-        assert release.wait(HANG)
+        assert release.wait(HOLD)
         return healthy(observed_at=103, worker_heartbeat=103) if field == 'health' else Admission(0, 2)
     reader.side_effect = blocked
     thread = threading.Thread(target=rig.worker.refresh_once)

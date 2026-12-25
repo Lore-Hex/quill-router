@@ -16,7 +16,7 @@ import dns.exception
 import dns.resolver
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from trusted_router.services import mail_domain
 from trusted_router.services.mail_domain import (
     DnspythonLookup,
@@ -159,7 +159,7 @@ def test_no_free_lookup_slot_fails_open_without_queueing(caplog: pytest.LogCaptu
 
     def blocking(_name: str, _rdtype: str, _timeout: float) -> tuple[str, ...]:
         entered.set()
-        release.wait(HANG)
+        release.wait(HOLD)
         return ("10 mx.example.",)
 
     checker = MailDomainChecker(blocking, max_concurrent=1)

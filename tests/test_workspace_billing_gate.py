@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from tests.patience import HANG, no_waiting
+from tests.patience import HANG, HOLD, no_waiting
 from trusted_router import workspace_billing_gate as gate_module
 from trusted_router.config import Settings
 from trusted_router.workspace_billing_gate import (
@@ -204,7 +204,7 @@ def test_width_bounds_the_holders_and_the_rest_wait() -> None:
         with lock:
             inside += 1
             peak = max(peak, inside)
-        release.wait(HANG)
+        release.wait(HOLD)
         with lock:
             inside -= 1
         gate.release(WS, token, width=2)

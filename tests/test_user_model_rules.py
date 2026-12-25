@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
+from tests.patience import HOLD
 from trusted_router.config import Settings
 from trusted_router.services.safe_egress import (
     aassert_public_url,
@@ -257,7 +258,7 @@ async def test_async_resolve_runs_off_the_event_loop(
             # Would block the event loop; return fast so `loop_turned` fails.
             return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
         loop.call_soon_threadsafe(in_worker.set)
-        assert release.wait(HANG_GUARD_SECONDS), "the event loop never turned"
+        assert release.wait(HOLD), "the event loop never turned"
         return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
 
     monkeypatch.setattr(socket, "getaddrinfo", blocking_getaddrinfo)
@@ -312,7 +313,7 @@ async def test_async_resolve_is_bounded_by_a_timeout(
         entered.set()
         loop.call_soon_threadsafe(lookup_started.set)
         try:
-            assert release.wait(HANG_GUARD_SECONDS), "a lookup after the refusal"
+            assert release.wait(HOLD), "a lookup after the refusal"
             return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
         finally:
             exited.set()

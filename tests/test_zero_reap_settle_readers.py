@@ -32,7 +32,7 @@ from tests.fakes.spanner import (
     _ParamTypes,
     make_fake_store,
 )
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_handler import NOW as ASYNC_NOW
 from tests.test_async_settle_handler import _drain_async, call, prepare, row_for
 from tests.test_async_settle_memory import Clock, ParkedThread, writer_clock
@@ -4204,7 +4204,7 @@ def test_expired_drain_worker_does_not_record_abandoned_async_intent(
     def pause_before_record(self: Any, authorization_id: str, *args: Any, **kwargs: Any) -> Any:
         if authorization_id == env.auth.id and not paused_before_record.is_set():
             paused_before_record.set()
-            assert resume_worker_a.wait(timeout=HANG)
+            assert resume_worker_a.wait(timeout=HOLD)
         return orig_record(self, authorization_id, *args, **kwargs)
 
     def run_worker_a() -> tuple[int, str, int]:
@@ -4395,7 +4395,7 @@ def test_zero_reap_concurrent_older_wire_refresh_records_corrected_tokens(
                 else:
                     is_initial = False
             if is_initial:
-                assert mark_committed.wait(timeout=HANG)
+                assert mark_committed.wait(timeout=HOLD)
         return auth
 
     def coordinated_enqueue(
@@ -4409,14 +4409,14 @@ def test_zero_reap_concurrent_older_wire_refresh_records_corrected_tokens(
             outcome = orig_enqueue(self, row, *args, **kwargs)
             assert outcome == storage_gcp_settle_outbox.ENQ_INSERTED
             a_enqueued.set()
-            assert resume_a.wait(timeout=HANG)
+            assert resume_a.wait(timeout=HOLD)
             return outcome
         if row.authorization_id == env.auth.id and tokens == 40:
             assert a_enqueued.wait(timeout=HANG)
             outcome = orig_enqueue(self, row, *args, **kwargs)
             assert outcome == storage_gcp_settle_outbox.ENQ_REFRESHED
             b_refreshed.set()
-            assert resume_b.wait(timeout=HANG)
+            assert resume_b.wait(timeout=HOLD)
             return outcome
         return orig_enqueue(self, row, *args, **kwargs)
 

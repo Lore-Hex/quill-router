@@ -14,7 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_expiry import pins
 from tests.test_async_settle_shadow_health_watchdog import accounting
@@ -307,7 +307,7 @@ async def test_recovery_clock_does_not_expire_the_intermediate_cycle(monkeypatch
     def pending_cycle(*args, **kwargs):
         if args[4].slot == (NOW_US+4_000_000)//2_000_000:
             entered.set()
-            assert release.wait(HANG)
+            assert release.wait(HOLD)
         return publish(*args, **kwargs)
 
     async def wait_with_pending_cycle(*args, **kwargs):

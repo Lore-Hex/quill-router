@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_observation import (
     NOW_US,
@@ -221,7 +221,7 @@ async def test_delivered_publisher_can_submit_before_worker_returns(monkeypatch,
         handle = original(callback, *args, **kwargs)
         if getattr(callback, "__name__", "") == "deliver" and not release.is_set():
             original(scheduled.set)
-            assert release.wait(HANG), "test did not release delivery"
+            assert release.wait(HOLD), "test did not release delivery"
         return handle
     monkeypatch.setattr(svc.loop, "call_soon_threadsafe", held_delivery)
     svc.submit_publisher(job.slot, wall[0])
@@ -253,7 +253,7 @@ async def test_watchdog_releases_never_delivered_reply_and_schedules(monkeypatch
     original = shell.publish_cycle
     def held(*args):
         svc.loop.call_soon_threadsafe(entered.set)
-        assert release.wait(HANG), "test did not release publisher"
+        assert release.wait(HOLD), "test did not release publisher"
         return original(*args)
     monkeypatch.setattr(shell, "publish_cycle", held)
     svc.submit_publisher(job.slot, wall[0])

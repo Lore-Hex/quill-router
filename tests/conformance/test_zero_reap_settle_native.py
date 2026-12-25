@@ -25,7 +25,7 @@ from google.cloud.spanner_v1 import KeySet
 from google.cloud.spanner_v1 import param_types as pt
 
 from tests.conformance.spanner_emulator import emulator_store
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.zero_reap_read_trace import FROZEN_INTENT_INPUT_FIELDS, FROZEN_INTENT_INVALID_INPUTS
 from trusted_router import storage_gcp_settle_outbox
 from trusted_router.config import Settings
@@ -1736,7 +1736,7 @@ def test_native_expired_drain_worker_does_not_record_abandoned_async_intent(
             ) -> Any:
                 if authorization_id == auth.id and not paused_before_record.is_set():
                     paused_before_record.set()
-                    assert resume_worker_a.wait(timeout=HANG)
+                    assert resume_worker_a.wait(timeout=HOLD)
                 return orig_record(self, authorization_id, *args, **kwargs)
 
             def run_worker_a() -> tuple[int, str, int]:
@@ -2042,7 +2042,7 @@ def test_native_zero_reap_concurrent_older_wire_refresh_records_corrected_tokens
                         else:
                             is_initial = False
                     if is_initial:
-                        assert mark_committed.wait(timeout=HANG)
+                        assert mark_committed.wait(timeout=HOLD)
                 return found
 
             def coordinated_enqueue(
@@ -2056,14 +2056,14 @@ def test_native_zero_reap_concurrent_older_wire_refresh_records_corrected_tokens
                     outcome = orig_enqueue(self, row, *args, **kwargs)
                     assert outcome == ENQ_INSERTED
                     a_enqueued.set()
-                    assert resume_a.wait(timeout=HANG)
+                    assert resume_a.wait(timeout=HOLD)
                     return outcome
                 if row.authorization_id == auth.id and tokens == 40:
                     assert a_enqueued.wait(timeout=HANG)
                     outcome = orig_enqueue(self, row, *args, **kwargs)
                     assert outcome == ENQ_REFRESHED
                     b_refreshed.set()
-                    assert resume_b.wait(timeout=HANG)
+                    assert resume_b.wait(timeout=HOLD)
                     return outcome
                 return orig_enqueue(self, row, *args, **kwargs)
 

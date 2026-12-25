@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.fakes.spanner import _FakeSnapshot, make_fake_store
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.test_settle_outbox_drain import _bare_authorization, _outbox, _row, fake_store
 from trusted_router.config import Settings
 from trusted_router.services import settle_outbox_drain as drain
@@ -776,7 +776,7 @@ def test_newer_health_observation_wins(fake_store, monkeypatch):
     def query(self, sql, **kwargs):
         if 'FORCE_INDEX=tr_settle_outbox_unresolved' in sql and clock[0] == 1000.:
             entered.set()
-            assert release.wait(HANG)
+            assert release.wait(HOLD)
         return original(self, sql, **kwargs)
     monkeypatch.setattr(time, 'time', lambda: clock[0])
     monkeypatch.setattr(_FakeSnapshot, 'execute_sql', query)
@@ -1314,7 +1314,7 @@ def test_shutdown_after_claim_leaves_row_leased(fake_store, monkeypatch, concurr
     def slot(outbox, shard, lease, deadline, event, workspace_slots=1, surface=''):
         # Hold other slots at their entry until the first claim sets stop.
         if shard != 0:
-            assert stop.wait(HANG)
+            assert stop.wait(HOLD)
         return original_slot(outbox, shard, lease, deadline, event, workspace_slots, surface)
     monkeypatch.setattr(worker, '_apply_slot', slot)
     claims, applies = [], []

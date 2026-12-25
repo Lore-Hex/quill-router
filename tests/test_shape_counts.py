@@ -32,7 +32,7 @@ from hypothesis import strategies as st
 from tests import test_async_settle_handler as async_harness
 from tests import test_fastpath_heartbeat as beat
 from tests import test_fastpath_pilot_route as pilot
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_handler import env  # noqa: F401 - the async harness's fixture
 from tests.test_fastpath_pilot_route import door  # noqa: F401 - the pilot harness's fixture
 from trusted_router.routes.internal import gateway
@@ -535,7 +535,7 @@ def test_concurrent_starts_start_one_thread(
     def run(_passes: shape_counts._Passes) -> None:
         runs.append(threading.current_thread())
         ran.set()
-        stop_runs.wait(HANG)
+        stop_runs.wait(HOLD)
 
     class _BarrierLock:
         def __init__(self, inner: threading.Lock, barrier: threading.Barrier) -> None:
@@ -1103,7 +1103,7 @@ def test_actual_console_handler_writes_to_stderr_while_daemon_is_held(
     def paused_write(fd: int, data: bytes) -> int:
         if fd == out._fd:
             in_write.set()
-            assert release.wait(HANG)
+            assert release.wait(HOLD)
         return real_write(fd, data)
 
     monkeypatch.setattr(shape_counts.os, "write", paused_write)
@@ -1490,7 +1490,7 @@ def test_concurrent_additions_during_write_preserve_counts_order_and_bound(
     def paused_emit(text: str) -> int:
         written.append(text)
         in_emit.set()
-        assert release_emit.wait(HANG)
+        assert release_emit.wait(HOLD)
         return len(text)
 
     monkeypatch.setattr(shape_counts, "emit", paused_emit)
@@ -1860,7 +1860,7 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
             daemons = [t for t in threading.enumerate() if t.name == "minute-counts"]
             worker_saw_ready.append(len(daemons) == 1 and daemons[0].is_alive() and len(built) == 3)
             worker_started.set()
-            stop.wait(HANG)
+            stop.wait(HOLD)
         monkeypatch.setattr(worker, "run_worker", fake_run_worker)
 
     extra_cfg: dict[str, Any] = {}
@@ -2379,7 +2379,7 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
         writers.append(threading.get_ident())
         if not first_in_write.is_set():
             first_in_write.set()
-            assert release_first.wait(HANG)
+            assert release_first.wait(HOLD)
         written.append(text)
         return len(text)
 
@@ -2922,7 +2922,7 @@ def test_shutdown_skips_last_lines_when_dedicated_settle_worker_outlives_join(
     def stuck_worker(settings: Any, stop: threading.Event, *, cadence: Any = None) -> None:
         worker_threads.append(threading.current_thread())
         entered.set()
-        assert release.wait(HANG)
+        assert release.wait(HOLD)
         shape_counts.LEASED.add("settle wire=async-v1 age=live seq=1")
         added_after.set()
 
@@ -2993,7 +2993,7 @@ def test_shutdown_runs_last_lines_when_dedicated_settle_worker_finishes_within_j
 
     def responsive_worker(settings: Any, stop: threading.Event, *, cadence: Any = None) -> None:
         entered.set()
-        stop.wait(HANG)
+        stop.wait(HOLD)
 
     monkeypatch.setattr(worker, "run_worker", responsive_worker)
 
@@ -3278,7 +3278,7 @@ def test_production_last_lines_wrapper_waits_at_most_shutdown_seconds(
 
     def gated_emit(text: str) -> int:
         in_write.set()
-        assert release.wait(HANG)
+        assert release.wait(HOLD)
         written.append(text)
         return len(text)
 
@@ -4516,7 +4516,7 @@ def test_once_builds_once_under_contention_and_skips_lock_on_fast_path(
         nonlocal calls
         calls += 1
         in_make.set()
-        assert release_make.wait(HANG)
+        assert release_make.wait(HOLD)
         return lambda name: name == "ok"
 
     with monkeypatch.context() as scoped:

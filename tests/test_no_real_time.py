@@ -36,6 +36,7 @@ WAITS = frozenset({
 POSITIONS = {"wait": 0, "join": 0, "result": 0, "settimeout": 0, "timeout": 0, "wait_for": 1, "acquire": 1, "select": 3}
 # These hand a function, and its limit, to somebody else who calls it.
 HAND_OVER = frozenset({"to_thread", "submit", "partial", "run_in_executor", "run_sync"})
+HOLDS = re.compile(r"^_?(?:release|resume|unblock|let_go)")
 WAITER = re.compile(r"(?:^|_)wait(?:_|$)|^_\w*_timeout$")
 LIMIT = re.compile(r"^timeout(?:_s|_seconds)?$")
 WAITING = re.compile(r"\b(?:monotonic|perf_counter|select|wait|join|acquire|sleep|result)\(|\bget\([^)]*timeout")
@@ -148,6 +149,14 @@ def _handed_over(call: ast.Call) -> bool:
                for function, limit in zip(call.args, call.args[1:], strict=False))
 
 
+def _is_hold(call: ast.Call) -> bool:
+    """release.wait(HANG) gives up when those who wait for it do, and lets them through."""
+    holder = getattr(call.func, "value", None)
+    held = getattr(holder, "attr", getattr(holder, "id", ""))
+    limits = [*call.args, *(keyword.value for keyword in call.keywords)]
+    return HOLDS.match(held) is not None and any(isinstance(limit, ast.Name) and limit.id.startswith("HANG") for limit in limits)
+
+
 def _stopwatch(node: ast.Assert) -> bool:
     for part in node.test.values if isinstance(node.test, ast.BoolOp) else [node.test]:
         if isinstance(part, ast.Compare) and any(_number(side) is not None for side in (part.left, *part.comparators)):
@@ -178,6 +187,8 @@ def real_time(source: str) -> list[tuple[int, str]]:
                 found.append((node.lineno, "sleep"))
         elif _short_limit(node, name) or _handed_over(node):
             found.append((node.lineno, "short limit"))
+        elif name == "wait" and _is_hold(node):
+            found.append((node.lineno, "hold with HOLD"))
     return sorted(found)
 
 
@@ -222,6 +233,8 @@ def test_no_test_gains_a_real_time_limit() -> None:
     ("assert perf_counter() - started < 1", "stopwatch"),
     ("assert time.monotonic() < started + 5", "stopwatch"),
     ("item = answers.get(True, 5)", "short limit"),
+    ("assert release.wait(HANG)", "hold with HOLD"),
+    ("self._resume.wait(timeout=HANG)", "hold with HOLD"),
 ])
 def test_it_recognizes_real_time(line: str, kind: str) -> None:
     assert [what for _, what in real_time(f"async def f():\n    {line}\n")] == [kind]
@@ -246,6 +259,7 @@ def test_it_recognizes_real_time(line: str, kind: str) -> None:
     "assert time.monotonic() >= deadline",
     "assert time.monotonic() < started + HANG",
     "count = counts.get(key, 5)",
+    "assert release.wait(HOLD)",
     "subprocess.run(command, timeout=600)",
 ])
 def test_it_leaves_other_lines_alone(line: str) -> None:

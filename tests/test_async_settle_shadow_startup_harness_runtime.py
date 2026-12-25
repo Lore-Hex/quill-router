@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort import additions
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
@@ -370,7 +370,7 @@ async def test_bound_slow_read_keeps_listener_available(monkeypatch):
     read = svc.store.read
     def delayed(*args):
         entered.set()
-        assert release.wait(HANG), "listener did not answer before releasing the read"
+        assert release.wait(HOLD), "listener did not answer before releasing the read"
         return read(*args)
     monkeypatch.setattr(svc.store, 'read', delayed)
     operation = dependency_operations(svc, m)

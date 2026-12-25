@@ -27,6 +27,12 @@ from contextlib import contextmanager
 from typing import Any
 
 HANG = 120.0
+# For the side that holds something back until the test lets go of it:
+#     assert release.wait(HOLD)
+# It outlasts everyone who waits for it. If both gave up after HANG, the end of
+# the hold could let code through that should never have waited, and the test
+# would pass.
+HOLD = 3 * HANG
 _LOOK_AGAIN_SECONDS = 0.005
 
 

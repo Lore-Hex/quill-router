@@ -19,7 +19,7 @@ from google.cloud.spanner_v1.session import Session
 from google.cloud.spanner_v1.types import CommitResponse, PartialResultSet, Transaction
 from google.rpc.error_details_pb2 import RetryInfo
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from trusted_router import storage_gcp_io as io
 from trusted_router.storage_gcp_async_settle_shadow import (
     COUNTER,
@@ -803,7 +803,7 @@ def test_a_maintenance_flush_is_budgeted_from_when_it_runs(sdk_database):
 
     def hold():
         held.set()
-        release.wait(HANG)
+        release.wait(HOLD)
 
     async def run():
         stopped = asyncio.Event()

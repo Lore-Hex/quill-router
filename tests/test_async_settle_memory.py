@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException
 from google.api_core.exceptions import AlreadyExists, DeadlineExceeded
 from pydantic import ValidationError
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_drain import healthy
 from tests.test_async_settle_handler import (
     NOW,
@@ -788,7 +788,7 @@ def test_shutdown_flushes_in_order_with_fresh_context(env, ram, monkeypatch, cap
         original_join(timeout)
     monkeypatch.setattr(writer.thread, "join", join)
     def enqueue(outbox, queued, deadline):
-        assert flush.wait(HANG)
+        assert flush.wait(HOLD)
         assert context.get() is None
         seen.append(queued.authorization_id)
     monkeypatch.setattr(handler, 'enqueue', enqueue)
@@ -815,7 +815,7 @@ def test_shutdown_bound_logs_remaining_once(env, ram, monkeypatch, caplog):
     entered, release = threading.Event(), threading.Event()
     def enqueue(*args):
         entered.set()
-        assert release.wait(HANG)
+        assert release.wait(HOLD)
     monkeypatch.setattr(handler, 'enqueue', enqueue)
     monkeypatch.setattr(memory, 'SHUTDOWN_SECONDS', .02)
     writer = memory.MemoryHandoff(outbox=lambda: SimpleNamespace())

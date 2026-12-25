@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import threading
 
-from tests.patience import HANG, no_waiting, until
+from tests.patience import HANG, HOLD, no_waiting, until
 from trusted_router.analytics_sink import (
     ClickHouseAnalyticsSink,
     NullAnalyticsSink,
@@ -90,7 +90,7 @@ def test_enqueue_returns_immediately_even_when_the_transport_hangs() -> None:
 
     def hanging_transport(_payload: bytes) -> None:
         blocked.set()
-        if not release.wait(timeout=HANG):
+        if not release.wait(timeout=HOLD):
             gave_up.append(True)
 
     sink = ClickHouseAnalyticsSink(
@@ -135,7 +135,7 @@ def test_full_queue_drops_rather_than_blocking() -> None:
     release = threading.Event()
 
     def hanging_transport(_payload: bytes) -> None:
-        release.wait(timeout=HANG)
+        release.wait(timeout=HOLD)
 
     sink = ClickHouseAnalyticsSink(
         url=_UNUSED_URL,

@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
-from tests.patience import HANG, no_waiting
+from tests.patience import HANG, HOLD, no_waiting
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import BootAuthHeader, boot_auth_digest
 from trusted_router.services import speculation_shadow as shadow
@@ -182,7 +182,7 @@ def test_submit_does_not_wait_for_worker_io():
     gave_up = []
     def blocked():
         entered.set()
-        if not release.wait(HANG):
+        if not release.wait(HOLD):
             gave_up.append(True)
     store.ready = blocked
     dispatcher = shadow.Dispatcher(store, "p")

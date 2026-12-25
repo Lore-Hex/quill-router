@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from trusted_router import trust_owner_budget, trust_tier_cli
 
 NOW = datetime(2026, 9, 11, 21, tzinfo=UTC)
@@ -189,7 +189,7 @@ def test_a_stop_is_seen_while_another_worker_is_blocked(monkeypatch: pytest.Monk
         def replicate_workspace_trust_reconciled_through(self, workspace_id: str, *_args: Any, **_kwargs: Any):
             if workspace_id == "ws-0":
                 blocked.set()
-                if not release.wait(HANG):
+                if not release.wait(HOLD):
                     gave_up.append(True)
             return None
 

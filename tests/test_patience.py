@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from tests.patience import HANG, no_waiting
+from tests.patience import HANG, HOLD, no_waiting
 
 
 @pytest.fixture
@@ -46,7 +46,7 @@ def test_other_threads_may_wait_and_everything_is_put_back() -> None:
     def other() -> None:
         begin.wait(HANG)
         waiting.append(True)
-        released.append(release.wait(HANG))
+        released.append(release.wait(HOLD))
 
     thread = threading.Thread(target=other)
     thread.start()

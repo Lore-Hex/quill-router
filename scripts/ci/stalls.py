@@ -42,9 +42,9 @@ MOST = 12
 # default markers leave out every test of the changed files.
 NOTHING_RAN = 5
 # How a command ends that run() interrupted because its time was up: pytest with
-# 2 once it ran its last test and wrote its report, any other as by Ctrl-C. It
-# may also just have ended by itself.
-INTERRUPTED = frozenset({0, 1, 2, NOTHING_RAN, -signal.SIGINT})
+# 2 once it wrote its report, any other as by Ctrl-C. It may also just have
+# passed. 1 is not here: whether or not a report says so, something failed.
+INTERRUPTED = frozenset({0, 2, NOTHING_RAN, -signal.SIGINT})
 
 
 class OutOfTime(Exception):

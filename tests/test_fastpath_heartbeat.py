@@ -29,6 +29,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from tests.fakes.spanner import FakeSpannerDatabase, _ParamTypes, make_fake_store
+from tests.patience import HOLD
 from tests.test_stage_d_heartbeat import NOW, _boot, _boot_auth_header, _json, _literal, _request
 from trusted_router.config import Settings
 from trusted_router.errors import ExpectedHTTPException
@@ -705,7 +706,7 @@ def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest
             advance(0.7)
             return
         second_entered.set()
-        assert release.wait(HANG_GUARD_SECONDS)
+        assert release.wait(HOLD)
 
     def wait(event: threading.Event, timeout: float | None) -> bool:
         waits.append(timeout)
@@ -992,7 +993,7 @@ def test_a_front_door_slower_than_the_budget_is_503(monkeypatch: pytest.MonkeyPa
 
     def block(_n: int, _req: httpx.Request) -> None:
         entered.set()
-        assert release.wait(HANG_GUARD_SECONDS)
+        assert release.wait(HOLD)
 
     def expire(event: threading.Event, timeout: float | None) -> bool:
         waits.append(timeout)
@@ -1133,7 +1134,7 @@ def test_a_held_heartbeat_permit_comes_back_when_its_call_ends(
 
     def block(_n: int, _req: httpx.Request) -> None:
         entered.set()
-        assert release.wait(HANG_GUARD_SECONDS)
+        assert release.wait(HOLD)
 
     def expire(event: threading.Event, timeout: float | None) -> bool:
         assert entered.wait(HANG_GUARD_SECONDS)

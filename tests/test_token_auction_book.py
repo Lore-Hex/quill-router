@@ -29,7 +29,7 @@ from psycopg import sql as pg_sql
 from psycopg_pool import ConnectionPool
 
 import trusted_router.token_auction.book as book_mod
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from trusted_router.token_auction.book import (
     DEFAULT_LAPSE_LIMIT,
     MAX_API_KEY_HASH_BYTES,
@@ -8684,7 +8684,7 @@ def test_outbox_cursor_is_one_pass_not_watermark(
     ) -> None:
         if kind == "order_placed" and order_id == "ord-a":
             inserted_a.set()
-            assert release_a.wait(timeout=HANG), "timed out waiting to release placement A"
+            assert release_a.wait(timeout=HOLD), "timed out waiting to release placement A"
         real_append_event(
             conn,
             kind=kind,
@@ -13219,7 +13219,7 @@ def test_fill_instant_concurrency_with_run_round_and_competing_solo_rounds(
         def _hook_clear_two(bid: Any, asks: Any, **kwargs: Any) -> Any:
             if threading.current_thread().name == "solo-two-1":
                 solo1_holding_offer.set()
-                assert release_solo1.wait(timeout=HANG), "timed out releasing solo-two-1"
+                assert release_solo1.wait(timeout=HOLD), "timed out releasing solo-two-1"
             return orig_clear_solo(bid, asks, **kwargs)
 
         def _solo_worker_1() -> None:
@@ -14227,7 +14227,7 @@ def test_fill_instant_and_run_round_contend_on_offers_only_deterministic(
     def _hook_lock_live_offers(conn: psycopg.Connection[Any], grade: str) -> dict[str, Offer]:
         if threading.current_thread().name == "sched-round":
             sched_before_offers.set()
-            assert release_sched.wait(timeout=HANG), "timed out releasing scheduled round"
+            assert release_sched.wait(timeout=HOLD), "timed out releasing scheduled round"
         return orig_lock_live_offers(conn, grade)
 
     def _hook_clock_timestamp(conn: psycopg.Connection[Any]) -> datetime:
@@ -14240,7 +14240,7 @@ def test_fill_instant_and_run_round_contend_on_offers_only_deterministic(
     def _hook_clear_solo(bid: Any, asks: Any, **kwargs: Any) -> Any:
         if threading.current_thread().name == "solo-round":
             solo_after_offers.set()
-            assert release_solo.wait(timeout=HANG), "timed out releasing solo round"
+            assert release_solo.wait(timeout=HOLD), "timed out releasing solo round"
         return orig_clear_solo(bid, asks, **kwargs)
 
     pool2 = env.make_pool(max_size=2, lock_timeout_ms=30_000)
@@ -15058,7 +15058,7 @@ def test_fill_instant_floor_reads_the_book_after_waiting_for_the_offers(
     def _clear(bid: Any, asks: Any, **kwargs: Any) -> Any:
         if threading.current_thread().name == "solo-first":
             first_holding.set()
-            assert release_first.wait(timeout=HANG), "timed out releasing the first solo round"
+            assert release_first.wait(timeout=HOLD), "timed out releasing the first solo round"
         return orig_clear_solo(bid, asks, **kwargs)
 
     def _run(name: str, target_book: AuctionBook, order_id: str) -> None:
@@ -15811,7 +15811,7 @@ def test_fill_instant_call_that_waits_finds_its_order_ended_by_the_step_it_waite
     def _clear(bid: Any, asks: Any, **kwargs: Any) -> Any:
         if threading.current_thread().name == "solo-first":
             first_holding.set()
-            assert release_first.wait(timeout=HANG), "timed out releasing the first step"
+            assert release_first.wait(timeout=HOLD), "timed out releasing the first step"
         return orig_clear_solo(bid, asks, **kwargs)
 
     def _run(name: str, target_book: AuctionBook, order_id: str) -> None:

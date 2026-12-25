@@ -12,7 +12,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort import additions, config
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
@@ -165,7 +165,7 @@ async def test_stalled_original_read_is_bounded(monkeypatch):
     def blocked(path):
         calls.append(path)
         entered.set()
-        release.wait(HANG)
+        release.wait(HOLD)
         return original(path)
 
     monkeypatch.setattr(module, "read_original", blocked)

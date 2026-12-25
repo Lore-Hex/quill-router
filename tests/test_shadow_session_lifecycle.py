@@ -10,7 +10,7 @@ from google.cloud.spanner_v1.services.spanner.pagers import ListSessionsPager
 from google.cloud.spanner_v1.types import ListSessionsRequest, ListSessionsResponse
 from google.cloud.spanner_v1.types import Session as SessionPB
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_observation import deterministic_scheduler  # noqa: F401
 from tests.test_async_settle_shadow_sdk_retry import sdk_database
@@ -603,7 +603,7 @@ def test_quarantine_between_readiness_and_checkout(inventory, monkeypatch):
     real_create = db.spanner_api.create_session
     def held_create(**kwargs):
         recovery_entered.set()
-        assert release.wait(HANG)
+        assert release.wait(HOLD)
         return real_create(**kwargs)
     db.spanner_api.create_session = held_create
     checks = 0

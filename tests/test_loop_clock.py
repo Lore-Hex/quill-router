@@ -12,7 +12,7 @@ import anyio.to_thread
 import pytest
 
 from tests.loop_clock import HANG_GUARD_SECONDS, skip_waits
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 
 
 def test_waits_take_their_own_time_and_no_more(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -79,7 +79,7 @@ def test_the_clock_stands_still_for_a_function_its_caller_has_left(monkeypatch: 
 
         def held() -> None:
             loop.call_soon_threadsafe(entered.set)
-            assert release.wait(HANG_GUARD_SECONDS)
+            assert release.wait(HOLD)
             over.append(loop.time())
 
         call = asyncio.create_task(asyncio.to_thread(held))
@@ -106,7 +106,7 @@ def test_a_function_whose_caller_left_before_it_began_never_runs(
 
     def held(func: Callable[..., Any], *args: Any) -> Any:
         taken.set()
-        assert release.wait(HANG_GUARD_SECONDS)
+        assert release.wait(HOLD)
         try:
             return func(*args)
         finally:

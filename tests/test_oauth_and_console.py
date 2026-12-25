@@ -24,7 +24,7 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
 
-from tests.patience import HANG, async_until
+from tests.patience import HANG, HOLD, async_until
 from tests.wallet_email_helpers import WalletMailbox
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -2374,7 +2374,7 @@ def test_slow_signup_runs_off_the_event_loop(
     def blocking_signup(self: InMemoryStore, **kwargs: Any) -> Any:
         seen["thread"] = threading.get_ident()
         started.set()
-        assert release.wait(timeout=HANG), "signup ran on the blocked event loop"
+        assert release.wait(timeout=HOLD), "signup ran on the blocked event loop"
         return original(self, **kwargs)
 
     monkeypatch.setattr(InMemoryStore, "signup", blocking_signup)

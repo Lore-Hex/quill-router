@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from tests.fakes.spanner import make_fake_store
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from trusted_router.config import Settings
 from trusted_router.stage_d_policy import (
     PolicyWatermark,
@@ -466,7 +466,7 @@ class BlockingVerifier(FakeVerifier):
         super().verify(document, bundle, **kwargs)
         if not self.gate.is_set():
             self.waiting.set()
-        self.gate.wait(HANG)
+        self.gate.wait(HOLD)
 
 
 def _served_resolver(urls: list[str], watermark: PolicyWatermark,

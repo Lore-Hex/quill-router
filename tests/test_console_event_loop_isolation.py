@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.patience import HANG, async_until
+from tests.patience import HANG, HOLD, async_until
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.console import credits as console_credits
@@ -287,7 +287,7 @@ def test_sync_console_handler_runs_storage_off_loop_and_keeps_heartbeat_alive(
     def blocking_list_api_keys_with_usage(self: InMemoryStore, workspace_id: str) -> Any:
         storage_thread["id"] = threading.get_ident()
         started.set()
-        assert release.wait(timeout=HANG), "console storage ran on the blocked event loop"
+        assert release.wait(timeout=HOLD), "console storage ran on the blocked event loop"
         return original(self, workspace_id)
 
     monkeypatch.setattr(
@@ -341,7 +341,7 @@ def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive
     def blocking_render(*args: Any, **kwargs: Any) -> str:
         render_thread["id"] = threading.get_ident()
         started.set()
-        assert release.wait(timeout=HANG), "Stripe template blocked the event loop"
+        assert release.wait(timeout=HOLD), "Stripe template blocked the event loop"
         return original_render(*args, **kwargs)
 
     monkeypatch.setattr(console_credits, "render_template", blocking_render)

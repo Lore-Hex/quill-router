@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from trusted_router.config import Settings
 from trusted_router.services.email import EmailMessage, EmailService, build_verification_email
 from trusted_router.sns_verify import SnsVerificationError, verify_sns_message
@@ -681,7 +681,7 @@ def test_sns_certificate_fetch_concurrency_fails_closed_without_waiting_workers(
             calls += 1
             if calls == sns_verify._CERT_FETCH_MAX_CONCURRENT:
                 both_started.set()
-        assert release.wait(timeout=HANG)
+        assert release.wait(timeout=HOLD)
         return FakeResponse()
 
     monkeypatch.setattr(sns_verify.httpx, "get", get)

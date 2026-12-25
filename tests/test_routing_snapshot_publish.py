@@ -28,7 +28,7 @@ from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
-from tests.patience import HANG, no_waiting
+from tests.patience import HANG, HOLD, no_waiting
 from trusted_router import catalog_registry
 from trusted_router.config import Settings
 from trusted_router.detached_jws import TrustedKey, b64encode
@@ -403,7 +403,7 @@ def test_a_poll_during_a_compile_answers_compiling_at_once(key) -> None:
 
     def slow() -> CatalogInputs:
         entered.set()
-        assert release.wait(HANG)
+        assert release.wait(HOLD)
         return good()
 
     settings = _settings(key)

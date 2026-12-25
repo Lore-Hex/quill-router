@@ -21,7 +21,7 @@ import pytest
 from google.auth import _helpers, compute_engine
 from google.auth import credentials as ga_credentials
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from trusted_router import storage_gcp_transport_watch as watch
 
 LOGGER = "trusted_router.storage_gcp_transport_watch"
@@ -58,7 +58,7 @@ class _Credentials(ga_credentials.Scoped, ga_credentials.Credentials):
     def refresh(self, request: Any) -> None:
         control = self._control
         control.entered.set()
-        if not control.release.wait(HANG):
+        if not control.release.wait(HOLD):
             raise AssertionError("the test never released the refresh")
         if control.error is not None:
             raise control.error

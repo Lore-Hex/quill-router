@@ -36,7 +36,7 @@ import pytest
 from google.api_core.exceptions import Aborted
 
 from tests import steady_clock
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.shadow_health_cold_start_simulation import (
     PUBLISH_COMMIT_SECONDS,
     START,
@@ -973,7 +973,7 @@ async def test_stall_probe_threads_on_the_real_host():
             while not (sampling.is_set() and watch.wakes["loop"]):
                 await asyncio.sleep(.005)
         blocked_at[0] = time.monotonic()
-        assert unblock.wait(HANG), "the thread probe stopped while the loop thread was blocked"
+        assert unblock.wait(HOLD), "the thread probe stopped while the loop thread was blocked"
         unblocked_at = time.monotonic()
         await recorded(watch.wakes["loop"], unblocked_at)
         held_from = time.monotonic()

@@ -56,6 +56,30 @@ def test_a_stop_of_any_length_costs_at_most_the_cap(read_before_the_tick: bool) 
     assert clock.now() - started == (2 + CAP_SECONDS) * SECOND
 
 
+def test_time_goes_on_after_a_stop_before_the_ticker_runs() -> None:
+    machine = Machine()
+    clock = SteadyClock(machine)
+    machine.passes(7)
+    started = clock.now()
+    machine.passes(0.001)
+    assert clock.now() - started == 0.001 * SECOND
+    clock.tick()
+    machine.passes(0.1)
+    assert clock.now() - started == 0.101 * SECOND
+    assert clock.left_out() == (7 - CAP_SECONDS) * SECOND
+
+
+def test_a_reading_inside_a_tick_does_not_wait_for_it() -> None:
+    # A signal handler or a finalizer may run there, in the ticking thread.
+    machine = Machine()
+    clock = SteadyClock(machine)
+    started = clock.now()
+    machine.passes(7)
+    with clock._writing:
+        assert clock.now() - started == CAP_SECONDS * SECOND
+    assert clock.now() - started == CAP_SECONDS * SECOND
+
+
 def test_the_clock_never_goes_back() -> None:
     machine = Machine()
     clock = SteadyClock(machine)

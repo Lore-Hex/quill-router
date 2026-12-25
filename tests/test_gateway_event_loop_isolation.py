@@ -29,7 +29,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 
-from tests.patience import HANG, async_until
+from tests.patience import HANG, HOLD, async_until
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.internal.gateway import authorize_gateway
@@ -74,7 +74,7 @@ def test_authorize_gateway_does_not_block_event_loop(monkeypatch: pytest.MonkeyP
     def blocking_get_workspace(self: Any, workspace_id: str) -> Any:
         worker_tid["tid"] = threading.get_ident()
         started.set()
-        assert release.wait(timeout=HANG), "worker thread was never released"
+        assert release.wait(timeout=HOLD), "worker thread was never released"
         return original_get_workspace(self, workspace_id)
 
     monkeypatch.setattr(InMemoryStore, "get_workspace", blocking_get_workspace)

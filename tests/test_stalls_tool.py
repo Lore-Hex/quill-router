@@ -139,7 +139,7 @@ def test_a_round_that_ends_before_pytest_began_is_no_failure(repo, monkeypatch, 
 
 
 @pytest.mark.parametrize("in_time", [True, False])
-@pytest.mark.parametrize("status", [-signal.SIGHUP, -signal.SIGKILL, 3, 4])
+@pytest.mark.parametrize("status", [-signal.SIGHUP, -signal.SIGKILL, 1, 3, 4])
 def test_a_pytest_that_dies_is_a_failure(repo, monkeypatch, status, in_time) -> None:
     commit(repo, {"tests/test_new.py": "2"}, {"tests/test_old.py": 2})
 

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from starlette.datastructures import Headers
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_shadow import NOW, context, signer
 from tests.test_async_settle_shadow_cohort import additions, config, fixture, inputs
 from tests.test_async_settle_shadow_observation import event_for, fake_store
@@ -642,7 +642,7 @@ def test_terminal_lock_handshake_returns_before_exact_lock_release(monkeypatch, 
     def holder():
         with real:
             held.set()
-            assert release.wait(HANG)
+            assert release.wait(HOLD)
     owner = threading.Thread(target=holder)
     if lock_name != 'cleanup':
         owner.start()
@@ -697,7 +697,7 @@ def test_refused_dispatch_retains_one_final_c_without_completion(monkeypatch, fa
     entered, release = threading.Event(), threading.Event()
     def block():
         entered.set()
-        assert release.wait(HANG)
+        assert release.wait(HOLD)
     shell.dispatch(block)
     assert entered.wait(HANG)
     try:
@@ -801,7 +801,7 @@ def test_request_threads_never_fold_and_capture_never_validates_contract(monkeyp
     shell, service, _ = installed()
     ctx = context()
     entered, release = threading.Event(), threading.Event()
-    shell.dispatch(lambda: (entered.set(), release.wait(HANG)))
+    shell.dispatch(lambda: (entered.set(), release.wait(HOLD)))
     assert entered.wait(HANG)
     calls = []
     codes = {Schema.__call__.__code__: 'contract', type(service.port).fold_counts.__code__: 'fold',
@@ -876,7 +876,7 @@ def test_worker_death_retains_open_checkpoint_hwm_debt_and_refuses_terminal(monk
     entered, die = threading.Event(), threading.Event()
     def fatal():
         entered.set()
-        assert die.wait(HANG)
+        assert die.wait(HOLD)
         raise SystemExit('injected worker death')
     try:
         assert shell.dispatch(fatal)

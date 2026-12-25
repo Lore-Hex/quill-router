@@ -49,9 +49,20 @@ class SteadyClock:
         self._tick = (real(), 0, _CAP)
 
     def now(self) -> int:
-        seen, left_out, cap = self._tick
+        seen, left_out, cap = tick = self._tick
         now = self._real()
-        return now - left_out - max(0, now - seen - cap)
+        stopped = now - seen - cap
+        if stopped <= 0:
+            return now - left_out
+        # Whoever reads first after a stop ends it there. Until the ticker runs,
+        # the clock would stand still, and what one measured would take no time.
+        if self._writing.acquire(False):
+            try:
+                if self._tick is tick:
+                    self._tick = (now, left_out + stopped, cap)
+            finally:
+                self._writing.release()
+        return now - left_out - stopped
 
     def left_out(self) -> int:
         """How far this clock is behind the real one: the stops so far."""

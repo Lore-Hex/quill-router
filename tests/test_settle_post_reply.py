@@ -19,7 +19,7 @@ import pytest
 
 from clickhouse.ingest_operational_outbox import OperationalOutboxRow, drain_once
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
-from tests.patience import HANG, no_waiting
+from tests.patience import HANG, HOLD, no_waiting
 from tests.test_operational_analytics import _Source, _Writer
 from tests.test_settle_outbox_drain import (
     _make_key,
@@ -264,7 +264,7 @@ def test_stalled_or_failing_writes_do_not_hold_the_reply(
 
     def blocked(*args: Any, **kwargs: Any) -> Any:
         entered.set()
-        release.wait()  # without a limit, or its end would let a reply through that waits for this write
+        assert release.wait(HOLD), "test did not release stalled write"
         if fail:
             raise TimeoutError("simulated write deadline")
         return original(*args, **kwargs)
@@ -497,7 +497,7 @@ def test_full_executor_submission_does_not_wait_for_a_slot(
     release = threading.Event()
 
     def stalled() -> None:
-        assert release.wait(HANG)
+        assert release.wait(HOLD)
 
     try:
         for _ in range(post_commit.MAX_IN_FLIGHT):
@@ -598,7 +598,7 @@ def test_app_shutdown_drops_queue_and_rejects_later_submissions(
 
     def blocked() -> None:
         entered.wait(timeout=HANG)
-        assert release.wait(HANG)
+        assert release.wait(HOLD)
 
     def queued() -> None:
         ran.append("queued")

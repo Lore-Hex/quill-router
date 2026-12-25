@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import threading
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from trusted_router.storage import InMemoryStore
 
 
@@ -28,7 +28,7 @@ class _PausingEvents(set[str]):
         if item == self._watched and not self._parked_once:
             self._parked_once = True
             self._parked.set()
-            self._resume.wait(timeout=HANG)
+            self._resume.wait(timeout=HOLD)
         return super().__contains__(item)
 
 

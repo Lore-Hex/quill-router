@@ -45,7 +45,7 @@ import anyio
 import httpx
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.route_inventory import effective_routes
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -349,7 +349,7 @@ def test_blocked_broadcast_store_read_does_not_freeze_health(
             # or relying on a race between two short wall-clock deadlines.
             assert observed["thread"] != loop_thread, "Store read ran on the event loop"
             loop.call_soon_threadsafe(started.set)
-            observed["released_while_blocked"] = release.wait(timeout=HANG)
+            observed["released_while_blocked"] = release.wait(timeout=HOLD)
             return original(self, workspace_id)
 
         monkeypatch.setattr(InMemoryStore, "list_broadcast_destinations", blocking_list)

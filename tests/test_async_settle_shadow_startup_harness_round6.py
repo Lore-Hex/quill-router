@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi import FastAPI
 
-from tests.patience import HANG
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort import additions, config
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
@@ -51,7 +51,7 @@ async def test_logging_setup_does_not_hold_listener(monkeypatch):
         logging._acquireLock()
         try:
             entered.set()
-            answered.wait(HANG)
+            answered.wait(HOLD)
         finally:
             released.set()
             logging._releaseLock()
@@ -189,7 +189,7 @@ def test_queue_retains_only_charged_completion_fields(monkeypatch):
     entered, release = threading.Event(), threading.Event()
     def hold():
         entered.set()
-        release.wait(HANG)
+        release.wait(HOLD)
     shell.dispatch(hold)
     assert entered.wait(HANG)
     captured = []
