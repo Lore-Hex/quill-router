@@ -1046,8 +1046,8 @@ func (f *peersFixture) withdrawn(t *testing.T) {
 }
 
 // TestTheRowGetsTheStatesInTheOrderWanted: the row is written the latest
-// state wanted when Run writes, and a state wanted while a write is under
-// way is written after it, so the row ends at the latest.
+// state wanted when Run writes, unless it says so already, and a state wanted
+// while a write is under way is written after it, so the row ends at the latest.
 func TestTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
 	endsWithinAMinute(t)
 	ctx := context.Background()
@@ -1057,8 +1057,8 @@ func TestTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
 	f.owners.unreachable["node-b"], f.owners.unreachable["node-c"] = false, false
 	f.door.probe(ctx)
 	f.door.write(ctx)
-	if got := f.node.written(); !slices.Equal(got, []string{store.Serving}) {
-		t.Fatalf("withdrawn and serving again before Run wrote: %v", got)
+	if got := f.node.written(); len(got) != 0 {
+		t.Fatalf("withdrawn and serving again before Run wrote, with a row that says serving: %v", got)
 	}
 
 	f = newPeers(t)
