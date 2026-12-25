@@ -165,9 +165,11 @@ def fetch() -> ProviderPricingResult:
             continue
         prompt = _dollars_per_m_to_micro_per_m(pricing.get("prompt"))
         completion = _dollars_per_m_to_micro_per_m(pricing.get("completion"))
-        if prompt is None or completion is None:
-            continue
         cached = _dollars_per_m_to_micro_per_m(pricing.get("input_cache_read"))
+        # Chutes states a cached price for every model. Without it, cached
+        # tokens would be charged as fresh input, so half a price is none.
+        if prompt is None or completion is None or cached is None:
+            continue
         prices[model_id] = ModelPrice(
             prompt_micro_per_m=prompt,
             completion_micro_per_m=completion,

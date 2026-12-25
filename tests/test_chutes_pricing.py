@@ -205,14 +205,12 @@ def test_bad_prices_do_not_poison_other_models(
     assert model_id in chutes._DISCOVERED_MANIFEST_ROWS
     chutes.write_provider_manifest(result)
     published = _manifest_rows(path)[model_id]
-    if field == "input_cache_read":
-        assert result.prices[model_id].tiers[0].prompt_cached_micro_per_m is None
-        assert "cached_input_token_price_per_m" not in published
-    else:
-        assert model_id not in result.prices
-        assert published["routable"] is False
-        assert published["routable_reason"] == "awaiting-price"
-        assert "input_token_price_per_m" not in published
+    # Chutes states all three for every model: without the cached one, cached
+    # tokens would cost as much as fresh input.
+    assert model_id not in result.prices
+    assert published["routable"] is False
+    assert published["routable_reason"] == "awaiting-price"
+    assert "input_token_price_per_m" not in published
 
 
 def test_each_fetch_replaces_discovery_and_exact_upstream_state(
