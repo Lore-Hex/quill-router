@@ -3304,7 +3304,23 @@ edge does not answer yet.
    ("Go on to step 11 ..."), of a counted day of step 10 that began after 1 had
    passed and after 2's size had begun, on the releases that still run. A day
    that counted while a tenth was marked, or on an earlier release, is not the
-   one. The route is still at weight `100`.
+   one. A case that 1 got since the day began does not start it again, once it
+   passes on those releases with no change of their code; nor does a release that
+   changes nothing on the path compared, or a node replaced (section 8.1 of the
+   design). Step 5's `nodes.txt` lists the nodes that live, so take the addresses
+   from the network's flow log instead, over ten minutes at each end of the day
+   and ten after each node came. The names in it are those of every node that
+   served in the day:
+
+   ```bash
+   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/compute.googleapis.com%2Fvpc_flows"
+     AND jsonPayload.dest_instance.vm_name=~"^tr-fastpath-[0-9]+$"
+     AND timestamp>="2026-12-24T12:20:00Z" AND timestamp<"2026-12-24T12:30:00Z"' \
+     --project=quill-cloud-proxy --limit=1000000 \
+     --format='value(jsonPayload.connection.dest_ip,jsonPayload.dest_instance.vm_name)' | sort -u >> nodes.txt) || exit 1
+   ```
+
+   The route is still at weight `100`.
 4. No router is read-only: such a router publishes a policy that names nobody,
    and the edge would answer in turns with whichever policy came last.
 

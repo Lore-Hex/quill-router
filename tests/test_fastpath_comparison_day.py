@@ -2497,10 +2497,13 @@ def test_a_process_that_passed_settles_has_totals_within_ten_minutes(
     assert _read_settle_size(lines)["whole"]
 
 
-@pytest.mark.parametrize(("first", "whole"), [(10, True), (11, False)])
-def test_a_process_that_started_at_a_sizes_end_has_totals_within_ten_minutes_too(first: int, whole: bool) -> None:
-    """Its first ten minutes go on after the size."""
-    began = SETTLE_SIZE_END - 5 * MINUTE
+@pytest.mark.parametrize(("began", "first", "whole"), [
+    (SETTLE_SIZE_END - 5 * MINUTE, 10, True), (SETTLE_SIZE_END - 5 * MINUTE, 11, False),
+    (SETTLE_SIZE_END - 1, 11, False), (SETTLE_SIZE_END, 11, True)])
+def test_a_process_that_started_at_a_sizes_end_has_totals_within_ten_minutes_too(
+    began: int, first: int, whole: bool
+) -> None:
+    """Its first ten minutes go on after the size. One that started at the end or later is not of it."""
     lines = [*_settle_size(), *(_line(began + at * MINUTE, "b2", of="settle", held_back={}, answered=5)
                                 for at in range(first, 18))]
     passes = {"a1": A1_PASSES, "b2": _passes(began, began, began + 18 * MINUTE)}

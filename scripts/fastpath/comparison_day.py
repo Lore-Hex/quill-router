@@ -454,7 +454,7 @@ def passes_faults(passes: Mapping[str, Passes], totals: Mapping[str, Sequence[Li
         # The files begin twelve minutes before the size, and a process may have started since.
         first = max(began, start - SILENT)
         until = min(max(written["passes"] + written["totals"]), end)
-        if until < first:
+        if until < first or began >= end:
             continue
         for of, times in written.items():
             due = [first, *(at for at in times if first <= at <= until), until]
