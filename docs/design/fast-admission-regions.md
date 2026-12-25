@@ -174,7 +174,12 @@ has it.
    fills the other's page. An auditor refuses a lease of another region, and
    pages. A read of one lease by its key is not bound by this: a front door
    that takes a terminal, the drain log's append and the stager of records all
-   read leases of either region.
+   read leases of either region. What a person does about that page with two
+   cells is written, and reviewed as this is, before the second cell's first
+   node starts. A subscription on the other cell's topic leaves its own cell's
+   records unread with no page about them. Once it is put right it has only
+   what comes from then on, and a lease that is closed after that lacks what
+   came before.
 4. **The jobs that look at the whole database run in one cell**, the first of
    the configured ones: the fleet audit, the record comparison, the sweep that
    retires authorizations and the one that cleans up after it. They stop while
@@ -317,7 +322,7 @@ front door published there may be the one that the other cell's work waits for.
 | 5 | Section 5's code, with one cell configured | a full review of each change | the release before |
 | 6 | The hourly gates, `close_off.py` and the alerts take cells. The firewall and the second release bucket | 5 on every node, read from each process | nothing uses them yet |
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |
-| 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, and the rule below | the cell is given up as section 7 says |
+| 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, the runbook's part for two cells of `record_of_other_region` (section 5, 3), and the rule below | the cell is given up as section 7 says |
 | 9 | The load run | a week of 8 with nothing paged | stop it |
 | 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, and the balancer's behaviour measured | out of both |
 | 11 | The first planned day | a week of 10 | turn it round |

@@ -128,7 +128,7 @@ page names does not change.
 | `unreadable_record` | The auditor cannot read a record. | Turn the workspace off. Keep the archive's copy of the message for the fix. |
 | `unappliable_record` | The auditor cannot apply a record, or a row of a draining lease's drain log. | A record: as `unreadable_record`. A drain-log row: the rows before it are booked, and it and those after it wait, as do the lease's reaps and its close. [The auditor's own line](#the-auditors-own-lines) says what is wrong with the row. Find why the row and its hold in `tr_lease_hold` disagree before changing either. Once they agree, restart the lease's auditor, which reads both again. |
 | `record_of_no_lease` | A record names a lease the store does not have. | As `unreadable_record`. |
-| `record_of_other_region` | An auditor got a record of a lease whose region is not its own. The subject names the lease. It books nothing of that lease and acknowledges each of its records. | Turn the workspace off. Then [make every node's settings name one region](#a-record-of-another-region). |
+| `record_of_other_region` | An auditor got a record of a lease whose region is not its own. The subject names the lease. It books nothing of that lease and acknowledges each of its records. | There is one region today, so a node runs with another `-region` than us-central1. Find it by its settings (`tr '\0' ' ' < /proc/$(systemctl show -p MainPID --value fastpath)/cmdline`) and stop it. Its leases then stay as they are: no auditor of us-central1 closes a lease of another region. Turn nothing else off, and book or close none of them by hand: each has to be reconciled first with all of its records in the archives. What to do with two regions is written before the second one's first node starts (`docs/design/fast-admission-regions.md`, section 5). |
 | `unknown_record_kind` | The stager dropped a record topic message of no kind it knows. | A node on another release is one cause: check that every node runs the pinned release (`fastpath-deploy.md`). |
 | `full_record_of_no_authorization` | The stager dropped a full record that was empty or whose authorization names no lease. | Read the subject's records. A winner that needed the record leaves its pack's work waiting, and `pending_work_overdue` follows. |
 | `full_record_of_no_lease` | The stager dropped a full record of a lease the store does not have: never granted, or gone seven days after its close with its work done. | The second is the normal end of a redelivery. Otherwise as `full_record_of_no_authorization`. |
@@ -231,32 +231,6 @@ What to check:
    rows only among the first 100 closed leases not yet retired, in lease id
    order, so a kept lease past those 100 is not named until earlier ones
    retire.
-
-## A record of another region
-
-`record_of_other_region` says that a node's settings name two regions, or that
-a subscription is on another region's topic. It does not say which node. Until
-that is found, more records are acknowledged and not booked, of other leases
-too, and most of them without a line: an auditor that has told of a lease is
-silent about it for ten minutes.
-
-1. Read the `-region`, `-topics` and `-subscriptions` of every fast path node,
-   whichever of them wrote the line (`tr '\0' ' ' < /proc/$(systemctl show -p
-   MainPID --value fastpath)/cmdline`). All three have to be of one region.
-   us-central1's are `settle-log,records` and `auditor,stager`.
-2. Read the topic that each of those subscriptions is on (`gcloud pubsub
-   subscriptions describe NAME --project=quill-cloud-proxy
-   --format='value(topic)'`). It has to be the one of the same region.
-3. Stop every node that fails step 1, and every node that takes from a
-   subscription that fails step 2: each member of that subscription
-   acknowledges what it refuses, not the one alone that told of it.
-4. List every lease that any node has told of under this kind since the oldest
-   of the stopped nodes began. The page is one of them: it comes at most once in
-   five minutes.
-5. For each, turn its workspace off, and keep the archive's copy of all of the
-   lease's records, from the archive of each topic that a stopped node
-   published to or took from. Reconcile all of them before the workspace is
-   turned on again.
 
 ## Commit budgets, quarantine and repeated commit failures
 
