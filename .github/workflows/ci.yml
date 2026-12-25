@@ -433,7 +433,7 @@ jobs:
         with:
           node-version-file: ".node-version"
       - name: Install npm deps
-        run: scripts/ci/fetch.sh npm ci
+        run: scripts/ci/fetch.sh npm ci --ignore-scripts
       - name: TypeScript build (verify the committed .js matches its .ts)
         run: |
           npx tsc
@@ -1097,7 +1097,7 @@ jobs:
         with:
           node-version-file: ".node-version"
       - name: Install npm deps
-        run: scripts/ci/fetch.sh npm ci
+        run: scripts/ci/fetch.sh npm ci --ignore-scripts
       - name: Install Playwright Chromium
         # Chromium's libraries come from Ubuntu. The runner image also lists
         # Microsoft's package server, and apt fails whenever that one is down.
@@ -1140,7 +1140,7 @@ jobs:
         with:
           node-version-file: ".node-version"
       - name: Install npm deps
-        run: scripts/ci/fetch.sh npm ci
+        run: scripts/ci/fetch.sh npm ci --ignore-scripts
       - name: Install Playwright Chromium
         # Chromium's libraries come from Ubuntu. The runner image also lists
         # Microsoft's package server, and apt fails whenever that one is down.

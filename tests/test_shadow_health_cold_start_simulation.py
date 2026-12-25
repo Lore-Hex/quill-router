@@ -35,6 +35,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from google.api_core.exceptions import Aborted
 
+from tests import steady_clock
 from tests.patience import HANG
 from tests.shadow_health_cold_start_simulation import (
     PUBLISH_COMMIT_SECONDS,
@@ -59,6 +60,14 @@ from trusted_router.async_settle_shadow_v2_a1_health import (
     validate_publisher_traces,
 )
 from trusted_router.async_settle_shadow_v2_schema import POLICY
+
+
+@pytest.fixture(autouse=True)
+def every_second_counts():
+    """The probes look for the very stops that the suite's clock leaves out, on
+    a clock they compare with time.time and with another process's."""
+    with steady_clock.every_second_counts():
+        yield
 
 
 def test_fifo_no_reader_barging_and_locks_last_through_empty_commit():
@@ -559,8 +568,10 @@ print(repr(wakes))
 class HostProbe:
     """A sleeper in a process of its own, which only the host can make wake late.
 
-    Its monotonic clock is the system's, as in this process, so its wakes are
-    counted from the same boundary. Closing its stdin stops it.
+    Its monotonic clock is the system's, and so is this process's, less the
+    stops that tests/steady_clock.py left out before the test: stop() takes
+    those off its wakes, so they are counted from the same boundary. Closing its
+    stdin stops it.
     """
 
     def __init__(self):
@@ -580,7 +591,8 @@ class HostProbe:
             out, _ = self.process.communicate(timeout=HANG)
         finally:
             self.close()
-        return ast.literal_eval(out)
+        behind = steady_clock.left_out()
+        return [(woke-behind, late) for woke, late in ast.literal_eval(out)]
 
     def close(self):
         """Kill and reap it if it still runs, and close its pipes; safe to repeat."""

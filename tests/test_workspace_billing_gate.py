@@ -81,6 +81,19 @@ def _acquire(gate: FifoKeyedGate, subject: str = WS, **overrides: Any) -> tuple[
     return gate.acquire(subject, **options)
 
 
+def _pass_through(gate: FifoKeyedGate, subject: str = WS, **overrides: Any) -> threading.Thread:
+    """A started caller that waits for the slot and gives it straight back."""
+
+    def caller() -> None:
+        token, passed = _acquire(gate, subject, **overrides)
+        assert token is not None and passed.held
+        gate.release(subject, token, width=1)
+
+    thread = threading.Thread(target=caller)
+    thread.start()
+    return thread
+
+
 def test_a_free_slot_is_taken_at_once_and_the_entry_goes_when_it_is_given_back() -> None:
     gate = FifoKeyedGate()
     token, passed = _acquire(gate)
@@ -160,21 +173,15 @@ def test_a_first_caller_counts_toward_the_same_waiter_cap() -> None:
     gate = FifoKeyedGate()
     holder, _ = _acquire(gate)
     assert holder is not None
-    done = threading.Event()
-    parked = [
-        threading.Thread(target=lambda: (_acquire(gate, max_waiters=2), done.wait(HANG)))
-        for _ in range(2)
-    ]
-    for thread in parked:
-        thread.start()
+    parked = [_pass_through(gate, max_waiters=2) for _ in range(2)]
     _until(lambda: gate.waiting(WS) == 2)
     # Going first is an order, not extra room: the cap is the workspace's.
     token, passed = _acquire(gate, max_waiters=2, first=True)
     assert token is None and passed.outcome == WAITERS_FULL and passed.queued == 2
     gate.release(WS, holder, width=1)
-    done.set()
     for thread in parked:
         thread.join(timeout=HANG)
+    assert (gate.total_waiting(), gate.subjects()) == (0, 0)
 
 
 def test_width_bounds_the_holders_and_the_rest_wait() -> None:
@@ -240,13 +247,7 @@ def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once() 
     gate = FifoKeyedGate()
     holder, _ = _acquire(gate)
     assert holder is not None
-    done = threading.Event()
-    waiters = [
-        threading.Thread(target=lambda: (_acquire(gate, max_waiters=2), done.wait(HANG)))
-        for _ in range(2)
-    ]
-    for thread in waiters:
-        thread.start()
+    waiters = [_pass_through(gate, max_waiters=2) for _ in range(2)]
     _until(lambda: gate.waiting(WS) == 2)
     token, passed = _acquire(gate, max_waiters=2)
     assert token is None
@@ -254,9 +255,9 @@ def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once() 
     assert passed.wait_seconds == 0.0
     assert gate.waiting(WS) == 2
     gate.release(WS, holder, width=1)
-    done.set()
     for thread in waiters:
         thread.join(timeout=HANG)
+    assert (gate.total_waiting(), gate.subjects()) == (0, 0)
 
 
 def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocked() -> None:
@@ -267,22 +268,16 @@ def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocke
         # A held workspace never delays another workspace's free slot.
         assert token is not None and passed.outcome == FREE
         holders[subject] = token
-    done = threading.Event()
-    parked = [
-        threading.Thread(target=lambda s=subject: (_acquire(gate, s), done.wait(HANG)))
-        for subject in ("ws-a", "ws-b")
-    ]
-    for thread in parked:
-        thread.start()
+    parked = [_pass_through(gate, subject) for subject in ("ws-a", "ws-b")]
     _until(lambda: gate.total_waiting() == 2)
     token, passed = _acquire(gate, "ws-c")
     assert token is None and passed.outcome == WAITERS_FULL
     assert gate.waiting("ws-c") == 0
     for subject, held in holders.items():
         gate.release(subject, held, width=1)
-    done.set()
     for thread in parked:
         thread.join(timeout=HANG)
+    assert (gate.total_waiting(), gate.subjects()) == (0, 0)
 
 
 def test_the_map_is_bounded_and_a_caller_past_it_runs_ungated() -> None:

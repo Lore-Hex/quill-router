@@ -1,0 +1,79 @@
+"""scripts/ci/stalls.py: which changed test files it runs, and what it will not pass."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from scripts.ci import stalls
+from tests.test_no_real_time import ALLOWED
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(stalls, "ROOT", tmp_path)
+    git(tmp_path, "init", "-q")
+    commit(tmp_path, {"tests/test_old.py": "1", "tests/test_same.py": "1"}, {"tests/test_old.py": 2})
+    return tmp_path
+
+
+def git(repo: Path, *args: str) -> None:
+    subprocess.run(  # noqa: S603 - fixed git commands
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=repo, check=True)  # noqa: S607
+
+
+def commit(repo: Path, files: dict[str, str], allowed: dict[str, int]) -> None:
+    files = {**files, "tests/test_no_real_time.py": f"ALLOWED: dict[str, int] = {allowed!r}\n"}
+    for name, text in files.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "change")
+
+
+def main(monkeypatch: pytest.MonkeyPatch) -> tuple[int, list[str]]:
+    """main() for a pull request on HEAD^, and what it would have run."""
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **_: object) -> int:
+        commands.append(command)
+        report = next(arg for arg in command if arg.startswith("--junitxml=")).partition("=")[2]
+        Path(report).write_text('''<testsuites><testsuite>
+            <testcase classname="tests.test_new" name="a"/>
+            <testcase classname="tests.test_new_too" name="a"><skipped/></testcase>
+            </testsuite></testsuites>''')
+        return 0
+
+    monkeypatch.setattr(stalls, "run", run)
+    monkeypatch.setattr("sys.argv", ["stalls.py", "--seed", "1", "--changed-since", "HEAD^"])
+    status = stalls.main()
+    return status, [arg for command in commands for arg in command if arg.startswith("tests/")]
+
+
+def test_it_runs_the_changed_files_that_were_not_excused_before(repo, monkeypatch, capsys) -> None:
+    commit(repo, {"tests/test_new.py": "2", "tests/test_café.py": "2", "tests/test_old.py": "2",
+                  "tests/helper.py": "2"}, {"tests/test_old.py": 1})
+    status, files = main(monkeypatch)
+    assert (status, files) == (0, ["tests/test_café.py", "tests/test_new.py", "tests/test_no_real_time.py"])
+    assert "still wait in real time: tests/test_old.py" in capsys.readouterr().out
+
+
+def test_it_names_the_files_that_were_skipped_whole(repo, monkeypatch, capsys) -> None:
+    commit(repo, {"tests/test_new.py": "2", "tests/test_new_too.py": "2"}, {"tests/test_old.py": 2})
+    assert main(monkeypatch)[0] == 0
+    assert "every test was skipped here: tests/test_new_too.py\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("allowed", [{"tests/test_old.py": 3}, {"tests/test_old.py": 2, "tests/test_new.py": 1}])
+def test_nobody_may_excuse_more(repo, monkeypatch, capsys, allowed) -> None:
+    commit(repo, {"tests/test_new.py": "2"}, allowed)
+    assert main(monkeypatch) == (1, [])
+    assert "may only shrink" in capsys.readouterr().out
+
+
+def test_it_reads_the_list_of_this_checkout() -> None:
+    source = Path(__file__).with_name("test_no_real_time.py").read_text(encoding="utf-8")
+    assert stalls.excuses(source) == ALLOWED != {}

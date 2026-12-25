@@ -13,7 +13,8 @@ request that has nothing to do with it. Three things are counted:
 Use tests/patience.py instead: HANG as the limit, until() to look again. To show
 that something takes time, or runs out of it, give the code a clock and move it.
 
-ALLOWED holds what was there when this test was written, and may only shrink.
+ALLOWED holds what was there when this test was written, and may only shrink:
+scripts/ci/stalls.py compares it with the base of a pull request.
 """
 
 from __future__ import annotations
@@ -33,8 +34,10 @@ WAITS = frozenset({
 })
 # Where the limit is, for the calls that take it without a name.
 POSITIONS = {"wait": 0, "join": 0, "result": 0, "settimeout": 0, "timeout": 0, "wait_for": 1}
-CLOCK = re.compile(r"\b(?:monotonic|perf_counter|time\.time)\(\)")
-DURATION = re.compile(r"\b(?:elapsed|took)\b")
+# These hand a function, and its limit, to somebody else who calls it.
+HAND_OVER = frozenset({"to_thread", "submit", "partial", "run_in_executor", "run_sync"})
+CLOCK = re.compile(r"(?<![\w.])(?:time\.)?(?:monotonic|perf_counter|time\.time)\(\)")
+DURATION = re.compile(r"\b(?:elapsed|took)\b|(?<![.\w])waited\b")
 
 ALLOWED: dict[str, int] = {
     "tests/conformance/test_fastpath_faults_native.py": 1,
@@ -49,13 +52,12 @@ ALLOWED: dict[str, int] = {
     "tests/test_async_settle_handler.py": 1,
     "tests/test_async_settle_memory.py": 1,
     "tests/test_async_settle_shadow_nonblocking_recovery.py": 7,
-    "tests/test_async_settle_shadow_observation.py": 1,
     "tests/test_async_settle_shadow_observation_owner_r6.py": 1,
     "tests/test_async_settle_shadow_observation_r11.py": 1,
     "tests/test_async_settle_shadow_owner_stall.py": 4,
     "tests/test_async_settle_shadow_release_accounting.py": 2,
     "tests/test_async_settle_shadow_runtime_stop.py": 3,
-    "tests/test_async_settle_shadow_sdk_retry.py": 4,
+    "tests/test_async_settle_shadow_sdk_retry.py": 3,
     "tests/test_async_settle_shadow_startup_harness_round4.py": 4,
     "tests/test_async_settle_shadow_startup_harness_round6.py": 2,
     "tests/test_async_settle_shadow_v2_activation.py": 1,
@@ -115,7 +117,11 @@ def _short_limit(call: ast.Call, name: str) -> bool:
 
 
 def _handed_over(call: ast.Call) -> bool:
-    """asyncio.to_thread(event.wait, 5): the limit goes with the function."""
+    """asyncio.to_thread(event.wait, 5) or (queue.get, timeout=5): the limit goes
+    with the function."""
+    if getattr(call.func, "attr", getattr(call.func, "id", "")) in HAND_OVER and any(
+            keyword.arg == "timeout" and 0 < (_number(keyword.value) or 0) < MINUTE for keyword in call.keywords):
+        return True
     return any(isinstance(function, ast.Attribute) and function.attr in POSITIONS
                and 0 < (_number(limit) or 0) < MINUTE
                for function, limit in zip(call.args, call.args[1:], strict=False))
@@ -139,7 +145,8 @@ def real_time(source: str) -> list[tuple[int, str]]:
             continue
         name = getattr(node.func, "attr", getattr(node.func, "id", ""))
         if name == "sleep" and ast.unparse(node.func) in {"time.sleep", "asyncio.sleep", "sleep"}:
-            if node.args and _number(node.args[0]) != 0:
+            pause = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "delay"), None)
+            if pause is not None and _number(pause) != 0:
                 found.append((node.lineno, "sleep"))
         elif _short_limit(node, name) or _handed_over(node):
             found.append((node.lineno, "short limit"))
@@ -167,10 +174,14 @@ def test_no_test_gains_a_real_time_limit() -> None:
     ("assert done.wait(timeout=2.5)", "short limit"),
     ("await asyncio.wait_for(task, 3)", "short limit"),
     ("await asyncio.to_thread(done.wait, 5)", "short limit"),
+    ("await asyncio.to_thread(answers.get, timeout=30)", "short limit"),
+    ("await asyncio.sleep(delay=0.1)", "sleep"),
     ("subprocess.run(command, timeout=30)", "short limit"),
     ("thread.join(10)", "short limit"),
     ("assert time.monotonic() - started < 0.5", "stopwatch"),
     ("assert 0.1 <= elapsed < 2", "stopwatch"),
+    ("assert waited < 2.5, waited", "stopwatch"),
+    ("assert perf_counter() - started < 1", "stopwatch"),
 ])
 def test_it_recognizes_real_time(line: str, kind: str) -> None:
     assert [what for _, what in real_time(f"async def f():\n    {line}\n")] == [kind]
@@ -182,6 +193,8 @@ def test_it_recognizes_real_time(line: str, kind: str) -> None:
     "thread.join(timeout=HANG)",
     "until(done.is_set)",
     "assert clock.now - started == 5",
+    "assert clock.monotonic() - started <= 0.5",
+    "assert process.waited == 1",
     "assert ', '.join(names)",
     "assert time.monotonic() >= deadline",
     "subprocess.run(command, timeout=600)",

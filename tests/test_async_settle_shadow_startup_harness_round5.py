@@ -197,7 +197,7 @@ async def test_whole_setup_deadline_and_single_worker(monkeypatch):
         clock.resume()
         release.set()
         assert await asyncio.to_thread(finished.wait, HANG)
-        assert await asyncio.to_thread(h._STARTUP_WORKER.acquire, timeout=30)
+        assert await asyncio.to_thread(h._STARTUP_WORKER.acquire, timeout=HANG)
         h._STARTUP_WORKER.release()
 
 

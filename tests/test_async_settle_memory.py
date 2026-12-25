@@ -823,18 +823,24 @@ def test_shutdown_bound_logs_remaining_once(env, ram, monkeypatch, caplog):
         writer.thread.start()
         writer.accept(row_for(env, body))
     assert entered.wait(HANG)
+    original_join, waits = writer.thread.join, []
+    def join(timeout=None):
+        waits.append(timeout)
+        original_join(timeout)
+    monkeypatch.setattr(writer.thread, "join", join)
     try:
         with caplog.at_level(logging.INFO):
             writer.close()
+            assert waits == [.02]
             assert writer.thread.is_alive(), "close() waited for the stalled write"
             assert writer.lost == 1 and not writer.index
             release.set()
-            writer.thread.join(HANG)
+            original_join(HANG)
         assert caplog.text.count('outcome=lost') == 1
         assert 'outcome=committed' not in caplog.text
     finally:
         release.set()
-        writer.thread.join(HANG)
+        original_join(HANG)
 
 
 def test_memory_timing_fields(env, ram, monkeypatch, caplog):

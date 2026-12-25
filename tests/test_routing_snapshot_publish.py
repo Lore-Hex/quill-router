@@ -414,6 +414,14 @@ def test_a_poll_during_a_compile_answers_compiling_at_once(key) -> None:
     assert entered.wait(HANG)
     # A second poll does not wait on the lock, which is held until `release`:
     # 503 compiling, come back soon.
+    held = publisher._lock
+
+    class Lock:
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            assert not blocking, "the poll waited for the compile"
+            return held.acquire(blocking=False)
+
+    publisher._lock = Lock()  # type: ignore[assignment]
     with pytest.raises(SnapshotUnavailable) as busy:
         publisher.current()
     assert busy.value.status == "compiling"
@@ -423,6 +431,7 @@ def test_a_poll_during_a_compile_answers_compiling_at_once(key) -> None:
     response = _get(TestClient(app))
     assert response.status_code == 503 and response.json()["status"] == "compiling"
     assert response.headers["retry-after"] == str(publisher_module.COMPILING_RETRY_SECONDS)
+    publisher._lock = held
     release.set()
     first.join(HANG)
     # Positive control: the compile finishes, and later polls get its bytes.

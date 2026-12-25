@@ -15508,7 +15508,8 @@ def test_fill_instant_for_an_order_already_ended_waits_for_no_other_orders_lock(
 ) -> None:
     """An order already ended at the call's first read has nothing to match:
     the call locks its own row alone, so an open Instant order that another
-    transaction holds does not hold it up."""
+    transaction holds does not hold it up: a wait for that lock would end in a
+    ConflictError, as the holder keeps it until the call has returned."""
     monkeypatch.setattr(book_mod, "INSTANT_LOCK_TIMEOUT_MS", 5_000)
     book = env.book
     book.add_grade("pro")
@@ -15519,12 +15520,9 @@ def test_fill_instant_for_an_order_already_ended_waits_for_no_other_orders_lock(
 
     with env.open_raw_connection() as holder:
         holder.execute("SELECT 1 FROM auction_orders WHERE order_id = 'busy' FOR NO KEY UPDATE")
-        started = time.monotonic()
         res = book.fill_instant("done")
-        waited = time.monotonic() - started
         holder.rollback()
     assert (res.ran, res.ended_elsewhere) == (False, False)
-    assert waited < 2.5, waited
 
 
 @contextmanager

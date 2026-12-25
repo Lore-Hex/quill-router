@@ -231,7 +231,7 @@ async def test_resolver_lock_blocks_listener_task(monkeypatch):
         assert "DependencyRegistry" in h.missing and not h.admission.ready
     finally:
         resolver._state_lock.release()
-        assert await asyncio.to_thread(module._STARTUP_WORKER.acquire, timeout=30)
+        assert await asyncio.to_thread(module._STARTUP_WORKER.acquire, timeout=HANG)
         module._STARTUP_WORKER.release()
         await h.task
 

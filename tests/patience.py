@@ -11,16 +11,20 @@ says how long to wait only so that a real hang ends the test:
 
 HANG costs nothing when the test passes and is never tuned. Where there is no
 event to wait for, until() and async_until() look again until it is so. To show
-that something does NOT happen, or happens after a while, do not wait: give the
-code a clock of its own and move it. tests/test_no_real_time.py refuses new
+that a call returns at once, make it under no_waiting(). To show that something
+does NOT happen, or happens after a while, do not wait: give the code a clock of
+its own and move it. tests/test_no_real_time.py refuses new
 short limits and sleeps.
 """
 
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any
 
 HANG = 120.0
 _LOOK_AGAIN_SECONDS = 0.005
@@ -38,3 +42,28 @@ async def async_until(condition: Callable[[], object], never: str = "it never be
     while not condition():
         assert time.monotonic() < deadline, never
         await asyncio.sleep(_LOOK_AGAIN_SECONDS)
+
+
+@contextmanager
+def no_waiting() -> Iterator[None]:
+    """Fail if this thread sleeps or waits: for an event, a queue, a condition or
+    another thread. (A plain lock is out of reach: give the code one that looks
+    at how it is acquired.)"""
+    here = threading.get_ident()
+
+    def refusing(name: str, wait: Callable[..., Any]) -> Callable[..., Any]:
+        def called(*args: Any, **kwargs: Any) -> Any:
+            assert threading.get_ident() != here, f"it waited: {name}{args[1:]}{kwargs or ''}"
+            return wait(*args, **kwargs)
+
+        return called
+
+    waits = [(threading.Condition, "wait"), (threading.Thread, "join"), (time, "sleep")]
+    originals = [(owner, name, getattr(owner, name)) for owner, name in waits]
+    try:
+        for owner, name, original in originals:
+            setattr(owner, name, refusing(name, original))
+        yield
+    finally:
+        for owner, name, original in originals:
+            setattr(owner, name, original)

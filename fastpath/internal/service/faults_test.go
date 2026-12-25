@@ -11,6 +11,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -2023,6 +2024,7 @@ const fastpathModulePrefix = "github.com/Lore-Hex/quill-router/fastpath/"
 type txTrace struct {
 	prevTxID string
 	node     string // whose transaction it is, where its statements say
+	canceled bool   // one of its calls failed because its context had ended
 	writes   []string
 	markPack string
 }
@@ -2059,6 +2061,7 @@ type abortFirstCommitInterceptor struct {
 	legalRollbacks      []string
 	unexpectedRollbacks []string
 	stopped             map[string]bool // nodes the test has stopped
+	canceledRenewals    int             // reads of a renewal that never began: its context had ended
 	closedPackCommitted map[string]bool
 	commitGate          *leaseGate
 	markDoneGate        *leaseGate
@@ -2077,7 +2080,8 @@ func newAbortFirstCommitInterceptor(injectAbort bool) *abortFirstCommitIntercept
 }
 
 // stopping says the test is about to stop node: a renewal of its leases that
-// the stop interrupts is rolled back.
+// the stop cancels is rolled back. One that fails for another reason is not
+// excused, so each such rollback needs a call that failed as canceled.
 func (a *abortFirstCommitInterceptor) stopping(node string) {
 	a.mu.Lock()
 	a.stopped[node] = true
@@ -2144,6 +2148,30 @@ func (a *abortFirstCommitInterceptor) recordTxNode(txID, node string) {
 	a.mu.Lock()
 	a.txLocked(txID).node = node
 	a.mu.Unlock()
+}
+
+// recordTxFailed notes that a call of a transaction failed, if that was because
+// its context had ended.
+func (a *abortFirstCommitInterceptor) recordTxFailed(ctx context.Context, txID string) {
+	if txID == "" || ctx.Err() == nil {
+		return
+	}
+	a.mu.Lock()
+	a.txLocked(txID).canceled = true
+	a.mu.Unlock()
+}
+
+// renewalCanceledLocked reports whether the stop of its node canceled a renewal
+// that is now rolled back.
+func (a *abortFirstCommitInterceptor) renewalCanceledLocked(tr *txTrace) bool {
+	if tr == nil || !a.stopped[tr.node] {
+		return false
+	}
+	if !tr.canceled && a.canceledRenewals > 0 {
+		a.canceledRenewals--
+		return true
+	}
+	return tr.canceled
 }
 
 func (a *abortFirstCommitInterceptor) recordTxWrite(txID, op, markPack string) {
@@ -2533,6 +2561,8 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 					}
 				}
 			}
+		} else {
+			a.recordTxFailed(ctx, txID)
 		}
 		return err
 
@@ -2543,7 +2573,7 @@ func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, 
 		tr := a.txs[txID]
 		if site == "internal/store:(*Store).markOpenPack" && tr != nil && tr.markPack != "" {
 			a.legalRollbacks = append(a.legalRollbacks, tr.markPack)
-		} else if site != "internal/store:(*Store).Renew" || tr == nil || !a.stopped[tr.node] {
+		} else if site != "internal/store:(*Store).Renew" || !a.renewalCanceledLocked(tr) {
 			a.unexpectedRollbacks = append(a.unexpectedRollbacks, fmt.Sprintf("%s (tx=%s)", site, txID))
 		}
 		a.mu.Unlock()
@@ -2685,12 +2715,19 @@ func (s *interceptedStream) SendMsg(m any) error {
 		s.prevTxID = txSelectorPrevID(r.GetTransaction())
 		s.pendingWriteOp, s.pendingMarkPack, s.pendingIsWrite = dmlWriteOp(r.GetSql(), r.GetParams())
 	}
-	return s.ClientStream.SendMsg(m)
+	err := s.ClientStream.SendMsg(m)
+	if err != nil {
+		s.ic.recordTxFailed(s.ctx, s.txID)
+	}
+	return err
 }
 
 func (s *interceptedStream) RecvMsg(m any) error {
 	err := s.ClientStream.RecvMsg(m)
 	if err != nil {
+		if err != io.EOF {
+			s.ic.recordTxFailed(s.ctx, s.txID)
+		}
 		return err
 	}
 	if prs, ok := m.(*sppb.PartialResultSet); ok {
@@ -2712,6 +2749,12 @@ func (a *abortFirstCommitInterceptor) stream(ctx context.Context, desc *grpc.Str
 	method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	cs, err := streamer(ctx, desc, cc, method, opts...)
 	if err != nil {
+		// There is no request yet to say which transaction this was for.
+		if ctx.Err() != nil && commitSiteFromStack() == "internal/store:(*Store).Renew" {
+			a.mu.Lock()
+			a.canceledRenewals++
+			a.mu.Unlock()
+		}
 		return nil, err
 	}
 	return &interceptedStream{ClientStream: cs, ctx: ctx, ic: a}, nil

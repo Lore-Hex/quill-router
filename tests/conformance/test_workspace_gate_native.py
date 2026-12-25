@@ -16,6 +16,7 @@ nothing about seconds of lock wait or about several processes.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import threading
 from collections import Counter
@@ -41,10 +42,13 @@ MODEL = "anthropic/claude-opus-4.7"
 
 class PatientGate(FifoKeyedGate):
     """The gate, with waiters that never run out of time and go around it: how
-    long a slot takes here is up to the machine."""
+    long a slot takes here is up to the machine, and its waits use up nothing of
+    the request's allowance. A caller that was given no time still gets none."""
 
     def acquire(self, subject: str, *, wait_seconds: float, **kwargs: Any) -> tuple[int | None, GatePass]:
-        return super().acquire(subject, wait_seconds=HANG, **kwargs)
+        token, passed = super().acquire(
+            subject, wait_seconds=HANG if wait_seconds > 0 else wait_seconds, **kwargs)
+        return token, dataclasses.replace(passed, wait_seconds=0.0)
 
 
 class Traffic:

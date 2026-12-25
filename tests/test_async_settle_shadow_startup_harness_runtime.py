@@ -280,7 +280,7 @@ async def test_bound_observation_read_once_and_no_request_target(monkeypatch):
     try:
         # Only advance the listener's poll clock once the real worker has
         # published its result. Host scheduling is not a database timeout.
-        reader = await asyncio.to_thread(readers.get, timeout=30)
+        reader = await asyncio.to_thread(readers.get, timeout=HANG)
         assert reader is not threading.current_thread()
         await asyncio.to_thread(reader.join, HANG)
         assert not reader.is_alive()
@@ -727,7 +727,7 @@ async def test_slow_regional_transport_keeps_listener_available(monkeypatch):
             clock.resume()
         assert enclave.requests == [('GET', '/attestation')]
     # The listener's deadline can expire before the private transport loop exits.
-    assert await asyncio.to_thread(harness._STARTUP_WORKER.acquire, timeout=30)
+    assert await asyncio.to_thread(harness._STARTUP_WORKER.acquire, timeout=HANG)
     harness._STARTUP_WORKER.release()
 
 

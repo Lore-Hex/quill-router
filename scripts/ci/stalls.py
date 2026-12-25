@@ -13,18 +13,23 @@ nothing.
 
 With --changed-since REF it runs the test files that differ from REF, as
 .github/workflows/stalls.yml does for a pull request: at most MOST of them, and
-none of those that test_no_real_time.ALLOWED still excuses.
+none of those that test_no_real_time.ALLOWED excused at REF. It fails if the
+change excuses more than REF did, and names the files whose tests were all
+skipped here, for want of a database say: those it has not tried.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import random
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,22 +37,43 @@ ROOT = Path(__file__).resolve().parents[2]
 MOST = 12
 
 
-def changed_tests(ref: str, seed: int) -> list[str]:
-    from tests.test_no_real_time import ALLOWED
+def _git(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=ROOT, stdout=subprocess.PIPE, text=True)  # noqa: S603, S607
 
-    names = subprocess.run(  # noqa: S603 - fixed git command
-        ["git", "diff", "--diff-filter=AM", "--no-renames", "--name-only", ref, "HEAD", "--",  # noqa: S607
-         ":(glob)tests/**/test_*.py"],
-        cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True,
-    ).stdout.splitlines()
-    excused = sorted(set(names) & ALLOWED.keys())
-    files = sorted(set(names) - ALLOWED.keys())
-    if excused:
-        print(f"stalls: not run, they still wait in real time: {' '.join(excused)}")
+
+def excuses(source: str) -> dict[str, int]:
+    """ALLOWED, as the source of tests/test_no_real_time.py states it."""
+    return next(ast.literal_eval(node.value) for node in ast.parse(source).body
+                if isinstance(node, ast.AnnAssign) and node.value is not None
+                and ast.unparse(node.target) == "ALLOWED")
+
+
+def allowed(ref: str) -> dict[str, int] | None:
+    """ALLOWED at REF; None where that test does not exist yet."""
+    shown = _git("show", f"{ref}:tests/test_no_real_time.py")
+    return None if shown.returncode else excuses(shown.stdout)
+
+
+def changed_tests(ref: str, seed: int, excused: dict[str, int]) -> list[str]:
+    diff = _git("diff", "-z", "--diff-filter=AM", "--no-renames", "--name-only", ref, "HEAD", "--",
+                ":(glob)tests/**/test_*.py")
+    diff.check_returncode()
+    names = set(filter(None, diff.stdout.split("\0")))
+    files = sorted(names - excused.keys())
+    if left := sorted(names & excused.keys()):
+        print(f"stalls: not run, they still wait in real time: {' '.join(left)}")
     if len(files) > MOST:
         print(f"stalls: {MOST} of the {len(files)} changed test files, chosen by the seed")
         files = sorted(random.Random(seed).sample(files, MOST))  # noqa: S311
     return files
+
+
+def never_ran(report: Path, files: list[str]) -> list[str]:
+    """The files of which pytest's JUnit report has no test that was not skipped."""
+    cases = ET.parse(report).iter("testcase")  # noqa: S314 - written by the pytest run above
+    ran = {f"{case.get('classname')}." for case in cases if case.find("skipped") is None}
+    modules = {file: file.removesuffix(".py").replace("/", ".") + "." for file in files}
+    return [file for file, module in modules.items() if not any(name.startswith(module) for name in ran)]
 
 
 def run(command: list[str], *, stall: float, every: float, seed: int) -> int:
@@ -77,12 +103,26 @@ def main() -> int:
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if args.changed_since:
-        sys.path.insert(0, str(ROOT))
-        files = changed_tests(args.changed_since, args.seed)
+        now = allowed("HEAD") or {}
+        before = allowed(args.changed_since)
+        if before is None:
+            before = now
+        if more := sorted(name for name, count in now.items() if count > before.get(name, 0)):
+            print(f"::error::test_no_real_time.ALLOWED may only shrink; it grew for {' '.join(more)}")
+            return 1
+        files = changed_tests(args.changed_since, args.seed, before)
         if not files:
             print("stalls: no changed test file to run")
             return 0
-        command = [sys.executable, "-m", "pytest", "-q", "-n", "4", "--dist", "loadgroup", "-rf", *files]
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "report.xml"
+            command = [sys.executable, "-m", "pytest", "-q", "-n", "4", "--dist", "loadgroup", "-rf",
+                       f"--junitxml={report}", *files]
+            print(f"stalls: {args.stall:g} s about every {args.every:g} s, --seed {args.seed}", flush=True)
+            status = run(command, stall=args.stall, every=args.every, seed=args.seed)
+            if status == 0 and (skipped := never_ran(report, files)):
+                print(f"::warning::not tried under stalls, every test was skipped here: {' '.join(skipped)}")
+            return status
     if not command:
         parser.error("no command")
     print(f"stalls: {args.stall:g} s about every {args.every:g} s, --seed {args.seed}", flush=True)

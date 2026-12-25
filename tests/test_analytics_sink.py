@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import threading
 
-from tests.patience import HANG, until
+from tests.patience import HANG, no_waiting, until
 from trusted_router.analytics_sink import (
     ClickHouseAnalyticsSink,
     NullAnalyticsSink,
@@ -82,22 +82,24 @@ def test_null_sink_accepts_anything_silently() -> None:
 def test_enqueue_returns_immediately_even_when_the_transport_hangs() -> None:
     """A hung ClickHouse must not stall settle.
 
-    The worker is blocked for the whole test; the producer still returns.
+    The worker is blocked for the whole test; the producer never waits.
     """
-    release = threading.Event()
-    returned: list[None] = []
+    blocked, release = threading.Event(), threading.Event()
 
     def hanging_transport(_payload: bytes) -> None:
-        if not release.wait(timeout=HANG):
-            returned.append(None)
+        blocked.set()
+        release.wait(timeout=HANG)
 
     sink = ClickHouseAnalyticsSink(
         url=_UNUSED_URL, user=_UNUSED_USER, password=_UNUSED_PASSWORD, transport=hanging_transport
     )
     try:
-        for _ in range(50):
-            sink.record_benchmark_sample(_sample())
-        assert not returned, "the producer waited for the transport"
+        sink.record_benchmark_sample(_sample())
+        assert blocked.wait(HANG)
+        with no_waiting():
+            for _ in range(50):
+                sink.record_benchmark_sample(_sample())
+        assert sink.stats()["enqueued"] == 51
     finally:
         release.set()
         sink.close()
