@@ -246,6 +246,8 @@ jobs:
                       DOUBLEWORD_API_KEY:trustedrouter-doubleword-api-key \
                       HETZNER_API_KEY:trustedrouter-hetzner-api-key \
                       LITHOS_API_KEY:trustedrouter-lithosai-api-key \
+                      RIVER_API_KEY:trustedrouter-river-api-key \
+                      SUBQ_API_KEY:trustedrouter-subquadratic-api-key \
                       CLOUDFLARE_WORKERS_AI_API_TOKEN:trustedrouter-cloudflare-workers-ai-api-token \
                       INCEPTRON_API_KEY:trustedrouter-inceptron-api-key \
                       MORPH_API_KEY:trustedrouter-morph-api-key \
