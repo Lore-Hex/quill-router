@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from tests import spanner_races
 from tests.fakes.spanner import make_fake_store
 from tests.spanner_races import run_threads
+from trusted_router import storage_gcp_io
 
 
 def _fail() -> None:
@@ -70,3 +72,40 @@ def test_workers_that_hang_share_one_guard(monkeypatch: pytest.MonkeyPatch) -> N
         with pytest.raises(AssertionError, match="3 of 3 workers hang"):
             run_threads([lambda: None] * 3)
     assert given == [spanner_races.HANG_GUARD_SECONDS, 0, 0]
+
+
+def test_a_worker_that_waits_for_a_hung_one_is_let_go_with_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    _store, db = make_fake_store()
+    waiting, committed, release = threading.Event(), threading.Event(), threading.Event()
+    real_join = threading.Thread.join
+
+    def waits_for_the_other() -> None:
+        db.run_in_transaction(lambda _transaction: waiting.set())
+        committed.set()
+
+    def join(self: threading.Thread, timeout: float) -> None:
+        # The guard is over as soon as the one worker waits for the other.
+        assert waiting.wait(spanner_races.HANG_GUARD_SECONDS)
+        real_join(self, min(timeout, 0.05))
+
+    monkeypatch.setattr(threading.Thread, "join", join)
+    try:
+        with pytest.raises(AssertionError, match="2 of 2 workers hang"):
+            run_threads([waits_for_the_other, release.wait], db=db)
+        # Well before its own wait at the meeting would end.
+        assert committed.wait(spanner_races.HANG_GUARD_SECONDS / 2)
+    finally:
+        release.set()
+
+
+def test_the_transports_budget_stands_still_while_the_workers_meet() -> None:
+    _store, db = make_fake_store()
+    real = storage_gcp_io.time
+
+    def reads_the_clock() -> bool:
+        before = storage_gcp_io.time.monotonic()
+        db.run_in_transaction(lambda _transaction: None)
+        return storage_gcp_io.time is not real and storage_gcp_io.time.monotonic() == before
+
+    assert run_threads([reads_the_clock] * 2, db=db) == [True, True]
+    assert storage_gcp_io.time is real

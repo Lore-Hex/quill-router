@@ -10,9 +10,13 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Sequence
+from types import SimpleNamespace
 from typing import Any, TypeVar
 
+import pytest
+
 from tests.loop_clock import HANG_GUARD_SECONDS
+from trusted_router import storage_gcp_io
 
 T = TypeVar("T")
 
@@ -29,7 +33,9 @@ def run_threads(targets: Sequence[Callable[[], T]], *, db: Any | None = None) ->
     first failure of any of them.
 
     With `db`, the workers must meet at their first commits: every one of them
-    has read before any of them writes. Afterwards a transaction waits for nobody."""
+    has read before any of them writes. Afterwards a transaction waits for nobody.
+    The transport's budget stands still meanwhile: a long wait for the others
+    must not use up the time a worker has for its own calls."""
     answers: dict[int, T] = {}
     failures: list[BaseException] = []
     met = threading.Event()
@@ -54,20 +60,26 @@ def run_threads(targets: Sequence[Callable[[], T]], *, db: Any | None = None) ->
     threads = [
         threading.Thread(target=work, args=(index, target), daemon=True) for index, target in enumerate(targets)
     ]
-    if db is not None:
-        db._ready_barrier = barrier
-    try:
+    started = time.monotonic()
+    with pytest.MonkeyPatch.context() as patch:
+        if db is not None:
+            db._ready_barrier = barrier
+            patch.setattr(storage_gcp_io, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: started}))
         for thread in threads:
             thread.start()
-        ends = time.monotonic() + HANG_GUARD_SECONDS
         for thread in threads:
-            thread.join(max(0.0, ends - time.monotonic()))
-        hung = sum(thread.is_alive() for thread in threads)
-    finally:
-        if db is not None:
+            thread.join(max(0.0, started + HANG_GUARD_SECONDS - time.monotonic()))
+        hung = [thread for thread in threads if thread.is_alive()]
+        if barrier is not None:
             db._ready_barrier = None
+            if hung and not met.is_set():
+                # Let go of those that only wait for the hung one, so that
+                # they do not commit during a later test.
+                barrier.abort()
+                for thread in hung:
+                    thread.join(1)
     if failures:
         raise failures[0]
-    assert not hung, f"{hung} of {len(threads)} workers hang"
+    assert not hung, f"{len(hung)} of {len(threads)} workers hang"
     assert db is None or met.is_set(), "the workers never met"
     return [answers[index] for index in range(len(targets))]
