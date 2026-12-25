@@ -75,6 +75,6 @@ def test_retained_panel_members_have_two_million_token_routes(model_id: str, pro
     # Whichever hosts those are today, the panel member needs two of them.
     hosts = {
         ep.provider for ep in endpoints_for_model(model_id)
-        if ep.usage_type == "Credits" and ep.effective_context_length(MODELS[model_id]) >= 1_000_000
+        if ep.usage_type == "Credits" and (ep.context_length or 0) >= 1_000_000
     }
     assert len(hosts) >= 2, f"{model_id} has a window of a million tokens only at {sorted(hosts)}"
