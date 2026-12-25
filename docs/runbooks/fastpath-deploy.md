@@ -1641,23 +1641,36 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   the handoff.
 
 The comparison's counted day is a day at `100`, since a settle that does not
-pass the edge is not compared. It is read no sooner than ten minutes after its
-end, from two things, with the day's own times in place of these. A nonzero
-exit of any read below is a failed read and must not be treated as whole.
+pass the edge is not compared. It is read no sooner than a quarter of an hour
+after its end, from three things, with the day's own times in place of these. A
+nonzero exit of any read below is a failed read and must not be treated as whole.
 
-What the nodes said, from ten minutes before the day to ten minutes after it:
-each node's totals since its process started (`fastpath edge settles total:`),
-the line of each settle that was counted apart or that differs, and that of each
-end of the node's routing snapshot, each line carrying its node's name first and
-its log timestamp second:
+What the nodes said, from twelve minutes before the day to twelve after it, since
+a difference within ten minutes of either end is of the day and a node writes its
+totals once a minute: each node's totals since its process started (`fastpath
+edge settles total:`), the line of each settle that was counted apart or that
+differs, and that of each end of the node's routing snapshot, each line carrying
+its node's name first and its log timestamp second:
 
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
   AND labels."unit"="fastpath.service"
   AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs " OR jsonPayload.MESSAGE:"fastpath edge snapshot: expired ")
-  AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \
+  AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \
   --project=quill-cloud-proxy --limit=1000000 \
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
+```
+
+What each of their processes passed, over the same times. One that ended before
+its first totals is in none of the lines above, but wrote the first of these
+before it served anything:
+
+```bash
+(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND labels."unit"="fastpath.service"
+  AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
+  AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \
+  --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
 ```
 
 And which node served a settle within the day, and when, by the balancer's log
@@ -1682,14 +1695,17 @@ them, and the third command takes no request from outside that time:
       --project=quill-cloud-proxy --order="$order" --limit=1 \
       --format='value(jsonPayload.connection.dest_ip,jsonPayload.dest_instance.vm_name,jsonPayload.start_time,jsonPayload.end_time)' || exit 1
   done; done > nodes.txt) || exit 1
-(set -o pipefail; awk -F'\t' 'FILENAME == ARGV[1] {
+(set -o pipefail; awk -F'\t' '
+    function time(t) { sub(/Z$/, "", t); return substr((t ~ /[.]/ ? t : t ".") "000000000", 1, 29) }
+    FILENAME == ARGV[1] {
       if (($1 in node) && node[$1] != $2) { print $1 " was of " node[$1] " and of " $2 > "/dev/stderr"; bad = 1 }
-      node[$1] = $2; a = substr($3, 1, 19); b = substr($4, 1, 19); known++
-      if (!($1 in from) || a < from[$1]) from[$1] = a
-      if (b > to[$1]) to[$1] = b
+      if ($3 == "" || $4 == "") { print "a flow to " $1 " has no start or no end" > "/dev/stderr"; bad = 1 }
+      node[$1] = $2; known++
+      if (!($1 in from) || time($3) < from[$1]) from[$1] = time($3)
+      if (time($4) > to[$1]) to[$1] = time($4)
       next }
     !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
-    { at = substr($2, 1, 19) }
+    { at = time($2) }
     at < from[$1] || at > to[$1] { print "the flow log has " $1 " from " from[$1] " to " to[$1] ", and it served at " at > "/dev/stderr"; bad = 1; next }
     { print node[$1], $2 }
     END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
@@ -1701,14 +1717,14 @@ address that no node has ends the command with an error, and so do a list with
 no node, an address that was of two, and a request from before the first flow to
 its address or after the last. The flow log is written late, often by a quarter
 of an hour, so where it has no flow yet, or none so late, the second and the
-third command are run again after that time. A day in which an address was of two
+third of those commands are run again after that time. A day in which an address was of two
 nodes is not read by this text, and the gate takes a later one. The nodes' lines
 and the balancer's are whole only if their commands exited 0 and each read ended
 under its limit:
 
 ```bash
-log=$(wc -l < settles.log) && sample=$(wc -l < served.txt) \
-  && test "$log" -lt 1000000 && test "$sample" -lt 1000000 && echo whole
+log=$(wc -l < settles.log) && passed=$(wc -l < passes.log) && sample=$(wc -l < served.txt) \
+  && test "$log" -lt 1000000 && test "$passed" -lt 1000000 && test "$sample" -lt 1000000 && echo whole
 ```
 
 One that is not is read again in parts of the day, and the parts put together.
@@ -1718,7 +1734,7 @@ first counted day when no earlier counted day exists):
 
 ```bash
 python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \
-  --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
+  --served served.txt --passes passes.log --apart apart.txt --earlier 2000 --earlier 2400 settles.log
 ```
 
 It exits 0 only if every settle that arrived has its end, none differs (from
@@ -2142,7 +2158,7 @@ this checkout, less the parts that hold for settles alone:
       -e 's/that was counted apart or that differs/that differs/' \
       -e 's/ OR jsonPayload\.MESSAGE=~"(\^| )fastpath\[\.\]heartbeat_apart "//' \
       -e 's/ --apart apart\.txt//' -e 's/nodes\.txt/heartbeat_nodes.txt/g' \
-      -e 's/served\.txt/heartbeat_served.txt/g' \
+      -e 's/served\.txt/heartbeat_served.txt/g' -e 's/passes\.log/heartbeat_passes.log/g' \
       -e 's/served_raw\.txt/heartbeat_served_raw.txt/g' > "$HOME/.tr-heartbeat-weight/steps.md.tmp" &&
     test -s "$HOME/.tr-heartbeat-weight/steps.md.tmp" &&
     mv "$HOME/.tr-heartbeat-weight/steps.md.tmp" "$HOME/.tr-heartbeat-weight/steps.md"
@@ -3402,22 +3418,9 @@ these is so:
 
 **A size is closed off** a quarter of an hour or more after E:
 
-1. Take `settles.log`, `nodes.txt` and `served.txt` by the reads of "Raising the
-   settle route weight", step 5, with this window's times, and hold each to its
-   limit as there. `settles.log` runs from twelve minutes before S to twelve after
-   E, and not ten: a difference within ten minutes of either end is of the size,
-   and a node writes its totals once a minute. Take what each process passed too,
-   over the times of `settles.log`. One that ended before its first totals is in none of those, but
-   wrote its passes' first line before it served anything:
-
-   ```bash
-   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
-     AND labels."unit"="fastpath.service"
-     AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
-     AND timestamp>="2026-12-26T13:48:00Z" AND timestamp<"2026-12-26T18:12:00Z"' \
-     --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
-   lines=$(wc -l < passes.log) && test "$lines" -lt 1000000 || exit 1
-   ```
+1. Take `settles.log`, `passes.log`, `nodes.txt` and `served.txt` by the reads of
+   "Raising the settle route weight", step 5, with this window's times, and hold
+   each to its limit as there.
 
 2. Read them as a size:
 
@@ -3452,31 +3455,44 @@ these is so:
    down.
 
 **A deploy that ended on the way** can leave a region's traffic on two
-revisions, and then the next deploy, whatever it sets, refuses before it starts:
-it wants one revision with all the traffic in each region that is not held, to go
-back to. So, in this order:
+revisions, or the tag `staged-drain` on the one that it was leaving, and the next
+deploy, whatever it sets, refuses to start while either is so in a region that is
+not held. If the edge has to answer none, the settle route goes to weight `0`
+first, which needs no deploy ("The way back" of "Raising the settle route
+weight"). Then, with the deploy lock still held by the run that ended:
 
-1. Read what holds the deploy lock, and recover it as "Recovery" of
-   `docs/design/two-cloud-rollouts.md` says.
-2. In each region, read the traffic. Where two revisions have some, give all of
-   it to the one that served before that deploy, which its log names
-   (`pre-deploy REGION: REVISION`), and read it back:
+1. See that the run is over and that nothing it started still goes on
+   ("Recovery" of `docs/design/two-cloud-rollouts.md`).
+2. In each region read the traffic and the tag:
 
    ```bash
-   gcloud run services describe trusted-router --region=REGION --project=quill-cloud-proxy --format='value(status.traffic)'
+   gcloud run services describe trusted-router --region=REGION --project=quill-cloud-proxy --format='yaml(status.traffic)'
+   ```
+
+   Where two revisions have traffic, all of it goes back to the one with the tag,
+   which served before:
+
+   ```bash
    gcloud run services update-traffic trusted-router --region=REGION --project=quill-cloud-proxy --to-revisions=REVISION=100
    ```
 
-3. No deploy moves the traffic of a held region. Lift the hold once what it was
-   for is over ("Holding regional traffic during an incident" of
-   `docs/runbook.md`).
-4. Deploy again, this size or the stop.
+3. Where the tag is, and only once the traffic is whole, it is taken off by the
+   rule of `docs/incidents/2026-10-22-retired-billing-revision.md`, "Verification
+   and recovery": at once if the revision with the tag has all the traffic, and
+   if the new one has it, after fifteen healthy minutes more.
 
-If the edge has to answer none before that is done, the settle route goes to
-weight `0` first, which needs no deploy ("The way back" of "Raising the settle
-route weight").
+   ```bash
+   gcloud run services update-traffic trusted-router --region=REGION --project=quill-cloud-proxy --remove-tags=staged-drain
+   ```
 
-**To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0` and deploy every
+4. Recover the lock, as the same "Recovery" says.
+5. A held region was not moved, and no deploy moves it. Lift the hold once what it
+   was for is over ("Holding regional traffic during an incident" of
+   `docs/runbook.md`), and deploy again, this size or the stop.
+
+**To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0`, in
+`scripts/deploy/rollout.sh` and where `tests/test_fastpath_lists.py` has the size,
+both in one change, since CI refuses the one without the other, and deploy every
 region, until the look at the routers above prints `[[], ['true'], [], ['0']]`
 of each: a list of workspaces, the third, would go on being answered. A deploy
 whose billing gate rolls it back, since the edge itself answers with a 5xx, is no
@@ -4338,7 +4354,8 @@ hours or more or, as in the examples here, a whole day, or a size window
 unchanged until close-off finishes).
 
 1. **Read `heartbeat_rules` logs and the platform's served timestamps whole.**
-   Take the logs from ten minutes before S to ten minutes after E, and run the
+   Take the logs from twenty minutes before S, so that the totals of before the
+   last ten are there, to ten minutes after E, and run the
    reader only if each read exited 0 and returned fewer lines than its limit
    (if a read hits its limit, raise `--limit` and the number in `test` and read
    again). Always read logs up to `E + 10m` for the specific window being closed
@@ -4354,7 +4371,7 @@ unchanged until close-off finishes).
    gcloud logging read 'resource.type="cloud_run_revision"
      AND resource.labels.service_name="trusted-router"
      AND (textPayload:"metric=heartbeat_rules" OR textPayload:"fastpath.heartbeat_rules_apart" OR textPayload:"fastpath.heartbeat_rules_differ")
-     AND timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-29T10:40:00Z"' \
+     AND timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-29T10:40:00Z"' \
      --project=quill-cloud-proxy --limit=200000 \
      --format='value(labels.instanceId,timestamp,textPayload)' > hb_rules.txt \
      && test "$(wc -l < hb_rules.txt)" -lt 200000
@@ -4383,7 +4400,7 @@ unchanged until close-off finishes).
    gcloud logging read 'resource.type="cloud_run_revision"
      AND resource.labels.service_name="trusted-router"
      AND (textPayload:"metric=heartbeat_rules" OR textPayload:"fastpath.heartbeat_rules_apart" OR textPayload:"fastpath.heartbeat_rules_differ")
-     AND timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-28T16:40:00Z"' \
+     AND timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-28T16:40:00Z"' \
      --project=quill-cloud-proxy --limit=200000 \
      --format='value(labels.instanceId,timestamp,textPayload)' > hb_rules_size.txt \
      && test "$(wc -l < hb_rules_size.txt)" -lt 200000
