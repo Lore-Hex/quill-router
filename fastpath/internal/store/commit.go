@@ -1017,8 +1017,7 @@ func (s *Store) StopForAge(ctx context.Context, ref LeaseRef, readVersion int64)
 
 // GrantedAt reads a lease's granted_at timestamp by primary key. It returns
 // (t, true, nil) when set, (time.Time{}, false, nil) when NULL, and ErrNoLease
-// when there is no row. It is separate from ReadLease and Load, whose callers
-// have no use for it.
+// when there is no row. ReadLease and Load do not answer it.
 func (s *Store) GrantedAt(ctx context.Context, ref LeaseRef) (time.Time, bool, error) {
 	ro := s.client.Single()
 	defer ro.Close()
