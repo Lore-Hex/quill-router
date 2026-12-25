@@ -306,6 +306,8 @@ def _snapshot_keep(snapshot: RoutingSnapshotV3, entries: list[Any], preferences:
 
 def _snapshot_no_route(snapshot: RoutingSnapshotV3, entries: list[Any], preferences: Any) -> Any:
     capability = preferences[3]
+    if not entries:
+        return routing.NO_CURRENT_ROUTES_MESSAGE, None
     if not capability or not _snapshot_keep(snapshot, entries, preferences, []):
         return "No route candidates match the requested provider filters", None
     unsupported = [name for name in capability if not _snapshot_keep(snapshot, entries, preferences, [name])]
