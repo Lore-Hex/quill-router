@@ -115,7 +115,7 @@
   ],
   "source": "https://api.confidential.ai/v1/models",
   "pricing_source": "https://confidential.ai/pricing",
-  "generated_at": "2026-12-25T10:07:56Z",
+  "generated_at": "2026-12-25T11:48:28Z",
   "price_scale": "microdollars_per_million",
   "model_count": 5
 }
