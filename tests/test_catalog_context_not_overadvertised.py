@@ -9,11 +9,13 @@ sized a request to it and got a provider-side rejection.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from trusted_router import catalog_ingest
+from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
 from trusted_router.catalog_data import maker_provider_slug
 from trusted_router.catalog_ingest import _INGEST_PATH, _ingested_models_and_endpoints
 
@@ -118,6 +120,22 @@ def test_every_ingested_model_keeps_a_usable_context() -> None:
     assert models, "no models ingested"
     zeroed = [mid for mid, m in models.items() if not m.context_length]
     assert not zeroed, f"models left with no context window: {zeroed[:5]}"
+
+
+@pytest.mark.live_catalog
+@pytest.mark.parametrize(("provider", "maker"), [("grok", "x-ai/"), ("openai", "openai/"), ("google-ai-studio", "google/")])
+def test_no_model_advertises_more_than_its_makers_own_route_takes(provider: str, maker: str) -> None:
+    """A longer prompt would be refused by the maker, the model's first host."""
+    rows = json.loads((catalog_ingest._PROVIDER_MODELS_DIR / f"{provider}.json").read_text())["models"]
+    checked = 0
+    for row in rows:
+        model = MODELS.get(row["id"])
+        if (model is None or model.provider != provider or not row["id"].startswith(maker)
+                or not row.get("context_length") or f"{model.id}@{provider}/prepaid" not in MODEL_ENDPOINTS):
+            continue
+        assert model.context_length <= row["context_length"], model.id
+        checked += 1
+    assert checked or os.environ["TR_TEST_CATALOG"] == "live"  # today the provider may be on hold
 
 
 def _ingest_context(

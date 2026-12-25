@@ -93,6 +93,7 @@ def test_orchestration_models_publish_no_cap():
         assert row["top_provider"]["max_completion_tokens"] is None, model_id
 
 
+@pytest.mark.live_catalog
 def test_snapshot_caps_match_the_source_rows():
     snapshot = json.loads((DATA / "openrouter_snapshot.json").read_text(encoding="utf-8"))
     models, endpoints = catalog_ingest._ingested_models_and_endpoints()
@@ -190,7 +191,16 @@ def test_the_assembled_registry_keeps_a_snapshot_cap_a_manifest_does_not_state()
         ), endpoint_id
 
 
-def test_deepinfra_caps_that_restate_the_window_are_marked_and_not_caps():
+@pytest.mark.live_catalog
+def test_deepinfra_caps_that_restate_the_window_are_marked():
+    # test_manifest_caps_match_the_source_rows holds that a marked cap is not published.
+    manifest = json.loads((DATA / "provider_models" / "deepinfra.json").read_text(encoding="utf-8"))
+    for raw in manifest["models"]:
+        cap, window = raw.get("max_output_tokens"), raw.get("context_length")
+        assert not cap or not window or cap < window or raw.get("limits_source") == "placeholder", raw["id"]
+
+
+def test_deepinfra_caps_that_restate_the_window_are_not_caps():
     # DeepInfra's older rows (Gemini 2.5: 1M) repeat the window as
     # max_output_tokens; the adapter cannot confirm them, so they are marked.
     manifest = json.loads((DATA / "provider_models" / "deepinfra.json").read_text(encoding="utf-8"))
@@ -200,7 +210,6 @@ def test_deepinfra_caps_that_restate_the_window_are_marked_and_not_caps():
         and raw["max_output_tokens"] >= raw["context_length"]
     ]
     assert restating, "positive control: DeepInfra rows restate their window"
-    assert all(raw.get("limits_source") == "placeholder" for raw in restating)
     _models, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints()
     for raw in restating:
         endpoint = endpoints.get(f"{raw['id']}@deepinfra/prepaid")

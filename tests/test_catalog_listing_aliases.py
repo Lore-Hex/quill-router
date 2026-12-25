@@ -72,13 +72,20 @@ def test_listing_alias_requires_existing_target_and_never_guesses() -> None:
     assert canonical_listing_id(unknown, {"qwen/qwen3.8-27b": object()}) == unknown
 
 
-def test_published_catalog_has_one_qwen_listing_with_all_existing_routes() -> None:
+def test_published_catalog_has_one_qwen_listing() -> None:
+    from trusted_router.routes.catalog import _public_catalog_payload
+
+    rows = _public_catalog_payload((0, "listing-alias-regression")).shapes
+    assert sum(row["id"] == "qwen/qwen3.8-27b" for row in rows) == 1
+
+
+@pytest.mark.live_catalog
+def test_published_catalog_lists_each_aliased_model_once_with_all_its_routes() -> None:
     from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, endpoints_for_model
     from trusted_router.public_catalog_aliases import canonical_public_model_id
     from trusted_router.routes.catalog import _public_catalog_payload
 
     rows = _public_catalog_payload((0, "listing-alias-regression")).shapes
-    assert sum(row["id"] == "qwen/qwen3.8-27b" for row in rows) == 1
     active_aliases = {alias for alias, target in MODEL_LISTING_ALIASES.items() if target in MODELS}
     assert not active_aliases.intersection(row["id"] for row in rows)
     for alias, canonical in MODEL_LISTING_ALIASES.items():
