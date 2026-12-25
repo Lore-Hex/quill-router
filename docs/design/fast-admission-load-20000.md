@@ -41,12 +41,15 @@ These need no run to be seen.
   | `tr_lease_winners_by_work` | when a pack was finished | about 470 |
 
   The first index has two such places, one for the open reservations and one for
-  the settled. Stage 1 shows which of the four, if any, is the first to fill its
-  server by 5,000 a second, and that the others hold at least the rate it reached.
-  It does not show at which higher rate those would fill. The settle queue has the
-  known way out: a column that spreads the rows over a number of ranges comes
-  first in the index. Each change is one to production's schema and is designed and
-  asked for by itself, with what was measured.
+  the settled. Stage 1 shows whether any of these places fills its server by 5,000
+  a second. If none does, all four hold at least that. If one does, it can be that
+  no single index is to blame: Spanner's statistics are of splits, with the names
+  of the indexes in each, and one split can hold parts of several. Then the run
+  names those that it can be and those that it cannot, and what would tell them
+  apart. At which higher rate the others would fill it does not show. The settle
+  queue has the known way out: a column that spreads the rows over a number of
+  ranges comes first in the index. Each change is one to production's schema and
+  is designed and asked for by itself, with what was measured.
 - **Python writes most settles today.** The auditors write a settle's rows only for
   a stream that froze its prices when it was admitted
   (`fast-admission-terminals.md`, 4.1). For a request that does not stream Python
@@ -67,10 +70,15 @@ These need no run to be seen.
   for the database, so more workers cost the node little, but eight on each of two
   nodes once pushed the database's processor time from 33% to 47% while they
   cleared a backlog. The number becomes a flag.
-- **A subscriber takes 1,000 messages at a time.** It gives them back once a round
-  of commits is over, about each second. At 1,000 generations a second for each
-  node that limit is close, and packs that do not pile up could then mean that
-  their messages do. Section 5 looks at both.
+- **A subscriber has at most 1,000 messages out, and commits its leases one after
+  another.** An auditor gives a message back when the commit that has it is done.
+  It commits all leases with something new in rounds, a second apart when they are
+  short, and each lease takes about five calls to the database in turn. In run 20
+  there was one workspace, so a round had few leases. With 50 to an auditor and
+  some 7 ms a call a round is near two seconds, and 1,000 messages out are then
+  about 500 a second for the node. That is what run 1 asks of it, and half of what
+  run 2 does. A longer round does no harm by itself, since a pack then holds more.
+  So the limit becomes a flag as well, and the round's time is measured.
 - **One workspace has one owner.** The number of shards is one flag for all
   workspaces, and production leaves it at one. An owner takes as many leases as
   it needs, so the limit is what one node carries, and not one lease (section 7).
@@ -88,11 +96,11 @@ share production's database.
   would leave two of the four out. The database's size is fixed for a run, since
   an autoscaler that moves in the middle would hide what is measured.
 - The nodes run one release, which the plan of each stage names, with production's
-  machine type and limits, and with production's start script but for two flags:
-  the number of workers, and `-compare-records=false`, as there is no Python to
-  compare with and the comparison is on by default. They get no address for the
-  edge and none for its snapshot, which leaves both off. What Python, the gateways
-  and the edge add was measured on real traffic.
+  machine type and limits, and with production's start script but for three flags:
+  the number of workers, the messages out, and `-compare-records=false`, as there
+  is no Python to compare with and the comparison is on by default. They get no
+  address for the edge and none for its snapshot, which leaves both off. What
+  Python, the gateways and the edge add was measured on real traffic.
 - Everything carries an end time of its own: the machines delete themselves after
   a set time, and a scheduled job deletes the Spanner instance, the topics and their
   subscriptions. Deleting only the database would leave the nodes on the bill, and
@@ -135,17 +143,20 @@ is not here, and an open row keeps its lease from retiring.
   and 2 before they start, and its processor time the number of Spanner nodes they
   need**: above 28% on its one node, three would be over 45% at 5,000 a second. If
   either comes to more than was agreed, they are asked for again.
-- Run 1 has 500 a second for each node, which is what run 20 had. It starts with
-  four workers a node and adds two at a time until the packs that wait no longer
-  grow and the messages are given back as fast as they come. That has to happen in
-  the ten minutes before the count, which are paid for. If it does not, the run
-  stops there, and more time is asked for with its price: 24 minutes more at this
-  rate cost $54 to $68 in generations alone.
-- Run 2 has 1,000 a second for each node, which no run had with every node in every
-  role. It starts with twice run 1's last number of workers, so with as many in
-  all, and adds in the same way, in its five minutes. It shows how many nodes stage
-  2 needs, but only if the nodes were the limit: a run in which the database was
-  full first (section 5) says nothing of the number of nodes.
+- Run 1 has 500 a second for each node, which is what run 20 had. Run 0b's times
+  say what the nodes need: as many workers as packs a second for a node times the
+  time that one takes, and as many messages out as the node's rate times the
+  length of a commit round with its share of the leases. Each gets twice that,
+  since both only wait for the database. By run 20's times that is about 6
+  workers, more with a full settle's rows, and about 2,000 messages. The ten
+  minutes at the full rate before the count show whether it is enough. If the
+  unfinished packs or a subscription still grow at their end, the run stops there,
+  says which, and is asked for again with other numbers and its price (section 8).
+- Run 2 has 1,000 a second for each node, which no run had with every node in
+  every role, and its settings by the same rule from run 1's times. It shows how
+  many nodes stage 2 needs, but only if the nodes were the limit: a run in which
+  the database was full first, or in which the commit rounds grew longer than the
+  messages out allow, says that instead.
 
 **Stage 2: 20,000 a second for 15 minutes**, after 20 minutes on the way up, over
 2,000 workspaces, with ten Spanner nodes, full, and as many Go nodes as run 2 says
@@ -165,21 +176,29 @@ each generator starts in each of them. Runs 0a and 0b are judged each by itself.
 number that is missing fails its line. A run that misses a line is written down
 with its cause, and is not run again until something was changed.
 
+- **Everything has its time in the plan.** Before a run each generation is given
+  the moment at which it starts, and the moment at which its terminal is due: its
+  start, the length that the mix gives it, and at least two seconds. Nothing that
+  happens in the run moves either. So a generation that waits for a grant, for its
+  rows or for the generator itself is late, and is counted as late.
 - **The rate was carried, in every minute.** In each counted minute at least 99.9%
   of the generations planned for it were started in it, and at least 99% of them
   admitted. The plan is the measure and not what the generators that reported had
   scheduled, so one that never starts fails the run, and one that falls behind
   cannot make it good in the next minute. Busy answers are under one in 200, as in
-  run 20, and other errors under one in 1,000.
-- **It was finished as fast as it was started.** A terminal belongs to the minute
-  in which it fell due. Of each counted minute's, at least 99.9% were first sent
-  within a second of that, and at least 99% had their final answer within ten. An
-  answer can come long before the work behind it is done, so that is counted too: at
-  the end of the counted time the settles and refunds that were decided and whose
-  pack is not finished are at most five seconds' worth of the rate more than at its
-  start, by the times in the database, and so are each subscription's undelivered
-  messages. Otherwise a fleet that finishes 96 of 100 passes as long as the run is
-  short.
+  run 20, and other errors under one in 1,000. Of the admitted ones' terminals at
+  least 99.9% were first sent within a second of the moment they were due, and at
+  least 99% had their final answer within ten.
+- **It was finished as fast as it was planned.** This is one measure over the
+  whole way, from the moment a terminal is due in the plan to the time at which
+  the database says that its pack is finished. An answer can come long before
+  that, and a backlog that is looked for between two steps can hide between two
+  others. Every admitted generation due in the counted time is finished at most 60
+  seconds after it was due. And at the end of the counted time those that were due
+  and not finished are at most five seconds' worth of the rate more than at its
+  start. Otherwise a fleet that finishes 96 of 100 passes as long as the run is
+  short. It is worked out afterwards for every generation by its id, so no reading
+  in between can miss one.
 - **The money is right.** Before the drain the generators go on asking for every
   terminal until each has its final answer: `recorded` is not one, and one left
   without fails the run. Then, for the whole run and not only the counted time, each
@@ -200,23 +219,16 @@ with its cause, and is not run again until something was changed.
   10 ms for nine in ten, over all generators together, before its rows. This is the
   front door's part of the design's target (section 3 there), which counts the
   gateway's too. How long the rows take is written beside it.
-- **Nothing piles up.** The generator's file has the time at which each terminal was
-  first sent, and the database the time at which each pack was finished. So for
-  every pack with a terminal of the counted time, the pack is finished at most 60
-  seconds after the first of its terminals was sent. The time of the last answer
-  would not do: a terminal that is asked again gets its final one only once the work
-  is done, however late that is. It is worked out afterwards for every pack, and
-  no reading between them can miss one. The oldest undelivered message of either
-  subscription is never older than 30 seconds in the readings of section 6. If a
-  node has its 1,000 messages out for more than one reading in ten, that is written
-  down as what held it.
+- **What held it, if something did.** The age and number of undelivered messages
+  of both subscriptions, the messages out, the time of a commit round and the
+  number of unfinished packs say where work waited. They pass or fail nothing by
+  themselves. A subscriber that is full can mean too low a limit or a slow
+  database, and the round's time tells which.
 - **The database has room.** High-priority processor time is under 45%, and no
   split is hot in Spanner's split statistics for more than one of their intervals.
-  An average hides one full split. Those statistics are of splits, and a split
-  can hold parts of more than one index and move between two intervals. So the
-  ranges that the four indexes write to are followed from one interval to the next,
-  and what is written down is the first that was full, or that none was at this
-  rate.
+  An average hides one full split. The ranges that the four indexes write to are
+  followed from one interval to the next, since splits move, and what is written
+  down is what section 2 says a run can show.
 - **The end is clean.** The generators are done, the nodes are drained in the
   ordinary way, and within ten minutes `WorkspaceStatus.Done()` holds for each
   workspace: no lease open, draining or not retired, no pack pending and no record
@@ -224,17 +236,19 @@ with its cause, and is not run again until something was changed.
 
 ## 6. What has to be written first
 
-1. **The auditors' work divided by lease**, and their number of workers as a flag
-   (section 2).
+1. **The auditors' work divided by lease**, and their number of workers and the
+   messages a subscriber has out as flags (section 2).
 2. **The generator.** It takes a share of the rate and of the workspaces, so that
    several machines can work together, gives some workspaces more than others, and
-   goes up to its rate over a set time. It can send full generations. It asks for
-   each terminal until it has its final answer. It reports each minute what was
-   planned, started, admitted, busy and failed, the terminals that fell due and
+   goes up to its rate over a set time. It makes the plan of section 5 before it
+   starts, and writes it down. It can send full generations. It asks for each
+   terminal until it has its final answer. It reports each minute what was
+   planned, started, admitted, busy and failed, the terminals that were due and
    those first sent within a second of it, and its latencies as counts by step,
    since several machines' percentiles cannot be joined. It writes a file of its
-   authorizations: id, workspace, kind, charge, when the terminal fell due and was
-   first sent, and the time and the text of the last answer.
+   generations: id, workspace, kind, charge, when it was to start and did, when
+   its terminal was due and was first sent, and the time and the text of the last
+   answer.
 3. **The comparison** of those files with the packs and the rows, by id, sorted on
    both sides, and each pack's time.
 4. **The measurements**, one reading a minute, kept with the run: both topics and
