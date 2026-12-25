@@ -189,7 +189,13 @@ def test_monitor_configuration_errors_stay_out_of_the_component() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_monitor_authorize_applies_monthly_grant_exactly_once() -> None:
+def test_monitor_authorize_applies_monthly_grant_exactly_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    class December(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:  # type: ignore[override]
+            return dt.datetime(2026, 12, 15, tzinfo=dt.UTC).astimezone(tz)
+
+    monkeypatch.setattr(funding, "datetime", December)
     monitor_key = "sk-tr-monitor-funding-test"  # noqa: S105 - test key.
     app = create_app(
         Settings(environment="test", synthetic_monitor_api_key=monitor_key),
