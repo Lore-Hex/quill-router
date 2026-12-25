@@ -45,7 +45,7 @@ def _env_of(by_reference: str = "TR_OTHER", **env: str) -> str:
     return json.dumps({"spec": {"containers": [{"env": listed}]}})
 
 
-def _look_at_the_routers(tmp_path: Path, env: str, *, fails: str = "") -> subprocess.CompletedProcess[str]:
+def _look_at_the_routers(tmp_path: Path, env: str, *, fails: str = "", block: str = "") -> subprocess.CompletedProcess[str]:
     """Run the look with a gcloud that prints what the real one would, and that
     exits 1 after it when its words have `fails` in them."""
     (tmp_path / "service.json").write_text(
@@ -63,7 +63,7 @@ def _look_at_the_routers(tmp_path: Path, env: str, *, fails: str = "") -> subpro
     gcloud.chmod(0o755)
     path = os.pathsep.join([str(tmp_path), str(Path(sys.executable).parent), "/usr/bin", "/bin"])
     return subprocess.run(  # noqa: S603
-        ["/bin/bash", "-c", _block("TR_READ_ONLY")],
+        ["/bin/bash", "-c", block or _block("TR_READ_ONLY")],
         cwd=ROOT, env={"PATH": path}, capture_output=True, text=True, check=False,
     )
 
@@ -111,6 +111,20 @@ def test_the_look_at_the_routers_fails_when_a_read_does(tmp_path: Path, fails: s
     assert _look_at_the_routers(tmp_path, _env_of(TR_FASTPATH_EDGE_SETTLES="true"), fails=fails).returncode != 0
 
 
+@pytest.mark.parametrize("fails", ["", "run services describe", "run revisions describe", "--region=southamerica-east1"])
+@pytest.mark.parametrize("name", ["TR_FASTPATH_FULL_RECORD", "TR_FASTPATH_MARKED_HEARTBEATS"])
+def test_the_lists_that_the_looks_for_an_instance_left_need_are_of_whole_reads(
+    tmp_path: Path, name: str, fails: str
+) -> None:
+    """Taken before the look and after it, two lists of failed reads would agree."""
+    [block] = [textwrap.dedent(one) for one in re.findall(r"```bash\n(.*?)```", RUNBOOK, re.S)
+               if f'v["name"]=="{name}"' in one]
+    done = _look_at_the_routers(tmp_path, _env_of(**{name: "true"}), fails=fails, block=block)
+    assert (done.returncode == 0) is (not fails), done
+    if not fails:
+        assert {line.split(" ", 2)[2] for line in done.stdout.splitlines()} == {"['true']"}
+
+
 def _settles(at: int, process: str, instance: str, *, held: int = 0, **totals: int) -> str:
     """`held` of the `same` are of the hundredth, the others of workspaces that
     the edge does not answer yet."""
@@ -138,9 +152,10 @@ def _a_window(
     `answered` settles, and compared `held` of the hundredth and 200 others."""
     lines, served = [], []
     for instance, process in zip(NODES, ("aa11", "bb22"), strict=True):
+        lines.append(_settles(start - 11 * MINUTE, process, instance, answered=0, same=0))
         lines.append(_settles(start - MINUTE, process, instance, answered=0, same=0))
         lines.append(_settles(start + MINUTE, process, instance, answered=0, same=0))
-        for at in range(start + 5 * MINUTE, end + 2 * MINUTE, 5 * MINUTE):
+        for at in range(start + 5 * MINUTE, end + 11 * MINUTE, 5 * MINUTE):
             lines.append(_settles(at, process, instance, held=held, answered=answered, same=held + 200, **(more or {})))
             if at < end:
                 served.append(f"{instance} {_iso(at)}\n")
@@ -220,15 +235,17 @@ def test_a_process_that_ended_before_its_first_totals_fails_the_size(tmp_path: P
 
 
 def test_the_passes_are_read_for_the_whole_size_and_no_part_of_a_read_is_taken(tmp_path: Path) -> None:
-    """As the totals are, from ten minutes before S, since one that served at S
-    may have ended before its next line. A read that failed, or that reached its limit and has
+    """As the totals are, from twelve minutes before S, since one that served at S
+    may have ended before its next line, to twelve after E: the totals of ten
+    minutes before and after are written within a minute. A read that failed, or that reached its limit and has
     only the newest lines, stops the commands."""
     block = _block("fastpath edge settle pass total: ")
     start, end = _written_window()
     [first] = re.findall(r'timestamp>="([^"]+)"', block)
     [last] = re.findall(r'timestamp<"([^"]+)"', block)
     assert (comparison_day.milliseconds(first), comparison_day.milliseconds(last)) == (
-        start - 10 * MINUTE, end + 10 * MINUTE)
+        start - 12 * MINUTE, end + 12 * MINUTE)
+    assert "`settles.log` runs from twelve minutes before S to twelve after E" in " ".join(SECTION.split())
 
     [limit] = re.findall(r"--limit=(\d+)", block)
     block = block.replace(limit, "3")

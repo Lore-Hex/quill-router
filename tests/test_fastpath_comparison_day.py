@@ -2278,8 +2278,8 @@ def _settle_size(
 ) -> list[str]:
     """An edge that answered 50 settles before a size and `answered` in it, and
     compared 23 before it, 3 of them of the hundredth, and in it `held` of the
-    hundredth and `others` of workspaces that it does not answer yet. Its last
-    line is a minute after the size's end."""
+    hundredth and `others` of workspaces that it does not answer yet. Its lines
+    go on from before the ten minutes before the size to after those after it."""
     def line(at: int, open_: int, held_back: Mapping[str, int], **ends: int) -> str:
         return _line(at, of="settle", open_=open_, held_back=dict(held_back), **ends)
 
@@ -2288,10 +2288,12 @@ def _settle_size(
     before = {"answered": 50, "same": 23}
     after = {"answered": 50 + answered, "same": 23 + held + others, **more}
     return [
+        line(START - 11 * MINUTE, 0, had, **before),
         line(START - MINUTE, 0, had, **before),
         line(START + MINUTE, first_open, had, **before),
         *(line(at, 0, got, **after) for at in range(START + 5 * MINUTE, SETTLE_SIZE_END, 5 * MINUTE)),
         line(SETTLE_SIZE_END + MINUTE, 0, end_held if end_held is not None else got, **after),
+        line(SETTLE_SIZE_END + 10 * MINUTE, 0, end_held if end_held is not None else got, **after),
     ]
 
 
@@ -2516,7 +2518,7 @@ def test_neither_report_of_a_process_stops_for_more_than_ten_minutes(of: str, si
     quiet = range(START + 21 * MINUTE, START + (20 + silent) * MINUTE)
     lines = [*_settle_size(), *(
         _line(at, "b2", of="settle", held_back={}, answered=5)
-        for at in range(START - 10 * MINUTE, SETTLE_SIZE_END + 2 * MINUTE, MINUTE) if of == "passes" or at not in quiet)]
+        for at in range(START - 10 * MINUTE, SETTLE_SIZE_END + 11 * MINUTE, MINUTE) if of == "passes" or at not in quiet)]
     said = _passes(START - HOUR, START - 10 * MINUTE, SETTLE_SIZE_END + 2 * MINUTE)
     if of == "passes":
         said = said._replace(at=[at for at in said.at if at not in quiet])
@@ -2647,7 +2649,7 @@ def test_a_process_says_nothing_of_what_was_served_before_it_started(began: int,
     """Node b served four minutes before the size's end, and its next totals are
     from two minutes after it. A process that started in between is not the one
     that served, which nothing else in the files shows."""
-    lines = [*_settle_size(), _line(SETTLE_SIZE_END + 2 * MINUTE, "b2", of="settle", held_back={}, answered=3)]
+    lines = [*_settle_size(), *(_line(SETTLE_SIZE_END + at * MINUTE, "b2", of="settle", held_back={}, answered=3) for at in (2, 11))]
     served = {**_served_for(_settle_size(), "settle"), "inst-b2": [SETTLE_SIZE_END - 4 * MINUTE]}
     passes = {"a1": A1_PASSES,
               "b2": _passes(SETTLE_SIZE_END + began * MINUTE, SETTLE_SIZE_END + began * MINUTE, SETTLE_SIZE_END + 3 * MINUTE)}
@@ -2657,38 +2659,64 @@ def test_a_process_says_nothing_of_what_was_served_before_it_started(began: int,
     assert (said in found["first_of_them"]) is not whole
 
 
+S, E, SECOND = START, SETTLE_SIZE_END, 1000
+
+
 @pytest.mark.parametrize(
-    ("before", "after", "began", "differs"),
+    ("began", "totals", "ended", "differs"),
     [
-        # The totals before the size's margin, and after its end: what came between is of the size.
-        ({}, {}, None, 0),
-        ({}, {"differs": 1}, None, 1),
-        ({"differs": 2}, {"differs": 2}, None, 0),
-        ({"differs": 2}, {"differs": 3}, None, 1),
-        # A process that started within the margin has none from before it.
-        ({"differs": 1}, {"differs": 1}, -3, 1),
+        (S - HOUR, [(S - 11 * MINUTE, 2), (E + 11 * MINUTE, 2)], False, 0),
+        (S - HOUR, [(S - 11 * MINUTE, 2), (E, 2), (E + 2 * MINUTE, 3), (E + 11 * MINUTE, 3)], False, 1),
+        # Within the ten minutes on either side, and first in totals from outside them or near.
+        (S - HOUR, [(S - 10 * MINUTE - 15 * SECOND, 0), (S - 9 * MINUTE - 15 * SECOND, 1), (E + 11 * MINUTE, 1)], False, 1),
+        (S - HOUR, [(S - 11 * MINUTE, 0), (E + 9 * MINUTE + 30 * SECOND, 0), (E + 10 * MINUTE + 30 * SECOND, 1)], False, 1),
+        # What came later is of no size that ended here.
+        (S - HOUR, [(S - 11 * MINUTE, 0), (E + 10 * MINUTE, 0), (E + 11 * MINUTE, 1)], False, 0),
+        # Of a process that was gone before the size, by itself or by force.
+        (S - 9 * MINUTE, [(S - 8 * MINUTE, 0), (S - 3 * MINUTE, 1)], True, 1),
+        (S - 9 * MINUTE, [(S - 8 * MINUTE, 0), (S - 3 * MINUTE, 1)], False, 1),
+        (S - HOUR, [(S - 12 * MINUTE, 0), (S - 11 * MINUTE, 1)], True, 0),
+        # Without totals from before, it has all that they show.
+        (S - HOUR, [(S - 9 * MINUTE, 1), (E + 11 * MINUTE, 1)], False, 1),
     ],
+    ids=["none", "after the end", "before the start", "first seen after ten minutes", "later", "ended before",
+         "stopped before", "before both", "none from before"],
 )
 def test_a_difference_that_only_the_totals_show_near_a_size_is_of_it(
-    before: dict[str, int], after: dict[str, int], began: int | None, differs: int
+    began: int, totals: list[tuple[int, int]], ended: bool, differs: int
 ) -> None:
-    """Its own line was lost. The totals have it two minutes after the size."""
-    held = {"differs": 0}
-    lines = [
-        *_settle_size(),
-        _line(START - 2 * MINUTE, "b2", of="settle", held_back=held, answered=1, **before),
-        *(_line(START + at, "b2", of="settle", held_back=held, answered=2, **before)
-          for at in range(3 * MINUTE, SETTLE_SIZE_END - START, 5 * MINUTE)),
-        # The size's own last line has none of it.
-        _line(SETTLE_SIZE_END, "b2", of="settle", held_back=held, answered=2, **before),
-        _line(SETTLE_SIZE_END + 2 * MINUTE, "b2", of="settle", held_back=held, answered=3, **after),
-    ]
-    since = START - 60 * MINUTE if began is None else START + began * MINUTE
-    passes = {"a1": A1_PASSES, "b2": _passes(since, max(since, START - 10 * MINUTE), SETTLE_SIZE_END + 7 * MINUTE)}
+    """Its own line was lost."""
+    said = dict(totals)
+    first, last = totals[0][0], totals[-1][0]
+    for at in range(first + 5 * MINUTE, min(last, E), 5 * MINUTE):
+        said.setdefault(at, max((one for one in totals if one[0] <= at), key=lambda one: one[0])[1])
+    lines = [*_settle_size(), *(
+        _line(at, "b2", last=int(ended and at == last), of="settle", held_back={}, answered=1, **{"differs": n} if n else {})
+        for at, n in sorted(said.items()))]
+    passes = {"a1": A1_PASSES, "b2": _passes(began, first, last, ended=last + 1 if ended else None)}
     served = _served_for(_settle_size(), "settle")
-    found, _ = comparison_day.day(lines, "settle", START, SETTLE_SIZE_END, served, size=True, passes=passes)
+    explained = [] if ended or last > E else ["b2"]
+    found, _ = comparison_day.day(lines, "settle", S, E, served, explained, size=True, passes=passes)
     assert found["wrong"] == ({"differs": differs} if differs else {}), found
     assert found["counts"] is (not differs), found
+
+
+@pytest.mark.parametrize(
+    ("until", "ended", "explained", "whole"),
+    [(10, False, (), True), (9, False, (), False), (9, True, (), True), (9, False, ("b2",), True)],
+)
+def test_the_totals_of_a_size_go_on_for_ten_minutes_after_it(
+    until: int, ended: bool, explained: tuple[str, ...], whole: bool
+) -> None:
+    """A difference of a settle of its last minute may take as long."""
+    lines = [*_settle_size(), _line(E - 5 * MINUTE, "b2", of="settle", held_back={}, answered=1),
+             _line(E + until * MINUTE, "b2", last=int(ended), of="settle", held_back={}, answered=1)]
+    passes = {"a1": A1_PASSES, "b2": _passes(E - 5 * MINUTE, E - 5 * MINUTE, E)}
+    served = _served_for(_settle_size(), "settle")
+    found, _ = comparison_day.day(lines, "settle", S, E, served, explained, size=True, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    said = f"process b2 has no totals from {E + 10 * MINUTE} or later, and no last ones"
+    assert (said in found["first_of_them"]) is not whole
 
 
 @pytest.mark.parametrize(("next_began", "whole"), [(None, True), (-4, True), (-6, False)])
@@ -2722,10 +2750,14 @@ def test_a_word_for_what_a_node_did_not_tell_apart_fails_a_size(word: str) -> No
     assert any(f"more settle words than it counts, {word!r}" in fault for fault in found["first_of_them"]), found
 
 
-def test_a_size_of_settles_is_four_hours_or_more() -> None:
+def test_a_size_of_settles_is_four_hours_or_more(capsys: pytest.CaptureFixture[str]) -> None:
     served = _served_for(_settle_size(), "settle")
     with pytest.raises(ValueError, match="four hours or more"):
         comparison_day.day(_settle_size(), "settle", START, START + 4 * HOUR - MINUTE, served, size=True)
+    words = ["--of", "settle", "--size", "--served", "served.txt", "--passes", "passes.log", "--start", _iso(START)]
+    with pytest.raises(SystemExit):
+        comparison_day.main([*words, "--end", _iso(START + 4 * HOUR - MINUTE)])
+    assert "four hours or more" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("until", "whole"), [(-5, True), (-11, False)])
@@ -2734,7 +2766,7 @@ def test_totals_that_go_on_past_a_size_are_not_of_it(until: int, whole: bool) ->
     totals as in its passes; ten minutes within it are."""
     lines = [*_settle_size(), _line(SETTLE_SIZE_END + (until - 1) * MINUTE, "b2", of="settle", held_back={}, answered=1),
              _line(SETTLE_SIZE_END + until * MINUTE, "b2", of="settle", held_back={}, answered=2),
-             _line(SETTLE_SIZE_END + 6 * MINUTE, "b2", of="settle", held_back={}, answered=2)]
+             _line(SETTLE_SIZE_END + 11 * MINUTE, "b2", of="settle", held_back={}, answered=2)]
     passes = {"a1": A1_PASSES,
               "b2": _passes(SETTLE_SIZE_END + (until - 1) * MINUTE, SETTLE_SIZE_END + (until - 1) * MINUTE, SETTLE_SIZE_END + 7 * MINUTE)}
     served = _served_for(_settle_size(), "settle")

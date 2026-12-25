@@ -257,8 +257,12 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
     for name in list(os.environ):
         if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
             monkeypatch.delenv(name)
-    for name, value in _every_region().items():
-        monkeypatch.setenv(name, "false" if name in off else value)
+    # As once step 11 answers all. Its own stop is no "false".
+    values = _every_region() | {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "100"}
+    stopped = {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES": ""}
+    assert off.isdisjoint(stopped) or set(stopped) < off
+    for name, value in values.items():
+        monkeypatch.setenv(name, stopped.get(name, "false") if name in off else value)
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
         monkeypatch.setenv(name, "true")
     for mark in marks:

@@ -2603,18 +2603,20 @@ settles has it on. In order:
 4. **Gate: every revision that serves has it on.** Each line ends `['true']`:
 
    ```bash
+   (set -o pipefail
    for at in trusted-router/us-central1 trusted-router/us-east4 trusted-router/europe-west4 \
      trusted-router/southamerica-east1 trusted-router-settle-drain/us-central1; do
      rev=$(gcloud run services describe "${at%/*}" --region="${at#*/}" --project=quill-cloud-proxy \
-       --format=json | python3 scripts/deploy/resolve_active_revision.py) || continue
-     echo "$at $rev $(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
-       --format=json | python3 -c 'import json,sys; print([v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"] if v["name"]=="TR_FASTPATH_FULL_RECORD"])')"
-   done
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
+     said=$(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; print([v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"] if v["name"]=="TR_FASTPATH_FULL_RECORD"])') || exit 1
+     echo "$at $rev $said"
+   done) || exit 1
    ```
 
-   The regions are `TR_CONTROL_PLANE_REGIONS` in `scripts/deploy/_lib.sh`. One
-   that is refused has traffic on two revisions, and is read again once its
-   rollout ends. This reads where requests go. The settle drain works without
+   The regions are `TR_CONTROL_PLANE_REGIONS` in `scripts/deploy/_lib.sh`. The
+   loop stops at one that is refused, which has traffic on two revisions, and is
+   run again once its rollout ends. This reads where requests go. The settle drain works without
    any, so also check that the revisions before have drained away, its own above
    all: one that still runs can settle what it had claimed with a short record.
 5. **Gate: no short record of Python's.** In the comparer's lines
@@ -3110,7 +3112,10 @@ and in this order:
 5. A router does not start with `TR_FASTPATH_EDGE_SETTLES`,
    `TR_FASTPATH_MARKED_HEARTBEATS` or `TR_FASTPATH_EDGE_HEARTBEATS` on and
    `TR_FASTPATH_MARKED_SETTLES` off, so each of the three goes off first, by the
-   way back of its own section. Then set `TR_FASTPATH_MARKED_SETTLES` to false
+   way back of its own section. Nor does it start with `TR_FASTPATH_EDGE_SETTLES`
+   off and `TR_FASTPATH_EDGE_SETTLE_PERCENT` other than `0`, or a workspace in
+   `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`: step 11 is stopped before that ("To stop"
+   in "Answering settles"). Then set `TR_FASTPATH_MARKED_SETTLES` to false
    in `scripts/deploy/rollout.sh`, and in the two tests that hold it there
    (`test_the_deployed_marks_are_ones_the_settings_start_with` in
    `tests/test_fastpath_lists.py` and
@@ -3350,19 +3355,21 @@ these is so:
 - a node that is not `HEALTHY` in `tr-fastpath-edge-backend` when nobody is
   replacing it.
 
-**A size is closed off** ten minutes or more after E:
+**A size is closed off** a quarter of an hour or more after E:
 
 1. Take `settles.log`, `nodes.txt` and `served.txt` by the reads of "Raising the
    settle route weight", step 5, with this window's times, and hold each to its
-   limit as there. Take what each process passed too, over the times of
-   `settles.log`. One that ended before its first totals is in none of those, but
+   limit as there. `settles.log` runs from twelve minutes before S to twelve after
+   E, and not ten: a difference within ten minutes of either end is of the size,
+   and a node writes its totals once a minute. Take what each process passed too,
+   over the times of `settles.log`. One that ended before its first totals is in none of those, but
    wrote its passes' first line before it served anything:
 
    ```bash
    (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
      AND labels."unit"="fastpath.service"
      AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
-     AND timestamp>="2026-12-26T13:50:00Z" AND timestamp<"2026-12-26T18:10:00Z"' \
+     AND timestamp>="2026-12-26T13:48:00Z" AND timestamp<"2026-12-26T18:12:00Z"' \
      --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
    lines=$(wc -l < passes.log) && test "$lines" -lt 1000000 || exit 1
    ```
@@ -4176,13 +4183,15 @@ its settles marked; any non-zero percent requires
    going back", step 5):
 
    ```bash
+   (set -o pipefail
    for at in trusted-router/us-central1 trusted-router/us-east4 trusted-router/europe-west4 \
      trusted-router/southamerica-east1; do
      rev=$(gcloud run services describe "${at%/*}" --region="${at#*/}" --project=quill-cloud-proxy \
-       --format=json | python3 scripts/deploy/resolve_active_revision.py) || continue
-     echo "$at $rev $(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
-       --format=json | python3 -c 'import json,sys; print([v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"] if v["name"]=="TR_FASTPATH_MARKED_HEARTBEATS"])')"
-   done
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
+     said=$(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; print([v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"] if v["name"]=="TR_FASTPATH_MARKED_HEARTBEATS"])') || exit 1
+     echo "$at $rev $said"
+   done) || exit 1
    ```
 
 4. **Step 12's gate has passed on the releases that run, once step 11 answers
@@ -4192,8 +4201,8 @@ its settles marked; any non-zero percent requires
      the calendar including a stream at the reservation's longest life, and the
      faults; design section 8.1);
    - step 11 is live and its second size is closed off;
-   - a counted 24-hour gate day of `heartbeat_rules`, begun once every settle was
-     answered by step 11 (never while step 11 is still off), has passed under
+   - a counted 24-hour gate day of `heartbeat_rules`, begun at the S of step 11's
+     size of all or later (never while step 11 is still off), has passed under
      "Closing off a heartbeat gate day, or a size" below; and
    - section 4.6's latency checks hold for that day (no section 4.6 page fired,
      99 percent of timed full records ready and written under 30 seconds, and

@@ -117,10 +117,13 @@ What is checked:
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
 - With --size, for --of heartbeat and --of settle (and optional --end, defaulting
-  to 24 hours after --start), the window [start, end) may be any positive length,
-  --earlier is not accepted, and the size counts when it is whole with no wrong
-  ends, the step's new path served at least 1,000 strictly within the window, and
-  at least 10 of the step's hundredth were compared strictly within it.
+  to 24 hours after --start), the window [start, end) may be any positive length
+  for --of heartbeat and four hours or more for --of settle, --earlier is not
+  accepted, and the size counts when it is whole with no wrong ends, the step's
+  new path served at least 1,000 strictly within the window, and at least 10 of
+  the step's hundredth were compared strictly within it. For --of settle a
+  difference that the totals show within ten minutes of either end is a wrong
+  end too, so the lines have to reach past both.
   For --of heartbeat (step 12) those are the second-marked heartbeats that
   received an owner verdict (heartbeat_marked), and the held-back ones from
   streams admitted in UTC hours starting at least HELD_BACK_CLOCK_SKEW_MS after
@@ -437,9 +440,13 @@ def read_passes(lines: Iterable[str]) -> dict[str, Passes]:
     return read
 
 
-def passes_faults(passes: Mapping[str, Passes], totals: Mapping[str, Sequence[Line]], start: int, end: int) -> list[str]:
+def passes_faults(
+    passes: Mapping[str, Passes], totals: Mapping[str, Sequence[Line]], start: int, end: int, explained: Sequence[str] = ()
+) -> list[str]:
     """Where a process left its passes or its totals unsaid. It writes both each
-    minute from its start to its end, and its last totals before its last passes."""
+    minute from its start to its end, and its last totals before its last passes.
+    Its totals go on to ten minutes after the size, or to its last ones, as
+    differed_near reads them."""
     found = []
     for process in sorted(passes.keys() | totals.keys()):
         began, passed, ended = passes.get(process, Passes(0, []))
@@ -447,7 +454,9 @@ def passes_faults(passes: Mapping[str, Passes], totals: Mapping[str, Sequence[Li
         written = {"passes": sorted(passed), "totals": sorted(line.at for line in said)}
         if written["totals"] and written["totals"][0] < began:
             found.append(f"process {process} has totals at {written['totals'][0]}, before it started")
-        # The files begin ten minutes before the size, and so may a process have.
+        if said and not said[-1].last and end <= said[-1].at < end + SILENT and process not in explained:
+            found.append(f"process {process} has no totals from {end + SILENT} or later, and no last ones")
+        # The files begin twelve minutes before the size, and a process may have started since.
         first = max(began, start - SILENT)
         until = min(max(written["passes"] + written["totals"]), end)
         if until < first:
@@ -742,6 +751,18 @@ def of_the_day(lines: list[Line], start: int, end: int) -> tuple[Line | None, Li
     return (before[-1] if before else None), lines[-1], False
 
 
+def differed_near(said: list[Line], start: int, end: int) -> tuple[int, int, int]:
+    """How many more differences a process's totals have ten minutes after a
+    size than they had ten minutes before it, and between what times: each of
+    those is of the size, and its own line may be lost. A process without totals
+    from before counts from none, whether it started since or its totals are not
+    here."""
+    before = [line for line in said if line.at < start - SILENT]
+    after = next((line for line in said if line.at >= end + SILENT), said[-1])
+    had = before[-1].totals.get("differs", 0) if before else 0
+    return after.totals.get("differs", 0) - had, before[-1].at if before else start - SILENT, after.at
+
+
 def surely_within(
     lines: list[Line],
     start: int,
@@ -910,7 +931,7 @@ def day(
         faults.append("served file has no requests within the window")
 
     if passes is not None:
-        faults += passes_faults(passes, totals, start, end)
+        faults += passes_faults(passes, totals, start, end, explained)
 
     lines_by_instance: dict[str, list[Line]] = defaultdict(list)
     reports: dict[str, list[tuple[int, int]]] = defaultdict(list)
@@ -929,6 +950,12 @@ def day(
     for process, said in sorted(totals.items()):
         inst = instances[process]
         faults += last_line_faults(process, said)
+        if of == "settle" and size:
+            differed, lo, hi = differed_near(said, start, end)
+            if differed > 0:
+                totals_differs_by_instance[inst] += differed
+                span_lo[inst] = min(span_lo.get(inst, lo), lo)
+                span_hi[inst] = max(span_hi.get(inst, hi), hi)
 
         before_line, close, whole = of_the_day(said, start, end)
         had = before_line.totals if before_line is not None else {}
@@ -983,21 +1010,11 @@ def day(
         arrived += came.pop("arrived", 0)
         came_differs = came.pop("differs", 0)
         processes += bool(came) or bool(came_differs)
-        lo, hi = before_line.at if before_line is not None else start, close.at
-        if of == "settle" and size:
-            # A difference within ten minutes of the size is of it, and its own line
-            # may be lost: what the totals gained there, from the line before.
-            first = next((line for line in reversed(said) if line.at < start - SILENT), None)
-            began = passes[process].began if passes is not None and process in passes else 0
-            if first is None and before_line is not None and began < start - SILENT:
-                first = said[0]
-            last = next(line for line in reversed(said) if line.at < end + SILENT or line is close)
-            came_differs = last.totals.get("differs", 0) - (first.totals.get("differs", 0) if first is not None else 0)
-            lo, hi = min(lo, first.at) if first is not None else lo, max(hi, last.at)
-        if came_differs > 0:
+        if came_differs > 0 and not (of == "settle" and size):
             totals_differs_by_instance[inst] += came_differs
+        lo = before_line.at if before_line is not None else start
         span_lo[inst] = min(span_lo[inst], lo) if inst in span_lo else lo
-        span_hi[inst] = max(span_hi[inst], hi) if inst in span_hi else hi
+        span_hi[inst] = max(span_hi[inst], close.at) if inst in span_hi else close.at
         ends.update(came)
         for word, n in came.items():
             if word.split(".")[0] not in APART[of]:
@@ -1166,6 +1183,8 @@ def main(argv: list[str] | None = None) -> int:
     end = args.end if args.end is not None else args.start + DAY_MS
     if args.size and end <= args.start:
         parser.error("--end must be after --start")
+    if args.size and args.of == "settle" and end - args.start < SETTLE_SIZE_MS:
+        parser.error("a size of settles is four hours or more")
     try:
         with args.served.open(encoding="utf-8") as handle:
             served = read_served(handle)
