@@ -60,7 +60,7 @@ Manager with dedicated worker access and authorized operator access. No personal
 image. Operator provisioning uses the existing local login; it is never scheduled.
 The Axiom token expires in one year and must be rotated before expiry.
 
-The job uses 1 CPU and 4 GiB only while running. ClickHouse queries use at most
+The job uses 2 CPUs and 8 GiB only while running. ClickHouse queries use at most
 two threads, 512 MiB and 45 seconds. Incremental export avoids reingesting every
 historical journey each run. No data goes to Google Ads or another ad platform.
 
@@ -86,7 +86,7 @@ sent data and a heartbeat and was killed for memory before committing. Subsequen
 executions sometimes exited successfully only because a stale lease was active.
 The worker now shares immutable historical rows, sends at most 500 changed rows
 at once, compresses JSON incrementally, and emits the heartbeat **after** the
-generation-checked save. The job got 2 GiB (4 GiB since December 24). Its existing
+generation-checked save. The job got 2 GiB (now more: "Growth capacity"). Its existing
 row limits, timeout, CPU, network and identity remain unchanged. A failed
 release execution restores the previous image, memory limit and collector
 flags. Verify two advancing committed watermarks and late-day acquisition and
@@ -98,9 +98,21 @@ The committed-checkpoint log includes uncompressed and compressed bytes and the
 fraction of the highest state limit. At 70% it logs a warning, and at 85% an
 alert is mailed; another is mailed when nothing was committed for an hour
 (`infra/growth_export_alerts.tf`). The limits are
-300,000 acquisition events, 100,000 usage rows, 180 MB of JSON and 60 MB of gzip.
-Do not increase the limits on rows and JSON to silence failures: memory follows
-them. The gzip limit only has to leave room for the JSON (see December 24). The November incident involved about
+500,000 acquisition events, 150,000 usage rows, 300 MB of JSON and 130 MB of gzip.
+Memory and time follow them, so they are raised only with runs at the new ones,
+which `scripts.axiom_growth.checkpoint_bench` makes over made-up rows with the
+worker's own code. On December 25 it gave, on a computer about 3.5 times as fast
+as the job (the time it takes to pack the checkpoint, against the job's own):
+
+| Events, usage rows | Events for each visitor | JSON | Peak memory | CPU, there | CPU, the job's |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 240,000, 38,500 | 3.25 | 130 MB | 1.4 GiB | 10 s | 36 s |
+| 499,000, 150,000 | 3.25 | 294 MB | 3.0 GiB | 23 s | 82 s |
+| 499,000, 100,000 | 1.05 | 297 MB | 4.7 GiB | 44 s | 155 s |
+
+The sources and the bucket add about 25 seconds to a run. That leaves the third
+row some room in 240 seconds and 8 GiB, and no more: the next raise needs a faster
+worker, and not only a larger one. The November incident involved about
 126,000 retained events. **The single-checkpoint design is not qualified for
 10x sustained volume.** Before reaching a guard, partition event and daily usage
 history, keep identity and attribution indexes across partitions, and recompute
@@ -234,9 +246,13 @@ leaves alone: give both an image with this change before they read a checkpoint,
 and apply the trial's 8 GiB, since it holds the seed and the rows that it
 rebuilds.
 
-This is room, not a cure. At the growth of the week before, the limits on events
-and on JSON are both reached around January 5, 2027. The partitioned writer must
-have taken over by then.
+This was room, not a cure: at the growth of the week before, the limits on events
+and on JSON would both have been reached around January 5, 2027. They were raised
+once more on December 25 ("Growth capacity"), which at that growth is enough until
+the first days of February. The partitioned writer must have taken over by then. An
+image from before that change reads at most 180 MB of JSON, 60 MB of gzip and
+750,000 hashes: after a larger checkpoint is committed, roll forward, and give the
+seed inventory and the writer trial an image with the change.
 
 ## Dense-source recovery
 

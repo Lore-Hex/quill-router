@@ -92,10 +92,12 @@ jobs:
           set -euo pipefail
           old_image=$(jq -r '.spec.template.spec.template.spec.containers[0].image' "$RUNNER_TEMP/growth-before.json")
           old_memory=$(jq -r '.spec.template.spec.template.spec.containers[0].resources.limits.memory' "$RUNNER_TEMP/growth-before.json")
+          old_cpu=$(jq -r '.spec.template.spec.template.spec.containers[0].resources.limits.cpu' "$RUNNER_TEMP/growth-before.json")
           old_gateway=$(jq -r '[.spec.template.spec.template.spec.containers[0].env[]? | select(.name=="GROWTH_GATEWAY_ATTEMPTS_ENABLED") | .value][0] // "false"' "$RUNNER_TEMP/growth-before.json")
           old_owners=$(jq -r '[.spec.template.spec.template.spec.containers[0].env[]? | select(.name=="GROWTH_BILLING_OWNERS_ENABLED") | .value][0] // "false"' "$RUNNER_TEMP/growth-before.json")
           test -n "$old_image" && test "$old_image" != null
           test -n "$old_memory" && test "$old_memory" != null
+          test -n "$old_cpu" && test "$old_cpu" != null
           # A redeploy keeps the gateway and billing-owner collectors exactly as they
           # are unless the operator chose true or false for this run.
           new_gateway="$old_gateway"
@@ -103,21 +105,21 @@ jobs:
           case "$GATEWAY_ENABLED" in true|false) new_gateway="$GATEWAY_ENABLED" ;; keep) ;; *) exit 1 ;; esac
           case "$OWNERS_ENABLED" in true|false) new_owners="$OWNERS_ENABLED" ;; keep) ;; *) exit 1 ;; esac
           gcloud run jobs update "$JOB" --project "$PROJECT" --region "$REGION" \
-            --image "$GROWTH_IMAGE" --memory 4Gi \
+            --image "$GROWTH_IMAGE" --cpu 2 --memory 8Gi \
             --update-env-vars "GROWTH_GATEWAY_ATTEMPTS_ENABLED=$new_gateway,GROWTH_BILLING_OWNERS_ENABLED=$new_owners"
           if ! gcloud run jobs execute "$JOB" --project "$PROJECT" --region "$REGION" --wait; then
             gcloud run jobs update "$JOB" --project "$PROJECT" --region "$REGION" \
-              --image "$old_image" --memory "$old_memory" \
+              --image "$old_image" --cpu "$old_cpu" --memory "$old_memory" \
               --update-env-vars "GROWTH_GATEWAY_ATTEMPTS_ENABLED=$old_gateway,GROWTH_BILLING_OWNERS_ENABLED=$old_owners"
             exit 1
           fi
-          printf 'Deployed %s\nExport job memory: 4Gi (was %s).\nGateway collector: %s (was %s). Billing-owner view: %s (was %s).\nVerify live Axiom feed statuses and two scheduled cycles before declaring completion.\n' \
-            "$GROWTH_IMAGE" "$old_memory" "$new_gateway" "$old_gateway" "$new_owners" "$old_owners" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Deployed %s\nExport job: 2 CPUs (was %s) and 8Gi (was %s).\nGateway collector: %s (was %s). Billing-owner view: %s (was %s).\nVerify live Axiom feed statuses and two scheduled cycles before declaring completion.\n' \
+            "$GROWTH_IMAGE" "$old_cpu" "$old_memory" "$new_gateway" "$old_gateway" "$new_owners" "$old_owners" >> "$GITHUB_STEP_SUMMARY"
       # The shadow rebuilds this worker's rows and compares the hashes. On another
       # version of the code, a row that version labels differently is a mismatch.
       - name: Put the partition shadow on the same image
         run: |
           set -euo pipefail
           gcloud run jobs update "$SHADOW_JOB" --project "$PROJECT" --region "$REGION" \
-            --image "$GROWTH_IMAGE"
+            --image "$GROWTH_IMAGE" --memory 4Gi
           printf 'Partition shadow: %s\n' "$GROWTH_IMAGE" >> "$GITHUB_STEP_SUMMARY"

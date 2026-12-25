@@ -312,12 +312,17 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
         assert spec['default'] == 'keep' and spec['options'] == ['keep', 'true', 'false']
     assert 'new_gateway="$old_gateway"' in run and 'new_owners="$old_owners"' in run and 'keep) ;;' in run
     assert '--update-env-vars "GROWTH_GATEWAY_ATTEMPTS_ENABLED=$new_gateway,GROWTH_BILLING_OWNERS_ENABLED=$new_owners"' in run
-    assert '--memory 4Gi' in run
-    assert '.resources.limits.memory' in run and '--memory "$old_memory"' in run
-    assert 'test -n "$old_memory"' in run and 'test "$old_memory" != null' in run
+    assert '--cpu 2 --memory 8Gi' in run  # Cloud Run gives more than 4 GiB only with 2 CPUs.
+    assert '--cpu "$old_cpu" --memory "$old_memory"' in run
+    for limit in ('cpu', 'memory'):
+        assert f'.resources.limits.{limit}' in run
+        assert f'test -n "$old_{limit}"' in run and f'test "$old_{limit}" != null' in run
     # Last, so a release that rolls back leaves the shadow on the worker's old image.
     assert steps[-1]['run'].count('gcloud run jobs') == 1 == steps[-1]['run'].count('--image')
     assert 'gcloud run jobs update "$SHADOW_JOB"' in steps[-1]['run'] and '--image "$GROWTH_IMAGE"' in steps[-1]['run']
+    # It reads the same checkpoint; Terraform has the same number, or its next plan would take it back.
+    assert '--memory 4Gi' in steps[-1]['run']
+    assert 'limits = { cpu = "1", memory = "4Gi" }' in Path('ops/growth-partition-shadow/main.tf').read_text()
     assert job['env']['SHADOW_JOB'] == 'trusted-router-growth-partition-shadow'
     assert 'continue-on-error' not in steps[-1] and 'if' not in steps[-1]
     assert steps[-1]['run'].startswith('set -euo pipefail\n')  # A failed update fails the run.

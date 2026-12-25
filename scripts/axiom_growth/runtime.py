@@ -20,17 +20,20 @@ from scripts.axiom_growth import checkpoint_index, gateway_attempts, writer_witn
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth import source_windows as windows
 
-MAX_EVENTS = 300_000
-MAX_DAILY = 100_000
+# The four limits of the saved state go together, and with the job's 8 GiB and 240
+# seconds: docs/marketing/axiom-growth-refresh.md, "Growth capacity", has the runs
+# at them. checkpoint_index.MAX_HASHES is the fifth.
+MAX_EVENTS = 500_000
+MAX_DAILY = 150_000
 MAX_GATEWAY_WINDOWS = 12
 MAX_GATEWAY_PAGES = 20
 GATEWAY_SECONDS = 60
 INGEST_BATCH = 500
 INGEST_BYTES = 1024 * 1024
-MAX_STATE_BYTES = 180_000_000
-# 180 MB of JSON is 53 MB at the 3.4 to 1 measured on 2026-12-24. Rows of mostly
-# distinct hashes pack worse and reach this limit first.
-MAX_COMPRESSED_BYTES = 60_000_000
+MAX_STATE_BYTES = 300_000_000
+# 300 MB of JSON is 89 MB at the 3.4 to 1 measured on 2026-12-24, and 128 MB when
+# nearly every visitor is another one.
+MAX_COMPRESSED_BYTES = 130_000_000
 
 # build_journeys recomputes these from the retained source facts on every load.
 _DERIVED_DAILY = frozenset(('account_fingerprint', 'anonymous_fingerprint', 'identity_link_status',
