@@ -310,9 +310,9 @@ type boundTickStore struct {
 	bound
 }
 
-func (s boundTickStore) ScanExpired(ctx context.Context, now time.Time, limit int) ([]store.Expired, time.Time, error) {
+func (s boundTickStore) ScanExpired(ctx context.Context, region string, now time.Time, limit int) ([]store.Expired, time.Time, error) {
 	return call2(s.bound, ctx, "scan expired", "", func(ctx context.Context) ([]store.Expired, time.Time, error) {
-		return s.s.ScanExpired(ctx, now, limit)
+		return s.s.ScanExpired(ctx, region, now, limit)
 	})
 }
 

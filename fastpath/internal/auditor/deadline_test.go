@@ -164,7 +164,7 @@ func (b *blocking) ScanUnretired(ctx context.Context, _ store.LeaseRef, _ int) (
 func (b *blocking) RetireLease(ctx context.Context, _ store.LeaseRef) (store.RetireResult, error) {
 	return store.RetireResult{}, b.block(ctx, "RetireLease")
 }
-func (b *blocking) ScanExpired(ctx context.Context, _ time.Time, _ int) ([]store.Expired, time.Time, error) {
+func (b *blocking) ScanExpired(ctx context.Context, _ string, _ time.Time, _ int) ([]store.Expired, time.Time, error) {
 	return nil, time.Time{}, b.block(ctx, "ScanExpired")
 }
 func (b *blocking) AuditorMarkDraining(ctx context.Context, _ store.LeaseRef, _ time.Time) (bool, time.Time, error) {
@@ -249,7 +249,7 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 			},
 			"runtime ScanUnretired":      func() error { _, err := rs.ScanUnretired(ctx, store.LeaseRef{}, 1); return err },
 			"runtime RetireLease":        func() error { _, err := rs.RetireLease(ctx, ref); return err },
-			"ticker ScanExpired":         func() error { _, _, err := ts.ScanExpired(ctx, time.Time{}, 1); return err },
+			"ticker ScanExpired":         func() error { _, _, err := ts.ScanExpired(ctx, "r", time.Time{}, 1); return err },
 			"ticker AuditorMarkDraining": func() error { _, _, err := ts.AuditorMarkDraining(ctx, ref, time.Time{}); return err },
 			"ticker ScanDraining":        func() error { _, err := ts.ScanDraining(ctx, "r", ref, 1); return err },
 			"pending PendingPacks":       func() error { _, err := ps.PendingPacks(ctx, store.PendingPack{}, 1); return err },
@@ -779,7 +779,7 @@ func TestAWedgedReadInAHandlerFailsTheMember(t *testing.T) {
 				entered: make(chan struct{})}
 			t.Cleanup(func() { close(s.wedge) })
 			l := &lines{}
-			rt, err := New(Config{Store: s, CommitEvery: 5 * time.Millisecond, MaxBatch: 1, Retry: time.Millisecond,
+			rt, err := New(Config{Store: s, Region: "us-central1", CommitEvery: 5 * time.Millisecond, MaxBatch: 1, Retry: time.Millisecond,
 				MaxLife: time.Minute, Records: &fakeRecords{}, Wait: time.Second, stall: 300 * time.Millisecond, logf: l.logf,
 				calls: newInFlight()})
 			if err != nil {
@@ -861,7 +861,7 @@ func TestManyCallsUnderTheirDeadlineDoNotTrip(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		const stall = 600 * time.Millisecond
 		s := &deafStore{blocking: &blocking{}, reapTakes: stall / 5}
-		rt, err := New(Config{Store: s, CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond, MaxLife: time.Minute,
+		rt, err := New(Config{Store: s, Region: "us-central1", CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond, MaxLife: time.Minute,
 			Records: &fakeRecords{}, Wait: time.Second, stall: stall, logf: (&lines{}).logf, calls: newInFlight()})
 		if err != nil {
 			t.Fatal(err)
@@ -910,7 +910,7 @@ func (d *deafParts) maybe(name string) {
 	}
 }
 
-func (d *deafParts) ScanExpired(context.Context, time.Time, int) ([]store.Expired, time.Time, error) {
+func (d *deafParts) ScanExpired(context.Context, string, time.Time, int) ([]store.Expired, time.Time, error) {
 	d.maybe("ScanExpired")
 	return []store.Expired{{Ref: store.LeaseRef{LeaseID: "lease-1"}}}, time.Time{}, nil
 }
@@ -958,7 +958,7 @@ func TestAWedgedCallOfAnyPartFailsTheMember(t *testing.T) {
 				calls, l := newInFlight(), &lines{}
 				d := &deafParts{blocking: &blocking{}, deaf: c.deaf, wedge: make(chan struct{}), entered: make(chan struct{})}
 				t.Cleanup(func() { close(d.wedge) })
-				rt, err := New(Config{Store: &blocking{}, CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond,
+				rt, err := New(Config{Store: &blocking{}, Region: "us-central1", CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond,
 					MaxLife: time.Minute, Records: &fakeRecords{}, Wait: time.Second, stall: 300 * time.Millisecond,
 					logf: l.logf, calls: calls})
 				if err != nil {
@@ -1038,7 +1038,7 @@ func TestTheOldestCallIsTheOneWatched(t *testing.T) {
 // go to the one process-wide set the runtime's watchdog reads.
 func TestEveryPartNotesItsCallsInTheProcessSet(t *testing.T) {
 	b := &blocking{}
-	rt, err := New(Config{Store: b, CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond, MaxLife: time.Minute,
+	rt, err := New(Config{Store: b, Region: "us-central1", CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond, MaxLife: time.Minute,
 		Records: &fakeRecords{}, Wait: time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -1152,6 +1152,7 @@ func TestRealOutputAuditorFilterPredicates(t *testing.T) {
 	var step atomic.Int64
 	rt, err := New(Config{
 		Store:       &blocking{},
+		Region:      "us-central1",
 		CommitEvery: time.Hour,
 		MaxBatch:    10,
 		Retry:       time.Millisecond,
@@ -1185,6 +1186,7 @@ func TestRealOutputAuditorFilterPredicates(t *testing.T) {
 		time.Sleep(time.Second)
 		wrt, err := New(Config{
 			Store:       &blocking{},
+			Region:      "us-central1",
 			CommitEvery: time.Hour,
 			MaxBatch:    1,
 			Retry:       time.Millisecond,

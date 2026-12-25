@@ -1641,53 +1641,90 @@ and input check lives in `scripts/fastpath/settle_weight_gate.py`:
   the handoff.
 
 The comparison's counted day is a day at `100`, since a settle that does not
-pass the edge is not compared. It is read no sooner than ten minutes after its
-end, from two things, with the day's own times in place of these. A nonzero
-exit of any read below is a failed read and must not be treated as whole.
+pass the edge is not compared. It is read no sooner than a quarter of an hour
+after its end, from three things, with the day's own times in place of these. A
+nonzero exit of any read below is a failed read and must not be treated as whole.
 
-What the nodes said, from ten minutes before the day to ten minutes after it:
-each node's totals since its process started (`fastpath edge settles total:`),
-and the line of each settle that was counted apart or that differs, each line
-carrying its node's name first and its log timestamp second:
+What the nodes said, from twelve minutes before the day to twelve after it, since
+a difference within ten minutes of either end is of the day and a node writes its
+totals once a minute: each node's totals since its process started (`fastpath edge
+settles total:`), the line of each end of its routing snapshot, and
+the line of each settle that was counted apart or that differs, each with its
+node's name first and its log timestamp second:
 
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
   AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
-  AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs " OR jsonPayload.MESSAGE:"fastpath edge snapshot: expired ")
+  AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \
   --project=quill-cloud-proxy --limit=1000000 \
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
 ```
 
-And which node served a settle within the day, and when, by the balancer's log
-and by nothing that a node says of itself. That log has the address that a
-request went to, so the nodes' addresses are read first:
+What each of their processes passed, over the same times. One that ended before
+its first totals is in none of the lines above, but wrote the first of these
+before it served anything:
 
 ```bash
-(set -o pipefail; gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \
-  --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt) || exit 1
+(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND labels."unit"="fastpath.service"
+  AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
+  AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \
+  --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
+```
+
+And which node served a settle within the day, and when, by the balancer's log
+and by nothing that a node says of itself. That log has the address that a
+request went to. Which node had it is in the network's flow log, a node that is
+gone too: the second command asks for the first flow and the last that it has to
+the address, from an hour before the day to an hour after it. A name is not used
+twice, so where the two have one name, no other node had the address between
+them, and the third command takes no request from outside that time:
+
+```bash
 (set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
   AND resource.labels.backend_service_name="tr-fastpath-edge-backend"
   AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
   AND httpRequest.serverIp:*
   AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \
   --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' > served_raw.txt) || exit 1
-(set -o pipefail; awk -F'\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
+(set -o pipefail; for ip in $(cut -f1 served_raw.txt | sort -u); do for order in asc desc; do
+    gcloud logging read 'logName="projects/quill-cloud-proxy/logs/compute.googleapis.com%2Fvpc_flows"
+      AND jsonPayload.connection.dest_ip="'"$ip"'" AND jsonPayload.dest_instance.vm_name:*
+      AND timestamp>="2026-12-22T23:00:00Z" AND timestamp<"2026-12-24T01:00:00Z"' \
+      --project=quill-cloud-proxy --order="$order" --limit=1 \
+      --format='value(jsonPayload.connection.dest_ip,jsonPayload.dest_instance.vm_name,jsonPayload.start_time,jsonPayload.end_time)' || exit 1
+  done; done > nodes.txt) || exit 1
+(set -o pipefail; awk -F'\t' '
+    function time(t) { sub(/Z$/, "", t); return substr((t ~ /[.]/ ? t : t ".") "000000000", 1, 29) }
+    FILENAME == ARGV[1] {
+      if (($1 in node) && node[$1] != $2) { print $1 " was of " node[$1] " and of " $2 > "/dev/stderr"; bad = 1 }
+      if ($3 == "" || $4 == "") { print "a flow to " $1 " has no start or no end" > "/dev/stderr"; bad = 1 }
+      node[$1] = $2; known++
+      if (!($1 in from) || time($3) < from[$1]) from[$1] = time($3)
+      if (time($4) > to[$1]) to[$1] = time($4)
+      next }
     !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
+    { at = time($2) }
+    at < from[$1] || at > to[$1] { print "the flow log has " $1 " from " from[$1] " to " to[$1] ", and it served at " at > "/dev/stderr"; bad = 1; next }
     { print node[$1], $2 }
     END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
 ```
 
-The second read keeps a tenth of the quick successes, as the gates above say,
+The first read keeps a tenth of the quick successes, as the gates above say,
 so `served.txt` is a sample of the day's settles and not all of them. An
-address that no node has ends the command with an error, and so does a list
-with no node: a node was made or removed since the day began, and such a day
-is not read by this text, so the gate takes a later day. Each read is whole
-only if its command exited 0 and it ended under its limit:
+address that no node has ends the command with an error, and so do a list with
+no node, an address that was of two, and a request from before the first flow to
+its address or after the last. The flow log is written late, often by a quarter
+of an hour, so where it has no flow yet, or none so late, the second and the
+third of those commands are run again after that time. A day in which an address was of two
+nodes is not read by this text, and the gate takes a later one. The nodes' lines
+and the balancer's are whole only if their commands exited 0 and each read ended
+under its limit:
 
 ```bash
-log=$(wc -l < settles.log) && sample=$(wc -l < served.txt) \
-  && test "$log" -lt 1000000 && test "$sample" -lt 1000000 && echo whole
+log=$(wc -l < settles.log) && passed=$(wc -l < passes.log) && sample=$(wc -l < served.txt) \
+  && test "$log" -lt 1000000 && test "$passed" -lt 1000000 && test "$sample" -lt 1000000 && echo whole
 ```
 
 One that is not is read again in parts of the day, and the parts put together.
@@ -1697,7 +1734,7 @@ first counted day when no earlier counted day exists):
 
 ```bash
 python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \
-  --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
+  --served served.txt --passes passes.log --apart apart.txt --earlier 2000 --earlier 2400 settles.log
 ```
 
 It exits 0 only if every settle that arrived has its end, none differs (from
@@ -1708,19 +1745,35 @@ of 1,000 and half the mean of the `--earlier` days). It names a process whose
 totals stop without `last=1`: see in the node's journal what ended it, and if
 that was no settle's doing, say so with `--explained PROCESS`.
 
+From step 11's gate on, a window of the standing comparison is read in place of
+a day (section 8.1 of the design): four hours in a row or more at weight `100`,
+that begin once every node and router that can serve has the code compared and
+the cause of the last difference is mended there. The reads are the same, with
+the window's start and end in place of the day's, and `comparison_day.py` gets
+its end as `--end` and no `--earlier`, so `least` is 1,000. A release that
+changes nothing on the path compared, or a node replaced, does not begin it
+again.
+
 Each settle that was counted apart must have its line too, and `apart.txt` has
-the authorization of each.
+the authorization of each. One failure is let through: `failed.no_snapshot`
+within a minute of the end of its own node's routing snapshot, which the node
+tells of (`fastpath edge snapshot: expired`). A snapshot ends when a price or a
+retirement in it takes effect, the router compiles the next one only then, and
+for those seconds the edge has none and leaves each settle to Python, as it
+should. What the tool prints as `between_snapshots` is how many there were. Any
+other is of a node that gets no snapshot: read its `fastpath edge snapshot:`
+lines.
 
 Go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
 `TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`; "Answering
 settles", below) only once:
 
-- it has exited 0 for the day. It holds the edge to every settle that the
+- it has exited 0 for the window, or for a day. It holds the edge to every settle that the
   comparison takes (the edge's `arrived`). Any other settle is answered by
   Python, before step 11 and after it, so the winners in the lease's books are
   not held against the edge's counts
   (`docs/design/fast-admission-terminals.md`, section 8, step 10);
-- every node ran, for the whole of that day, a release that says a differing
+- every node ran, for the whole of that time, a release that says a differing
   record's members in a line of their own (`fastpath.settle_record_members`).
   One from before that, as a9ddb48ee is, writes the difference only after it has
   looked for the other record, so one that stops meanwhile can leave no trace of
@@ -1736,8 +1789,9 @@ To stop routing settles through the edge at any point:
 
 1. If step 11 has already enabled Go settle answers, clear
    `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and set
-   `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and
-   deploy through `.github/workflows/deploy-production.yml`. If its billing gate
+   `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and in
+   `tests/test_fastpath_lists.py`, both in one change, and deploy through
+   `.github/workflows/deploy-production.yml`. If its billing gate
    (`scripts/deploy/assert_no_billing_5xx.sh`) rolls it back for a 5xx of the
    edge's own, do 2 to 4 first and then this: at weight `0` no new settle reaches
    the edge, and one that it had won is won for Python's retry too.
@@ -1973,7 +2027,7 @@ Before deploying:
   step 12's second (all-workspaces) day without adding an extra day
   (`docs/design/fast-admission-terminals.md`, sections 8 and 8.1), step 13's
   code and route at weight `100` must be live before step 12's all-workspaces
-  day starts; otherwise step 13's gate takes a full 24-hour day of its own
+  day starts; otherwise step 13's gate takes a window of its own
   once step 12 covers all eligible workspaces (a single-workspace or 10%
   pilot does not satisfy step 13's gate).
 
@@ -2105,7 +2159,7 @@ this checkout, less the parts that hold for settles alone:
       -e 's/that was counted apart or that differs/that differs/' \
       -e 's/ OR jsonPayload\.MESSAGE=~"(\^| )fastpath\[\.\]heartbeat_apart "//' \
       -e 's/ --apart apart\.txt//' -e 's/nodes\.txt/heartbeat_nodes.txt/g' \
-      -e 's/served\.txt/heartbeat_served.txt/g' \
+      -e 's/served\.txt/heartbeat_served.txt/g' -e 's/passes\.log/heartbeat_passes.log/g' \
       -e 's/served_raw\.txt/heartbeat_served_raw.txt/g' > "$HOME/.tr-heartbeat-weight/steps.md.tmp" &&
     test -s "$HOME/.tr-heartbeat-weight/steps.md.tmp" &&
     mv "$HOME/.tr-heartbeat-weight/steps.md.tmp" "$HOME/.tr-heartbeat-weight/steps.md"
@@ -2144,17 +2198,18 @@ What is left out of it, for this route:
   node by the way back alone: "Stopping heartbeat marks, and going back" comes
   first.
 
-The comparison's counted day is one at weight `100` on which step 12 marks
-every workspace that it can: the second day of step 12, or a day of its own
+The comparison's window for step 14 is one at weight `100` in which step 12 marks
+every workspace that it can, from its start on: within step 12's last size, or
 after it. One workspace or a tenth is not enough, however busy. The synthetic
 match, the calendar and the faults have passed on the releases it runs, and
-one that changes the path compared starts them and the day again
+one that changes the path compared starts them and the window again
 (`docs/design/fast-admission-terminals.md`, section 8.1).
 
 Go on to step 14 (`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
 `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`) only once
-`comparison_day.py --of edge_heartbeat` has exited 0 for such a day, with
-nothing paged in it (section 4.6) and none of its latencies passed.
+`comparison_day.py --of edge_heartbeat` has exited 0 for such a window (its end
+as `--end`), with nothing paged in it (section 4.6) and none of its latencies
+passed.
 
 ## Turning the edge policy and the decide shadow on
 
@@ -3301,10 +3356,13 @@ edge does not answer yet.
 2. Step 8's last size, every workspace, is closed off, and its day has counted
    ("Marking settles").
 3. The three conditions at the end of "Raising the settle route weight", step 5
-   ("Go on to step 11 ..."), of a counted day of step 10 that began after 1 had
-   passed and after 2's size had begun, on the releases that still run. A day
-   that counted while a tenth was marked, or on an earlier release, is not the
-   one. The route is still at weight `100`.
+   ("Go on to step 11 ..."), of a window of step 10, or a counted day, that began
+   after 1 had passed and after 2's size had begun, on the releases that still
+   run. One that counted while a tenth was marked, or on an earlier release, is
+   not the one. A shape first seen since it began, which 1 then asks a case for,
+   does not begin it again if the case passes on those releases with no change of
+   their code; nor does a release that changes nothing on the path compared, or a
+   node replaced (section 8.1 of the design). The route is still at weight `100`.
 4. No router is read-only: such a router publishes a policy that names nobody,
    and the edge would answer in turns with whichever policy came last.
 
@@ -3338,9 +3396,13 @@ status=200 outcome=installed` with an `issued_at` later than the end of the last
 region's deploy: S is the first tenth minute (the start of one of the comparer's
 windows) two minutes or more after the last of those lines, and is written down
 before anything is read. A deploy that failed or was made again has another S,
-after it. E is a tenth minute four hours or more after S, and is written down
-before anything is read for it. A window whose numbers in 2 below are too low
-gets a later E, and everything is read again for that one.
+after it. One that ended on the way, or left a region held, leaves routers with
+two percents, and a node goes by whichever policy came last. Each settle still
+gets the one win that its lease has, from the edge or from Python, but no size
+has begun, and every region is brought to one percent before one does ("A deploy
+that ended on the way", below). E is a tenth minute four hours or more after
+S, and is written down before anything is read for it. A window whose numbers in
+2 below are too low gets a later E, and everything is read again for that one.
 
 **While a size runs**, look at it each hour, and stop (below) at once when any of
 these is so:
@@ -3357,22 +3419,9 @@ these is so:
 
 **A size is closed off** a quarter of an hour or more after E:
 
-1. Take `settles.log`, `nodes.txt` and `served.txt` by the reads of "Raising the
-   settle route weight", step 5, with this window's times, and hold each to its
-   limit as there. `settles.log` runs from twelve minutes before S to twelve after
-   E, and not ten: a difference within ten minutes of either end is of the size,
-   and a node writes its totals once a minute. Take what each process passed too,
-   over the times of `settles.log`. One that ended before its first totals is in none of those, but
-   wrote its passes' first line before it served anything:
-
-   ```bash
-   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
-     AND labels."unit"="fastpath.service"
-     AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
-     AND timestamp>="2026-12-26T13:48:00Z" AND timestamp<"2026-12-26T18:12:00Z"' \
-     --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
-   lines=$(wc -l < passes.log) && test "$lines" -lt 1000000 || exit 1
-   ```
+1. Take `settles.log`, `passes.log`, `nodes.txt` and `served.txt` by the reads of
+   "Raising the settle route weight", step 5, with this window's times, and hold
+   each to its limit as there.
 
 2. Read them as a size:
 
@@ -3384,11 +3433,16 @@ these is so:
 
    with S and E in place of the times. It exits 0 only if every settle that
    arrived has its end and every node reported, as in step 10; none differs,
-   failed or hit `passed.no_rules`; the edge answered a thousand or more
-   (`served`); and ten or more of the hundredth were compared
-   (`held_back_compared`). A process whose totals stop without `last=1` is
-   explained as in step 10. One whose passes and totals do not go on together
-   fails the window, whatever is known of how it ended.
+   failed (but for `failed.no_snapshot` just after the end of its node's snapshot,
+   as in step 10) or hit `passed.no_rules`; the edge
+   answered a thousand or more (`served`); and ten or more of the hundredth were
+   compared (`held_back_compared`). `passed.no_rules` is a settle that came while
+   the node had no policy, or one with no rules for settles, and Python answered
+   it. A router's process that could not read its ticket key as it started
+   publishes such a policy for as long as it lives: a deploy of every region ends
+   it, and the window begins again with a new S. A process whose totals stop
+   without `last=1` is explained as in step 10. One whose passes and totals do not
+   go on together fails the window, whatever is known of how it ended.
 3. In what it printed, the `asked.<reason>` ends together are no more than one
    in a hundred of `answered`. More is no wrong answer, since Python gave each
    of those its own, but the edge is not doing what the step is for: find out
@@ -3401,7 +3455,51 @@ these is so:
    first size, and has no entry but those whose cause is mended and written
    down.
 
-**To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0` and deploy every
+**A deploy that ended on the way** can leave a region's traffic on two
+revisions, or the tag `staged-drain` on the one that it was leaving. The next
+deploy, whatever it sets, refuses to start while a region that is not held has
+either of these: two revisions with traffic, or the tag on one that has none. If
+the edge has to answer none, the settle route goes to weight `0`
+first, which needs no deploy ("The way back" of "Raising the settle route
+weight"). Then, with the deploy lock still held by the run that ended:
+
+1. See that the run is over and that nothing it started still goes on
+   ("Recovery" of `docs/design/two-cloud-rollouts.md`).
+2. In each region read the traffic and the tag:
+
+   ```bash
+   gcloud run services describe trusted-router --region=REGION --project=quill-cloud-proxy --format='yaml(status.traffic)'
+   ```
+
+   Where two revisions have traffic, all of it goes back to the one that served
+   before. That is the second of the two that the ended run's last line of the form
+   `[staged-traffic REGION] shifting traffic: N% NEW / M% OLD` names. At the first
+   two stages nothing else tells, since the tag comes with the last. The two have to
+   be those that have the traffic now, and the tag, where it is, has to be on the
+   second: if either is not so, find out why before anything is moved. A held region
+   is not the run's, and stays as it is.
+
+   ```bash
+   gcloud run services update-traffic trusted-router --region=REGION --project=quill-cloud-proxy --to-revisions=REVISION=100
+   ```
+
+3. Where the tag is, and only once the traffic is whole, it is taken off by the
+   rule of `docs/incidents/2026-10-22-retired-billing-revision.md`, "Verification
+   and recovery": at once if the revision with the tag has all the traffic, and
+   if the new one has it, after fifteen healthy minutes more.
+
+   ```bash
+   gcloud run services update-traffic trusted-router --region=REGION --project=quill-cloud-proxy --remove-tags=staged-drain
+   ```
+
+4. Recover the lock, as the same "Recovery" says.
+5. A held region was not moved, and no deploy moves it. Lift the hold once what it
+   was for is over ("Holding regional traffic during an incident" of
+   `docs/runbook.md`), and deploy again, this size or the stop.
+
+**To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0`, in
+`scripts/deploy/rollout.sh` and where `tests/test_fastpath_lists.py` has the size,
+both in one change, since CI refuses the one without the other, and deploy every
 region, until the look at the routers above prints `[[], ['true'], [], ['0']]`
 of each: a list of workspaces, the third, would go on being answered. A deploy
 whose billing gate rolls it back, since the edge itself answers with a 5xx, is no
@@ -4201,10 +4299,11 @@ its settles marked; any non-zero percent requires
      the calendar including a stream at the reservation's longest life, and the
      faults; design section 8.1);
    - step 11 is live and its second size is closed off;
-   - a counted 24-hour gate day of `heartbeat_rules`, begun at the S of step 11's
-     size of all or later (never while step 11 is still off), has passed under
+   - a gate of `heartbeat_rules`, a window of four hours or more or a whole day,
+     begun at the S of step 11's size of all or later (never while step 11 is
+     still off), has passed under
      "Closing off a heartbeat gate day, or a size" below; and
-   - section 4.6's latency checks hold for that day (no section 4.6 page fired,
+   - section 4.6's latency checks hold for that time (no section 4.6 page fired,
      99 percent of timed full records ready and written under 30 seconds, and
      zero `over_2m` and zero `untimed` in `close_off.py windows`).
 
@@ -4256,28 +4355,31 @@ continuous coverage across each transition the same way.
 ### Closing off a heartbeat gate day, or a size
 
 Step 12's gate (`docs/design/fast-admission-terminals.md` section 8, step 12,
-and section 8.1) closes off either a 24-hour gate day `[S, E)` or a size window
+and section 8.1) closes off either a gate `[S, E)`, which is a window of four
+hours or more or, as in the examples here, a whole day, or a size window
 `[S, E)` (where E is chosen and written down before reading, with the mark list
 unchanged until close-off finishes).
 
 1. **Read `heartbeat_rules` logs and the platform's served timestamps whole.**
-   Take the logs from ten minutes before S to ten minutes after E, and run the
-   reader only if each read exited 0 and returned fewer lines than its limit
+   Take the logs from twenty minutes before S, so that the totals of before the
+   last ten are there, to twelve minutes after E, since a difference within ten
+   minutes of it is of the window and a process writes its totals once a minute.
+   Run the reader only if each read exited 0 and returned fewer lines than its limit
    (if a read hits its limit, raise `--limit` and the number in `test` and read
-   again). Always read logs up to `E + 10m` for the specific window being closed
+   again). Always read logs up to `E + 12m` for the specific window being closed
    off rather than reusing a longer full-day export, because
    `comparison_day.py` takes each process's first complete post-end line and a
    process starting after `E` in a longer export can fail the earlier size.
 
    For the 24-hour gate day example (`2026-12-28T10:30:00Z` to
-   `2026-12-29T10:30:00Z`), read logs through `2026-12-29T10:40:00Z` and served
+   `2026-12-29T10:30:00Z`), read logs through `2026-12-29T10:42:00Z` and served
    timestamps over `[S, E)`:
 
    ```bash
    gcloud logging read 'resource.type="cloud_run_revision"
      AND resource.labels.service_name="trusted-router"
      AND (textPayload:"metric=heartbeat_rules" OR textPayload:"fastpath.heartbeat_rules_apart" OR textPayload:"fastpath.heartbeat_rules_differ")
-     AND timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-29T10:40:00Z"' \
+     AND timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-29T10:42:00Z"' \
      --project=quill-cloud-proxy --limit=200000 \
      --format='value(labels.instanceId,timestamp,textPayload)' > hb_rules.txt \
      && test "$(wc -l < hb_rules.txt)" -lt 200000
@@ -4299,14 +4401,14 @@ unchanged until close-off finishes).
    ```
 
    For the six-hour size example ending at `2026-12-28T16:30:00Z`, cut off the
-   logs at `2026-12-28T16:40:00Z` and the served timestamps at
+   logs at `2026-12-28T16:42:00Z` and the served timestamps at
    `2026-12-28T16:30:00Z` into their own size files:
 
    ```bash
    gcloud logging read 'resource.type="cloud_run_revision"
      AND resource.labels.service_name="trusted-router"
      AND (textPayload:"metric=heartbeat_rules" OR textPayload:"fastpath.heartbeat_rules_apart" OR textPayload:"fastpath.heartbeat_rules_differ")
-     AND timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-28T16:40:00Z"' \
+     AND timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-28T16:42:00Z"' \
      --project=quill-cloud-proxy --limit=200000 \
      --format='value(labels.instanceId,timestamp,textPayload)' > hb_rules_size.txt \
      && test "$(wc -l < hb_rules_size.txt)" -lt 200000
@@ -4324,7 +4426,8 @@ unchanged until close-off finishes).
    ```
 
 2. **Check completeness, zero errors, and traffic counts.**
-   For a gate day (24 hours from `--start`), pass repeatable `--earlier N` (up
+   For a gate's window, pass its end as `--end` and no `--earlier`. For a gate
+   day (24 hours from `--start`), pass repeatable `--earlier N` (up
    to seven prior gate days once the comparison has run a day) and
    `--explained PROCESS` for any process or instance ended by force (at most
    five, each verified in Cloud Run's instance log as nothing a compared
@@ -4349,7 +4452,7 @@ unchanged until close-off finishes).
    up to seven earlier days) were compared.
 
    For a size from S to E, run the same reader with `--size --end` on the
-   size-specific log (`16:40` cutoff) and served (`16:30` cutoff) exports:
+   size-specific log (`16:42` cutoff) and served (`16:30` cutoff) exports:
 
    ```bash
    python3 scripts/fastpath/comparison_day.py --of heartbeat --size \
@@ -4482,7 +4585,7 @@ unchanged until close-off finishes).
      heartbeat size: `--of` represents step 8's count of marked settles and
      enforces `compared >= N + 10`. For a 24-hour gate day aligned to a
      ten-minute boundary, run `close_off.py windows --from S --through R
-     --day-end E windows.txt`. For any arbitrary heartbeat size `[S, E)`
+     --day-end E windows.txt`. For any other gate or heartbeat size `[S, E)`
      (including a mid-minute start like `10:32:17Z` or a duration shorter than
      24 hours), run `close_off.py windows` with `--size-end`:
 
@@ -6250,8 +6353,8 @@ pin revert (below).
     the explanation in the rollout log); or **any unresolved
     `audit_fault`, `fault_usage`, `gap`, or other existing auditor integrity
     alert** (`unreadable_record`, `unappliable_record`, `record_of_no_lease`,
-    `unreadable_pending_work`, `fleet_audit_fault`, or `other`, including alerts
-    in the unfiltered cross-node query (b)). A successful commit can pass
+    `record_of_other_region`, `unreadable_pending_work`, `fleet_audit_fault`, or
+    `other`, including alerts in the unfiltered cross-node query (b)). A successful commit can pass
     `acceptCommitResults` and supply valid `CommitStats` while publishing
     `AuditFault` or `Faults`, and `stopAtGap` can raise `gap` after a
     dirty-prefix commit succeeds, without incrementing `failures`, `malformed`,

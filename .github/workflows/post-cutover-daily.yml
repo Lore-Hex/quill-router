@@ -31,26 +31,45 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44]
     runs-on: ubuntu-24.04
     env:
-      TEST_SHARDS: "8"
+      TEST_SHARDS: ${{ strategy.job-total }}
       # The whole suite: ci.yml's job may limit it to the tests a change
       # reaches (post_cutover_tests); this one never does.
       POST_CUTOVER_TESTS: ""
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      # As in ci.yml: a checkout that crawls is tried again, at last without a limit.
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        env: &crawls
+          GIT_HTTP_LOW_SPEED_LIMIT: "500000" # bytes per second
+          GIT_HTTP_LOW_SPEED_TIME: "30" # seconds
+      - &checkout-again
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
-      - name: Check out enclave source for the mandatory Sentry guard
+      - &enclave-source
+        name: Check out enclave source for the mandatory Sentry guard
+        id: enclave-source
+        continue-on-error: true
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
+        env: *crawls
+        with: &enclave-repository
           repository: Lore-Hex/quill-cloud-proxy
           ref: main
           path: .security/quill-cloud-proxy
           sparse-checkout: enclave-go
           persist-credentials: false
+      - &enclave-source-again
+        name: Check out enclave source again, however long it takes
+        if: steps.enclave-source.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: *enclave-repository
       - name: Require and inspect enclave source
         run: |
           echo "TR_ENCLAVE_SOURCE_ROOT=$GITHUB_WORKSPACE/.security/quill-cloud-proxy/enclave-go" >> "$GITHUB_ENV"
@@ -72,17 +91,21 @@ jobs:
               env.write(f"TR_LIFECYCLE_CLOCK_OVERRIDE={stamp}\n")
           print(f"lifecycle clock pinned to {stamp}")
           '
-      - name: Use the independent post-cutover profile
-        # --durations-path is both the split input and the recording output.
+      - name: Choose this shard's test files
+        # The files of POST_CUTOVER_TESTS, or every test file when it is empty,
+        # divided by the independent post-cutover profile.
+        run: |
+          set -euo pipefail
+          files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/${{ env.TEST_SHARDS }} --weights .test_durations-post-cutover ${POST_CUTOVER_TESTS})
+          echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"
+      - name: Start this shard's durations from the recorded ones
         run: cp .test_durations-post-cutover durations-${{ matrix.shard }}.json
       - name: Tests with every scheduled cutover already past
         run: >-
           uv run pytest -q -n 4 --dist loadgroup
           -m "not provider_health and not proof_oracle"
-          --splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}
-          --splitting-algorithm least_duration
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
-          ${POST_CUTOVER_TESTS}
+          ${SHARD_FILES}
       - name: Upload this shard's durations
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -101,10 +124,11 @@ jobs:
       fail-fast: false
       matrix:
         clock: [post-cutover]
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - *checkout
+      - *checkout-again
+      - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
       - name: Pin the lifecycle clock past the latest scheduled cutover
@@ -120,15 +144,19 @@ jobs:
               env.write(f"TR_LIFECYCLE_CLOCK_OVERRIDE={stamp}\n")
           print(f"lifecycle clock pinned to {stamp}")
           '
+      - name: Choose this shard's part of the oracle's files
+        run: |
+          set -euo pipefail
+          files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/40 --weights .test_durations-oracle tests/test_async_settle_proof_oracle.py tests/test_async_settle_shadow_v2_gate_window.py)
+          echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"
       - name: Copy oracle split weights for recording
         run: cp .test_durations-oracle durations-${{ matrix.shard }}.json
       - name: Frozen-main proof matrix without coverage
         run: >-
           timeout -k 30 2400 uv run pytest -q -n 4 --dist loadgroup
-          -m proof_oracle tests/test_async_settle_proof_oracle.py tests/test_async_settle_shadow_v2_gate_window.py
-          --splits 8 --group ${{ matrix.shard }}
-          --splitting-algorithm least_duration
+          -m proof_oracle
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
+          ${SHARD_FILES}
       - name: Upload oracle durations separately from the full suites
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -141,13 +169,18 @@ jobs:
     if: github.repository == 'Lore-Hex/quill-router'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [--self-test, --shard 1/8, --shard 2/8, --shard 3/8, --shard 4/8, --shard 5/8, --shard 6/8, --shard 7/8, --shard 8/8]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - *checkout-again
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "17"
       # The model checker is in the repository, pinned by its sha256, which
       # check.sh verifies before it runs anything (see proofs/check.sh).
-      - name: Model-check every spec
-        run: ./proofs/check.sh
+      - name: Model-check every spec, this job's part
+        run: ./proofs/check.sh ${{ matrix.part }}

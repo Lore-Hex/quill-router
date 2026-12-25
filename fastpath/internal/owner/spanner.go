@@ -3,6 +3,7 @@ package owner
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ type Spanner interface {
 	OwnerMarkDraining(ctx context.Context, owner store.Owner, ref store.LeaseRef) (bool, time.Time, error)
 	ReadDrainSince(ctx context.Context, ref store.LeaseRef, cursor time.Time) ([]store.DrainRow, time.Time, error)
 	ReadHoldDrainRows(ctx context.Context, ref store.LeaseRef, authorization string) ([]store.DrainRow, time.Time, error)
+	InDebt(ctx context.Context, workspaces []string) (map[string]bool, error)
 }
 
 // who is the owner as the store's conditions name it.
@@ -34,18 +36,15 @@ func (o *Owner) who() store.Owner { return store.Owner{Node: o.cfg.Node, Epoch: 
 func (l *Lease) ref() store.LeaseRef { return store.LeaseRef{Workspace: l.workspace, LeaseID: l.id} }
 
 // Run renews the owner's leases every RenewEvery until ctx ends or the
-// owner stops, and, given the record topic, runs its reaper as often,
-// apart, so neither waits for the other. A round or a pass that fails is
-// tried again at the next.
+// owner stops. As often it closes those of workspaces in debt and, given the
+// record topic, runs its reaper, each apart, so none waits for another. A
+// round or a pass that fails is tried again at the next.
 func (o *Owner) Run(ctx context.Context) {
-	var reaper sync.WaitGroup
-	defer reaper.Wait()
+	var apart sync.WaitGroup
+	defer apart.Wait()
+	apart.Go(func() { o.every(ctx, func() { o.CloseInDebt(ctx) }) })
 	if o.cfg.Records != nil {
-		reaper.Add(1)
-		go func() {
-			defer reaper.Done()
-			o.every(ctx, func() { _ = o.Reap(ctx) })
-		}()
+		apart.Go(func() { o.every(ctx, func() { _ = o.Reap(ctx) }) })
 	}
 	o.every(ctx, func() { _ = o.Renew(ctx) })
 }
@@ -198,13 +197,75 @@ func (l *Lease) letIfAbandoned(now time.Time, off bool) bool {
 }
 
 // Close stops admitting under the lease (§4.2): it went idle, reached its
-// maximum life, or its workspace was paused. It keeps serving its holds and
-// renewing; its next checkpoint returns its free room, and once no hold is
-// open a final checkpoint ends it.
+// maximum life, or its workspace was paused or marked in debt. It keeps
+// serving its holds and renewing; its next checkpoint returns its free room,
+// and once no hold is open a final checkpoint ends it.
 func (l *Lease) Close() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.closing = true
+}
+
+// CloseInDebt asks the store which workspaces of the owner's open leases are
+// marked in debt (§4.7), and closes those leases. A lease that comes while it
+// asks is left alone: its grant read the mark itself, perhaps after this answer
+// was made, and the next question is about it too. A question that fails is
+// logged and closes nothing, and so does one still unanswered after RenewEvery,
+// when the next is due. It holds no lock while it asks: no renewal and no
+// request waits for it.
+func (o *Owner) CloseInDebt(ctx context.Context) {
+	if o.cfg.Spanner == nil {
+		return
+	}
+	o.mu.Lock()
+	if o.stopped {
+		o.mu.Unlock()
+		return
+	}
+	o.rounds.Add(1)
+	leases := make([]*Lease, 0, len(o.leases))
+	for _, l := range o.leases {
+		leases = append(leases, l)
+	}
+	o.mu.Unlock()
+	defer o.rounds.Done()
+	open := map[string][]*Lease{}
+	for _, l := range leases {
+		if l.openForDebt() {
+			open[l.workspace] = append(open[l.workspace], l)
+		}
+	}
+	if len(open) == 0 {
+		return
+	}
+	asking, cancel := context.WithTimeout(ctx, o.cfg.RenewEvery)
+	defer cancel()
+	defer context.AfterFunc(o.ctx, cancel)()
+	marked, err := o.cfg.Spanner.InDebt(asking, slices.Sorted(maps.Keys(open)))
+	// Spanner's client can finish a read whose time is over, and before the
+	// context says that it is.
+	if due, _ := asking.Deadline(); err == nil && !time.Now().Before(due) {
+		err = context.DeadlineExceeded
+	}
+	if err != nil {
+		if ctx.Err() == nil && o.ctx.Err() == nil {
+			o.logf("fastpath: owner reading debt marks: %v", err)
+		}
+		return
+	}
+	for workspace, held := range open {
+		if marked[workspace] {
+			for _, l := range held {
+				l.Close()
+			}
+		}
+	}
+}
+
+func (l *Lease) openForDebt() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.let && !l.closing
 }
 
 // checkpoint publishes the lease's checkpoint record (§4.2): its consumed,

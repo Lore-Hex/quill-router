@@ -544,6 +544,75 @@ func TestARequestThisNodeOwnsGoesThroughNoPeer(t *testing.T) {
 	}
 }
 
+// TestAnOwnerInAnotherRegionIsAskedOnceAndIsNoEvidence: one that answers is as
+// any owner. One that does not leaves a heartbeat to its retry and a terminal to
+// the drain log, and nothing else comes of it, however often and long it is.
+func TestAnOwnerInAnotherRegionIsAskedOnceAndIsNoEvidence(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := budgeted(t)
+		f.door.cfg.Elsewhere = func(owner string) bool { return owner != "node-d" }
+		f.peers.heartbeat = HeartbeatAnswer{Status: Accepted, Deadline: start.Add(time.Minute)}
+		f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+		f.owners.heartbeat, f.owners.terminal = f.peers.heartbeat, OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 54}
+		beat := func(owner string) HeartbeatAnswer {
+			return f.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealedAt(t, owner, "l-"+owner, "gwa-"+owner), GatewaySeq: 1})
+		}
+		end := func(owner string) TerminalAnswer {
+			return f.door.Settle(ctx, settle(sealedAt(t, owner, "l-"+owner, "gwa-"+owner)))
+		}
+		if got, won := beat("node-b"), end("node-b"); got.Status != Accepted || won.Status != Won || won.Charge != 54 {
+			t.Fatalf("an owner of another region that answers: %+v, %+v", got, won)
+		}
+		// node-b answers nothing, which one call waits out, and node-c refuses.
+		f.owners.holding["node-b"], f.owners.unreachable["node-c"], f.owners.unreachable["node-d"] = true, true, true
+		for range 3 {
+			for owner, wait := range map[string]time.Duration{"node-b": f.door.cfg.OwnerWait, "node-c": 0} {
+				began := time.Now()
+				if got := beat(owner); got.Status != Retry || time.Since(began) != wait {
+					t.Fatalf("a heartbeat for %s: %+v after %v", owner, got, time.Since(began))
+				}
+				began, f.store.appended = time.Now(), nil
+				if got := end(owner); got.Status != Recorded || time.Since(began) != wait {
+					t.Fatalf("a settle for %s: %+v after %v", owner, got, time.Since(began))
+				}
+				if rows := f.store.appended; len(rows) != 1 || rows[0].Ref.LeaseID != "l-"+owner ||
+					rows[0].AuthorizationID != "gwa-"+owner || rows[0].Cause != "unreachable" {
+					t.Fatalf("the drain log for %s: %+v, want its settle once", owner, rows)
+				}
+				if _, err := f.door.RelayHeartbeat(ctx, owner, OwnerHeartbeat{}); err == nil {
+					t.Fatalf("a peer's heartbeat for %s was answered", owner)
+				}
+				f.door.write(ctx)
+			}
+			f.advance(10 * time.Second)
+		}
+		for _, e := range f.ev.all() {
+			if strings.HasPrefix(e, "peer ") || strings.HasPrefix(e, "revoke ") {
+				t.Errorf("an owner of another region: %q", e)
+			}
+		}
+		if here, failing := f.evidence(); f.door.Withdrawn() || len(here) != 0 || failing != 0 {
+			t.Errorf("held against owners of another region: %q, %d leases, withdrawn %v", here, failing, f.door.Withdrawn())
+		}
+		// One of this region goes through its peer as ever, and is evidence, a
+		// peer's call to it too.
+		_, _ = f.door.RelayHeartbeat(ctx, "node-d", OwnerHeartbeat{})
+		if here, _ := f.evidence(); !slices.Equal(here, []string{"node-d"}) {
+			t.Errorf("held against %q after a relay, want this region's", here)
+		}
+		f.door.mu.Lock()
+		clear(f.door.here)
+		f.door.mu.Unlock()
+		if got, won := beat("node-d"), end("node-d"); got.Status != Accepted || won.Status != Won || won.Charge != 55 {
+			t.Fatalf("an owner of this region through a peer: %+v, %+v", got, won)
+		}
+		if here, _ := f.evidence(); !slices.Equal(here, []string{"node-d"}) {
+			t.Errorf("held against %q, want this region's", here)
+		}
+	})
+}
+
 // TestAFrontDoorCutOffFromTwoOwnersWithdraws: calls to two owners that fail
 // here while a peer reaches them, within the window, withdraw the front
 // door: its row says so, and it takes no new request. It serves again once

@@ -1,5 +1,9 @@
 const { expect, test } = require("@playwright/test");
 
+// Each test has a page of its own and changes nothing on the server, so CI's
+// shards may divide them.
+test.describe.configure({ mode: "parallel" });
+
 test("model providers default to privacy and keep details paired when sorted", async ({ page }) => {
   // Confidential.ai's 1017 route retires on 2026-12-25; Maple's managed
   // 1214 route is the confidential row that stays.

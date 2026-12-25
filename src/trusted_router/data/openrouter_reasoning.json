@@ -1560,6 +1560,18 @@
       ],
       "default_effort": "max"
     },
+    "moonshotai/kimi-k3.2-flash": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "max"
+    },
     "moonshotai/kimi-k3:batch": {
       "mandatory": false,
       "default_enabled": true,

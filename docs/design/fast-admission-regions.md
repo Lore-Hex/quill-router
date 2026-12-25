@@ -1,7 +1,8 @@
 # The fast path when a region is lost
 
-Status: proposed. Nothing here is built. The nodes, the settle log and the
-archives are in us-central1 alone.
+Status: the nodes, the settle log and the archives are in us-central1 alone, and
+nothing of part two runs. Section 9 lists the steps; the code of its step 5 comes
+in pieces that change nothing for one region.
 
 This builds on section 4 of
 [`fast-admission-and-batched-settlement.md`](fast-admission-and-batched-settlement.md)
@@ -162,24 +163,39 @@ has it.
 
 1. **A node's region decides its cell.** `-region` gives the topics, the
    subscriptions and the publishing endpoint by one rule in the code:
-   us-central1 keeps its names, any other region's end in the region. The unit
-   no longer names them. A node whose address is not in its region's subnet
-   range does not start.
+   us-central1 keeps its names, any other region's end in the region
+   (`settlelog.Names`, and `settlelog.Endpoint` for the endpoint). The refill
+   command goes by its lease's region for the archive that it reads
+   (`settlelog.Archive`). The unit
+   stops naming them once every node's release has the rule. A node whose
+   address is not in its region's subnet range (`-region-range`) does not start.
 2. **A node sees its own cell's members.** The member table has no region, so a
-   node is told the cells' address ranges and drops the rows outside its own as
-   it reads them. Owners and peers then need no change.
+   node is told its own cell's address range (`-region-range`) and drops the rows
+   outside it as it reads them. Owners and peers then need no change. A node
+   without the setting sees every row, as with one cell.
 3. **A lease is fenced, audited, drained and closed in its own region.** The
    scan for expired leases takes the region into its statement, as the scan for
    draining ones has it, so that neither cell fences the other's leases or
-   fills the other's page. An auditor refuses a lease of another region, and
-   pages. A read of one lease by its key is not bound by this: a front door
-   that takes a terminal, the drain log's append and the stager of records all
-   read leases of either region.
-4. **The jobs that look at the whole database run in one cell**, the first of
-   the configured ones: the fleet audit, the record comparison, the sweep that
-   retires authorizations and the one that cleans up after it. They stop while
-   that cell is lost, and an alert says so. Finishing a pack whose work is not
-   done stays with both: either finishes the other's.
+   fills the other's page. An auditor books nothing of a lease of another
+   region, leaves its records in the log, and pages. A read of one lease by its
+   key is not bound by this: a front door that takes a terminal, the drain
+   log's append and the stager of records all read leases of either region.
+   What a person does about that page with two cells is written, and reviewed
+   as this is, before the second cell's first node starts. A subscription on the other cell's topic leaves its own cell's
+   records unread with no page about them. Once it is put right it has only
+   what comes from then on, and a lease that is closed after that lacks what
+   came before.
+4. **The two audits that look at the whole database run in one cell**, the first
+   of the configured ones: the fleet audit and the record comparison, each a
+   setting of the node's (`-fleet-audit`, off unless set, and
+   `-compare-records`, which the second cell's nodes have to be given as
+   `false`). They stop while that cell is lost, and an alert says so. The sweep
+   that retires authorizations and the one that cleans up after it stay with
+   every auditor of both cells, as with every auditor of one today: retiring is
+   one guarded transaction for each lease, the cleanup only deletes what has
+   retired, twice does what once does, and nothing stops with a cell.
+   Finishing a pack whose work is not done stays with both too: either finishes
+   the other's.
 5. **A terminal or heartbeat whose owner is in the other cell** is sent to it
    once, over the network that both share, and through no peer. When that fails
    it is evidence of nothing: no lease is revoked for it and no front door
@@ -317,7 +333,7 @@ front door published there may be the one that the other cell's work waits for.
 | 5 | Section 5's code, with one cell configured | a full review of each change | the release before |
 | 6 | The hourly gates, `close_off.py` and the alerts take cells. The firewall and the second release bucket | 5 on every node, read from each process | nothing uses them yet |
 | 7 | us-east4's topics, archives, grants and NAT gateway | 6 | empty, they cost next to nothing |
-| 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, and the rule below | the cell is given up as section 7 says |
+| 8 | The first node there, and then the second: in no backend, and not in Python's list. Then us-east4's policy lets its edge admit, and the program of section 6 starts | 7, the runbook's part for two cells of `record_of_other_region` (section 5, 3), and the rule below | the cell is given up as section 7 says |
 | 9 | The load run | a week of 8 with nothing paged | stop it |
 | 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, and the balancer's behaviour measured | out of both |
 | 11 | The first planned day | a week of 10 | turn it round |

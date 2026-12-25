@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -51,6 +53,15 @@ func TestTheRecordComparersDefaults(t *testing.T) {
 	if err := cfg.valid(); err != nil {
 		t.Fatalf("a record comparer on an admission node: %v", err)
 	}
+	// The address is 127.0.0.1's: a node outside its region's range does not run.
+	cfg.RegionRange = netip.MustParsePrefix("127.0.0.0/8")
+	if err := cfg.valid(); err != nil {
+		t.Fatalf("a node in its region's range: %v", err)
+	}
+	cfg.RegionRange = netip.MustParsePrefix("10.128.0.0/20")
+	if err := cfg.valid(); err == nil || !strings.Contains(err.Error(), "is not in region us-central1's range") {
+		t.Fatalf("a node outside its region's range: %v", err)
+	}
 }
 
 // aloneRing is a ring of one node, which serves however late its heartbeats.
@@ -62,6 +73,75 @@ type aloneRing struct {
 func (r *aloneRing) Members(context.Context) ([]store.Member, time.Time, error) {
 	return []store.Member{{Address: r.address, Epoch: 1, Roles: []string{ring.OwnerRole}, State: store.Serving, Live: true}},
 		time.Now(), nil
+}
+
+// TestANodeGivenItsRegionsRangeSeesItsMembersAlone: the view that the node
+// goes by has them alone, whole and whatever their role and state. With no
+// range it has every member, whatever its name, as before the setting.
+func TestANodeGivenItsRegionsRangeSeesItsMembersAlone(t *testing.T) {
+	member := func(address, state string, live bool, roles ...string) store.Member {
+		return store.Member{Address: address, Epoch: 7, Roles: roles, State: state, Live: live}
+	}
+	first := []store.Member{
+		member("10.128.0.35:8080", store.Serving, true, ring.OwnerRole),
+		member("10.128.0.36:8080", store.Serving, true, ring.AuditorRole),
+		member("10.128.0.37:8080", store.Withdrawn, true, ring.OwnerRole, ring.AuditorRole),
+		member("10.128.0.38:8080", store.Leaving, false, ring.OwnerRole),
+	}
+	second := []store.Member{member("10.142.0.35:8080", store.Serving, true, ring.OwnerRole)}
+	all := append(slices.Concat(first, second), member("auditor-1", store.Serving, true, ring.AuditorRole))
+	for _, tc := range []struct {
+		within string
+		want   []store.Member
+	}{{"", all}, {"10.128.0.0/20", first}, {"10.142.0.0/20", second}, {"10.150.0.0/20", nil}} {
+		bubble.Test(t, func(t *testing.T) {
+			cfg := Defaults()
+			cfg.ringStore = fixedRing{members: all}
+			if err := cfg.RegionRange.UnmarshalText([]byte(tc.within)); err != nil {
+				t.Fatal(err)
+			}
+			w, err := (&parts{ctx: context.Background()}).watchMembers(cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Stop()
+			if view, _ := w.View(); !reflect.DeepEqual(view.Members, tc.want) {
+				t.Errorf("within %q: %+v, want %+v", tc.within, view.Members, tc.want)
+			}
+		})
+	}
+}
+
+// TestTheRangeIsOnTheProcesssOwnStore: a process that no test gives a ring
+// reads its members from its store, through the range when it has one.
+func TestTheRangeIsOnTheProcesssOwnStore(t *testing.T) {
+	s, within := new(store.Store), netip.MustParsePrefix("10.128.0.0/20")
+	if got := (Config{}).membership(s); got != ring.Membership(s) {
+		t.Errorf("with no range: %#v, want the store", got)
+	}
+	if got, want := (Config{RegionRange: within}).membership(s), (ring.Cell{Membership: s, Range: within}); got != ring.Membership(want) {
+		t.Errorf("with a range: %#v, want %#v", got, want)
+	}
+	// One that is no range, which the command line refuses, is not taken for none.
+	cfg := Config{Region: "us-central1", Address: "10.128.0.35:8080", RegionRange: netip.PrefixFrom(within.Addr(), 33)}
+	if _, own := cfg.membership(s).(ring.Cell); !own || CheckRange(cfg) == nil {
+		t.Errorf("with 33 bits: %#v, %v; want it refused, and no member seen", cfg.membership(s), CheckRange(cfg))
+	}
+}
+
+// TestAnOwnerOutsideTheRangeIsElsewhere: to the front door that the node runs.
+func TestAnOwnerOutsideTheRangeIsElsewhere(t *testing.T) {
+	cfg := Config{Address: "10.128.0.35:8080", FrontDoor: Defaults().FrontDoor}
+	if fc := cfg.frontDoor(); fc.Elsewhere != nil || fc.Self != cfg.Address || fc.OwnerWait != Defaults().FrontDoor.OwnerWait {
+		t.Errorf("with no range: %+v, want no owner elsewhere", fc)
+	}
+	cfg.RegionRange = netip.MustParsePrefix("10.128.0.0/20")
+	elsewhere := cfg.frontDoor().Elsewhere
+	for owner, want := range map[string]bool{cfg.Address: false, "10.128.0.36:8080": false, "10.142.0.35:8080": true} {
+		if got := elsewhere(owner); got != want {
+			t.Errorf("%s is elsewhere: %v, want %v", owner, got, want)
+		}
+	}
 }
 
 func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {

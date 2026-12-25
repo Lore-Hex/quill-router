@@ -1,6 +1,7 @@
 package auditor
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -158,6 +159,7 @@ func addFakeLease(db *fakeAuditorDB, ref store.LeaseRef, l store.Lease, donors [
 	if l.Expiry.IsZero() {
 		l.Expiry = time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
 	}
+	l.Region = cmp.Or(l.Region, "us-central1")
 	db.leases[ref] = &fakeLeaseEntry{lease: l, donors: slices.Clone(donors)}
 	if creditShards > 0 {
 		db.creditShards[ref.Workspace] = creditShards
@@ -365,6 +367,7 @@ func newOfflineRuntime(t *testing.T, st Store, clock *fakeClock, changes ...func
 	var mu sync.Mutex
 	cfg := Config{
 		Store:       st,
+		Region:      "us-central1",
 		Skew:        2 * time.Second,
 		CommitEvery: time.Hour,
 		MaxBatch:    100,

@@ -78,9 +78,10 @@ def test_rerank_listing_matches_embedding_projections(client):
                 assert routes and all(route["capabilities"]["vision"] is False for route in routes)
                 assert all(e.input_modalities == ("text",) for e in catalog.endpoints_for_model(model_id))
     assert ids.isdisjoint(row["id"] for row in client.get("/v1/embeddings/models").json()["data"])
+    for path in ("/sitemap-models.xml", "/models", "/docs/llms-full.txt"):
+        page = client.get(path).text
+        assert [model_id for model_id in ids if model_id not in page] == [], path
     for model_id in ids:
-        for path in ("/sitemap-models.xml", "/models", "/docs/llms-full.txt"):
-            assert model_id in client.get(path).text
         assert client.get(f"/v1/models/{model_id}/endpoints").json()["data"]
     pairs = dashboard._model_comparison_pairs()
     assert ids <= {m.id for pair in pairs for m in pair}

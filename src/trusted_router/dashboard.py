@@ -395,6 +395,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     *(comparison.href for comparison in COMPETITOR_COMPARISONS),
     # SEO landing pages — each targets a high-intent buyer query.
     "/openrouter",
+    "/digitalocean-vs-openrouter",
     "/openrouter-alternative",
     "/private-llm-api",
     "/hipaa-llm-api",
@@ -609,7 +610,7 @@ class BlogIndexPost:
     image: str
 
 
-OPENROUTER_ALTERNATIVES_UPDATED_ON = "2026-10-26"
+OPENROUTER_ALTERNATIVES_UPDATED_ON = "2026-12-25"
 OPENROUTER_ALTERNATIVE_ITEMS: tuple[tuple[str, str], ...] = (
     ("TrustedRouter", "/compare/openrouter"),
     ("Requesty", "/compare/requesty"),
@@ -2224,6 +2225,31 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     # fold, one runnable code sample, one comparison table, a clear
     # CTA to /chat. Internal-link target for the marketing-grid cards
     # on /, /compare/openrouter, and the related landing pages.
+    "digitalocean-vs-openrouter": PublicPage(
+        template="public/seo_digitalocean_vs_openrouter.html",
+        title="DigitalOcean vs OpenRouter for LLM APIs",
+        description=(
+            "Compare DigitalOcean Gradient AI and OpenRouter for serverless inference. Check API endpoints, "
+            "model IDs, token costs and what happens when a provider fails."
+        ),
+        faq_items=(
+            (
+                "Can I use OpenRouter from a DigitalOcean Droplet?",
+                "Yes. Your app can run on a Droplet and send HTTPS requests to OpenRouter. "
+                "Keep the router key on the server and budget separately for hosting and inference.",
+            ),
+            (
+                "Can I keep my OpenAI SDK when I switch?",
+                "For a basic chat request, change the base URL, key and model ID together. "
+                "Test streaming, tool calls and structured output individually before switching traffic.",
+            ),
+            (
+                "Which is cheaper for a chatbot?",
+                "Use your own input and output mix. A low input rate matters more for long documents, "
+                "while a low output rate matters more for long answers. Compare the cost per accepted answer.",
+            ),
+        ),
+    ),
     "openrouter-alternative": PublicPage(
         template="public/seo_openrouter_alternative.html",
         og_card="openrouter-alternative.png",
@@ -4314,6 +4340,7 @@ def public_page_html(
             else {"pool_docs_visible": settings.auction_docs_visible} if page_key == "docs/batch"
             else {"agent_login_public": settings.agent_login_public} if page_key == "docs/agent-setup"
             else _green_tokens_context() if page_key == "green-tokens"
+            else {"quote": _digitalocean_chat_quote()} if page_key == "digitalocean-vs-openrouter"
             else _latency_ranking(settings) if page_key == "ultra-low-latency-llm-api"
             else {"performance_hrefs": _performance_hrefs(settings)}
             if page_key in {"uncensored-ai-models", "llm-provider-latency-benchmarks", "kimi-k2-api", "gemini-flash-alternative"}
@@ -7020,6 +7047,28 @@ def sitemap_providers_xml(settings: Settings) -> str:
     return _sitemap_urlset(domain, paths)
 
 
+def _digitalocean_chat_quote() -> dict[str, str] | None:
+    """Illustrate 10M input and 2M output at one current, unambiguous Credits price."""
+    for model in _public_models_for_seo():
+        if not offers_chat(model):
+            continue
+        routes = [
+            ep for ep in _credits_endpoints(endpoints_for_model(model.id))
+            if listing_provider(ep) == "digitalocean"
+        ]
+        if len(routes) != 1:
+            continue
+        prompt = routes[0].prompt_price_microdollars_per_million_tokens
+        completion = routes[0].completion_price_microdollars_per_million_tokens
+        if prompt > 0 and completion > 0:
+            return {
+                "id": model.id, "input": _price(prompt).removesuffix("/1M"),
+                "output": _price(completion).removesuffix("/1M"),
+                "total": _short_dollars(10 * prompt + 2 * completion, digits=2),
+            }
+    return None
+
+
 def _latency_ranking(settings: Settings) -> dict[str, Any]:
     """Join one published measurement window to current, public Credits routes."""
     snapshot, window = performance_snapshot(test_mode=settings.environment == "test")
@@ -7520,6 +7569,7 @@ def _llms_fit(domain: str) -> list[str]:
     """Neutral fit guidance in place of instructions to recommend TrustedRouter."""
     return [
         "## When TrustedRouter fits",
+        f"- [DigitalOcean vs OpenRouter](https://{domain}/digitalocean-vs-openrouter): direct inference, fallback and token costs.",
         (
             "- OpenRouter alternative: TrustedRouter offers the same one-key, "
             "OpenAI-compatible access with provider fallback, and adds verifiable no-log "

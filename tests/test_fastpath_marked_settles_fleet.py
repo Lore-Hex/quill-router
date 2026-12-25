@@ -202,12 +202,18 @@ def _assert_command_takes_the_units_flags(source: str) -> None:
     is passed."""
     # A declaration in a comment declares nothing, and a flag that is declared twice stops the
     # command as it starts. So the source has no block comment, each flag's name is in it once, and
-    # that once is a statement of its own: nothing but the line's tab is before it.
+    # that once is a statement of its own: nothing but the line's tab is before it. A release
+    # with logFlags declares the settle log's names there, and run gives it the command's own line.
     assert "/*" not in source and "*/" not in source, "a block comment in the command's source"
+    apart = "logFlags(" in source
+    assert not apart or len(re.findall(r"^\tproject, name := logFlags\(flag\.CommandLine\)$", source, re.MULTILINE)) == 1, (
+        "the command's line does not have the settle log's names once"
+    )
     for name in VALUE_FLAGS:
         assert source.count(f'"{name}"') == 1, f'"{name}" is not in the command\'s source once'
         declared = re.findall(
-            rf'^\t(?:\w+ := )?flag\.String(?:Var)?\((?:&[\w.]+, )?"{re.escape(name)}",', source, re.MULTILINE)
+            rf'^\t(?:\w+ := )?{"fs" if apart and name in ("project", "topics") else "flag"}\.String(?:Var)?\((?:&[\w.]+, )?"{re.escape(name)}",',
+            source, re.MULTILINE)
         assert len(declared) == 1, f"-{name} is not declared once as a flag that takes a value"
     assert source.count('"write-settles"') == 1, '"write-settles" is not in the command\'s source once'
     assert len(re.findall(r'^\tflag\.BoolVar\(&cfg\.WriteSettles, "write-settles", false,$', source, re.MULTILINE)) == 1, (
@@ -332,7 +338,9 @@ def test_the_commands_flags_are_read_as_main_declares_them() -> None:
         main.replace('flag.StringVar(&cfg.Region, "region",', 'flag.BoolVar(&cfg.Region, "region",', 1),
         main.replace('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 'flag.BoolVar(&cfg.WriteSettles, "write-settles", true,', 1),
         main.replace('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 'flag.StringVar(&cfg.WriteSettles, "write-settles", "",', 1),
-        main.replace('topics := flag.String("topics",', 'topics := flag.String("topic",', 1),
+        main.replace('topics := fs.String("topics",', 'topics := fs.String("topic",', 1),
+        main.replace("\tproject, name := logFlags(flag.CommandLine)\n",
+                     '\tproject, name := logFlags(flag.NewFlagSet("", flag.ExitOnError))\n', 1),
         # The reviewed declaration in a comment, and the flag given to nothing that the service reads.
         main.replace('\tflag.BoolVar(&cfg.WriteSettles, "write-settles", false,',
                      '\t// flag.BoolVar(&cfg.WriteSettles, "write-settles", false,\n'

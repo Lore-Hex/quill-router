@@ -4,6 +4,9 @@ const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 const root = path.resolve(__dirname, "../..");
 
+// Each test answers its own page's requests, so CI's shards may divide them.
+test.describe.configure({ mode: "parallel" });
+
 function keyInvitation() {
   return execFileSync(process.env.TEST_PYTHON || "python3", ["-c", `
 from jinja2 import Environment, FileSystemLoader

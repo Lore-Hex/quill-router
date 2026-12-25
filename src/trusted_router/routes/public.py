@@ -1839,6 +1839,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             },
         )
 
+    @public_html_route("/digitalocean-vs-openrouter")
+    def seo_digitalocean_vs_openrouter() -> str:
+        return public_page_html(settings, "digitalocean-vs-openrouter")
+
     @public_html_route("/openrouter-alternative")
     def seo_openrouter_alternative(
         request: Request,

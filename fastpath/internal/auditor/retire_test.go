@@ -103,6 +103,7 @@ func newRetireTestRuntime(t *testing.T, st Store, clock *fakeClock, changes ...f
 	var alerts []recordedAlert
 	cfg := Config{
 		Store:        st,
+		Region:       "us-central1",
 		Skew:         2 * time.Second,
 		CommitEvery:  time.Hour,
 		MaxBatch:     10,
@@ -139,11 +140,11 @@ func TestRetireSweepScheduleWithInjectedClock(t *testing.T) {
 	if DefaultRetireEvery != time.Minute {
 		t.Fatalf("DefaultRetireEvery = %v, want 1m", DefaultRetireEvery)
 	}
-	if _, err := New(Config{Store: &blocking{}, CommitEvery: time.Second, MaxBatch: 1, Retry: time.Millisecond,
+	if _, err := New(Config{Store: &blocking{}, Region: "us-central1", CommitEvery: time.Second, MaxBatch: 1, Retry: time.Millisecond,
 		MaxLife: time.Minute, Records: &fakeRecords{}, Wait: time.Second, RetireEvery: -time.Second}); err == nil {
 		t.Fatal("negative RetireEvery accepted")
 	}
-	if _, err := New(Config{Store: &blocking{}, CommitEvery: time.Second, MaxBatch: 1, Retry: time.Millisecond,
+	if _, err := New(Config{Store: &blocking{}, Region: "us-central1", CommitEvery: time.Second, MaxBatch: 1, Retry: time.Millisecond,
 		MaxLife: time.Minute, Records: &fakeRecords{}, Wait: time.Second, RetireLimit: -1}); err == nil {
 		t.Fatal("negative RetireLimit accepted")
 	}

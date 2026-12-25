@@ -39,7 +39,8 @@ def test_pinned_tencent_spike_keeps_published_endpoints(
     snapshot.write_text(json.dumps(fixture["snapshot"]))
     manifests.mkdir()
     (manifests / "tencent.json").write_text(json.dumps(fixture["manifest"]))
-    shutil.copytree(refresh.PARSERS_DIR, parsers)
+    # Another test's process may be writing its compiled parsers there.
+    shutil.copytree(refresh.PARSERS_DIR, parsers, ignore=shutil.ignore_patterns("__pycache__"))
     monkeypatch.setattr(refresh, "SNAPSHOT_PATH", snapshot)
     monkeypatch.setattr(refresh, "PROVIDER_MANIFEST_DIR", manifests)
     monkeypatch.setattr(refresh, "PARSERS_DIR", parsers)
