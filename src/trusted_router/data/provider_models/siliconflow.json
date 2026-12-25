@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for SiliconFlow models whose live /v1/models feed is ahead of the shared snapshot. Verified against https://api.siliconflow.com/v1/models on 2026-06-22.",
   "provider": "siliconflow",
   "source": "https://api.siliconflow.com/v1/models",
-  "generated_at": "2026-12-25T17:45:22Z",
+  "generated_at": "2026-12-25T19:04:10Z",
   "model_count": 91,
   "models": [
     {
@@ -230,7 +230,8 @@
       "upstream_id": "ByteDance-Seed/Seed-OSS-36B-Instruct",
       "routable": true,
       "input_token_price_per_m": 210000,
-      "output_token_price_per_m": 570000
+      "output_token_price_per_m": 570000,
+      "context_length": 262144
     },
     {
       "display_name": "deepseek-ai/DeepSeek-R1",
@@ -250,7 +251,8 @@
       "upstream_id": "deepseek-ai/DeepSeek-R1",
       "routable": true,
       "input_token_price_per_m": 500000,
-      "output_token_price_per_m": 2180000
+      "output_token_price_per_m": 2180000,
+      "context_length": 163840
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V3",
@@ -270,7 +272,8 @@
       "upstream_id": "deepseek-ai/DeepSeek-V3",
       "routable": true,
       "input_token_price_per_m": 250000,
-      "output_token_price_per_m": 1000000
+      "output_token_price_per_m": 1000000,
+      "context_length": 163840
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V3.1",
@@ -290,7 +293,8 @@
       "upstream_id": "deepseek-ai/DeepSeek-V3.1",
       "routable": true,
       "input_token_price_per_m": 270000,
-      "output_token_price_per_m": 1000000
+      "output_token_price_per_m": 1000000,
+      "context_length": 163840
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V3.1-Terminus",
@@ -309,7 +313,8 @@
       "id": "deepseek/deepseek-v3.1-terminus",
       "upstream_id": "deepseek-ai/DeepSeek-V3.1-Terminus",
       "input_token_price_per_m": 270000,
-      "output_token_price_per_m": 1000000
+      "output_token_price_per_m": 1000000,
+      "context_length": 163840
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2",
@@ -329,7 +334,8 @@
       "upstream_id": "deepseek-ai/DeepSeek-V3.2",
       "input_token_price_per_m": 270000,
       "output_token_price_per_m": 420000,
-      "cached_input_token_price_per_m": 140000
+      "cached_input_token_price_per_m": 140000,
+      "context_length": 163840
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2-Exp",
@@ -348,7 +354,8 @@
       "id": "deepseek/deepseek-v3.2-exp",
       "upstream_id": "deepseek-ai/DeepSeek-V3.2-Exp",
       "input_token_price_per_m": 270000,
-      "output_token_price_per_m": 410000
+      "output_token_price_per_m": 410000,
+      "context_length": 163840
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4-Flash",
@@ -368,7 +375,8 @@
       "upstream_id": "deepseek-ai/DeepSeek-V4-Flash",
       "input_token_price_per_m": 130000,
       "output_token_price_per_m": 280000,
-      "cached_input_token_price_per_m": 28000
+      "cached_input_token_price_per_m": 28000,
+      "context_length": 1048576
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4-Flash-0731",
@@ -388,7 +396,8 @@
       "upstream_id": "deepseek-ai/DeepSeek-V4-Flash-0731",
       "input_token_price_per_m": 220000,
       "output_token_price_per_m": 660000,
-      "cached_input_token_price_per_m": 14000
+      "cached_input_token_price_per_m": 14000,
+      "context_length": 1048576
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4-Pro",
@@ -408,7 +417,8 @@
       "upstream_id": "deepseek-ai/DeepSeek-V4-Pro",
       "input_token_price_per_m": 1501620,
       "output_token_price_per_m": 3135000,
-      "cached_input_token_price_per_m": 135000
+      "cached_input_token_price_per_m": 135000,
+      "context_length": 1048576
     },
     {
       "display_name": "fishaudio/fish-speech-1.5",
@@ -490,7 +500,8 @@
       "upstream_id": "google/gemma-4-26B-A4B-it",
       "input_token_price_per_m": 140000,
       "output_token_price_per_m": 400000,
-      "cached_input_token_price_per_m": 50000
+      "cached_input_token_price_per_m": 50000,
+      "context_length": 262144
     },
     {
       "display_name": "google/gemma-4-31B-it",
@@ -510,7 +521,8 @@
       "upstream_id": "google/gemma-4-31B-it",
       "input_token_price_per_m": 750000,
       "output_token_price_per_m": 1000000,
-      "cached_input_token_price_per_m": 250000
+      "cached_input_token_price_per_m": 250000,
+      "context_length": 262144
     },
     {
       "display_name": "inclusionAI/Ling-flash-2.0",
@@ -530,7 +542,8 @@
       "upstream_id": "inclusionAI/Ling-flash-2.0",
       "routable": true,
       "input_token_price_per_m": 140000,
-      "output_token_price_per_m": 570000
+      "output_token_price_per_m": 570000,
+      "context_length": 131072
     },
     {
       "display_name": "IndexTeam/IndexTTS-2",
@@ -572,7 +585,8 @@
       "routable": true,
       "input_token_price_per_m": 750000,
       "output_token_price_per_m": 2950000,
-      "cached_input_token_price_per_m": 15000
+      "cached_input_token_price_per_m": 15000,
+      "context_length": 1048576
     },
     {
       "display_name": "MiniMaxAI/MiniMax-M2.5",
@@ -615,7 +629,8 @@
       "upstream_id": "MiniMaxAI/MiniMax-M3",
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
-      "cached_input_token_price_per_m": 60000
+      "cached_input_token_price_per_m": 60000,
+      "context_length": 1048576
     },
     {
       "display_name": "moonshotai/Kimi-K2.5",
@@ -635,7 +650,8 @@
       "upstream_id": "moonshotai/Kimi-K2.5",
       "input_token_price_per_m": 500000,
       "output_token_price_per_m": 2500000,
-      "cached_input_token_price_per_m": 150000
+      "cached_input_token_price_per_m": 150000,
+      "context_length": 262144
     },
     {
       "display_name": "moonshotai/Kimi-K2.6",
@@ -655,7 +671,8 @@
       "upstream_id": "moonshotai/Kimi-K2.6",
       "input_token_price_per_m": 770000,
       "output_token_price_per_m": 3400000,
-      "cached_input_token_price_per_m": 140000
+      "cached_input_token_price_per_m": 140000,
+      "context_length": 262144
     },
     {
       "display_name": "moonshotai/Kimi-K2.7-Code",
@@ -675,7 +692,8 @@
       "upstream_id": "moonshotai/Kimi-K2.7-Code",
       "input_token_price_per_m": 859160,
       "output_token_price_per_m": 3800000,
-      "cached_input_token_price_per_m": 179930
+      "cached_input_token_price_per_m": 179930,
+      "context_length": 262144
     },
     {
       "display_name": "moonshotai/Kimi-K3",
@@ -695,7 +713,8 @@
       "upstream_id": "moonshotai/Kimi-K3",
       "input_token_price_per_m": 2700000,
       "output_token_price_per_m": 13500000,
-      "cached_input_token_price_per_m": 270000
+      "cached_input_token_price_per_m": 270000,
+      "context_length": 1048576
     },
     {
       "display_name": "nex-agi/Nex-N2-Pro",
@@ -736,7 +755,8 @@
       "upstream_id": "openai/gpt-oss-120b",
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 450000,
-      "cached_input_token_price_per_m": 75000
+      "cached_input_token_price_per_m": 75000,
+      "context_length": 131072
     },
     {
       "display_name": "openai/gpt-oss-20b",
@@ -755,7 +775,8 @@
       "id": "openai/gpt-oss-20b",
       "upstream_id": "openai/gpt-oss-20b",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 180000
+      "output_token_price_per_m": 180000,
+      "context_length": 131072
     },
     {
       "display_name": "Qwen/Qwen-Image",
@@ -815,7 +836,8 @@
       "upstream_id": "Qwen/Qwen2.5-72B-Instruct",
       "routable": true,
       "input_token_price_per_m": 590000,
-      "output_token_price_per_m": 590000
+      "output_token_price_per_m": 590000,
+      "context_length": 32768
     },
     {
       "display_name": "Qwen/Qwen2.5-7B-Instruct",
@@ -835,7 +857,8 @@
       "upstream_id": "Qwen/Qwen2.5-7B-Instruct",
       "routable": true,
       "input_token_price_per_m": 50000,
-      "output_token_price_per_m": 50000
+      "output_token_price_per_m": 50000,
+      "context_length": 32768
     },
     {
       "display_name": "Qwen/Qwen3-14B",
@@ -855,7 +878,8 @@
       "upstream_id": "Qwen/Qwen3-14B",
       "routable": true,
       "input_token_price_per_m": 70000,
-      "output_token_price_per_m": 280000
+      "output_token_price_per_m": 280000,
+      "context_length": 131072
     },
     {
       "display_name": "Qwen/Qwen3-30B-A3B-Instruct-2507",
@@ -875,7 +899,8 @@
       "upstream_id": "Qwen/Qwen3-30B-A3B-Instruct-2507",
       "routable": true,
       "input_token_price_per_m": 90000,
-      "output_token_price_per_m": 300000
+      "output_token_price_per_m": 300000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3-32B",
@@ -895,7 +920,8 @@
       "upstream_id": "Qwen/Qwen3-32B",
       "routable": true,
       "input_token_price_per_m": 140000,
-      "output_token_price_per_m": 570000
+      "output_token_price_per_m": 570000,
+      "context_length": 131072
     },
     {
       "display_name": "Qwen/Qwen3-8B",
@@ -915,7 +941,8 @@
       "upstream_id": "Qwen/Qwen3-8B",
       "routable": true,
       "input_token_price_per_m": 60000,
-      "output_token_price_per_m": 60000
+      "output_token_price_per_m": 60000,
+      "context_length": 131072
     },
     {
       "display_name": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
@@ -935,7 +962,8 @@
       "upstream_id": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
       "routable": true,
       "input_token_price_per_m": 70000,
-      "output_token_price_per_m": 280000
+      "output_token_price_per_m": 280000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3-Embedding-0.6B",
@@ -1055,7 +1083,8 @@
       "upstream_id": "Qwen/Qwen3-VL-30B-A3B-Instruct",
       "routable": true,
       "input_token_price_per_m": 290000,
-      "output_token_price_per_m": 1000000
+      "output_token_price_per_m": 1000000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3-VL-30B-A3B-Thinking",
@@ -1097,7 +1126,8 @@
       "upstream_id": "Qwen/Qwen3-VL-32B-Instruct",
       "routable": true,
       "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 600000
+      "output_token_price_per_m": 600000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3-VL-32B-Thinking",
@@ -1117,7 +1147,8 @@
       "upstream_id": "Qwen/Qwen3-VL-32B-Thinking",
       "routable": true,
       "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 1500000
+      "output_token_price_per_m": 1500000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3-VL-8B-Instruct",
@@ -1137,7 +1168,8 @@
       "upstream_id": "Qwen/Qwen3-VL-8B-Instruct",
       "routable": true,
       "input_token_price_per_m": 180000,
-      "output_token_price_per_m": 680000
+      "output_token_price_per_m": 680000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3.5-122B-A10B",
@@ -1156,7 +1188,8 @@
       "id": "qwen/qwen3.5-122b-a10b",
       "upstream_id": "Qwen/Qwen3.5-122B-A10B",
       "input_token_price_per_m": 260000,
-      "output_token_price_per_m": 2080000
+      "output_token_price_per_m": 2080000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3.5-27B",
@@ -1175,7 +1208,8 @@
       "id": "qwen/qwen3.5-27b",
       "upstream_id": "Qwen/Qwen3.5-27B",
       "input_token_price_per_m": 250000,
-      "output_token_price_per_m": 2000000
+      "output_token_price_per_m": 2000000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3.5-35B-A3B",
@@ -1196,7 +1230,8 @@
       "routable": true,
       "input_token_price_per_m": 240000,
       "output_token_price_per_m": 1800000,
-      "cached_input_token_price_per_m": 150000
+      "cached_input_token_price_per_m": 150000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3.5-397B-A17B",
@@ -1236,7 +1271,8 @@
       "id": "qwen/qwen3.5-9b",
       "upstream_id": "Qwen/Qwen3.5-9B",
       "input_token_price_per_m": 100000,
-      "output_token_price_per_m": 150000
+      "output_token_price_per_m": 150000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3.6-27B",
@@ -1255,7 +1291,8 @@
       "id": "qwen/qwen3.6-27b",
       "upstream_id": "Qwen/Qwen3.6-27B",
       "input_token_price_per_m": 300000,
-      "output_token_price_per_m": 3200000
+      "output_token_price_per_m": 3200000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3.6-35B-A3B",
@@ -1275,7 +1312,8 @@
       "upstream_id": "Qwen/Qwen3.6-35B-A3B",
       "input_token_price_per_m": 240000,
       "output_token_price_per_m": 1800000,
-      "cached_input_token_price_per_m": 150000
+      "cached_input_token_price_per_m": 150000,
+      "context_length": 262144
     },
     {
       "display_name": "Qwen/Qwen3.8-2.4T-A95B",
@@ -1445,7 +1483,8 @@
       "id": "z-ai/glm-4.5-air",
       "upstream_id": "zai-org/GLM-4.5-Air",
       "input_token_price_per_m": 140000,
-      "output_token_price_per_m": 860000
+      "output_token_price_per_m": 860000,
+      "context_length": 131072
     },
     {
       "display_name": "zai-org/GLM-5",
@@ -1465,7 +1504,8 @@
       "upstream_id": "zai-org/GLM-5",
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 2550000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "context_length": 204800
     },
     {
       "display_name": "zai-org/GLM-5.1",
@@ -1485,7 +1525,8 @@
       "upstream_id": "zai-org/GLM-5.1",
       "input_token_price_per_m": 1190000,
       "output_token_price_per_m": 3740000,
-      "cached_input_token_price_per_m": 600000
+      "cached_input_token_price_per_m": 600000,
+      "context_length": 204800
     },
     {
       "display_name": "zai-org/GLM-5V-Turbo",
@@ -1505,7 +1546,8 @@
       "upstream_id": "zai-org/GLM-5V-Turbo",
       "input_token_price_per_m": 1200000,
       "output_token_price_per_m": 4000000,
-      "cached_input_token_price_per_m": 240000
+      "cached_input_token_price_per_m": 240000,
+      "context_length": 204800
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4-Pro-0813",
@@ -1526,7 +1568,8 @@
       "routable": true,
       "input_token_price_per_m": 1320000,
       "output_token_price_per_m": 3960000,
-      "cached_input_token_price_per_m": 44000
+      "cached_input_token_price_per_m": 44000,
+      "context_length": 1048576
     },
     {
       "display_name": "zai-org/GLM-5.3",
@@ -1547,7 +1590,8 @@
       "routable": true,
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4400000,
-      "cached_input_token_price_per_m": 260000
+      "cached_input_token_price_per_m": 260000,
+      "context_length": 1048576
     },
     {
       "display_name": "zai-org/GLM-5.3-Flash",
@@ -1568,7 +1612,8 @@
       "routable": true,
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 30000
+      "cached_input_token_price_per_m": 30000,
+      "context_length": 1048576
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
@@ -1588,7 +1633,8 @@
       "upstream_id": "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
       "input_token_price_per_m": 440000,
       "output_token_price_per_m": 1320000,
-      "cached_input_token_price_per_m": 28000
+      "cached_input_token_price_per_m": 28000,
+      "context_length": 1048576
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4.1-Flash",
@@ -1609,7 +1655,8 @@
       "routable": true,
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
-      "cached_input_token_price_per_m": 3000
+      "cached_input_token_price_per_m": 3000,
+      "context_length": 1048576
     },
     {
       "display_name": "tencent/Hy4-preview",
@@ -1653,7 +1700,8 @@
       "routable": true,
       "input_token_price_per_m": 425000,
       "output_token_price_per_m": 2550000,
-      "cached_input_token_price_per_m": 85000
+      "cached_input_token_price_per_m": 85000,
+      "context_length": 262144
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
@@ -1674,7 +1722,8 @@
       "routable": true,
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
-      "cached_input_token_price_per_m": 3000
+      "cached_input_token_price_per_m": 3000,
+      "context_length": 1048576
     },
     {
       "display_name": "MiniMaxAI/MiniMax-M3.1-Flash",
@@ -1695,7 +1744,8 @@
       "routable": true,
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
-      "cached_input_token_price_per_m": 15000
+      "cached_input_token_price_per_m": 15000,
+      "context_length": 1048576
     },
     {
       "display_name": "moonshotai/Kimi-K3.1-Pro",
@@ -1716,7 +1766,8 @@
       "routable": true,
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "context_length": 1048576
     },
     {
       "display_name": "MiniMaxAI/MiniMax-H3",
@@ -1756,7 +1807,8 @@
       "upstream_id": "XingChenAGI/Xing4.1-Preview",
       "routable": false,
       "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-03"
+      "unresolved_since": "2026-12-03",
+      "context_length": 1048576
     },
     {
       "display_name": "OpenMOSS-Team/MOSS-Image",
@@ -1822,7 +1874,8 @@
       "routable": true,
       "input_token_price_per_m": 75000,
       "output_token_price_per_m": 300000,
-      "cached_input_token_price_per_m": 1500
+      "cached_input_token_price_per_m": 1500,
+      "context_length": 1048576
     },
     {
       "display_name": "tencent/Hy4.1-flash",
