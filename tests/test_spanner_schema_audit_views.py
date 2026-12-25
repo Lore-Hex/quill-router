@@ -144,6 +144,8 @@ def test_the_fixture_creates_every_reviewed_view_after_the_tables_it_reads():
         for text in statements if text.startswith("CREATE VIEW ")
     ]
     assert reviewed_views, "the workspace directory view is reviewed DDL"
+    reviewed_views += [" ".join(view.split()) for name in spanner_schema_source.VIEW_FILES
+                       for view in spanner_schema_source.view_file_ddl((spanner_schema_source.ROOT / name).read_text(encoding="utf-8"))]
     fixture_views = [" ".join(statement.split()) for statement in DDL if statement.startswith("CREATE VIEW ")]
     assert fixture_views == reviewed_views
     first_view = next(i for i, statement in enumerate(DDL) if statement.startswith("CREATE VIEW "))
@@ -160,3 +162,23 @@ def test_shell_variables_are_still_refused_in_extracted_ddl(statement):
 
 def test_quoted_json_paths_are_not_shell_variables():
     spanner_schema_source.assert_no_shell_variables("CREATE VIEW v AS SELECT JSON_QUERY(b, '$.owner_user_id') AS o FROM t", "test")
+
+
+def test_every_view_file_of_ops_is_in_the_expected_schema():
+    """The welcome mailer's four views (2026-12-23) came with plain SQL in ops/, which the schema's
+    generator did not read, and the nightly audit failed on them for two days."""
+    root = spanner_schema_source.ROOT
+    files = {str(path.relative_to(root)) for path in (root / "ops").rglob("*.sql")
+             if "CREATE VIEW" in (text := path.read_text(encoding="utf-8").upper()) and "SQL SECURITY" in text}
+    assert files == set(spanner_schema_source.VIEW_FILES)
+    for name in files:
+        views = spanner_schema_source.view_file_ddl((root / name).read_text(encoding="utf-8"))
+        assert views and set(views) <= set(DDL)
+
+
+@pytest.mark.parametrize("statement", ["CREATE VIEW v SQL SECURITY INVOKER AS SELECT 1", "DROP VIEW v", "CREATE TABLE v (id INT64) PRIMARY KEY (id)"])
+def test_a_view_file_has_views_with_their_owners_rights_and_grants_alone(statement):
+    good = "CREATE VIEW v SQL SECURITY DEFINER AS\nSELECT 1;\n\nGRANT SELECT ON VIEW v TO ROLE r;\n"
+    assert spanner_schema_source.view_file_ddl(good) == ["CREATE VIEW v SQL SECURITY DEFINER AS\nSELECT 1"]
+    with pytest.raises(AssertionError, match="not a definer-rights view"):
+        spanner_schema_source.view_file_ddl(good + statement)

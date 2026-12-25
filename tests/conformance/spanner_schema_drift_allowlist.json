@@ -182,5 +182,165 @@
     "fixture": "STRING(0)",
     "reason": "Verified against production INFORMATION_SCHEMA on 2026-11-23 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
     "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_queue/id",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_queue/workspace_id",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_queue/stage",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_workspace/id",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_workspace/owner_user_id",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_workspace/deleted",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_workspace/federated_home",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_user/id",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_user/email",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_user/created_at",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_user/email_verified",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_user/disabled",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_user/suspended",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_user/account_closed_at",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_acquisition_attribution/id",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_acquisition_attribution/signup_at",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_acquisition_attribution/first_successful_api_call",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_acquisition_attribution/first_purchase_at",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_acquisition_attribution/retained_api_usage_7d",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
+  },
+  {
+    "object": "column/tr_welcome_acquisition_attribution/purchase_count",
+    "attribute": "SPANNER_TYPE",
+    "production": "STRING(MAX)",
+    "fixture": "STRING(0)",
+    "reason": "Verified against production INFORMATION_SCHEMA on 2026-12-25 (local audit run, read-only metadata): the Cloud Spanner emulator reports every STRING column of a view as STRING(0); production reports STRING(MAX). The view definition and SECURITY_TYPE match exactly.",
+    "verified_against_production": true
   }
 ]
