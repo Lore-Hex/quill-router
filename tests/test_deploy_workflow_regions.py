@@ -1,11 +1,14 @@
+import os
 import re
 import subprocess
+import time
 import tomllib
 from pathlib import Path
 
 import pytest
 import yaml
 
+from scripts.deploy.coordinate_secondaries import WORKER_TIMEOUT
 from scripts.smoke_all_providers import REGIONS as SMOKE_REGIONS
 from trusted_router.config import Settings
 from trusted_router.enclave_regions import (
@@ -315,11 +318,11 @@ def test_public_snapshot_worker_swap_is_verified_and_rollbackable() -> None:
     assert 'bundle_bytes="$(wc -c < "$archive"' in script
 
 
-def test_all_regions_launch_together_but_only_primary_warm_gates_traffic() -> None:
+def test_all_regions_warm_together_and_none_ramps_before_all_are_warm() -> None:
     workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
     deploy = workflow.split("\n  deploy:\n", 1)[1].split("\n  rollout-secondaries:\n", 1)[0]
     start = deploy.index("- name: Warm all four regions in parallel (no traffic)")
-    end = deploy.index("- name: Stage traffic 10/50/100 (us-central1)", start)
+    end = deploy.index("- name: Wait for secondary no-traffic warms", start)
     warm = deploy[start:end]
 
     assert "regions=(us-central1 europe-west4 us-east4 southamerica-east1)" in warm
@@ -347,11 +350,13 @@ def test_all_regions_launch_together_but_only_primary_warm_gates_traffic() -> No
     assert "TR_DEPLOY_RECONCILE_LB" in warm
     assert "Only the primary process receives 1" in warm
 
-    primary_ramp = deploy.index("- name: Stage traffic 10/50/100 (us-central1)")
-    primary_canary = deploy.index("- name: Canary gate — watch us-central1 only")
-    secondary_wait = deploy.index("- name: Wait for secondary no-traffic warms")
-    assert primary_wait < primary_ramp < primary_canary < secondary_wait
-    collector = deploy[secondary_wait:]
+    # The job that ramps needs this one, and this one moves no traffic: it
+    # joins every warm, and names update-traffic only to take probe tags off.
+    collector = deploy[end:]
+    commands = "\n".join(line for line in deploy.splitlines() if not line.lstrip().startswith("#"))
+    assert "--to-revisions" not in commands and "staged_traffic.sh" not in commands
+    assert commands.count("update-traffic") == commands.count("--remove-tags staged-probe") == 1
+    assert "steps.warm_all.outputs.us_central1_revision" in deploy
     assert "if: ${{ always() }}" in collector
     assert 'kill -0 "${pid}"' in collector
     assert 'done <"${secondary_state}"' in collector
@@ -359,12 +364,8 @@ def test_all_regions_launch_together_but_only_primary_warm_gates_traffic() -> No
     for region in ("europe-west4", "us-east4", "southamerica-east1"):
         key = region.replace("-", "_") + "_revision"
         assert f"steps.wait_secondary_warms.outputs.{key}" in deploy
-    assert "no secondary traffic moved" in collector
-    assert "staged_traffic.sh europe-west4" not in deploy
-    assert "staged_traffic.sh us-east4" not in deploy
-    assert "staged_traffic.sh southamerica-east1" not in deploy
-    assert "ramp_secondary" not in deploy
-    assert "timeout-minutes: 55" in deploy
+    assert "no traffic moved in any region" in collector
+    assert "ramp_secondaries" not in commands and "timeout-minutes: 55" in deploy
     assert "deploy_mutex.sh release" not in deploy
     finalization = yaml.safe_load(workflow)["jobs"]["finalize-cloud"]
     assert "always()" in finalization["if"]
@@ -373,17 +374,51 @@ def test_all_regions_launch_together_but_only_primary_warm_gates_traffic() -> No
     assert 'export TR_DEPLOY_OUTCOME=failure' in str(finalization)
 
 
-def test_primary_job_budget_covers_gates_and_bounded_cleanup() -> None:
+def test_the_job_budgets_cover_their_steps() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text())
-    primary = workflow["jobs"]["deploy"]
-    steps = primary["steps"]
-    canary = next(step for step in steps if step.get("id") == "canary_us")
-    assert "--duration-min 3 --rollback-after 2" in canary["run"]
-    # Cold warmup, staged ramp, unchanged canary, shared warm join, cleanup.
-    assert 15 + 15 + 3 + 15 + 5 <= primary["timeout-minutes"] <= 60
+    warm = workflow["jobs"]["deploy"]
+    steps = warm["steps"]
+    # Setup, every warm-up from its start to the end of the join, cleanup.
+    assert 5 + 40 + 5 <= warm["timeout-minutes"] <= 60
+    # The serial fallback: us-central1 to its worker's limit, three ramps that
+    # each hand over within some ten minutes, the last one's drain of up to 20,
+    # and the completion gates.
+    rollout = workflow["jobs"]["rollout-secondaries"]["timeout-minutes"]
+    assert WORKER_TIMEOUT == 35 * 60
+    assert 35 + 3 * 10 + 20 + 30 <= rollout <= 130
     collector = next(step for step in steps if step.get("id") == "wait_secondary_warms")["run"]
-    assert collector.count("poll_deadline=$((SECONDS + 900))") == 1
-    assert collector.index("poll_deadline=$((SECONDS + 900))") < collector.index("while IFS=")
+    assert collector.count("poll_deadline=") == 1
+    assert collector.index("poll_deadline=") < collector.index("while IFS=")
+
+
+@pytest.mark.parametrize(("minutes_ago", "statuses", "passes"), [
+    (1, ("0", "0", "0"), True), (45, ("0", "0", "0"), True), (1, ("0", "7", "0"), False), (40, ("0", None, "0"), False)])
+def test_the_warm_ups_are_joined_until_40_minutes_after_their_start(
+    tmp_path: Path, minutes_ago: int, statuses: tuple[str | None, ...], passes: bool,
+) -> None:
+    steps = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text())["jobs"]["deploy"]["steps"]
+    starts = next(step for step in steps if step.get("id") == "warm_all")["run"]
+    assert starts.index('date +%s >"${RUNNER_TEMP}/warms-started"') < starts.index('(run_warm "')
+    collector = next(step for step in steps if step.get("id") == "wait_secondary_warms")["run"]
+    (tmp_path / "warms-started").write_text(f"{int(time.time()) - minutes_ago * 60}\n")
+    regions = ("europe-west4", "us-east4", "southamerica-east1")
+    with (tmp_path / "secondary-warms.tsv").open("w") as state:
+        for region, status in zip(regions, statuses, strict=True):
+            files = [tmp_path / f"{name}-{region}" for name in ("log", "status", "revision")]
+            files[0].write_text(f"log of {region}\n")
+            files[1].write_text(f"{status}\n" if status else "")
+            files[2].write_text(f"new-{region}\n")
+            # Without a status its process still runs: this test's own.
+            state.write("\t".join([region, str(os.getpid()), *map(str, files)]) + "\n")
+    output = tmp_path / "output"
+    run = subprocess.run(["bash", "-c", collector], capture_output=True, text=True, timeout=120,  # noqa: S603, S607
+                         env={**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output)})
+    assert (run.returncode == 0) is passes, run.stdout + run.stderr
+    late = "::error::us-east4 warm produced no status within 40 minutes" in run.stdout
+    assert late is (None in statuses)
+    assert output.read_text().splitlines() == [
+        f"{region.replace('-', '_')}_revision=new-{region}"
+        for region, status in zip(regions, statuses, strict=True) if status == "0"]
 
 
 def test_secondaries_ramp_under_one_coordinator() -> None:
@@ -394,9 +429,6 @@ def test_secondaries_ramp_under_one_coordinator() -> None:
 
     assert "needs: [deploy]" in rollout
     _assert_rollout_secondaries_requires_successful_deploy(workflow)
-    # Three routing drains (15 minutes each, bounded at 20), sequential under
-    # the serial fallback, must fit alongside the canaries and completion gates.
-    assert "timeout-minutes: 85" in rollout
     first_step = rollout.index("- name: Import production deployment mutex fence")
     checkout = rollout.index("- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1")
     assert first_step < checkout
@@ -405,18 +437,28 @@ def test_secondaries_ramp_under_one_coordinator() -> None:
     assert 'echo "TR_DEPLOY_MUTEX_OPERATION=${DEPLOY_MUTEX_OPERATION}"' in rollout
     assert 'echo "TR_DEPLOY_MUTEX_GENERATION=${DEPLOY_MUTEX_GENERATION}"' in rollout
 
-    ramp_step = rollout.index("- name: Ramp secondaries with supervised overlapping drains\n")
+    ramp_step = rollout.index("- name: Ramp all four regions with supervised overlapping drains\n")
     ramp = rollout[ramp_step : rollout.index("- name: Deploy synthetic monitor", ramp_step)]
     assert "run: python3 scripts/deploy/coordinate_secondaries.py" in ramp
     # The serial fallback is a repository variable, not a code change.
     assert "TR_DEPLOY_SECONDARIES_SERIAL: ${{ vars.TR_DEPLOY_SECONDARIES_SERIAL }}" in ramp
+    # What the worker of each region needs, us-central1 like the others.
+    env = next(step["env"] for step in yaml.safe_load(workflow)["jobs"]["rollout-secondaries"]["steps"]
+               if step.get("id") == "ramp")
+    for name, region in (("US_CENTRAL1", "us_central1"), ("EU", "europe_west4"), ("US_EAST4", "us_east4"),
+                         ("SOUTHAMERICA_EAST1", "southamerica_east1")):
+        assert env[f"PREV_{name}"] == f"${{{{ needs.deploy.outputs.previous_{region}_revision }}}}"
+        assert env[f"NEW_{name}"] == f"${{{{ needs.deploy.outputs.{region}_revision }}}}"
+    assert env["TR_WATCHDOG_SLO_CLASS"] == "router_core"
+    assert env["TR_STAGED_WATCHDOG_SKIP_BASELINE"] == "${{ inputs.hotfix == true && '1' || '0' }}"
+    assert env["TR_BILLING_5XX_GATE_SKIP"] == "${{ inputs.hotfix == true && 'true' || 'false' }}"
     assert "run: |" not in ramp
 
     script = (ROOT / "scripts/deploy/ramp_secondaries.sh").read_text(encoding="utf-8")
     staged_call = script.index('bash "${SCRIPT_DIR}/staged_traffic.sh"')
     stamp = script.index('rollout_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"')
-    billing_gate = script.index("assert_no_billing_5xx.sh")
-    assert stamp < staged_call < billing_gate
+    final_gates = script.index("! final_gates ")
+    assert stamp < staged_call < final_gates
 
     assert "Later regions remain warm at zero traffic and never received traffic" in script
     assert "#695 (billing 5xx, 2026-08-20)" in script
@@ -465,36 +507,18 @@ def test_regional_hold_is_read_by_both_traffic_jobs() -> None:
     binding = "TR_DEPLOY_HOLD_REGIONS: ${{ vars.TR_DEPLOY_HOLD_REGIONS }}"
     assert binding in deploy
     assert binding in rollout
-    assert "deploy_region_is_held us-central1" in deploy
     assert "deploy_region_is_held \"$region\"" in deploy
+    ramp = (ROOT / "scripts/deploy/ramp_secondaries.sh").read_text(encoding="utf-8")
+    assert ramp.count('deploy_region_is_held "$region"') == 2
 
 
-def test_primary_rollout_gates_on_router_core_and_billing_path_errors() -> None:
-    workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
-    primary = workflow.index("- name: Warm all four regions in parallel (no traffic)")
-    secondary = workflow.index("\n  rollout-secondaries:", primary)
-    rollout = workflow[primary:secondary]
-
-    assert "TR_WATCHDOG_SLO_CLASS: router_core" in rollout
-    assert "--slo-class router_core" in rollout
-    assert "- name: Billing-path gate + rollback (us-central1)" in rollout
-    assert "scripts/deploy/assert_no_billing_5xx.sh" in rollout
-    assert '"${{ steps.warm_all.outputs.us_central1_revision }}"' in rollout
-    assert '--to-revisions="${RAMP_BASELINE_US}=100"' in rollout
-    assert '--to-revisions="${PREV_US}=100"' not in rollout
-
-
-def test_primary_ramp_resolves_current_baseline_and_only_logs_snapshot() -> None:
-    workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
-    start = workflow.index("- name: Resolve primary ramp baseline")
-    end = workflow.index("- name: Canary gate — watch us-central1 only", start)
-    primary = workflow[start:end]
-
-    assert "scripts/deploy/resolve_active_revision.py" in primary
-    assert "snapshot=${SNAPSHOT_REVISION} current=${current_revision}" in primary
-    assert "outputs.us_central1_revision }}\" \"${{ steps.primary_baseline.outputs.revision" in primary
-    assert "new revision ${NEW_REVISION} is older than current serving revision" in primary
-    assert "operator intervention:" in primary
+def test_no_step_of_the_workflow_moves_traffic_itself() -> None:
+    # The scripts hold the deploy fence before each shift and rollback, and the
+    # primary's gates and rollbacks run there (tests/test_region_admission.py).
+    jobs = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8"))["jobs"]
+    for name, job in jobs.items():
+        for step in job.get("steps", []):
+            assert "--to-revisions" not in step.get("run", ""), (name, step.get("name"))
 
 
 def test_billing_path_gate_only_attributes_errors_to_candidate_revision() -> None:
@@ -503,7 +527,7 @@ def test_billing_path_gate_only_attributes_errors_to_candidate_revision() -> Non
     assert 'REVISION="${3:?usage:' in script
     assert 'resource.labels.revision_name=\\"${REVISION}\\"' in script
     ramp = (ROOT / "scripts/deploy/ramp_secondaries.sh").read_text(encoding="utf-8")
-    assert '"${region}" "${rollout_started_at}" "${revision}"' in ramp
+    assert 'assert_no_billing_5xx.sh" "${region}" "${started_at}" "${revision}"' in ramp
 
 
 def test_superseded_push_stops_before_production_mutation() -> None:
@@ -577,7 +601,7 @@ def test_probe_tag_is_hoisted_and_watchdog_baseline_overlaps_traffic_shift() -> 
     watchdog_background = staged.index("&", watchdog_start)
     shift = staged.index('shift_traffic "$stage_pct"', watchdog_background)
     gate = staged.index(': >"$WATCHDOG_GATE_FILE"', shift)
-    wait = staged.index('wait "$WATCHDOG_PID"', gate)
+    wait = staged.index('wait_or_go_back "$WATCHDOG_PID"', gate)
     assert watchdog_start < watchdog_background < shift < gate < wait
     assert "--start-gate-file" in staged[watchdog_start:shift]
     final_baseline = staged.index("start_final_baseline")
@@ -587,11 +611,9 @@ def test_probe_tag_is_hoisted_and_watchdog_baseline_overlaps_traffic_shift() -> 
     final_ready = staged.index("\nfinish_final_baseline\n", final_capture)
     assert final_capture < final_ready < final_shift
 
-    workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
-    assert "final-watchdog-baseline-us-central1.json" in workflow
-    assert '--baseline-input "${RUNNER_TEMP}/final-watchdog-baseline-us-central1.json"' in workflow
     ramp = (ROOT / "scripts/deploy/ramp_secondaries.sh").read_text(encoding="utf-8")
-    assert 'watchdog_args+=(--baseline-input "$watchdog_baseline")' in ramp
+    assert 'watchdog_args+=(--baseline-input "$baseline")' in ramp
+    assert '"$rollout_started_at" "$revision" "$watchdog_baseline"; then' in ramp
 
 
 def test_mutex_acquire_step_cannot_swallow_a_blocked_exit() -> None:

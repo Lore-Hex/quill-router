@@ -10,6 +10,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SHELL_TEST = ROOT / "tests" / "shell" / "test_active_revision.sh"
+# As the scripts write it: by name, or with a time limit in front (_bounded_gcloud.sh).
+GCLOUD_CALL = r'(?:\b(?:gcloud|gc|gc_router_revision)|"\$\{GCLOUD_(?:READ|CHANGE)\[@\]\}")'
 
 
 def test_active_revision_shell_contract() -> None:
@@ -175,7 +177,7 @@ def test_failing_cloud_run_reads_hide_stderr_in_deploy_scripts_and_workflow(tmp_
             line for line in text.splitlines()
             if not line.lstrip().startswith("#") and not re.match(r'\s*(?:echo|log)\s+"', line)
         )
-        if re.search(r"\b(?:gcloud|gc|gc_router_revision)\s+run\s+(?:services|revisions|jobs|deploy)\b", code):
+        if re.search(GCLOUD_CALL + r"\s+run\s+(?:services|revisions|jobs|deploy)\b", code):
             assert (
                 "export CLOUDSDK_CORE_LOG_HTTP=false" in code
                 or "source \"${SCRIPT_DIR}/_lib.sh\"" in code
@@ -249,6 +251,7 @@ def test_failing_cloud_run_reads_hide_stderr_in_deploy_scripts_and_workflow(tmp_
   return 5
 }}
 cloud_run_probe_tag_revision() {{ return 0; }}
+go_back_if_called() {{ return 0; }}
 log() {{ printf '%s\\n' "$*" >&2; }}
 """,
         encoding="utf-8",
@@ -259,7 +262,7 @@ log() {{ printf '%s\\n' "$*" >&2; }}
         f"""
 set -uo pipefail
 source "{staged_stub}"
-SERVICE=trusted-router REGION=us-central1 PROJECT_ID=p DRAIN_TAG=staged-drain OLD_REV=rev-old
+SERVICE=trusted-router REGION=us-central1 PROJECT_ID=p DRAIN_TAG=staged-drain OLD_REV=rev-old GCLOUD_READ=(gcloud)
 export CLOUDSDK_CORE_LOG_HTTP=false
 prepare_revision_drain() {{{fn_block}
 }}
@@ -564,7 +567,7 @@ set -uo pipefail
 TR_LIB_HELPERS_ONLY=1
 source "{ROOT}/scripts/deploy/_lib.sh"
 unset TR_LIB_HELPERS_ONLY
-SERVICE=trusted-router PROJECT_ID=p RAMP_BASELINE=rev-old RAMP_NEW_REVISION=rev-new
+SERVICE=trusted-router PROJECT_ID=p RAMP_BASELINE=rev-old RAMP_NEW_REVISION=rev-new GCLOUD_CHANGE=(gcloud)
 deploy_region_is_held() {{ return 1; }}
 resolve_current_revision() {{ return 1; }}
 deploy_mutex_assert() {{ return 0; }}
@@ -596,7 +599,7 @@ rollback_region europe-west4
             stripped = line.lstrip()
             if not stripped.startswith("#") and not re.match(r'(?:echo|log)\s+"', stripped):
                 m = re.search(
-                    r"\b(?:gcloud|gc|gc_router_revision)\s+run\s+(deploy|(?:services|revisions|jobs)\s+\S+)",
+                    GCLOUD_CALL + r"\s+run\s+(deploy|(?:services|revisions|jobs)\s+\S+)",
                     line,
                 )
                 if m:

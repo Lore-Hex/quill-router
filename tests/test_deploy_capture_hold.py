@@ -118,12 +118,19 @@ def test_all_holds_every_region_and_reads_none(tmp_path: Path) -> None:
 
 
 def test_the_placeholder_is_never_used_as_a_revision() -> None:
-    # The placeholder reaches the primary baseline step and the secondaries'
-    # ramp. Each must check the hold before it uses the captured value.
-    workflow = WORKFLOW.read_text(encoding="utf-8")
-    start = workflow.index("- name: Resolve primary ramp baseline")
-    baseline = workflow[start:workflow.index("\n      - name:", start + 1)]
-    assert baseline.index("deploy_region_is_held us-central1") < baseline.index('"${SNAPSHOT_REVISION}"')
+    # The placeholder reaches only the script that ramps every region, which
+    # must check the hold before it uses the captured value.
+    steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["rollout-secondaries"]["steps"]
+    reads = {step["name"]: step for step in steps if "previous_" in json.dumps(step)}
+    assert list(reads) == ["Ramp all four regions with supervised overlapping drains"]
+    [step] = reads.values()
+    assert step["run"] == "python3 scripts/deploy/coordinate_secondaries.py"
+    assert {name for name in step["env"] if name.startswith("PREV_")} == {
+        "PREV_US_CENTRAL1", "PREV_EU", "PREV_US_EAST4", "PREV_SOUTHAMERICA_EAST1"}
+    coordinator = (ROOT / "scripts" / "deploy" / "coordinate_secondaries.py").read_text(encoding="utf-8")
+    # It only asks whether they are there.
+    assert [line.split(" = ")[0].strip() for line in coordinator.splitlines() if "PREV_" in line] == [
+        "PRIMARY_NEEDS", "needed"]
 
     ramp = (ROOT / "scripts" / "deploy" / "ramp_secondaries.sh").read_text(encoding="utf-8")
     body = re.search(r"^ramp_secondary\(\) \{\n.*?^\}\n", ramp, re.MULTILINE | re.DOTALL)

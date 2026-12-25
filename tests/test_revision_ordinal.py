@@ -77,19 +77,15 @@ def test_operator_named_revision_without_a_region_is_refused_without_a_call(tmp_
     assert _calls(tmp_path) == []
 
 
-def test_both_ramps_use_the_shared_ordering() -> None:
+def test_every_ramp_uses_the_shared_ordering() -> None:
+    # One script ramps all four regions (tests/test_region_admission.py).
     workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
-    start = workflow.index("- name: Resolve primary ramp baseline")
-    primary = workflow[start : workflow.index("- name: Stage traffic 10/50/100 (us-central1)", start)]
     secondaries = (ROOT / "scripts/deploy/ramp_secondaries.sh").read_text(encoding="utf-8")
 
-    assert "source scripts/deploy/_revision_ordinal.sh" in primary
-    assert 'revision_ordinal "${current_revision}" us-central1' in primary
-    assert 'revision_ordinal "${NEW_REVISION}" us-central1' in primary
     assert 'source "${SCRIPT_DIR}/_revision_ordinal.sh"' in secondaries
     assert secondaries.count('revision_ordinal "') == secondaries.count('" "$region")')
     # One definition only: a private copy of the old name-only regex would
     # bring the 2026-12-03 failure back.
-    for text in (primary, secondaries):
+    for text in (workflow, secondaries):
         assert "revision_ordinal() {" not in text
         assert "([0-9]{5})" not in text

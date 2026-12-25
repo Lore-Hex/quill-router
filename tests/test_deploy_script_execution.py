@@ -485,7 +485,7 @@ if "--baseline-output" in sys.argv:
         "HARNESS_CLOUD_RUN_TRAFFIC": traffic,
         **(overrides or {}),
     }
-    return isolated.run(_RAMP_SECONDARIES, extra_env=env, timeout=30)
+    return isolated.run(_RAMP_SECONDARIES, extra_env=env)
 
 
 def _regional_traffic_updates(run: HarnessRun, region: str) -> list[str]:

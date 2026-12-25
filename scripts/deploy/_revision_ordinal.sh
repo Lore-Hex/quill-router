@@ -18,8 +18,10 @@ revision_ordinal() {
     return 0
   fi
   export CLOUDSDK_CORE_LOG_HTTP=false
+  # _bounded_gcloud.sh puts a time limit in front of it.
+  if [ -z "${GCLOUD_READ+set}" ]; then GCLOUD_READ=(gcloud); fi
   if [ -n "$region" ] && [ -n "$revision" ]; then
-    generation="$(gcloud run revisions describe "$revision" \
+    generation="$("${GCLOUD_READ[@]}" run revisions describe "$revision" \
       --region="$region" --project="${PROJECT_ID:?PROJECT_ID is required}" \
       --format='value(metadata.labels."serving.knative.dev/configurationGeneration")' 2>/dev/null)" \
       || {

@@ -603,6 +603,12 @@ fi
 if [ "$STAGED_ROLLBACK_FAILS" = "1" ] && [[ " $* " == *" --to-revisions=old-rev=100 "* ]]; then
   exit 1
 fi
+serving_state="${STAGED_DRAIN_STATE}.serving"
+if [[ " $* " =~ \\ --to-revisions=([^=\\ ]+)=100\\  ]]; then
+  printf '%s\\n' "${BASH_REMATCH[1]}" >"$serving_state"
+fi
+serving=old-rev
+if [ -s "$serving_state" ]; then serving="$(<"$serving_state")"; fi
 case " $* " in
   *" --update-tags=staged-drain="*)
     printf '%s\\n' "$STAGED_DRAIN_REVISION" >"$STAGED_DRAIN_STATE" ;;
@@ -638,9 +644,9 @@ case " $* " in
       drain_entry=",{\\"percent\\":0,\\"revisionName\\":\\"${drain_revision}\\",\\"tag\\":\\"staged-drain\\"}"
     fi
     if [ -n "$tagged_revision" ]; then
-      printf '{"metadata":{"annotations":{"run.googleapis.com/ingress":"%s"}},"status":{"traffic":[{"percent":100,"revisionName":"old-rev"},{"percent":0,"revisionName":"%s","tag":"staged-probe"}%s]}}\\n' "$STAGED_SERVICE_INGRESS" "$tagged_revision" "$drain_entry"
+      printf '{"metadata":{"annotations":{"run.googleapis.com/ingress":"%s"}},"status":{"traffic":[{"percent":100,"revisionName":"%s"},{"percent":0,"revisionName":"%s","tag":"staged-probe"}%s]}}\\n' "$STAGED_SERVICE_INGRESS" "$serving" "$tagged_revision" "$drain_entry"
     else
-      printf '{"metadata":{"annotations":{"run.googleapis.com/ingress":"%s"}},"status":{"traffic":[{"percent":100,"revisionName":"old-rev"}%s]}}\\n' "$STAGED_SERVICE_INGRESS" "$drain_entry"
+      printf '{"metadata":{"annotations":{"run.googleapis.com/ingress":"%s"}},"status":{"traffic":[{"percent":100,"revisionName":"%s"}%s]}}\\n' "$STAGED_SERVICE_INGRESS" "$serving" "$drain_entry"
     fi
     ;;
   *"status.url"*) printf '%s\\n' 'https://trusted-router-hash-uc.a.run.app' ;;
@@ -668,10 +674,15 @@ printf '%s' "$code"
     python3 = stub_bin / "python3"
     python3.write_text(
         """#!/usr/bin/env bash
-if [ "$1" = "-c" ]; then
+if [ "$1" = "-c" ] || [[ "$1" == */resolve_active_revision.py ]] || [[ "$1" == */with_deadline.py ]]; then
   exec "$STAGED_REAL_PYTHON" "$@"
 fi
 printf 'python3 %s\\n' "$*" >>"$STAGED_CALL_LOG"
+if [[ "$1" == */cloud_rollout.py ]] && [ "$2" = "acquire" ]; then
+  printf '%s\\n' TR_DEPLOY_MUTEX_OPERATION=its-own TR_DEPLOY_MUTEX_GENERATION=0 \\
+    TR_DEPLOY_MUTEX_CREATED_AT=2026-10-27T00:00:00Z TR_DEPLOY_MUTEX_CLOUD=gcp
+  exit 0
+fi
 if [[ "$1" == */cloud_rollout.py ]] && [ "$2" = "assert" ]; then
   # Fence check: optionally lose the lease at the Nth assert (1-based).
   count="$(( $(cat "$STAGED_MUTEX_ASSERT_COUNT") + 1 ))"
@@ -783,7 +794,7 @@ exit 0
         capture_output=True,
         text=True,
         env=env,
-        timeout=20,
+        timeout=120,  # Only for a script that hangs.
     )
     return run, call_log.read_text().splitlines()
 
@@ -810,20 +821,27 @@ def test_secondary_handoff_keeps_the_entire_drain_and_bound_fence(tmp_path: Path
     assert calls.index(drains[0]) < next(i for i, line in enumerate(calls) if "--remove-tags=staged-drain" in line)
 
 
-def test_primary_cannot_use_secondary_handoff(tmp_path: Path) -> None:
+def test_a_handoff_that_cannot_name_its_operation_is_not_made(tmp_path: Path) -> None:
+    # The coordinator compares the operation in the handoff with its own.
     ready = tmp_path / "ready"
     run, _ = _run_staged_probe(tmp_path, console_code="303", session_code="401",
-                               extra_env={"TR_SECONDARY_READY_FILE": str(ready)})
+                               extra_env={"TR_SECONDARY_READY_FILE": str(ready),
+                                          "TR_SECONDARY_ABORT_FILE": str(tmp_path / "abort"),
+                                          "TR_SECONDARY_STARTED_AT": "2026-10-27T00:00:00Z",
+                                          "TR_BILLING_5XX_GATE_SKIP": "true",
+                                          "TR_DEPLOY_MUTEX_OPERATION": ""})
     assert run.returncode != 0
+    assert "admitting further regions requires a workflow-owned reservation" in run.stdout
     assert not ready.exists()
     assert (tmp_path / "drain-state").read_text().strip() == "old-rev"
 
 
-def test_sibling_failure_refuses_another_traffic_shift(tmp_path: Path) -> None:
-    abort = tmp_path / "abort"
-    abort.touch()
+@pytest.mark.parametrize("told", ["TR_SECONDARY_ABORT_FILE", "TR_PRIMARY_RESULT_FILE"])
+def test_sibling_failure_refuses_another_traffic_shift(tmp_path: Path, told: str) -> None:
+    # Either file alone: the coordinator writes one after the other.
+    (tmp_path / "said").write_text("failed\n")
     run, calls = _run_staged_probe(tmp_path, console_code="303", session_code="401",
-                                 extra_env={"TR_SECONDARY_ABORT_FILE": str(abort)})
+                                 extra_env={told: str(tmp_path / "said")})
     assert run.returncode != 0
     assert not any("--to-revisions=new-rev=" in line for line in calls)
     assert any("--to-revisions=old-rev=100" in line for line in calls)
@@ -1105,10 +1123,10 @@ def test_probe_tag_resolution_rejects_empty_revision_name() -> None:
     ("console_code", "session_code", "expected_rc", "rolls_back"),
     (
         ("302", "401", 0, False),
-        ("302", "200", 1, True),
-        ("200", "401", 1, True),
-        ("302", "403", 1, True),
-        ("500", "401", 1, True),
+        ("302", "200", 3, True),
+        ("200", "401", 3, True),
+        ("302", "403", 3, True),
+        ("500", "401", 3, True),
         ("EMPTY", "401", 0, False),
         ("000", "401", 0, False),
     ),

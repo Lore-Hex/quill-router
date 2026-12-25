@@ -1,6 +1,9 @@
 # shellcheck shell=bash
 # Shared Cloud Run revision-tag helpers. Callers own traps and probe policy.
 export CLOUDSDK_CORE_LOG_HTTP=false
+# _bounded_gcloud.sh puts a time limit in front of these.
+if [ -z "${GCLOUD_READ+set}" ]; then GCLOUD_READ=(gcloud); fi
+if [ -z "${GCLOUD_CHANGE+set}" ]; then GCLOUD_CHANGE=(gcloud); fi
 
 if ! declare -F redact_addresses >/dev/null 2>&1; then
   _tr_probe_had_helpers_only="${TR_LIB_HELPERS_ONLY+1}"
@@ -22,7 +25,7 @@ cloud_run_probe_tag_revision() {
   local tag="$4"
   local document status=0
 
-  document="$(gcloud run services describe "$service" \
+  document="$("${GCLOUD_READ[@]}" run services describe "$service" \
     --region="$region" \
     --project="$project" \
     --format=json 2>/dev/null)" || status=$?
@@ -60,7 +63,7 @@ cloud_run_probe_tag_reconcile() {
   local revision="$5"
   local resolved
 
-  redact_addresses -- gcloud run services update-traffic "$service" \
+  redact_addresses -- "${GCLOUD_CHANGE[@]}" run services update-traffic "$service" \
     --region="$region" \
     --project="$project" \
     --update-tags="${tag}=${revision}" \
@@ -89,7 +92,7 @@ cloud_run_probe_tag_remove() {
       ;;
   esac
   while [ "$attempt" -le "$attempts" ]; do
-    if redact_addresses -- gcloud run services update-traffic "$service" \
+    if redact_addresses -- "${GCLOUD_CHANGE[@]}" run services update-traffic "$service" \
         --region="$region" \
         --project="$project" \
         --remove-tags="$tag" \
@@ -131,7 +134,7 @@ cloud_run_probe_tagged_base_url() {
     return 1
   }
   local status=0
-  service_url="$(gcloud run services describe "$service" \
+  service_url="$("${GCLOUD_READ[@]}" run services describe "$service" \
     --region="$region" \
     --project="$project" \
     --format='value(status.url)' 2>/dev/null)" || status=$?
@@ -153,7 +156,7 @@ cloud_run_service_ingress() {
   local project="$3"
   local document status=0
 
-  document="$(gcloud run services describe "$service" \
+  document="$("${GCLOUD_READ[@]}" run services describe "$service" \
     --region="$region" \
     --project="$project" \
     --format=json 2>/dev/null)" || status=$?
@@ -188,7 +191,7 @@ cloud_run_revision_capacity_ready() {
   local minimum="$5"
   local document status=0
 
-  document="$(gcloud run revisions describe "$revision" \
+  document="$("${GCLOUD_READ[@]}" run revisions describe "$revision" \
     --region="$region" \
     --project="$project" \
     --format=json 2>/dev/null)" || status=$?

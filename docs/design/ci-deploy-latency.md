@@ -135,7 +135,8 @@ denied read, and a stale snapshot; no region should be changed on failure.
 
 Keep traffic changes serial on the public service: ingress is service-wide
 even for a no-traffic deployment, and the recovery marker tracks one
-in-flight promotion. Keep the full primary observation and rollback windows.
+in-flight promotion. Keep the full primary observation and rollback windows
+(since 2026-12-25 the other regions' ramps run beside the primary's drain).
 For a larger saving on backend-only releases, build the public service as a
 separate immutable artifact. First run the proposed skip decision in report-only
 mode: compare its digest, public docs/source, runtime configuration and traffic
@@ -167,26 +168,45 @@ waiting and remain an independent safety gate.
 
 ### Supervised overlapping retention
 
-The primary rollout is unchanged. The three secondary traffic ramps start
-together, after the primary's ramp and canary have passed on the same image,
-and each retains a separate worker for its full retention window. Each worker
-completes an additional one-minute canary at 100% and the billing-error gate
-before its atomic handoff, which names the region, new revision and current
-deployment operation and is checked as it appears. With the repository
-variable TR_DEPLOY_SECONDARIES_SERIAL=1 the ramps are serial instead (#695):
-a handoff admits the next region.
+One coordinator ramps all four regions, each in a worker of its own that keeps
+the region from its first traffic shift to its last canary. us-central1 goes
+first and alone. The other three start together, once us-central1 serves the
+image at 100% and has passed a three-minute canary there and the billing-error
+gate. Each of the three completes a one-minute canary and the same gate at
+100%. A worker reports this in an atomic handoff, which names the region, new
+revision and current deployment operation and is checked as it appears.
+
+Since 2026-12-25 the other regions' ramps run beside us-central1's 15-minute
+drain; before, they waited for its end, which added those minutes to every
+release. Nothing about that drain is shorter: the same tag, minimum capacity,
+baseline from before the cutover, watch and rollback, then the original final
+canary and billing gate, which come before it gives its old revision up now. In
+exchange a failure of us-central1 after its handoff takes every region back,
+also one that already serves the new revision at 100%, and no region gives up
+its old revision before us-central1 has passed all of its own rollout. So a
+release that fails there still ends in no region. The same happens if
+us-central1 has not passed when a worker runs out of time: its worker and the
+coordinator write one result file, and whichever is first decides for all four.
+us-central1 says so with its old revision still tagged and warm, and does not go
+back alone once it has. A region that somebody has put on a third revision
+meanwhile is left there, and so is one that already served the new revision
+before the rollout came to it.
+
+With the repository variable TR_DEPLOY_SECONDARIES_SERIAL=1 the old order
+applies (#695): us-central1 ends completely before another region starts, and
+then each handoff admits the next region.
 
 The old-revision drain tag, minimum capacity, readiness checks, full 15-minute
 retention and rollback monitor remain owned by the worker. The original final
-canary and billing gate still run. The coordinator joins all three workers
+canary and billing gate still run. The coordinator joins all four workers
 before any workflow completion, public-surface rollout or lease finalization.
-At most three secondary workers run. Direct use of ramp_secondaries.sh
-remains serial.
+At most four workers run. Direct use of ramp_secondaries.sh without a region
+ramps the three secondaries, one after another.
 
 A failed worker, or a handoff that names the wrong revision or operation,
 stops further admissions and signals other workers to refuse new traffic
 shifts and roll back. On a worker timeout the coordinator gives the others
-three minutes to do so before it stops them. Existing drains finish under
+five minutes to do so before it stops them. Existing drains finish under
 their monitors. Cancellation
 or a 35-minute per-worker timeout reaps the process groups, leaves drain tags
 in place and retains the cloud reservation for explicit recovery. Regional

@@ -535,16 +535,18 @@ jobs:
       commit: ${{ needs.select-release.outputs.commit }}
       sha: ${{ needs.select-release.outputs.sha }}
       image: ${{ needs.select-release.outputs.image }}
-      primary_live_seconds: ${{ steps.primary_live.outputs.primary_live_seconds }}
+      previous_us_central1_revision: ${{ steps.prev.outputs.us_central1_revision }}
       previous_europe_west4_revision: ${{ steps.prev.outputs.europe_west4_revision }}
       previous_us_east4_revision: ${{ steps.prev.outputs.us_east4_revision }}
       previous_southamerica_east1_revision: ${{ steps.prev.outputs.southamerica_east1_revision }}
+      us_central1_revision: ${{ steps.warm_all.outputs.us_central1_revision }}
+      primary_started_at: ${{ steps.warm_all.outputs.primary_started_at }}
       europe_west4_revision: ${{ steps.wait_secondary_warms.outputs.europe_west4_revision }}
       us_east4_revision: ${{ steps.wait_secondary_warms.outputs.us_east4_revision }}
       southamerica_east1_revision: ${{ steps.wait_secondary_warms.outputs.southamerica_east1_revision }}
     # The outer six-hour reservation spans schema, regions, and public checks.
-    # Cold warmup + staged ramp + the unchanged canary can exceed 25 minutes.
-    # Leave time for the bounded secondary join and failure cleanup as well.
+    # This job warms every region and moves no traffic: a cold warmup, the
+    # bounded join of the other regions' warms, and the failure cleanup.
     timeout-minutes: 55
     env:
       TR_DEPLOY_MUTEX_OPERATION: ${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_OPERATION }}
@@ -579,29 +581,11 @@ jobs:
       - name: Verify production cloud reservation
         run: bash scripts/deploy/deploy_mutex.sh assert
 
-      # Staged regional deploy. Launch all four no-traffic revisions together,
-      # but gate primary-live only on us-central1's warm plus its unchanged
-      # 10/50/100 ramp and 3-minute single-region synthetic watch. Secondary
-      # warms continue through those primary ramp/canary steps and are joined
-      # before this job can succeed. Warm processes never move traffic; the
-      # secondaries' traffic moves only after the primary's ramp and canary
-      # pass (rollout-secondaries, coordinate_secondaries.py).
-      #
-      # Hotfix mode (workflow_dispatch input `hotfix: true`): the
-      # watchdogs skip baseline + use --skip-baseline so a sick prod
-      # doesn't block the fix that's intended to heal it. The staged
-      # 10/50/100 traffic shift still applies — we just don't gate on
-      # synthetics that are already failing.
-
-      - name: Compute watchdog args (hotfix vs normal)
-        id: wd_args
-        run: |
-          if [ "${{ inputs.hotfix }}" = "true" ]; then
-            echo "extra=--skip-baseline --rollback-after 99 --baseline-grace-sec 0" >> "$GITHUB_OUTPUT"
-            echo "::warning::HOTFIX MODE — watchdog gating disabled. Synthetic 'down' will not block this deploy."
-          else
-            echo "extra=" >> "$GITHUB_OUTPUT"
-          fi
+      # Staged regional deploy. This job launches all four no-traffic revisions
+      # together and joins them. Warm processes never move traffic: that is
+      # rollout-secondaries, where us-central1 ramps first and admits the others
+      # (coordinate_secondaries.py), so nothing serves the new revision until
+      # every region has it warm.
 
       - name: Capture pre-deploy revisions (for rollback)
         id: prev
@@ -721,6 +705,7 @@ jobs:
           rm -f "${secondary_state}" "${status_files[@]}" "${revision_files[@]}"
           pids=()
           primary_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          date +%s >"${RUNNER_TEMP}/warms-started"
 
           (run_warm "${status_files[0]}" "us-central1" "1" "${revision_files[0]}") >"${logs[0]}" 2>&1 &
           pids+=("$!")
@@ -741,6 +726,9 @@ jobs:
               >>"${secondary_state}"
           done
 
+          # From before the warm-up: us-central1's billing gate looks at it all.
+          echo "primary_started_at=${primary_started_at}" >> "$GITHUB_OUTPUT"
+
           primary_status=0
           if wait "${pids[0]}"; then
             primary_status=0
@@ -754,186 +742,7 @@ jobs:
             exit "${primary_status}"
           fi
 
-          echo "primary_started_at=${primary_started_at}" >> "$GITHUB_OUTPUT"
           echo "us_central1_revision=$(<"${revision_files[0]}")" >> "$GITHUB_OUTPUT"
-
-      - name: Resolve primary ramp baseline
-        id: primary_baseline
-        env:
-          SNAPSHOT_REVISION: ${{ steps.prev.outputs.us_central1_revision }}
-          NEW_REVISION: ${{ steps.warm_all.outputs.us_central1_revision }}
-        run: |
-          set -euo pipefail
-          source scripts/deploy/_deploy_hold.sh
-          if deploy_region_is_held us-central1; then
-            deploy_warn_region_held us-central1
-            echo "action=held" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          read_status=0
-          service_json="$(gcloud run services describe "${SERVICE}" \
-            --region=us-central1 --project="${PROJECT_ID}" --format=json 2>/dev/null)" || read_status=$?
-          if [ "${read_status}" -ne 0 ]; then
-            echo "::error::us-central1: cannot read service ${SERVICE} (exit ${read_status})"
-            exit 1
-          fi
-          if ! current_revision="$(python3 scripts/deploy/resolve_active_revision.py \
-              <<<"${service_json}")"; then
-            split="$(python3 -c '
-          import json, sys
-          service = json.load(sys.stdin)
-          traffic = service.get("status", {}).get("traffic", [])
-          print(",".join(
-              "%s:%s" % (item.get("revisionName", "<missing>"), item.get("percent"))
-              for item in traffic if int(item.get("percent") or 0) > 0
-          ) or "<none>")
-          ' <<<"${service_json}")"
-            echo "::error::us-central1 has no unambiguous 100%-traffic serving revision; split=${split}"
-            exit 1
-          fi
-          echo "us-central1 ramp baseline: snapshot=${SNAPSHOT_REVISION} current=${current_revision} new=${NEW_REVISION}"
-          if [ "${current_revision}" != "${SNAPSHOT_REVISION}" ] && \
-             [ "${current_revision}" != "${NEW_REVISION}" ]; then
-            echo "::warning::us-central1 operator intervention: snapshot=${SNAPSHOT_REVISION} current=${current_revision} new=${NEW_REVISION}; traffic untouched"
-            echo "action=held" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Name first, then the generation label: an operator-named
-          # revision (--revision-suffix) has no ordinal in its name. Only a
-          # ramp needs the order, so a hold above never depends on it.
-          source scripts/deploy/_revision_ordinal.sh
-          current_ordinal="$(revision_ordinal "${current_revision}" us-central1)"
-          new_ordinal="$(revision_ordinal "${NEW_REVISION}" us-central1)"
-          if [ "${new_ordinal}" -lt "${current_ordinal}" ]; then
-            echo "::error::us-central1 ramp refused: new revision ${NEW_REVISION} is older than current serving revision ${current_revision}"
-            exit 1
-          fi
-          echo "revision=${current_revision}" >> "$GITHUB_OUTPUT"
-          if [ "${current_revision}" = "${NEW_REVISION}" ]; then
-            echo "action=already" >> "$GITHUB_OUTPUT"
-          else
-            echo "action=ramp" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Stage traffic 10/50/100 (us-central1)
-        if: ${{ steps.primary_baseline.outputs.action == 'ramp' }}
-        # Ramps the new revision from 10% → 50% → 100% with a 1-min
-        # synthetic watch between stages. On any watch trip, traffic
-        # is reverted to 100% on the old revision and the workflow
-        # fails before any secondary receives traffic.
-        env:
-          TR_WATCHDOG_SLO_CLASS: router_core
-          TR_STAGED_WATCHDOG_BASELINE_FILE: ${{ runner.temp }}/final-watchdog-baseline-us-central1.json
-          TR_STAGED_WATCHDOG_SKIP_BASELINE: ${{ inputs.hotfix == true && '1' || '0' }}
-        run: bash scripts/deploy/staged_traffic.sh us-central1 "${{ steps.warm_all.outputs.us_central1_revision }}" "${{ steps.primary_baseline.outputs.revision }}"
-
-      - name: Capture primary canary baseline (already on new revision)
-        if: ${{ steps.primary_baseline.outputs.action == 'already' }}
-        run: |
-          args=(--regions us-central1 --duration-min 0 --slo-class router_core --baseline-output "${RUNNER_TEMP}/final-watchdog-baseline-us-central1.json")
-          if [ "${{ inputs.hotfix }}" = "true" ]; then
-            args+=(--skip-baseline --baseline-grace-sec 0)
-          fi
-          python3 scripts/deploy/watchdog.py "${args[@]}"
-
-      - name: Canary gate — watch us-central1 only (3 min)
-        # Single-region 3-min canary. Down × 2 in a row trips it
-        # (faster reaction than the final watch). The secondaries have
-        # warm revisions but remain at zero traffic, so the bad change is
-        # contained to us-central1.
-        id: canary_us
-        if: ${{ steps.primary_baseline.outputs.action != 'held' }}
-        continue-on-error: true
-        run: python3 scripts/deploy/watchdog.py --regions us-central1 --duration-min 3 --rollback-after 2 --slo-class router_core --baseline-input "${RUNNER_TEMP}/final-watchdog-baseline-us-central1.json" ${{ steps.wd_args.outputs.extra }}
-
-      - name: Rollback us-central1 + abort (canary tripped)
-        if: ${{ steps.canary_us.outcome == 'failure' && steps.canary_us.outputs.rollback_regions != '' }}
-        env:
-          RAMP_BASELINE_US: ${{ steps.primary_baseline.outputs.revision }}
-        run: |
-          set -euo pipefail
-          source scripts/deploy/_deploy_hold.sh
-          if deploy_region_is_held us-central1; then
-            deploy_warn_region_held us-central1
-            exit 0
-          fi
-          if [ -z "${RAMP_BASELINE_US}" ]; then
-            echo "no prior us-central1 revision recorded; cannot rollback"
-            exit 1
-          fi
-          echo "us-central1 canary failed; rolling traffic back to ${RAMP_BASELINE_US}"
-          TR_LIB_HELPERS_ONLY=1
-          source scripts/deploy/_lib.sh
-          unset TR_LIB_HELPERS_ONLY
-          output=""
-          status=0
-          output="$(gcloud run services update-traffic "${SERVICE}" \
-            --region=us-central1 --project="${PROJECT_ID}" \
-            --to-revisions="${RAMP_BASELINE_US}=100" --quiet 2>&1)" || status=$?
-          if [ -n "${output}" ]; then
-            printf '%s\n' "${output}" | redact_addresses >&2 || true
-          fi
-          if [ "${status}" -ne 0 ]; then
-            exit "${status}"
-          fi
-          echo "secondaries remain warm at zero traffic; safe."
-          exit 1
-
-      - name: Billing-path gate + rollback (us-central1)
-        if: ${{ steps.primary_baseline.outputs.action != 'held' }}
-        env:
-          RAMP_BASELINE_US: ${{ steps.primary_baseline.outputs.revision }}
-          TR_BILLING_5XX_GATE_SKIP: ${{ inputs.hotfix == true && 'true' || 'false' }}
-        run: |
-          set -euo pipefail
-          if ! bash scripts/deploy/assert_no_billing_5xx.sh \
-              us-central1 \
-              "${{ steps.warm_all.outputs.primary_started_at }}" \
-              "${{ steps.warm_all.outputs.us_central1_revision }}"; then
-            source scripts/deploy/_deploy_hold.sh
-            if deploy_region_is_held us-central1; then
-              deploy_warn_region_held us-central1
-              exit 0
-            fi
-            echo "us-central1 emitted billing-path 5xx; rolling back to ${RAMP_BASELINE_US}"
-            TR_LIB_HELPERS_ONLY=1
-            source scripts/deploy/_lib.sh
-            unset TR_LIB_HELPERS_ONLY
-            output=""
-            status=0
-            output="$(gcloud run services update-traffic "${SERVICE}" \
-              --region=us-central1 --project="${PROJECT_ID}" \
-              --to-revisions="${RAMP_BASELINE_US}=100" --quiet 2>&1)" || status=$?
-            if [ -n "${output}" ]; then
-              printf '%s\n' "${output}" | redact_addresses >&2 || true
-            fi
-            if [ "${status}" -ne 0 ]; then
-              exit "${status}"
-            fi
-            exit 1
-          fi
-
-      - name: Record primary-live timing
-        id: primary_live
-        env:
-          MUTEX_CREATED_AT: ${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_CREATED_AT }}
-        run: |
-          set -euo pipefail
-          primary_live_seconds="$(python3 - "${MUTEX_CREATED_AT}" <<'PY'
-          from datetime import datetime, timezone
-          import sys
-
-          raw = sys.argv[1]
-          acquired = datetime.fromisoformat(
-              raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-          )
-          if acquired.tzinfo is None:
-              raise SystemExit("mutex created_at must include a timezone")
-          print(max(0, int((datetime.now(timezone.utc) - acquired).total_seconds())))
-          PY
-          )"
-          echo "primary_live_seconds=${primary_live_seconds}" >> "$GITHUB_OUTPUT"
-          echo "primary live after ${primary_live_seconds}s from mutex acquisition"
 
       - name: Wait for secondary no-traffic warms
         id: wait_secondary_warms
@@ -947,8 +756,11 @@ jobs:
           fi
 
           failed=0
-          # All secondary warms started together; share one bounded join budget.
-          poll_deadline=$((SECONDS + 900))
+          # All secondary warms started together; share one bounded join budget,
+          # from that start on. Until 2026-12 us-central1's whole ramp of about 25
+          # minutes came first, and then 15 minutes for this. The job's own limit
+          # leaves time to report a region that hangs and to sweep the tags.
+          poll_deadline=$((SECONDS + 2400 - ($(date +%s) - $(<"${RUNNER_TEMP}/warms-started"))))
           while IFS=$'\t' read -r region pid log_file status_file revision_file; do
             # Background processes persist across steps on the same runner,
             # but they are no longer children of this shell. Wait by polling
@@ -972,7 +784,7 @@ jobs:
                 break
               fi
               if [ "$SECONDS" -ge "$poll_deadline" ]; then
-                echo "::error::${region} warm produced no status within 15 minutes"
+                echo "::error::${region} warm produced no status within 40 minutes"
                 failed=1
                 break
               fi
@@ -1000,7 +812,7 @@ jobs:
           done <"${secondary_state}"
 
           if [ "${failed}" -ne 0 ]; then
-            echo "::error::Regional warmup failed; no secondary traffic moved. Successful warm revisions remain at zero traffic."
+            echo "::error::Regional warmup failed; no traffic moved in any region. Successful warm revisions remain at zero traffic."
             exit 1
           fi
 
@@ -1019,6 +831,11 @@ jobs:
           TR_LIB_HELPERS_ONLY=1
           source scripts/deploy/_lib.sh
           unset TR_LIB_HELPERS_ONLY
+          source scripts/deploy/deploy_mutex.sh
+          if ! TR_DEPLOY_MUTEX_CLOUD=gcp deploy_mutex_assert; then
+            echo "::warning::the deployment fence is lost: no tag was swept"
+            exit 0
+          fi
           for region in us-central1 europe-west4 us-east4 southamerica-east1; do
             if deploy_region_is_held "$region"; then
               deploy_warn_region_held "$region"
@@ -1044,11 +861,12 @@ jobs:
     if: ${{ github.repository == 'Lore-Hex/quill-router' && success() && needs.deploy.result == 'success' }}
     runs-on: ubuntu-latest
     # Finalization owns the cloud reservation through all completion gates.
-    # The three ramps run together by default and each retains the old warm
-    # revision for 15 minutes (up to 20), in addition to staging, canaries and
-    # completion gates. The limit still covers the serial fallback
-    # (vars.TR_DEPLOY_SECONDARIES_SERIAL=1).
-    timeout-minutes: 85
+    # us-central1 ramps first and admits the other three, which run together by
+    # default. Each region retains the old warm revision for 15 minutes (up to
+    # 20), in addition to staging, canaries and completion gates. The limit
+    # still covers the serial fallback (vars.TR_DEPLOY_SECONDARIES_SERIAL=1),
+    # where us-central1 takes its whole 35 minutes first.
+    timeout-minutes: 120
     env:
       PROJECT_ID: quill-cloud-proxy
       REGION: us-central1
@@ -1089,6 +907,11 @@ jobs:
       - name: Setup gcloud
         uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
+      # Hotfix mode (workflow_dispatch input `hotfix: true`): the
+      # watchdogs skip baseline + use --skip-baseline so a sick prod
+      # doesn't block the fix that's intended to heal it. The staged
+      # 10/50/100 traffic shift still applies — we just don't gate on
+      # synthetics that are already failing.
       - name: Compute watchdog args (hotfix vs normal)
         id: wd_args
         run: |
@@ -1099,14 +922,25 @@ jobs:
             echo "extra=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Ramp secondaries with supervised overlapping drains
+      - name: Ramp all four regions with supervised overlapping drains
+        # us-central1 goes 10% → 50% → 100% alone, with a 1-min synthetic watch
+        # after each shift, then serves everything for 3 healthy minutes and
+        # passes the billing gate. Only then do the others get traffic, while
+        # its 15-min drain is still watched. If it fails before that, no other
+        # region has had the new revision; if it fails later, every region goes
+        # back to its old one, which none has given up yet.
+        id: ramp
         env:
-          # 1 restores the #695 serial ramps (a handoff admits the next
-          # region) without a code change; unset ramps all three together.
+          # 1 restores the old order without a code change: us-central1 to the
+          # end of its drain and canary, then the #695 serial ramps (a handoff
+          # admits the next region). Unset ramps as described above.
           TR_DEPLOY_SECONDARIES_SERIAL: ${{ vars.TR_DEPLOY_SECONDARIES_SERIAL }}
+          PREV_US_CENTRAL1: ${{ needs.deploy.outputs.previous_us_central1_revision }}
           PREV_EU: ${{ needs.deploy.outputs.previous_europe_west4_revision }}
           PREV_US_EAST4: ${{ needs.deploy.outputs.previous_us_east4_revision }}
           PREV_SOUTHAMERICA_EAST1: ${{ needs.deploy.outputs.previous_southamerica_east1_revision }}
+          NEW_US_CENTRAL1: ${{ needs.deploy.outputs.us_central1_revision }}
+          TR_PRIMARY_STARTED_AT: ${{ needs.deploy.outputs.primary_started_at }}
           NEW_EU: ${{ needs.deploy.outputs.europe_west4_revision }}
           NEW_US_EAST4: ${{ needs.deploy.outputs.us_east4_revision }}
           NEW_SOUTHAMERICA_EAST1: ${{ needs.deploy.outputs.southamerica_east1_revision }}
@@ -1417,7 +1251,7 @@ jobs:
         run: scripts/deploy/retire_settle_outbox_hot_index.sh
 
       - name: Sweep staged-probe tags from never-ramped regions
-        if: ${{ failure() || cancelled() }}
+        if: ${{ (failure() || cancelled()) && env.TR_DEPLOY_MUTEX_OPERATION != '' }}
         # A warmed-but-never-ramped candidate keeps the staged-probe tag, and
         # the tag keeps its baked revision minimum allocated at 0% traffic —
         # paid instances that survive until some future deploy reconciles the
@@ -1425,10 +1259,20 @@ jobs:
         # Removal is idempotent, and a region whose ramp already cleaned up is
         # a no-op.
         run: |
+          source scripts/deploy/_deploy_hold.sh
           TR_LIB_HELPERS_ONLY=1
           source scripts/deploy/_lib.sh
           unset TR_LIB_HELPERS_ONLY
+          source scripts/deploy/deploy_mutex.sh
+          if ! TR_DEPLOY_MUTEX_CLOUD=gcp deploy_mutex_assert; then
+            echo "::warning::the deployment fence is lost: no tag was swept"
+            exit 0
+          fi
           for region in us-central1 europe-west4 us-east4 southamerica-east1; do
+            if deploy_region_is_held "$region"; then
+              deploy_warn_region_held "$region"
+              continue
+            fi
             output=""
             status=0
             output="$(gcloud run services update-traffic "trusted-router" \
@@ -1452,7 +1296,7 @@ jobs:
         if: ${{ success() }}
         env:
           MUTEX_CREATED_AT: ${{ needs.deploy.outputs.TR_DEPLOY_MUTEX_CREATED_AT }}
-          PRIMARY_LIVE_SECONDS: ${{ needs.deploy.outputs.primary_live_seconds }}
+          PRIMARY_LIVE_SECONDS: ${{ steps.ramp.outputs.primary_live_seconds }}
         run: |
           set -euo pipefail
           full_convergence_seconds="$(python3 - "${MUTEX_CREATED_AT}" <<'PY'
@@ -1698,7 +1542,8 @@ jobs:
   # What it still does NOT cover, stated because a comment here once claimed it
   # ran "after every production mutation" and that is false: `migrate-schema`
   # and `sync-runtime-secrets` mutate production BEFORE `deploy`. It also does
-  # not run when primary-live fails, because rollout-secondaries never schedules.
+  # not run when `deploy` fails, because rollout-secondaries never schedules;
+  # `deploy` warms revisions and moves no traffic.
   # The coverage is: every run in which rollout-secondaries ran, whatever its
   # result; that is the workflow's full-convergence gate.
   # ---------------------------------------------------------------------------

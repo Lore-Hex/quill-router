@@ -7,6 +7,11 @@
 # trips, traffic is rolled back to 100% on the old revision and the
 # script exits non-zero so the workflow fails.
 # The old revision remains warm for a bounded post-cutover routing drain.
+# Under coordinate_secondaries.py, which gives it a TR_SECONDARY_READY_FILE, the
+# region admits the next ones during that drain and rolls back if us-central1
+# fails (_primary_result.sh). us-central1 itself then has its last canary and
+# billing gate here, before it gives its old revision up.
+# Exit 3: a failure too, but traffic was left where somebody has put it.
 #
 # Usage:
 #   PROJECT_ID=quill-cloud-proxy SERVICE=trusted-router \
@@ -23,12 +28,16 @@ PROJECT_ID="${PROJECT_ID:-quill-cloud-proxy}"
 SERVICE="${SERVICE:-trusted-router}"
 WATCHDOG_SLO_CLASS="${TR_WATCHDOG_SLO_CLASS:-router_core}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/deploy/_bounded_gcloud.sh
+source "${SCRIPT_DIR}/_bounded_gcloud.sh"
 # shellcheck source=scripts/deploy/_deploy_hold.sh
 source "${SCRIPT_DIR}/_deploy_hold.sh"
 # shellcheck source=scripts/deploy/_cloud_run_revision_probe.sh
 source "${SCRIPT_DIR}/_cloud_run_revision_probe.sh"
 # shellcheck source=scripts/deploy/deploy_mutex.sh
 source "${SCRIPT_DIR}/deploy_mutex.sh"
+# shellcheck source=scripts/deploy/_primary_result.sh
+source "${SCRIPT_DIR}/_primary_result.sh"
 LEGACY_PROBE_ATTEMPTS="${TR_LEGACY_PROBE_ATTEMPTS:-3}"
 LEGACY_PROBE_RETRY_SECONDS="${TR_LEGACY_PROBE_RETRY_SECONDS:-2}"
 LEGACY_PROBE_TAG="staged-probe"
@@ -39,10 +48,16 @@ WATCHDOG_GATE_DIR=""
 WATCHDOG_GATE_FILE=""
 FINAL_BASELINE_PID=""
 FINAL_GRACE_START_NS=""
+GATE_PID=""
 DRAIN_TAG="staged-drain"
 DRAIN_TAG_OWNED=0
 DRAIN_PENDING=0
+SERVING=""
+MOVED_TO=""
+WENT_BACK=0
 DRAIN_MINUTES="${TR_REVISION_DRAIN_MINUTES:-15}"
+# The canaries' extra arguments; hotfix mode turns their gating off with them.
+read -r -a CANARY_EXTRA <<<"${WD_EXTRA:-}"
 
 log() { echo "[staged-traffic ${REGION}] $*"; }
 
@@ -67,7 +82,7 @@ prepare_revision_drain() {
   # A tag alone does not guarantee warm capacity on a scale-to-zero revision.
   # Inspect the immutable revision floor, never change production capacity here.
   local read_status=0
-  document="$(gcloud run revisions describe "$OLD_REV" \
+  document="$("${GCLOUD_READ[@]}" run revisions describe "$OLD_REV" \
     --region="$REGION" --project="$PROJECT_ID" --format=json 2>/dev/null)" || read_status=$?
   if [ "$read_status" -ne 0 ]; then
     log "cannot read old revision ${OLD_REV} in ${REGION} (exit ${read_status})"
@@ -88,6 +103,8 @@ raise SystemExit(0 if floor > 0 and ready else 1)
     log "old revision must be Ready with a positive revision-level minimum before retirement"
     return 1
   fi
+  # Traffic is split, and the tag can take minutes.
+  go_back_if_called
   DRAIN_TAG_OWNED=1
   cloud_run_probe_tag_reconcile \
     "$SERVICE" "$REGION" "$PROJECT_ID" "$DRAIN_TAG" "$OLD_REV"
@@ -102,8 +119,11 @@ cleanup_revision_drain() {
     log "CRITICAL: routing drain interrupted; retaining ${DRAIN_TAG}=${OLD_REV}. Inspect traffic and complete the drain before removing the tag."
     return 1
   fi
-  resolved="$(cloud_run_probe_tag_revision \
-    "$SERVICE" "$REGION" "$PROJECT_ID" "$DRAIN_TAG")" || return 1
+  if ! resolved="$(cloud_run_probe_tag_revision \
+      "$SERVICE" "$REGION" "$PROJECT_ID" "$DRAIN_TAG")"; then
+    log "CRITICAL: cannot look the drain tag up; ${DRAIN_TAG}=${OLD_REV} is probably still there. Inspect traffic before removing the tag."
+    return 1
+  fi
   if [ -n "$resolved" ] && [ "$resolved" != "$OLD_REV" ]; then
     log "CRITICAL: drain tag changed to ${resolved}; refusing to remove another revision's protection"
     return 1
@@ -111,21 +131,156 @@ cleanup_revision_drain() {
   cloud_run_probe_tag_remove \
     "$SERVICE" "$REGION" "$PROJECT_ID" "$DRAIN_TAG" || return 1
   DRAIN_TAG_OWNED=0
+  log "removed ${DRAIN_TAG}"
 }
 
-finish_revision_drain() {
+# The drain's watch begins with the cutover and runs in the background, so that
+# nothing between the cutover and the end of the drain goes unwatched.
+start_revision_drain() {
   local baseline_args=(--skip-baseline --baseline-grace-sec 0)
   if [ -s "${TR_STAGED_WATCHDOG_BASELINE_FILE:-}" ]; then
     baseline_args=(--baseline-input "$TR_STAGED_WATCHDOG_BASELINE_FILE")
   fi
   log "keeping ${OLD_REV} warm for ${DRAIN_MINUTES} minutes after cutover while watching router health"
-  if ! python3 "${SCRIPT_DIR}/watchdog.py" \
+  python3 "${SCRIPT_DIR}/watchdog.py" \
       --regions "$REGION" --duration-min "$DRAIN_MINUTES" \
-      --rollback-after 1 --slo-class "$WATCHDOG_SLO_CLASS" "${baseline_args[@]}"; then
-    rollback_to_old "router health failed during the old-revision routing drain"
-    return 1
+      --rollback-after 1 --slo-class "$WATCHDOG_SLO_CLASS" "${baseline_args[@]}" &
+  WATCHDOG_PID=$!
+}
+
+# The one revision that serves everything; nothing if traffic is split. A
+# rollback waits for this, so a lookup gets less time than other reads.
+serving_revision() {
+  local document attempt
+  for attempt in 1 2 3; do
+    if document="$(python3 "${SCRIPT_DIR}/with_deadline.py" 10 gcloud run services describe "$SERVICE" \
+        --region="$REGION" --project="$PROJECT_ID" --format=json 2>/dev/null)"; then
+      python3 "${SCRIPT_DIR}/resolve_active_revision.py" <<<"$document" 2>/dev/null || true
+      return 0
+    fi
+    [ "$attempt" -eq 3 ] || sleep 2
+  done
+  return 1
+}
+
+# Notes the serving revision in SERVING: nothing for a split, `unknown` if Cloud
+# Run does not answer. A third one is somebody's decision during this rollout;
+# it is kept in MOVED_TO, whatever a later look says.
+look_at_serving() {
+  SERVING="$(serving_revision)" || SERVING=unknown
+  case "$SERVING" in
+    "" | unknown | "$NEW_REV" | "$OLD_REV") ;;
+    *) MOVED_TO="$SERVING" ;;
+  esac
+}
+
+# Whether the new revision is seen not to have all traffic. A look that fails
+# says nothing: the gates before it have passed.
+new_revision_lost() {
+  look_at_serving
+  [ "$SERVING" != "$NEW_REV" ] && [ "$SERVING" != unknown ]
+}
+
+# Whether another region's failure asks this one to go back, until it has handed
+# off. After that only us-central1's does (check_drain).
+called_back() {
+  primary_failed ||
+    { [ -n "${TR_SECONDARY_ABORT_FILE:-}" ] && [ -e "$TR_SECONDARY_ABORT_FILE" ]; }
+}
+
+go_back_if_called() {
+  called_back || return 0
+  rollback_to_old "another region failed" || true
+  exit 1
+}
+
+# `wait` for a watch while traffic is split, but it goes back at once if called.
+wait_or_go_back() {
+  while kill -0 "$1" 2>/dev/null; do
+    go_back_if_called
+    sleep 1
+  done
+  wait "$1"
+}
+
+# Goes back to the old revision, still warm behind its tag, and ends.
+fail_drain() {
+  stop_gate
+  stop_watchdog
+  rollback_to_old "$1" || true
+  exit 1
+}
+
+# One look at what can end a drain early. WATCHDOG_PID is empty once the watch
+# has passed.
+check_drain() {
+  local watched=0
+  if primary_failed; then
+    fail_drain "us-central1 did not pass its own rollout"
   fi
+  if [ -n "$WATCHDOG_PID" ] && ! kill -0 "$WATCHDOG_PID" 2>/dev/null; then
+    wait "$WATCHDOG_PID" || watched=$?
+    WATCHDOG_PID=""
+    if [ "$watched" -ne 0 ]; then
+      fail_drain "router health failed during the old-revision routing drain"
+    fi
+  fi
+}
+
+# Runs one gate beside the drain's watch; a failure of either rolls back.
+gate_beside_drain() {
+  local reason="$1" gated=0
+  shift
+  "$@" &
+  GATE_PID=$!
+  while kill -0 "$GATE_PID" 2>/dev/null; do
+    check_drain
+    sleep 1
+  done
+  wait "$GATE_PID" || gated=$?
+  GATE_PID=""
+  if [ "$gated" -ne 0 ]; then
+    fail_drain "$reason"
+  fi
+}
+
+# A canary and the billing gate, beside the drain's watch while that goes on.
+canary_and_billing() {
+  local name="$1" minutes="$2" failures="$3"
+  gate_beside_drain "${name} canary failed" \
+    python3 "${SCRIPT_DIR}/watchdog.py" --regions "$REGION" \
+      --duration-min "$minutes" --rollback-after "$failures" \
+      --slo-class "$WATCHDOG_SLO_CLASS" \
+      --baseline-input "${TR_STAGED_WATCHDOG_BASELINE_FILE:?}" ${CANARY_EXTRA[@]+"${CANARY_EXTRA[@]}"}
+  gate_beside_drain "${name} billing gate failed" \
+    bash "${SCRIPT_DIR}/assert_no_billing_5xx.sh" "$REGION" \
+      "${TR_SECONDARY_STARTED_AT:?}" "$NEW_REV"
+}
+
+finish_revision_drain() {
+  while [ -n "$WATCHDOG_PID" ]; do
+    check_drain
+    [ -z "$WATCHDOG_PID" ] || sleep 1
+  done
+  # No region gives its old revision up before us-central1 has passed, itself
+  # included. The coordinator ends every worker at its time limit, so the
+  # others' wait is bounded.
+  if [ -n "${TR_PRIMARY_RESULT_FILE:-}" ]; then
+    if [ "$REGION" = "us-central1" ]; then
+      canary_and_billing final 3 2
+    else
+      while [ ! -e "$TR_PRIMARY_RESULT_FILE" ]; do sleep 1; done
+    fi
+  fi
+  check_drain
+  if [ -n "${TR_PRIMARY_RESULT_FILE:-}" ] && [ "$REGION" = "us-central1" ] && new_revision_lost; then
+    fail_drain "${NEW_REV} does not serve all traffic after its last gates"
+  fi
+  # After the look, as in shift_traffic.
   deploy_mutex_assert || return 1
+  if [ -n "${TR_PRIMARY_RESULT_FILE:-}" ] && [ "$REGION" = "us-central1" ]; then
+    say_primary passed "$REGION" || fail_drain "${REGION} passed too late: the other regions are going back"
+  fi
   DRAIN_PENDING=0
   cleanup_revision_drain
 }
@@ -160,6 +315,7 @@ cleanup_probe_tag() {
       "$SERVICE" "$REGION" "$PROJECT_ID" "$LEGACY_PROBE_TAG"; then
     LEGACY_PROBE_TAG_READY=0
     LEGACY_PROBE_TAG_CLEANUP_REQUIRED=0
+    log "removed ${LEGACY_PROBE_TAG}"
     return 0
   fi
   log "CRITICAL: revision probe tag ${LEGACY_PROBE_TAG} cleanup remains required"
@@ -172,25 +328,50 @@ cleanup_staged_traffic() {
   # leaking the mutex until its TTL. Finish cleanup uninterrupted.
   trap '' INT TERM
   trap - EXIT
+  if [ "$staged_status" -ne 0 ]; then
+    say_primary failed "$REGION" || true
+  fi
+  # Now: a cancelled job is killed seconds later, and removing a tag takes longer.
+  local tags=""
+  [ "$DRAIN_TAG_OWNED" -eq 0 ] || tags="${DRAIN_TAG}=${OLD_REV}"
+  [ "$LEGACY_PROBE_TAG_CLEANUP_REQUIRED" -eq 0 ] || tags="${tags:+$tags }${LEGACY_PROBE_TAG}=${NEW_REV}"
+  [ -z "$tags" ] || log "tags still to remove: ${tags}. One that no line below calls removed is still there."
+  stop_gate
   stop_watchdog
   stop_final_baseline
-  if ! cleanup_probe_tag && [ "$staged_status" -eq 0 ]; then
+  # The drain first: what it leaves behind must be said, and Cloud Run can take
+  # longer over the probe's tag than this script still has.
+  if ! cleanup_revision_drain && [ "$staged_status" -eq 0 ]; then
     staged_status=1
   fi
-  if ! cleanup_revision_drain && [ "$staged_status" -eq 0 ]; then
+  if ! cleanup_probe_tag && [ "$staged_status" -eq 0 ]; then
     staged_status=1
   fi
   if [ "${DEPLOY_MUTEX_SCOPE_OWNS_LOCK:-0}" -eq 1 ]; then
     deploy_mutex_finish "$staged_status" || staged_status=1
   fi
+  # 3: nobody has to take the region back any more (ramp_secondaries.sh).
+  if [ "$staged_status" -ne 0 ] && { [ -n "$MOVED_TO" ] || [ "$WENT_BACK" -eq 1 ]; }; then
+    staged_status=3
+  fi
   exit "$staged_status"
 }
 
+# Ends one of the watches above. A rollback may wait for this, so one that does
+# not end when asked to is made to.
+end_watch() {
+  [ -n "$1" ] && kill "$1" 2>/dev/null || return 0
+  local _
+  for _ in 1 2 3 4 5; do
+    kill -0 "$1" 2>/dev/null || break
+    sleep 1
+  done
+  kill -KILL "$1" 2>/dev/null || true
+  wait "$1" 2>/dev/null || true
+}
+
 stop_watchdog() {
-  if [ -n "$WATCHDOG_PID" ] && kill -0 "$WATCHDOG_PID" 2>/dev/null; then
-    kill "$WATCHDOG_PID" 2>/dev/null || true
-    wait "$WATCHDOG_PID" 2>/dev/null || true
-  fi
+  end_watch "$WATCHDOG_PID"
   WATCHDOG_PID=""
   if [ -n "$WATCHDOG_GATE_DIR" ]; then
     rm -f "$WATCHDOG_GATE_FILE"
@@ -200,12 +381,13 @@ stop_watchdog() {
   WATCHDOG_GATE_FILE=""
 }
 
+stop_gate() {
+  end_watch "$GATE_PID"
+  GATE_PID=""
+}
+
 stop_final_baseline() {
-  if [ -n "$FINAL_BASELINE_PID" ] &&
-     kill -0 "$FINAL_BASELINE_PID" 2>/dev/null; then
-    kill "$FINAL_BASELINE_PID" 2>/dev/null || true
-    wait "$FINAL_BASELINE_PID" 2>/dev/null || true
-  fi
+  end_watch "$FINAL_BASELINE_PID"
   FINAL_BASELINE_PID=""
 }
 
@@ -222,12 +404,19 @@ fi
 deploy_mutex_assert
 
 shift_traffic() {
+  # Cloud Run can be slow to answer, so this look comes before the checks:
+  # nothing may come between those and the shift.
+  look_at_serving
   # Callers run this as `if ! shift_traffic`, which disables errexit inside
   # the function. Check the fence explicitly so a lost lease stops the shift.
   # No rollback here: rollback_to_old would refuse without the fence too.
   deploy_mutex_assert || return 1
-  if [ -n "${TR_SECONDARY_ABORT_FILE:-}" ] && [ -e "$TR_SECONDARY_ABORT_FILE" ]; then
-    rollback_to_old "another secondary failed; refusing further traffic shifts"
+  if called_back; then
+    rollback_to_old "another region failed; refusing further traffic shifts"
+    return 1
+  fi
+  if [ -n "$MOVED_TO" ]; then
+    rollback_to_old "refusing further traffic shifts"
     return 1
   fi
   local new_pct="$1"
@@ -236,7 +425,7 @@ shift_traffic() {
   if [ "$old_pct" -eq 0 ]; then
     # Mark pending before the API call: a timeout can mean traffic DID move.
     DRAIN_PENDING=1
-    if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
+    if ! redact_addresses -- "${GCLOUD_CHANGE[@]}" run services update-traffic "$SERVICE" \
         --region="$REGION" --project="$PROJECT_ID" \
         --to-revisions="${NEW_REV}=100" \
         --quiet; then
@@ -244,7 +433,7 @@ shift_traffic() {
       return 1
     fi
   else
-    if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
+    if ! redact_addresses -- "${GCLOUD_CHANGE[@]}" run services update-traffic "$SERVICE" \
         --region="$REGION" --project="$PROJECT_ID" \
         --to-revisions="${NEW_REV}=${new_pct},${OLD_REV}=${old_pct}" \
         --quiet; then
@@ -254,14 +443,25 @@ shift_traffic() {
   fi
 }
 
+# What fails a region can be another one, long after. A third revision that has
+# all traffic by then is somebody's decision, and stays.
 rollback_to_old() {
   local reason="$1"
+  # At once: the other regions ramp until they know, and this can take long.
+  say_primary failed "$REGION" || true
+  # The look first, as in shift_traffic and in ramp_secondaries.sh.
+  [ -n "$MOVED_TO" ] || look_at_serving
   deploy_mutex_assert || return 1
+  if [ -n "$MOVED_TO" ]; then
+    log "::warning::${REGION} operator intervention: ${MOVED_TO} serves all traffic; left there after: ${reason}"
+    return 0
+  fi
   log "ROLLBACK — ${reason}; reverting to 100% ${OLD_REV}"
-  redact_addresses -- gcloud run services update-traffic "$SERVICE" \
+  redact_addresses -- "${GCLOUD_CHANGE[@]}" run services update-traffic "$SERVICE" \
     --region="$REGION" --project="$PROJECT_ID" \
     --to-revisions="${OLD_REV}=100" \
     --quiet || return 1
+  WENT_BACK=1
   DRAIN_PENDING=0
   cleanup_probe_tag
   log "${REGION} traffic restored to ${OLD_REV} (0% on bad revision)"
@@ -384,7 +584,7 @@ shift_and_watch() {
     FINAL_GRACE_START_NS="$(python3 -c 'import time; print(time.monotonic_ns())')"
   fi
   log "watching ${REGION} for 1 min after ${stage_pct}% shift"
-  if wait "$WATCHDOG_PID"; then
+  if wait_or_go_back "$WATCHDOG_PID"; then
     watchdog_status=0
   else
     watchdog_status=$?
@@ -432,7 +632,7 @@ finish_final_baseline() {
   local output_file="${TR_STAGED_WATCHDOG_BASELINE_FILE:-}"
   local baseline_status
   [ -n "$FINAL_BASELINE_PID" ] || return 0
-  if wait "$FINAL_BASELINE_PID"; then
+  if wait_or_go_back "$FINAL_BASELINE_PID"; then
     baseline_status=0
   else
     baseline_status=$?
@@ -454,7 +654,7 @@ if [ -z "$OLD_REV" ]; then
   # revision so the deploy completes. Subsequent deploys stage normally.
   log "no prior revision recorded; flipping straight to 100% ${NEW_REV}"
   start_final_baseline
-  if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
+  if ! redact_addresses -- "${GCLOUD_CHANGE[@]}" run services update-traffic "$SERVICE" \
       --region="$REGION" --project="$PROJECT_ID" \
       --to-revisions="${NEW_REV}=100" \
       --quiet; then
@@ -485,29 +685,29 @@ if ! shift_traffic 100; then
   stop_final_baseline
   exit 1
 fi
+start_revision_drain
 probe_legacy_surface_or_rollback 100
-# The coordinator may start the next region only after a full healthy minute
-# at 100% and a billing gate. This is ADDITIONAL to the entire 15-minute drain;
-# this process retains ownership of its tag, watchdog and rollback throughout.
+# The coordinator admits the next regions once this one has been healthy at
+# 100% for the minutes below and has passed the billing gate. The drain goes on
+# meanwhile and to its end: this process keeps its tag, watch and rollback.
 if [ -n "${TR_SECONDARY_READY_FILE:-}" ]; then
-  if [ "$REGION" = "us-central1" ] || [ "${DEPLOY_MUTEX_SCOPE_OWNS_LOCK:-0}" -eq 1 ]; then
-    log "secondary overlap requires a workflow-owned reservation and secondary region"
+  if [ "${DEPLOY_MUTEX_SCOPE_OWNS_LOCK:-0}" -eq 1 ]; then
+    log "admitting further regions requires a workflow-owned reservation"
     exit 1
   fi
-  python3 "${SCRIPT_DIR}/watchdog.py" --regions "$REGION" --duration-min 1 \
-    --rollback-after 1 --slo-class "$WATCHDOG_SLO_CLASS" \
-    --baseline-input "${TR_STAGED_WATCHDOG_BASELINE_FILE:?}" || {
-      rollback_to_old "secondary handoff canary failed"; exit 1;
-    }
-  bash "${SCRIPT_DIR}/assert_no_billing_5xx.sh" "$REGION" \
-    "${TR_SECONDARY_STARTED_AT:?}" "$NEW_REV" || {
-      rollback_to_old "secondary handoff billing gate failed"; exit 1;
-    }
+  # us-central1 is the only region to have the image before the others do.
+  HANDOFF_MINUTES=1
+  if [ "$REGION" = "us-central1" ]; then HANDOFF_MINUTES=3; fi
+  canary_and_billing handoff "$HANDOFF_MINUTES" 1
+  if new_revision_lost; then
+    fail_drain "${NEW_REV} does not serve all traffic before handoff"
+  fi
   deploy_mutex_assert
-  if [ -e "${TR_SECONDARY_ABORT_FILE:?}" ]; then
-    rollback_to_old "another secondary failed before handoff"
-    exit 1
+  if called_back; then
+    fail_drain "another region failed before handoff"
   fi
+  # The reads above take seconds, and the watch may have ended meanwhile.
+  check_drain
   printf '%s\n' "$REGION" "$NEW_REV" "${TR_DEPLOY_MUTEX_OPERATION:?}" \
     >"${TR_SECONDARY_READY_FILE}.tmp"
   mv "${TR_SECONDARY_READY_FILE}.tmp" "$TR_SECONDARY_READY_FILE"

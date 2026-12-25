@@ -458,12 +458,17 @@ Verify the exact owner has stopped, outstanding cloud operations have completed,
 and cloud health has been checked before explicit recovery. Do not delete the
 coordinator object or rely on elapsed time to release it.
 
-In deploy workflow status, **deployed** now means the primary is live: all four
-regional revisions are warm, and `us-central1` has completed its 10/50/100 ramp
-and unchanged three-minute canary (normally about nine minutes). The
-`rollout-secondaries` follow-on job imports the same generation fence, keeps the
-same lock held while the three secondary ramps, the synthetic-monitor job
-deploy, and the opt-in trust-job re-image converge. Thus another cloud's rollout
+In deploy workflow status, a green **deploy** job means that all four regional
+revisions are warm; no traffic has moved yet. The `rollout-secondaries`
+follow-on job imports the same generation fence and ramps all four regions.
+`us-central1` goes first and alone: 10/50/100, a three-minute canary and the
+billing gate at 100%. Its old revision then stays warm behind the
+`staged-drain` tag, watched for the rest of 15 minutes, while the other three
+regions ramp. If `us-central1` fails in that time, every region goes back to its
+old revision, which none gives up before `us-central1` has passed. The log of
+the step **Ramp all four regions with supervised overlapping drains** shows each
+region. The job keeps the same lock held while the ramps, the synthetic-monitor
+job deploy, and the opt-in trust-job re-image converge. Thus another cloud's rollout
 cannot interleave in the middle of GCP convergence.
 `verify-cloud-complete` still gates full-cloud convergence after the follow-on.
 The public-surface companion starts only after the locked convergence job
@@ -493,7 +498,7 @@ gh variable set TR_DEPLOY_HOLD_REGIONS \
 The variable is read independently at job start by both `deploy` and
 `rollout-secondaries`. Changing it does not alter an already-running job's
 environment: cancel an in-flight workflow if that job has started ramping, then
-re-pin traffic as needed. Held secondary regions are reported in the ramp
+re-pin traffic as needed. Held regions are reported in the ramp
 summary; the synthetic-monitor and trust-job deploys, public-surface companion,
 and full-cloud verification continue to run.
 
