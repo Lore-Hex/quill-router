@@ -232,6 +232,8 @@ _CASES = [
          datetime(2026, 11, 15, tzinfo=UTC), "inception/mercury-3"),
     Case("inception", "inception/mercury-2.5", "mercury-2.5",
          datetime(2026, 11, 15, tzinfo=UTC), "inception/mercury-3"),
+    Case("telnyx", "moonshotai/kimi-k3", "moonshotai/Kimi-K3",
+         datetime(2027, 1, 15, tzinfo=UTC), "moonshotai/kimi-k3.1-pro"),
     Case("telnyx", "meta-llama/llama-3.1-70b-instruct", "meta-llama/Meta-Llama-3.1-70B-Instruct",
          datetime(2026, 11, 2, tzinfo=UTC), "meta-llama/llama-3.3-70b-instruct"),
     Case("telnyx", "meta-llama/llama-3.1-8b-instruct", "meta-llama/Meta-Llama-3.1-8B-Instruct",

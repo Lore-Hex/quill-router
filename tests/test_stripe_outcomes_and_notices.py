@@ -10,10 +10,8 @@ import io
 import json
 import logging
 import re
-import threading
 import uuid
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from scripts import stripe_webhook_events
 from tests.fakes.spanner import make_fake_store
+from tests.spanner_races import run_threads
 from trusted_router import acquisition
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -3330,6 +3329,11 @@ def test_topup_failure_out_of_order_and_stale_deliveries(
     assert topup_failure_notice.get_active_topup_failure_notice(ws, now=clock[0]) is not None
 
 
+def _claim_both(first: Callable[[], bool], second: Callable[[], bool], db: Any | None = None) -> list[bool]:
+    """Runs two claims at once and returns their answers, sorted."""
+    return sorted(run_threads([first, second], db=db))
+
+
 def test_claim_topup_failure_email_atomic_concurrency() -> None:
     now = dt.datetime(2026, 12, 15, 12, 0, 0, tzinfo=dt.UTC)
     t_fail = int(now.timestamp()) - 60
@@ -3350,16 +3354,13 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
                 reason="card_declined",
                 initiating_user_id=user.id,
             )
-        barrier = threading.Barrier(2)
 
         def _worker(
             ws_id: str,
             pi_id: str,
             u: str = user.id,
             email: str = f"conc-{i}@example.com",
-            b: threading.Barrier = barrier,
         ) -> bool:
-            b.wait(timeout=5)
             return mem.claim_topup_failure_email(
                 ws_id,
                 u,
@@ -3369,11 +3370,11 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
                 expected_recipient_email=email,
             ) is not None
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(_worker, ws_a, f"pi_a_{i}")
-            f2 = pool.submit(_worker, ws_b, f"pi_b_{i}")
-            results = [f1.result(timeout=5), f2.result(timeout=5)]
-        assert sorted(results) == [False, True], (i, results)
+        results = _claim_both(
+            lambda w=ws_a, pi=f"pi_a_{i}": _worker(w, pi),
+            lambda w=ws_b, pi=f"pi_b_{i}": _worker(w, pi),
+        )
+        assert results == [False, True], (i, results)
 
         # Two different authorized managers claiming the same workspace/PI -> emailed_payment_intent_ids allows only one.
         owner_u = mem.ensure_user(f"owner-1-{i}@example.com", email_verified=True, trial_credit_microdollars=0)
@@ -3391,7 +3392,6 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
             reason="card_declined",
             initiating_user_id=None,
         )
-        barrier2 = threading.Barrier(2)
 
         def _shared_worker(
             u: str,
@@ -3399,17 +3399,15 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
             w: str = ws_shared,
             pi: str = f"pi_shared_{i}",
             ev: str = f"evt_shared_{i}",
-            b: threading.Barrier = barrier2,
         ) -> bool:
-            b.wait(timeout=5)
             return mem.claim_topup_failure_email(
                 w, u, pi, now, expected_failure_event_id=ev, expected_recipient_email=email
             ) is not None
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            s1 = pool.submit(_shared_worker, owner_u.id, f"owner-1-{i}@example.com")
-            s2 = pool.submit(_shared_worker, admin_u.id, f"owner-2-{i}@example.com")
-            assert sorted([s1.result(timeout=5), s2.result(timeout=5)]) == [False, True]
+        assert _claim_both(
+            lambda u=owner_u.id, e=f"owner-1-{i}@example.com": _shared_worker(u, e),
+            lambda u=admin_u.id, e=f"owner-2-{i}@example.com": _shared_worker(u, e),
+        ) == [False, True]
 
     # Spanner fake also serializes two concurrent claims on the same absent per-user key
     # and two different managers claiming the same workspace/PI.
@@ -3428,29 +3426,25 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
             reason="card_declined",
             initiating_user_id=sp_user.id,
         )
-    fake_db._ready_barrier = threading.Barrier(2)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        sf1 = pool.submit(
-            lambda: spanner_store.claim_topup_failure_email(
-                sp_ws_a,
-                sp_user.id,
-                "pi_sa",
-                now,
-                expected_failure_event_id="evt_pi_sa",
-                expected_recipient_email="sp-conc@example.com",
-            ) is not None
-        )
-        sf2 = pool.submit(
-            lambda: spanner_store.claim_topup_failure_email(
-                sp_ws_b,
-                sp_user.id,
-                "pi_sb",
-                now,
-                expected_failure_event_id="evt_pi_sb",
-                expected_recipient_email="sp-conc@example.com",
-            ) is not None
-        )
-        assert sorted([sf1.result(timeout=5), sf2.result(timeout=5)]) == [False, True]
+    assert _claim_both(
+        lambda: spanner_store.claim_topup_failure_email(
+            sp_ws_a,
+            sp_user.id,
+            "pi_sa",
+            now,
+            expected_failure_event_id="evt_pi_sa",
+            expected_recipient_email="sp-conc@example.com",
+        ) is not None,
+        lambda: spanner_store.claim_topup_failure_email(
+            sp_ws_b,
+            sp_user.id,
+            "pi_sb",
+            now,
+            expected_failure_event_id="evt_pi_sb",
+            expected_recipient_email="sp-conc@example.com",
+        ) is not None,
+        db=fake_db,
+    ) == [False, True]
 
     u1 = spanner_store.ensure_user("sp-u1@example.com", email_verified=True, trial_credit_microdollars=0)
     u2 = spanner_store.ensure_user("sp-u2@example.com", email_verified=True, trial_credit_microdollars=0)
@@ -3467,29 +3461,25 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
         reason="card_declined",
         initiating_user_id=None,
     )
-    fake_db._ready_barrier = threading.Barrier(2)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        uf1 = pool.submit(
-            lambda: spanner_store.claim_topup_failure_email(
-                ws_sp_shared,
-                u1.id,
-                "pi_sp_shared",
-                now,
-                expected_failure_event_id="evt_sp_shared",
-                expected_recipient_email="sp-u1@example.com",
-            ) is not None
-        )
-        uf2 = pool.submit(
-            lambda: spanner_store.claim_topup_failure_email(
-                ws_sp_shared,
-                u2.id,
-                "pi_sp_shared",
-                now,
-                expected_failure_event_id="evt_sp_shared",
-                expected_recipient_email="sp-u2@example.com",
-            ) is not None
-        )
-        assert sorted([uf1.result(timeout=5), uf2.result(timeout=5)]) == [False, True]
+    assert _claim_both(
+        lambda: spanner_store.claim_topup_failure_email(
+            ws_sp_shared,
+            u1.id,
+            "pi_sp_shared",
+            now,
+            expected_failure_event_id="evt_sp_shared",
+            expected_recipient_email="sp-u1@example.com",
+        ) is not None,
+        lambda: spanner_store.claim_topup_failure_email(
+            ws_sp_shared,
+            u2.id,
+            "pi_sp_shared",
+            now,
+            expected_failure_event_id="evt_sp_shared",
+            expected_recipient_email="sp-u2@example.com",
+        ) is not None,
+        db=fake_db,
+    ) == [False, True]
 
 
 def test_email_revalidation_before_send_and_claim_ordering(

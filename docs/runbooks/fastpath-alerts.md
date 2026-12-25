@@ -64,6 +64,20 @@ policy opens an incident at `WARNING` and notifies no one:
   and for the workspaces that the edge does not answer yet) disagreed with
   Python's answer, charge, winner, or full record. See
   [Edge settle differences (`settle_differs`)](#edge-settle-differences-settle_differs).
+- **TR Fast path: heartbeat_differs**, the same for a `fastpath.heartbeat_differs`
+  line, or a minute's counts that have one (metric
+  `logging.googleapis.com/user/fastpath_heartbeat_differs`): the
+  edge's heartbeat comparison (step 13's, which goes on in step 14 for the
+  reference hundredth) disagreed with Python's or the front door's answer. See
+  [Edge heartbeat differences (`heartbeat_differs`)](#edge-heartbeat-differences-heartbeat_differs).
+- **TR Fast path: no settle compared** and **TR Fast path: no heartbeat
+  compared**, when for about two hours Monitoring has had no point of a node's
+  minute line that counts one compared, the same or not (metrics
+  `logging.googleapis.com/user/fastpath_settle_compared` and
+  `fastpath_heartbeat_compared`, absent): without a comparison there is no
+  difference to page on. Each is on while its route is there
+  (`terminal_c1_route_enabled`) and its weight is `100`. See
+  [Nothing compared](#nothing-compared).
 
 The auditor's two are tighter than the others' because a member that
 stops acknowledging holds its leases' keys shut (the settle log is
@@ -557,6 +571,53 @@ cleared, stop edge settle answers first by clearing
 `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` (`fastpath-deploy.md`, "6. The way back"),
 then add the cause to the synthetic match corpus before restarting the hold.
 
+## Edge heartbeat differences (`heartbeat_differs`)
+
+**TR Fast path: heartbeat_differs** matches every `fastpath.heartbeat_differs`
+line written by `fastpath.service` at `ERROR` or above, and every minute line
+with `differs` among its `ends`. Each difference line names the authorization,
+what differed and the edge's answer beside Python's, or beside the front door's.
+The line's fields, the counts beside it and the command
+that finds them are in the section on the edge's heartbeat lines below
+(`fastpath edge heartbeats`).
+
+The line and the counts are written apart, the line possibly later, and a node
+can drop a line that waits. So a minute that counts a difference has one, with
+or without a line for it; its `diffs` say of what kind.
+
+Any difference blocks the next size and restarts the hold
+(`docs/design/fast-admission-terminals.md` section 8.1). While the edge only
+compares, it never gives the caller its own answer. So find out first which of
+the two was wrong: Python's comes before the rest. `what=answer_body` is an
+answer of Python's that the edge could not read. `what=owner_answer` compares
+with the front door's answer and not with Python's: its `python_status=0` is no
+failure of Python's. Then find the cause, add it to the corpus, and only then go on.
+
+## Nothing compared
+
+**TR Fast path: no settle compared** or **no heartbeat compared**. The edge
+counts a settle or a heartbeat that it compared as `same` or `differs` among the
+`ends` of its minute line, and for about two hours Monitoring has had no point of
+such a line. Read the lines of the route that the mail names (`heartbeats` in the place of
+`settles` for a heartbeat), one a minute from each node:
+
+```bash
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: "' \
+  --project=quill-cloud-proxy --freshness=3h \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+```
+
+- Lines with `same` or `differs` among their `ends`: the edge compared one in
+  that minute. See whether the metric has a point for it.
+- No line at all: see whether the nodes run (`fastpath-p1.md`), then the journal
+  on a node.
+- Lines with `arrived=0`: the edge took none in to compare. See a settle line's
+  `wires`, the route's weight in the live URL map and the backend's health.
+- Lines that arrive and end otherwise: their `ends` and `reasons` say why
+  (`fastpath/internal/edge/settle.go`, `heartbeat.go`).
+
+No gate and no size is read as met over a time in which nothing was compared.
+
 ## The control plane's lines
 
 Three policies page on lines the control plane writes for requests on the lease
@@ -908,8 +969,8 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
   totals line alone.
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND (jsonPayload.MESSAGE=~"^fastpath[.]heartbeat_differs " OR jsonPayload.MESSAGE=~"(^| )fastpath edge heartbeats( total)?: ")' \
-  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND (jsonPayload.MESSAGE=~"^fastpath[.]heartbeat_differs " OR jsonPayload.MESSAGE=~"(^| )fastpath edge heartbeats( total)?: ")' \
+  --project=quill-cloud-proxy --freshness=1h \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 

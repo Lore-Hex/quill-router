@@ -3803,6 +3803,17 @@ def _authorization_endpoint_candidates(
             "This authorization's routes are not available from this gateway's region",
             ErrorType.PROVIDER_NOT_SUPPORTED,
         )
+    if not candidates:
+        from trusted_router.catalog_registry import HELD_CHAT_SETTLEMENT_ROUTES
+
+        if any(endpoint_id in HELD_CHAT_SETTLEMENT_ROUTES for endpoint_id in endpoint_ids):
+            # Settlement and refund accept only the routes this authorization
+            # holds, so a replay must not hand out a different one.
+            raise api_error(
+                409,
+                "This authorization's routes are on hold; retry with a new idempotency key",
+                ErrorType.BAD_REQUEST,
+            )
     return candidates or fallback
 
 

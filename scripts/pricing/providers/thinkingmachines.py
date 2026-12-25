@@ -29,30 +29,14 @@ EXPECTED_MODELS = [
 ]
 BASE_URL = "https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1"
 API_KEY_ENVS = ("THINKING_MACHINES_API_KEY", "TINKER_API_KEY")
-# Listed in serverless.json, but TR's Tinker key gets a model-level 4xx for it:
-# the configured-route probe classified six straight attempts as
-# unsupported_route (Sentry QUILL-ROUTER-FD, 2026-11-08). Serverless inference
-# is a per-model beta, so this is account access, not a TR adapter defect.
-# Inkling and Inkling-Small serve on the same key and stay routable.
-#
-# The hold lives in the committed manifest, so price refreshes keep it. It
-# lifts by itself the first time an authenticated canary to the exact upstream
-# ID returns 200: run the refresh with THINKING_MACHINES_API_KEY set (the
-# hourly workflow does not receive that key today). To lift it by hand once
-# access is confirmed, delete the row's "routable"/"routable_reason" fields.
-# The 2026-11-08 rejections were for the earlier serverless ID
-# (":sampling-nvfp4" suffix); the canary probes the row's current upstream_id,
-# which follows the exact ID serverless.json lists.
-#
-# Inkling 2 Mini (added 2026-11-25) starts under the same hold. Tinker lists
-# its paid 256K sampler row, but TR's key has never been shown to serve it
-# (Inkling 2 Small's listing did not imply access), so it is not routed until
-# the access canary gets a 200 from its exact upstream ID.
+# Per-model access holds live in the committed manifest as routable=false with
+# ACCESS_HOLD_REASON, so price refreshes preserve them until lifted by hand or
+# by _run_access_canary() receiving HTTP 200 from the row's exact upstream_id
+# when THINKING_MACHINES_API_KEY is set. Both Inkling 2 rows were released on
+# 2026-12-24 after direct chat calls returned 200 from each exact upstream ID
+# on the new key.
 ACCESS_HOLD_REASON = "provider-access-unavailable"
-OPERATOR_HOLDS = {
-    "thinkingmachines/inkling-2-mini": ACCESS_HOLD_REASON,
-    "thinkingmachines/inkling-2-small": ACCESS_HOLD_REASON,
-}
+OPERATOR_HOLDS: dict[str, str] = {}
 _ACCESS_CANARY_CHECKED: set[str] = set()
 _ACCESS_CANARY_HEALTHY: set[str] = set()
 MANIFEST_PATH = (

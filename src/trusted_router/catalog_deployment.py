@@ -22,6 +22,7 @@ from trusted_router.provider_contracts import (
     ATLAS_IMAGES,
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
+    CREDENTIAL_GATEWAY_REGIONS,
     DEEPINFRA_ADDITIONAL_AUDIO,
     DEEPINFRA_RERANK_ADDITIONS,
     DEEPINFRA_TTS_NATIVE,
@@ -96,6 +97,22 @@ _QUALIFIED_NATIVE_ORIGINS = {
 }
 
 
+def _gateway_regions_for_control_plane(control_plane_region: str) -> tuple[str, ...]:
+    # Deployment scripts use native cloud region IDs. Catalog publication is
+    # not authorization: request origins still require the exact gateway ID.
+    region = {
+        "eu-west-1": "aws-eu-west-1",
+        "eu-west-3": "aws-eu-west-3",
+        "uaenorth": "azure-uaenorth",
+    }.get(control_plane_region, control_plane_region)
+    # Sao Paulo runs a control plane, not a gateway. Its GCP catalog must stay
+    # consistent with the qualified GCP fleet without admitting a new origin.
+    return (
+        ("us-central1", "us-east4", "europe-west4", "us-west1")
+        if region == "southamerica-east1" else (region,)
+    )
+
+
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
     if endpoint.model_id in ATLAS_IMAGES and (
         endpoint.provider != "atlas-cloud" or endpoint.usage_type != "Credits"
@@ -159,28 +176,18 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
         endpoint.model_id, endpoint.upstream_id, endpoint.usage_type,
     ):
         return False
-    # Deployment scripts use native cloud region IDs. Catalog publication is
-    # not authorization: request origins still require the exact gateway ID.
-    region = {
-        "eu-west-1": "aws-eu-west-1",
-        "eu-west-3": "aws-eu-west-3",
-        "uaenorth": "azure-uaenorth",
-    }.get(control_plane_region, control_plane_region)
-    # Sao Paulo runs a control plane, not a gateway. Its GCP catalog must stay
-    # consistent with the qualified GCP fleet without admitting a new origin.
-    gateway_regions = (
-        ("us-central1", "us-east4", "europe-west4", "us-west1")
-        if region == "southamerica-east1" else (region,)
-    )
     return any(
         credential_available_from_gateway_region(endpoint.provider, endpoint.usage_type, gateway_region)
         and provider_model_available_from_gateway_region(endpoint.provider, endpoint.model_id, gateway_region)
-        for gateway_region in gateway_regions
+        for gateway_region in _gateway_regions_for_control_plane(control_plane_region)
     )
 
 
 def apply_gateway_admission_holds(
-    models: dict[str, Model], endpoints: dict[str, ModelEndpoint],
+    models: dict[str, Model],
+    endpoints: dict[str, ModelEndpoint],
+    *,
+    held: dict[str, tuple[Model, ModelEndpoint]] | None = None,
 ) -> None:
     unavailable_models = unavailable_gateway_model_ids()
     unavailable_routes = unavailable_gateway_routes()
@@ -192,6 +199,7 @@ def apply_gateway_admission_holds(
         # Match the local Settings default for previews/social-card generation.
         # Production with missing or unknown region evidence still fails closed.
         region = "us-central1"
+    gateway_regions = _gateway_regions_for_control_plane(region)
     affected_models = {model_id for model_id, _ in unavailable_routes}
     for identity, endpoint in tuple(endpoints.items()):
         bedrock_runtime = endpoint.provider == "amazon-bedrock" and endpoint.model_id in BEDROCK_RUNTIME_PROFILES
@@ -206,7 +214,9 @@ def apply_gateway_admission_holds(
         deepinfra_audio = endpoint.provider == "deepinfra" and endpoint.model_id in DEEPINFRA_ADDITIONAL_AUDIO
         xai_image = route == ("grok", XAI_IMAGINE_2)
         runtime_unavailable = (
-            (endpoint.provider in {"maple", "confidential-ai", "friendli", "phala", "inceptron", "wandb"} or bedrock_runtime or google_decision
+            (endpoint.provider in {
+                "maple", "confidential-ai", "friendli", "phala", "inceptron", "wandb", "thinkingmachines",
+            } or bedrock_runtime or google_decision
              or tinfoil_scoped or xai_image
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio or route in USAGE_TRAILER_ROUTES
              or endpoint.model_id == PEANUT_ID or endpoint.model_id in SYSTEM_ONE_ROUTES
@@ -220,6 +230,22 @@ def apply_gateway_admission_holds(
         if runtime_unavailable or mantle_unavailable or endpoint.model_id in unavailable_models or (
             endpoint.model_id, endpoint.provider
         ) in unavailable_routes:
+            # Keep credential-gated chat routes settlement-only so calls
+            # authorized before the hold can still refund or settle.
+            if (
+                held is not None
+                and runtime_unavailable
+                and (endpoint.provider, endpoint.usage_type) in CREDENTIAL_GATEWAY_REGIONS
+                and not any(
+                    credential_available_from_gateway_region(
+                        endpoint.provider, endpoint.usage_type, gateway_region,
+                    )
+                    for gateway_region in gateway_regions
+                )
+                and (model := models.get(endpoint.model_id)) is not None
+                and model.supports_chat
+            ):
+                held.setdefault(identity, (model, endpoint))
             affected_models.add(endpoint.model_id)
             del endpoints[identity]
     for model_id in unavailable_models:

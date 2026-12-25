@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import copy
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -15,6 +13,7 @@ from google.rpc.status_pb2 import Status
 
 from tests.fakes import settle_c1_main as main
 from tests.fakes.spanner import _FakeTransaction, _Row
+from tests.spanner_races import run_threads
 from tests.test_settle_speculative_batch import clone, fixture, invoke, state
 from tests.test_spanner_batch_dml import NOW
 from trusted_router import storage_gcp_authorize as current
@@ -178,18 +177,19 @@ def test_main_money_differential(scenario: str, capped: bool, intent: bool) -> N
         db = clone(initial)
         try:
             if scenario == 'concurrent':
-                db._ready_barrier = threading.Barrier(2, action=lambda db=db: setattr(db, '_ready_barrier', None))
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    outcomes = list(pool.map(lambda _, db=db, impl=impl: invoke(db, copy.deepcopy(options), impl), range(2)))
-                db._ready_barrier = None
+                outcomes = run_threads(
+                    [lambda db=db, impl=impl: invoke(db, copy.deepcopy(options), impl)] * 2, db=db)
                 result = sorted(item['outcome'] for item in outcomes)
-                assert result == ['already_settled', 'settled'] and db.aborts > 0
             else:
                 result = invoke(db, copy.deepcopy(options), impl)
                 result.pop('attempts', None)
         except Exception as exc:
             result = (type(exc).__name__, str(exc))
-        if scenario != 'concurrent':
+        if scenario == 'concurrent':
+            # Out of the try: there a failed check would be compared as a result.
+            assert result == ['already_settled', 'settled']
+            assert db.aborts > 0
+        else:
             if scenario == 'deleted_key' and not capped:
                 if impl is main.typed_finalize_atomic:
                     assert result == ('RuntimeError', (
