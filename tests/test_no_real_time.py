@@ -1,0 +1,196 @@
+"""Tests may not judge anything by a few real seconds.
+
+A busy CI runner stops a whole test process for 2 to 7 seconds, or gives it a
+fraction of a processor. A test that sleeps and then looks, that gives a healthy
+thread 5 seconds, or that checks how long something took, then fails on a pull
+request that has nothing to do with it. Three things are counted:
+
+* a sleep: time.sleep(x), asyncio.sleep(x) for x other than 0;
+* a short limit: a literal timeout under a minute given to a wait, a join, a
+  result, a child process... (a wait that is meant to run out counts too);
+* a stopwatch: an assertion that compares a real duration with a number.
+
+Use tests/patience.py instead: HANG as the limit, until() to look again. To show
+that something takes time, or runs out of it, give the code a clock and move it.
+
+ALLOWED holds what was there when this test was written, and may only shrink.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+MINUTE = 60
+WAITS = frozenset({
+    "Barrier", "HTTPConnection", "acquire", "as_completed", "communicate", "connect", "create_connection",
+    "exception", "get", "join", "result", "run", "settimeout", "timeout", "wait", "wait_for",
+})
+# Where the limit is, for the calls that take it without a name.
+POSITIONS = {"wait": 0, "join": 0, "result": 0, "settimeout": 0, "timeout": 0, "wait_for": 1}
+CLOCK = re.compile(r"\b(?:monotonic|perf_counter|time\.time)\(\)")
+DURATION = re.compile(r"\b(?:elapsed|took)\b")
+
+ALLOWED: dict[str, int] = {
+    "tests/conformance/test_fastpath_faults_native.py": 1,
+    "tests/conformance/test_shadow_health_publisher_contention.py": 3,
+    "tests/conformance/test_shadow_observation_native.py": 2,
+    "tests/conformance/test_shadow_v2_export_native.py": 1,
+    "tests/fakes/frozen_package.py": 1,
+    "tests/fakes/release_host.py": 3,
+    "tests/shadow_observation_diagnostics.py": 2,
+    "tests/shadow_observation_restart.py": 1,
+    "tests/test_async_settle_drain.py": 1,
+    "tests/test_async_settle_handler.py": 1,
+    "tests/test_async_settle_memory.py": 1,
+    "tests/test_async_settle_shadow_nonblocking_recovery.py": 7,
+    "tests/test_async_settle_shadow_observation.py": 1,
+    "tests/test_async_settle_shadow_observation_owner_r6.py": 1,
+    "tests/test_async_settle_shadow_observation_r11.py": 1,
+    "tests/test_async_settle_shadow_owner_stall.py": 4,
+    "tests/test_async_settle_shadow_release_accounting.py": 2,
+    "tests/test_async_settle_shadow_runtime_stop.py": 3,
+    "tests/test_async_settle_shadow_sdk_retry.py": 4,
+    "tests/test_async_settle_shadow_startup_harness_round4.py": 4,
+    "tests/test_async_settle_shadow_startup_harness_round6.py": 2,
+    "tests/test_async_settle_shadow_v2_activation.py": 1,
+    "tests/test_async_settle_shadow_v2_export_native.py": 2,
+    "tests/test_async_settle_shadow_v2_pack_round5.py": 1,
+    "tests/test_axiom_nonblocking.py": 1,
+    "tests/test_clickhouse_worker_role.py": 1,
+    "tests/test_console_event_loop_isolation.py": 1,
+    "tests/test_coordinate_secondaries.py": 1,
+    "tests/test_credit_row_sharding_increment2.py": 1,
+    "tests/test_deploy_script_execution.py": 1,
+    "tests/test_fake_spanner_concurrent_reads.py": 1,
+    "tests/test_fleet_command_center.py": 1,
+    "tests/test_gateway_event_loop_isolation.py": 1,
+    "tests/test_guarded_debit_memory_lock.py": 1,
+    "tests/test_job_exit.py": 2,
+    "tests/test_lifecycle_clock.py": 1,
+    "tests/test_loop_clock.py": 5,
+    "tests/test_mcp.py": 2,
+    "tests/test_oauth_and_console.py": 1,
+    "tests/test_operational_analytics_outbox_postgres.py": 1,
+    "tests/test_pool_deploy.py": 1,
+    "tests/test_price_quarantine.py": 2,
+    "tests/test_public_analytics_freshness.py": 1,
+    "tests/test_receipt_key_backfill.py": 1,
+    "tests/test_request_body_limit.py": 7,
+    "tests/test_sealed_budget.py": 2,
+    "tests/test_settle_post_reply.py": 1,
+    "tests/test_shadow_attachment_deadline.py": 2,
+    "tests/test_shadow_health_cold_start_simulation.py": 6,
+    "tests/test_shadow_observation_harness_r12.py": 7,
+    "tests/test_shadow_owner_resources.py": 2,
+    "tests/test_speculation_shadow.py": 2,
+    "tests/test_storage_gcp_transport_watch.py": 3,
+    "tests/test_synthetic_monitoring.py": 7,
+    "tests/test_synthetic_throughput.py": 1,
+    "tests/test_terminal_corpus_async_v1_answers.py": 2,
+    "tests/test_token_auction_book.py": 6,
+    "tests/test_token_auction_overload.py": 5,
+    "tests/test_token_auction_service.py": 2,
+    "tests/test_token_auction_views.py": 1,
+    "tests/test_token_exchange_not_found.py": 1,
+    "tests/test_trust_release.py": 1,
+    "tests/test_user_model_rules.py": 2,
+    "tests/test_user_transfer_backends.py": 1,
+    "tests/test_workspace_billing_gate.py": 2,
+    "tests/test_workspace_billing_gate_storm_model.py": 5,
+}
+
+
+def _number(node: ast.AST | None) -> float | None:
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return float(node.value)
+    return None
+
+
+def _short_limit(call: ast.Call, name: str) -> bool:
+    limit = next((keyword.value for keyword in call.keywords if keyword.arg == "timeout"), None)
+    if limit is None and name in POSITIONS and len(call.args) > POSITIONS[name]:
+        limit = call.args[POSITIONS[name]]
+    value = _number(limit)
+    return name in WAITS and value is not None and 0 < value < MINUTE
+
+
+def _handed_over(call: ast.Call) -> bool:
+    """asyncio.to_thread(event.wait, 5): the limit goes with the function."""
+    return any(isinstance(function, ast.Attribute) and function.attr in POSITIONS
+               and 0 < (_number(limit) or 0) < MINUTE
+               for function, limit in zip(call.args, call.args[1:], strict=False))
+
+
+def _stopwatch(node: ast.Assert) -> bool:
+    for part in node.test.values if isinstance(node.test, ast.BoolOp) else [node.test]:
+        if isinstance(part, ast.Compare) and any(_number(side) is not None for side in (part.left, *part.comparators)):
+            text = ast.unparse(part)
+            if DURATION.search(text) or (CLOCK.search(text) and " - " in text):
+                return True
+    return False
+
+
+def real_time(source: str) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Assert) and _stopwatch(node):
+            found.append((node.lineno, "stopwatch"))
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+        if name == "sleep" and ast.unparse(node.func) in {"time.sleep", "asyncio.sleep", "sleep"}:
+            if node.args and _number(node.args[0]) != 0:
+                found.append((node.lineno, "sleep"))
+        elif _short_limit(node, name) or _handed_over(node):
+            found.append((node.lineno, "short limit"))
+    return sorted(found)
+
+
+def _files() -> list[Path]:
+    helpers = {"tests/patience.py", "tests/steady_clock.py", "tests/test_no_real_time.py"}
+    return [path for path in sorted((ROOT / "tests").rglob("*.py")) if path.relative_to(ROOT).as_posix() not in helpers]
+
+
+def test_no_test_gains_a_real_time_limit() -> None:
+    found = {path.relative_to(ROOT).as_posix(): real_time(path.read_text(encoding="utf-8")) for path in _files()}
+    counts = Counter({name: len(places) for name, places in found.items() if places})
+    more = {name: found[name] for name, count in counts.items() if count > ALLOWED.get(name, 0)}
+    assert not more, f"Real time in tests; see this file's docstring for what to do instead: {more}"
+    fewer = {name: counts[name] for name, allowed in ALLOWED.items() if counts[name] < allowed}
+    assert not fewer, f"Fewer than ALLOWED says. Lower it to these numbers (0: remove the line): {fewer}"
+
+
+@pytest.mark.parametrize(("line", "kind"), [
+    ("time.sleep(0.1)", "sleep"),
+    ("await asyncio.sleep(pause)", "sleep"),
+    ("assert done.wait(5)", "short limit"),
+    ("assert done.wait(timeout=2.5)", "short limit"),
+    ("await asyncio.wait_for(task, 3)", "short limit"),
+    ("await asyncio.to_thread(done.wait, 5)", "short limit"),
+    ("subprocess.run(command, timeout=30)", "short limit"),
+    ("thread.join(10)", "short limit"),
+    ("assert time.monotonic() - started < 0.5", "stopwatch"),
+    ("assert 0.1 <= elapsed < 2", "stopwatch"),
+])
+def test_it_recognizes_real_time(line: str, kind: str) -> None:
+    assert [what for _, what in real_time(f"async def f():\n    {line}\n")] == [kind]
+
+
+@pytest.mark.parametrize("line", [
+    "await asyncio.sleep(0)",
+    "assert done.wait(HANG)",
+    "thread.join(timeout=HANG)",
+    "until(done.is_set)",
+    "assert clock.now - started == 5",
+    "assert ', '.join(names)",
+    "assert time.monotonic() >= deadline",
+    "subprocess.run(command, timeout=600)",
+])
+def test_it_leaves_other_lines_alone(line: str) -> None:
+    assert real_time(f"async def f():\n    {line}\n") == []

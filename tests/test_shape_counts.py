@@ -416,7 +416,7 @@ def test_the_flusher_writes_from_its_own_thread_and_never_from_a_count(logs: lis
         assert len(logs) == 2
     finally:
         counts.gate.release()
-        flusher.stop(timeout=10)
+        flusher.stop(timeout=120.0)
     assert not thread.is_alive()
 
 
@@ -456,7 +456,7 @@ def test_stopping_waits_for_the_thread_and_a_later_start_starts_another(logs: li
         real_join(timeout)
 
     first.join = tracked_join  # type: ignore[method-assign]
-    stopper = threading.Thread(target=lambda: (flusher.stop(timeout=30), stopped.set()))
+    stopper = threading.Thread(target=lambda: (flusher.stop(timeout=120.0), stopped.set()))
     stopper.start()
     try:
         assert joining.wait(HANG)
@@ -517,7 +517,7 @@ def test_concurrent_starts_start_one_thread(
         start = flusher.start
     else:
         flusher = shape_counts.FLUSHER
-        flusher.stop(5.0)
+        flusher.stop(120.0)
         shape_counts.OUT.close()
         flusher.enabled = True
         start = shape_counts.start
@@ -841,7 +841,7 @@ for cmd in ctrl:
     elif cmd == "count_then_log":
         for sig in sigs:
             shape_counts.SETTLES.add(sig)
-        assert shape_counts.FLUSHER.ask(5.0) is True
+        assert shape_counts.FLUSHER.ask(120.0) is True
         os.write(ack_fd, b"count_done\n")
         in_emit.clear()
         tid_ready = threading.Event()
@@ -857,9 +857,9 @@ for cmd in ctrl:
 
         req_thread = threading.Thread(target=do_log, daemon=True)
         req_thread.start()
-        assert tid_ready.wait(5.0) and in_emit.wait(5.0)
+        assert tid_ready.wait(120.0) and in_emit.wait(120.0)
         stat_path = f"/proc/self/task/{tid_box[0]}/stat"
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 120.0
         while time.monotonic() < deadline:
             state = open(stat_path).read().rsplit(")", 1)[1].split()[0]
             if state == "S":
@@ -876,9 +876,9 @@ for cmd in ctrl:
         break
 
 if req_thread is not None:
-    req_thread.join(5.0)
+    req_thread.join(120.0)
     assert not req_thread.is_alive()
-shape_counts.FLUSHER.stop(5.0)
+shape_counts.FLUSHER.stop(120.0)
 '''
     proc = subprocess.Popen(  # noqa: S603 - fixed local test program
         [sys.executable, "-c", script, str(ctrl_r), str(ack_w)],
@@ -1032,14 +1032,14 @@ def test_blocked_daemon_leaves_additions_locks_and_pre_drain_ask_unblocked_and_r
         wait_ok: list[bool] = []
 
         def finish_wait() -> None:
-            wait_ok.append(flusher.ask(5.0))
+            wait_ok.append(flusher.ask(120.0))
             wait_done.set()
 
         waiter = threading.Thread(target=finish_wait)
         waiter.start()
         import time as _time
 
-        deadline = _time.monotonic() + 5.0
+        deadline = _time.monotonic() + 120.0
         while not wait_done.is_set():
             remaining = deadline - _time.monotonic()
             assert remaining > 0, "daemon did not recover after pipe drained"
@@ -1067,7 +1067,7 @@ def test_blocked_daemon_leaves_additions_locks_and_pre_drain_ask_unblocked_and_r
     finally:
         # Release the reader before joining the daemon so cleanup can never hang.
         os.close(reader)
-        flusher.stop(timeout=5.0)
+        flusher.stop(timeout=120.0)
         out.close()
         os.close(writer)
 
@@ -1139,7 +1139,7 @@ def test_actual_console_handler_writes_to_stderr_while_daemon_is_held(
         release.set()
         if log_thread is not None:
             log_thread.join(HANG)
-        flusher.stop(timeout=5.0)
+        flusher.stop(timeout=120.0)
         out.close()
         stderr_stream.close()
         os.close(reader)
@@ -1345,7 +1345,7 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
         assert sum(len(t.encode("ascii")) for t in shutdown_lines) < shape_counts.SHUTDOWN_BYTES
     finally:
         install_done.set()
-        flusher.stop(timeout=5.0)
+        flusher.stop(timeout=120.0)
 
     # Also verify a non-waiting third ask directly when the first two asks had no wait.
     second_tally = MinuteCounts("settle_shapes")
@@ -1376,7 +1376,7 @@ def test_output_budget_caps_ordinary_missed_failed_and_shutdown_passes(
         assert passes2.asked == shape_counts.SHUTDOWN_PASSES == 2
         assert passes2.done == 2 and second_passes_ran[0] == 2
     finally:
-        flusher2.stop(timeout=5.0)
+        flusher2.stop(timeout=120.0)
 
 
 # -- Test 5: Fair carry-over -------------------------------------------------
@@ -1661,9 +1661,9 @@ def test_write_outcomes_complete_zero_error_short_and_permanent_epipe(
         epipe_flusher.start()
         try:
             # ask() returns True when the pass completed, even though emit wrote 0 bytes.
-            assert epipe_flusher.ask(5.0) is True
+            assert epipe_flusher.ask(120.0) is True
         finally:
-            epipe_flusher.stop(timeout=5.0)
+            epipe_flusher.stop(timeout=120.0)
         assert dead_tally.pending() == {"stuck": 1}
     finally:
         dead_out.close()
@@ -1761,8 +1761,8 @@ def test_descriptor_behavior_regular_file_flags_dup2_closed_reader_and_failed_du
         "os.dup2(new_fd, 2)\n"
         "os.write(2, b'after-dup2-ordinary\\n')\n"
         "shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)\n"
-        "assert shape_counts.FLUSHER.ask(5.0) is True\n"
-        "shape_counts.FLUSHER.stop(5.0)\n"
+        "assert shape_counts.FLUSHER.ask(120.0) is True\n"
+        "shape_counts.FLUSHER.stop(120.0)\n"
         "shape_counts.OUT.close()\n"
     )
     proc = subprocess.Popen(  # noqa: S603 - fixed local test program
@@ -1879,7 +1879,7 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
         service_surface=surface,  # type: ignore[arg-type]
         **extra_cfg,
     )
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER.enabled = True
     try:
@@ -1933,7 +1933,7 @@ def test_startup_prepares_validators_and_single_daemon_on_counting_surfaces(
         assert _lines(written, "heartbeat_verdicts") == [{"accepted": 1}]
         assert _lines(written, "leased_wire") == [{"authorize async=ticket": 1}]
     finally:
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER.enabled = False
 
@@ -2097,7 +2097,7 @@ if surface == "settle-drain":
             and len(dup_calls) == 1
         )
         worker_started.set()
-        stop.wait(10.0)
+        stop.wait(120.0)
 
     worker.run_worker = fake_run_worker
 
@@ -2116,7 +2116,7 @@ async def run_lifespan():
     assert os.fstat(shape_counts.OUT._fd).st_ino == os.fstat(2).st_ino
 
     if surface == "settle-drain":
-        assert worker_started.wait(10.0)
+        assert worker_started.wait(120.0)
         assert worker_saw_ready == [True]
 
     # Repeated start() does not add another thread or duplicate another descriptor.
@@ -2131,7 +2131,7 @@ async def run_lifespan():
 try:
     asyncio.run(run_lifespan())
 finally:
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
 """
     proc = subprocess.run(  # noqa: S603 - fixed local test program
@@ -2160,7 +2160,7 @@ def test_absent_startup_counts_bounded_in_memory_without_thread_or_validators(
             raise AssertionError(f"{label} must not run without start()")
         return forbidden
 
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER.enabled = True
     try:
@@ -2185,7 +2185,7 @@ def test_absent_startup_counts_bounded_in_memory_without_thread_or_validators(
         assert shape_counts.FLUSHER._started is False
         assert shape_counts.FLUSHER._thread is None
     finally:
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER.enabled = False
 
@@ -2222,7 +2222,7 @@ def test_failed_startup_leaves_serving_and_bounded_counting_untouched(
 
         monkeypatch.setattr(shape_counts.threading, "Thread", _BrokenThread)
 
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER.enabled = True
     try:
@@ -2235,7 +2235,7 @@ def test_failed_startup_leaves_serving_and_bounded_counting_untouched(
             shape_counts.SETTLES.add(f"k-{idx}")
         assert len(shape_counts.SETTLES.pending()) == shape_counts.MAX_NAMES + 1
     finally:
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER.enabled = False
 
@@ -2249,7 +2249,7 @@ def test_second_start_returns_immediately_while_first_start_is_in_flight(
         start = flusher.start
     else:
         flusher = shape_counts.FLUSHER
-        flusher.stop(5.0)
+        flusher.stop(120.0)
         shape_counts.OUT.close()
         flusher.enabled = True
         start = shape_counts.start
@@ -2289,7 +2289,7 @@ def test_second_start_returns_immediately_while_first_start_is_in_flight(
         release.set()
         for thread in started_threads:
             thread.join(HANG)
-        flusher.stop(5.0)
+        flusher.stop(120.0)
         if entry == "module":
             shape_counts.OUT.close()
             flusher.enabled = False
@@ -2300,14 +2300,14 @@ def test_module_start_accepts_tally_without_validator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(shape_counts, "ALL", (MinuteCounts("things"),))
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER.enabled = True
     try:
         shape_counts.start()
-        assert shape_counts.FLUSHER.ask(5.0) is True
+        assert shape_counts.FLUSHER.ask(120.0) is True
     finally:
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER.enabled = False
 
@@ -2385,7 +2385,7 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
         shape_counts.SETTLES.add(shape_counts.OLDER_NOT_ADMITTED)
         await server.shutdown()
 
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER.enabled = True
     try:
@@ -2395,7 +2395,7 @@ def test_shutdown_successful_drain_writes_pre_and_during_drain_counts_from_daemo
         asyncio.run(run())
     finally:
         release_first.set()
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER.enabled = False
     assert seen_during_drain == [(False, [])]
@@ -2596,7 +2596,7 @@ def test_shutdown_skips_last_lines_when_lifespan_returns_without_shutdown_comple
             return
 
     real_clock = shape_counts.FLUSHER._clock
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.FLUSHER._clock = observed_clock
     shape_counts.FLUSHER.enabled = True
     try:
@@ -2640,7 +2640,7 @@ def test_shutdown_skips_last_lines_when_lifespan_returns_without_shutdown_comple
         assert passes.deadline is None
     finally:
         os.close(reader)
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         out.close()
         shape_counts.FLUSHER._clock = real_clock
         shape_counts.FLUSHER.enabled = False
@@ -2710,7 +2710,7 @@ def test_shutdown_skips_last_lines_when_lifespan_completes_before_shutdown_reque
             return
 
     real_clock = shape_counts.FLUSHER._clock
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.FLUSHER._clock = observed_clock
     shape_counts.FLUSHER.enabled = True
     try:
@@ -2754,7 +2754,7 @@ def test_shutdown_skips_last_lines_when_lifespan_completes_before_shutdown_reque
         assert passes.deadline is None
     finally:
         os.close(reader)
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         out.close()
         shape_counts.FLUSHER._clock = real_clock
         shape_counts.FLUSHER.enabled = False
@@ -3262,7 +3262,7 @@ def test_production_last_lines_wrapper_waits_at_most_shutdown_seconds(
 
     monkeypatch.setattr(shape_counts, "emit", gated_emit)
     real_clock = shape_counts.FLUSHER._clock
-    shape_counts.FLUSHER.stop(5.0)
+    shape_counts.FLUSHER.stop(120.0)
     shape_counts.OUT.close()
     shape_counts.FLUSHER._clock = clock
     shape_counts.FLUSHER.enabled = True
@@ -3308,7 +3308,7 @@ def test_production_last_lines_wrapper_waits_at_most_shutdown_seconds(
         assert clock.at == pytest.approx(500.0 + shape_counts.SHUTDOWN_SECONDS)
     finally:
         release.set()
-        shape_counts.FLUSHER.stop(5.0)
+        shape_counts.FLUSHER.stop(120.0)
         shape_counts.OUT.close()
         shape_counts.FLUSHER._clock = real_clock
         shape_counts.FLUSHER.enabled = False

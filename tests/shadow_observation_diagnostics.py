@@ -182,7 +182,7 @@ class NativeLiveness:
         host, port = address.rsplit(":", 1)
         assert host in {"localhost", "127.0.0.1", "[::1]"}, "loopback emulator required"
         try:
-            with socket.create_connection((host.strip("[]"), int(port)), timeout=HANG):
+            with socket.create_connection((host.strip("[]"), int(port)), timeout=1):
                 pass
         except OSError as error:
             raise AssertionError(f"emulator not reachable; previous native test: {self.previous}") from error

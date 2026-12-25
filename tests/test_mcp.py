@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG, async_until
 from trusted_router.catalog import MODELS
 from trusted_router.catalog_data import Model
 from trusted_router.mcp_metadata import MCP_SERVER_NAME, MCP_SERVER_TITLE
@@ -626,7 +627,7 @@ def test_mcp_rejects_invalid_chat_models_before_network(
 # The ordering in these tests is event-synchronized; the timeouts below only
 # bound a hang. Reaching the worker took over 3 s on a loaded CI runner
 # (test-post-cutover, PR #2482), so they are generous.
-HANG_SECONDS = 30.0
+HANG_SECONDS = HANG
 
 
 async def _wait_for_blocked_worker_and_heartbeat(started: threading.Event) -> None:
@@ -849,10 +850,7 @@ def test_mcp_authentication_runs_off_the_event_loop(
                 )
             )
             try:
-                deadline = asyncio.get_running_loop().time() + HANG_SECONDS
-                while not started.is_set() and asyncio.get_running_loop().time() < deadline:
-                    await asyncio.sleep(0.005)
-                assert started.is_set(), "MCP authentication never reached its worker"
+                await async_until(started.is_set, "MCP authentication never reached its worker")
                 for _ in range(5):
                     await asyncio.sleep(0.005)
                 assert auth_thread["id"] != loop_thread

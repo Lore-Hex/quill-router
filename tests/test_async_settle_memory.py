@@ -979,7 +979,7 @@ def test_outbox_factory_failure_retries_on_real_writer_thread(env, monkeypatch):
             accepted = call(env, body)
             assert accepted.status_code == 202
             assert first_failed.wait(HANG)
-            wait_until = time.monotonic() + 2.0
+            wait_until = time.monotonic() + HANG
             while time.monotonic() < wait_until:
                 with writer.condition:
                     entry = next(iter(writer.index.values()), None)

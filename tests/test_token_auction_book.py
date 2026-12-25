@@ -5589,7 +5589,7 @@ def _wait_until_blocked_by(
     blocker_pid: int,
     *,
     worker: threading.Thread | tuple[threading.Thread, ...] | None = None,
-    timeout_seconds: float = 30.0,
+    timeout_seconds: float = HANG,
 ) -> int:
     """Wait until PostgreSQL reports another backend blocked on ``blocker_pid`` and return its pid.
 
@@ -5969,7 +5969,7 @@ def test_concurrent_settlements_of_same_order_serialize_and_sum_totals(env: Book
                     # Thread 2 blocks on Thread 1's lock on ord-1 (expected with FOR NO KEY UPDATE)
                     # OR Thread 2 runs straight past its read and finishes (if the lock is missing).
                     t2.start()
-                    wait_deadline = time.monotonic() + 30.0
+                    wait_deadline = time.monotonic() + HANG
                     while time.monotonic() < wait_deadline:
                         if not t2.is_alive():
                             break
@@ -6357,7 +6357,7 @@ def _run_blocked_race(
             t.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    deadline = time.monotonic() + 30.0
+                    deadline = time.monotonic() + HANG
                     while time.monotonic() < deadline:
                         if not t.is_alive():
                             break
@@ -6371,7 +6371,7 @@ def _run_blocked_race(
                         time.sleep(_BLOCK_POLL_SLEEP_SECONDS)
                     else:
                         raise AssertionError(
-                            f"worker neither blocked on pid {blocker_pid} nor finished within 30s"
+                            f"worker neither blocked on pid {blocker_pid} nor finished"
                         )
                 if commit_blocker:
                     blocker.commit()
@@ -6419,7 +6419,7 @@ def _run_nonblocking_while_held(
             t.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    deadline = time.monotonic() + 30.0
+                    deadline = time.monotonic() + HANG
                     while time.monotonic() < deadline:
                         if not t.is_alive():
                             break
@@ -14155,7 +14155,7 @@ def _wait_until_blocked_or_exited(
     blocker_pid: int,
     worker: threading.Thread,
     *,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = HANG,
 ) -> bool:
     """Return True once PostgreSQL reports a backend blocked on ``blocker_pid``,
     or False if ``worker`` exits without ever blocking."""

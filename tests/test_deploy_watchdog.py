@@ -719,7 +719,7 @@ if [ -n "$gate_file" ]; then
   if ! "$STAGED_REAL_PYTHON" - "$gate_file" <<'PYWAIT'
 import pathlib, sys, time
 gate = pathlib.Path(sys.argv[1])
-deadline = time.monotonic() + 10
+deadline = time.monotonic() + 120
 while not gate.exists():
     if time.monotonic() >= deadline:
         raise SystemExit(96)

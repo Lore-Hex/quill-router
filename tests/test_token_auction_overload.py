@@ -3752,7 +3752,7 @@ def test_pg_report_does_not_deadlock_with_grant_then_offer_locks(
         assert started.wait(timeout=HANG)
 
         # Wait until the report transaction is blocked on the grant row lock.
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + HANG
         while time.monotonic() < deadline:
             waiting = admin_conn.execute(
                 """
@@ -3772,7 +3772,8 @@ def test_pg_report_does_not_deadlock_with_grant_then_offer_locks(
             if waiting is not None and int(waiting[0]) >= 1:
                 break
             time.sleep(0.02)
-        time.sleep(0.05)
+        else:
+            pytest.fail("the report did not wait on the grant's lock")
 
         # Ask for the offer row FOR UPDATE while the report is waiting on the grant.
         offer_locked = session.execute(
@@ -4029,7 +4030,7 @@ def test_pg_window_uses_wall_clock_when_pause_waits_for_offer_lock(
         worker.start()
         assert started.wait(timeout=HANG)
 
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + HANG
         while time.monotonic() < deadline:
             waiting = admin_conn.execute(
                 """

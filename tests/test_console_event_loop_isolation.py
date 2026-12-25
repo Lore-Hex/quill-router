@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.patience import HANG
+from tests.patience import HANG, async_until
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.console import credits as console_credits
@@ -251,11 +251,7 @@ def test_no_async_function_builds_the_mail_service_on_the_event_loop() -> None:
 
 
 async def _wait_until_started(started: threading.Event) -> None:
-    for _ in range(400):
-        if started.is_set():
-            return
-        await asyncio.sleep(0.005)
-    raise AssertionError("blocked operation never started")
+    await async_until(started.is_set, "blocked operation never started")
 
 
 async def _five_heartbeats() -> None:

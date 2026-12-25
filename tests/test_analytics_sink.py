@@ -9,9 +9,8 @@ path does.
 from __future__ import annotations
 
 import threading
-import time
 
-from tests.patience import HANG
+from tests.patience import HANG, until
 from trusted_router.analytics_sink import (
     ClickHouseAnalyticsSink,
     NullAnalyticsSink,
@@ -45,14 +44,9 @@ def _sample(**overrides: object) -> ProviderBenchmarkSample:
     return ProviderBenchmarkSample(**kwargs)  # type: ignore[arg-type]
 
 
-def _drain_sink(sink: ClickHouseAnalyticsSink, *, predicate, timeout: float = 3.0) -> None:
+def _drain_sink(sink: ClickHouseAnalyticsSink, *, predicate) -> None:
     """Wait for the worker thread to reach a state, without a fixed sleep."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if predicate(sink.stats()):
-            return
-        time.sleep(0.01)
-    raise AssertionError(f"sink never reached expected state; stats={sink.stats()}")
+    until(lambda: predicate(sink.stats()), "the sink never reached the expected state")
 
 
 # --------------------------------------------------------------------------

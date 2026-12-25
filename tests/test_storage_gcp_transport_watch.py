@@ -99,7 +99,7 @@ def _messages(caplog: Any) -> list[str]:
 
 
 def _wait_for_message(caplog: Any, prefix: str) -> str:
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + HANG
     while time.monotonic() < deadline:
         for message in _messages(caplog):
             if message.startswith(prefix):

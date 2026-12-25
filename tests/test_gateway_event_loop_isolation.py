@@ -29,7 +29,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 
-from tests.patience import HANG
+from tests.patience import HANG, async_until
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.internal.gateway import authorize_gateway
@@ -86,11 +86,7 @@ def test_authorize_gateway_does_not_block_event_loop(monkeypatch: pytest.MonkeyP
         # The loop must stay responsive enough to observe the worker thread begin
         # its blocking storage call. If authorize regressed to running storage on
         # the loop, this poll could never advance and the test would time out.
-        for _ in range(1000):
-            if started.is_set():
-                break
-            await asyncio.sleep(0.005)
-        assert started.is_set(), "authorize blocked the loop before reaching storage"
+        await async_until(started.is_set, "authorize blocked the loop before reaching storage")
 
         # Other coroutines keep making progress while the storage call is blocked.
         beats = 0

@@ -24,7 +24,7 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
 
-from tests.patience import HANG
+from tests.patience import HANG, async_until
 from tests.wallet_email_helpers import WalletMailbox
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -2408,11 +2408,7 @@ def test_slow_signup_runs_off_the_event_loop(
                 )
                 try:
                     # Wait for the store call to begin, then prove the loop is alive.
-                    for _ in range(200):
-                        if started.is_set():
-                            break
-                        await asyncio.sleep(0.01)
-                    assert started.is_set(), "signup never started"
+                    await async_until(started.is_set, "signup never started")
                     ticks = 0
                     for _ in range(5):
                         await asyncio.sleep(0.01)

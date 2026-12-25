@@ -1183,7 +1183,7 @@ def test_pool_exhausted_and_closed_raise_view_unavailable(env: ViewsEnv) -> None
         waiter = threading.Thread(target=wait_for_a_connection, daemon=True)
         with queue_pool.connection(timeout=10.0):
             waiter.start()
-            deadline = time.monotonic() + 30.0
+            deadline = time.monotonic() + HANG
             while queue_pool.get_stats().get("requests_waiting", 0) < 1:
                 assert waiter.is_alive(), "the waiter ended before it queued"
                 assert time.monotonic() < deadline, "the waiter never queued"
