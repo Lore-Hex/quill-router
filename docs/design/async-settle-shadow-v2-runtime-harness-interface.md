@@ -1,5 +1,9 @@
 # A3-C1 runtime harness interface, proposal version 2
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 Status: under review, offline and dormant. This document does not approve a source,
 qualify native capture, enable ingress or activate a release. The source-binding
 proposal is [process inventory](async-settle-shadow-v2-process-inventory.md).

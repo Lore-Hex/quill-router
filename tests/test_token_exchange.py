@@ -87,18 +87,18 @@ def test_soc2_observation_status_does_not_claim_an_issued_report(client: TestCli
 
 def test_enterprise_brief_is_the_supplied_december_buyer_deck() -> None:
     assert hashlib.sha256(public_routes._ENTERPRISE_BRIEF.read_bytes()).hexdigest() == (
-        "d4ef9d83f3d1c612eca510b65601e589d27b696b3e55230545dcbb9d26c12c71"
+        "0cdf40481496449e8d60384fef5072b7ad28b785f3ff49bf08d9872007f13777"
     )
 
 
 def test_brochure_copy_states_the_pdf_page_count(client: TestClient) -> None:
     pdf = public_routes._ENTERPRISE_BRIEF.read_bytes()
     pages = len(re.findall(rb"/Type\s*/Page(?![a-zA-Z])", pdf))
-    assert pages == 13
+    assert pages == 12
     soup = BeautifulSoup(client.get("/token-exchange").text, "html.parser")
     text = soup.select_one("#enterprise-brief").get_text(" ", strip=True)
     assert f"Buyer deck · {pages} pages" in text
-    assert "13-page buyer deck" in text
+    assert "12-page buyer deck" in text
 
 
 def test_original_brief_delivered_after_lead_acceptance(

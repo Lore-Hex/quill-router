@@ -208,7 +208,6 @@ def fixture_settings(**overrides: object) -> Settings:
         fastpath_edge_heartbeat_workspaces="",
         fastpath_edge_heartbeat_percent=0,
         read_only=False,
-        rate_limit_enabled=False,
         max_request_body_bytes=EDGE_HEARTBEAT_MAX_BODY_BYTES,
         request_body_read_timeout_seconds=EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS,
         fastpath_full_record=False,

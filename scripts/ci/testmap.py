@@ -1457,17 +1457,7 @@ HEAVY_ISSUE_AUTHOR = "app/github-actions"
 # Functions a map records in heavy tests' windows that cannot run in the lane:
 # what another module leaves behind in the shards' shared processes. Keyed by
 # the map's function key, so the rest of each file still counts.
-HEAVY_LEAKS: dict[str, str] = {
-    "tests/conformance/test_shadow_observation_native.py:native_liveness.<locals>.Reports.pytest_runtest_makereport": (
-        "a pytest plugin the native_liveness fixture registers, which stays registered for every later test in the "
-        "same worker; test-heavy does not run that module"),
-    "tests/shadow_observation_diagnostics.py:NativeLiveness.report": (
-        "called only by that leaked plugin in heavy tests' windows"),
-    "tests/test_async_settle_shadow_owner_stall.py:harness.<locals>.<lambda>": (
-        "the store clock the owner stall harness installs, which the services its tests start (svc.start()) keep "
-        "calling after they end, in later tests in the same worker (map run 44192448102: "
-        "test_async_settle_shadow_v2_gates.py's fixtures); test-heavy does not run that module"),
-}
+HEAVY_LEAKS: dict[str, str] = {}
 
 
 def heavy_footprint(tmap: TestMap, test_files: Iterable[str]) -> set[str]:

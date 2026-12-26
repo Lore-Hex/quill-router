@@ -1369,15 +1369,6 @@ def _media_model(model_id: str) -> bool:
     return model_id in SPEECH_MODELS or model_id in TRANSCRIPTION_MODELS
 
 
-def serve_shadow_benchmark_routes(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
-    """The OpenAI routes scripts/async_settle/shadow_benchmark.py names for its
-    measured shapes, kept whether or not the refresh has one down this hour."""
-    from scripts.async_settle.shadow_benchmark import NAMED_MODELS
-
-    for model_id in NAMED_MODELS:
-        serve_committed_route(monkeypatch, directory / model_id.replace("/", "_"), f"{model_id}@openai/prepaid")
-
-
 def serve_committed_media_routes(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
     """Every speech and transcription model's route on its one host, kept
     whether or not the refresh has that host's row down this hour. Each of

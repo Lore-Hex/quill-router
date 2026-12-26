@@ -593,6 +593,10 @@ the two was wrong: Python's comes before the rest. `what=answer_body` is an
 answer of Python's that the edge could not read. `what=owner_answer` compares
 with the front door's answer and not with Python's: its `python_status=0` is no
 failure of Python's. Then find the cause, add it to the corpus, and only then go on.
+From step 14 on the edge answers, and a difference is of the hundredth that it
+leaves to Python, of a workspace that it does not answer yet, or of an owner's
+answer: stop its answers first (`fastpath-deploy.md`, "Answering heartbeats", "To
+stop").
 
 ## Nothing compared
 
@@ -957,9 +961,10 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
   head-words, difference classes (`accept_vs_refuse`, `refuse_vs_accept`,
   `refusal_status`, `refusal_reason`, `seq`, `cap_micro`, `running_micro`,
   `clamped_running`, `answer_body`), and sub-reasons.
-- `fastpath edge heartbeats total: metric=edge_heartbeats process=<hex> last=<0|1> at_ms=<epoch> totals={...} held_back={}`:
+- `fastpath edge heartbeats total: metric=edge_heartbeats process=<hex> last=<0|1> at_ms=<epoch> totals={...} held_back={...}`:
   cumulative per-process totals written whole once a minute (also when quiet,
-  `totals={}`) and with `last=1` once its last heartbeat drains; read by
+  `totals={}`), with those of step 14's hundredth among them in `held_back`, and
+  with `last=1` once its last heartbeat drains; read by
   `scripts/fastpath/comparison_day.py --of edge_heartbeat`.
 - `fastpath.heartbeat_differs authorization_id=<id> seq=<n> what=<class> edge_status=<n> edge_reason=<word> python_status=<n> python_reason=<word> trace=<id>[ reread=failed]`:
   one ERROR line per heartbeat where the edge's pre-owner verdict differed

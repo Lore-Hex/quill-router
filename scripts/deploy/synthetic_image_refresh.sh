@@ -175,14 +175,3 @@ if [ "$migrated_operator_identities" -eq 1 ]; then
 else
   log "synthetic image refresh complete; identities, networks, and secrets unchanged"
 fi
-
-# Opt-in cohort: refresh image only when already provisioned. No creation,
-# configuration reconciliation, or absence warning on the release path.
-IFS=',' read -ra shadow_regions <<<"${TR_SYNTHETIC_MONITOR_REGIONS:-us-central1,europe-west4}"
-for shadow_region in "${shadow_regions[@]}"; do
-  [ -n "$shadow_region" ] || continue
-  shadow_job="trusted-router-async-settle-shadow-probe-${shadow_region}"
-  if gc run jobs describe "$shadow_job" --region "$shadow_region" >/dev/null 2>&1; then
-    redact_addresses --stderr gc run jobs update "$shadow_job" --region "$shadow_region" --image "$IMAGE" --quiet >/dev/null
-  fi
-done

@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 16,
+    "model_count": 17,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 32,
+    "route_count": 34,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 5,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -872,6 +872,15 @@
     "route_mode": "Prepaid",
     "slug": "relace"
   },
+  "river": {
+    "card_version": 2,
+    "model_count": 10,
+    "name": "River AI",
+    "privacy": "Policy documented",
+    "route_count": 10,
+    "route_mode": "Prepaid",
+    "slug": "river"
+  },
   "riverflow": {
     "card_version": 2,
     "model_count": 0,
@@ -970,6 +979,15 @@
     "route_count": 21,
     "route_mode": "Prepaid",
     "slug": "streamlake"
+  },
+  "subquadratic": {
+    "card_version": 2,
+    "model_count": 3,
+    "name": "Subquadratic",
+    "privacy": "Policy documented",
+    "route_count": 3,
+    "route_mode": "Prepaid",
+    "slug": "subquadratic"
   },
   "telluvian": {
     "card_version": 2,
