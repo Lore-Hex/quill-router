@@ -855,7 +855,8 @@ class FrontDoorClient:
 
 def _is_unpublished(path: str, answer: dict[str, Any]) -> bool:
     """Whether it is a settle that failed since its front door could not publish
-    it. Any other answer that says so is malformed, and its reader refuses it."""
+    it. No other answer is sent on for saying so: what it means is its reader's
+    to say."""
     if path != "/v1/settle" or answer.get("Unpublished") is not True:
         return False
     try:

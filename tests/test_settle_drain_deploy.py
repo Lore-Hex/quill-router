@@ -137,11 +137,9 @@ CELLS = "TR_FASTPATH_CELLS"
 TWO_CELLS = "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20"
 
 
-def test_the_worker_asks_the_cells_that_the_routers_ask(monkeypatch):
+def test_the_worker_asks_the_cells_that_the_routers_ask():
     """Its own region's first, whichever way the router's own go. No setting of
     the plan names that region: the worker runs where routers are first made."""
-    monkeypatch.delenv("TR_SERVING_REGION", raising=False)
-    monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
     assert tuple(CONFIG["OPTIONAL_COPIED_CELLS"]) == (CELLS,)
     both = ["10.128.0.0/20", "10.150.0.0/20"]
     many = [f"region-{i}=10.{i}.0.0/20" for i in range(1, 12)]
@@ -152,10 +150,10 @@ def test_the_worker_asks_the_cells_that_the_routers_ask(monkeypatch):
             revision["spec"]["containers"][0]["env"].append({"name": CELLS, "value": listed})
         plan = worker_plan(revision)
         assert plan["env"][CELLS] == (listed or "")
-        cfg = Settings(
-            sentry_dsn="https://public@example.com/1",
-            **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
-        )
+        given = {env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()}
+        assert "serving_region" not in given
+        # As with nothing that sets it, whatever this test's own environment says.
+        cfg = Settings(sentry_dsn="https://public@example.com/1", serving_region="", **given)
         assert [str(cell) for cell in cfg.fastpath_cells_to_ask] == asked
 
 

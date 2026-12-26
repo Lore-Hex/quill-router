@@ -227,9 +227,9 @@ has it.
    a release with this rule: an older auditor or stager takes a marked message
    for a record that it cannot place, and pages. Python also takes an answer that says a
    publish failed for a failure of that front door, and asks the next. It keeps
-   its list of front doors for up to 30 seconds. When a whole cell withdraws, a
-   call in that time can spend both its tries there, and is then answered as
-   when two nodes die today.
+   its list of front doors for up to 30 seconds, and for longer while it cannot
+   read the member table. When a whole cell withdraws, a call in that time can
+   spend both its tries there, and is then answered as when two nodes die today.
 7. **Two settings, and not one.** *Which edge admits* is in the policy of each
    region, and us-east4's allows its own edge from the first day. That lets
    nobody in by itself: until step 10 no balancer leads to that edge, and the

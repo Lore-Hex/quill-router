@@ -385,6 +385,16 @@ def test_the_response_verifies_for_the_planes_edge(key) -> None:
             expected_plane=plane_of(settings), expected_aud="tr-other")
 
 
+@pytest.mark.parametrize("cells", ["", "us-central1=10.128.0.0/20"])
+def test_a_region_on_trial_stays_in_the_edges_policy(key, cells: str) -> None:
+    """Its own edge admits from the first day, while no control plane asks its
+    cell (docs/design/fast-admission-regions.md, section 5 rule 7)."""
+    settings = _settings(key, fastpath_pilot_regions="us-east4,us-central1", fastpath_cells=cells)
+    assert settings.fastpath_admission_region_ids == ({"us-central1"} if cells else {"us-central1", "us-east4"})
+    publication = _publisher(settings, Clock(T0), store=DurableStore()).current()
+    assert json.loads(publication.body)["fastpath_pilot_regions"] == ["us-central1", "us-east4"]
+
+
 def test_the_body_carries_every_live_fact(key) -> None:
     monitor = "sk-tr-v1-synthetic-monitor-for-tests"
     settings = _settings(

@@ -248,14 +248,12 @@ def test_the_first_cells_front_doors_are_asked_and_in_turn(cells: tuple[str, ...
 
 
 def test_a_member_is_of_the_cell_that_the_nodes_take_it_for() -> None:
-    """fastpath/internal/ring/cell_test.go: the same addresses, and the same are in the range."""
-    source = (Path(__file__).resolve().parents[1] / "fastpath" / "internal" / "ring" / "cell_test.go").read_text(encoding="utf-8")
-    (listed,) = re.findall(r"for _, address := range \[\]string\{(.*?)\} \{", source, re.S)
-    (found,) = re.findall(r"want := \[\]string\{(.*?)\};", source)
-    (cell,) = re.findall(r'Range: netip\.MustParsePrefix\("(.*?)"\)', source)
-    addresses = re.findall(r'"(.*?)"', listed)
-    assert len(addresses) == 15
-    assert [address for address in addresses if fd._is_in(address, ipaddress.IPv4Network(cell))] == re.findall(r'"(.*?)"', found)
+    """The cases that the nodes' own test reads too (fastpath/internal/ring/cell_test.go)."""
+    cases = json.loads((Path(__file__).resolve().parents[1] / "fastpath" / "testdata" / "cell_members_v1.json").read_text(encoding="utf-8"))
+    cell = ipaddress.IPv4Network(cases["range"])
+    assert {member["within"] for member in cases["members"]} == {True, False}
+    for member in cases["members"]:
+        assert fd._is_in(member["address"], cell) is member["within"], member
 
 
 def test_a_cell_with_no_front_door_left_is_followed_by_the_next() -> None:
@@ -853,8 +851,9 @@ def test_a_settle_that_no_other_front_door_answers_in_time_is_failed(
     _every_permit_comes_back(client)
 
 
-def test_a_settle_that_failed_for_another_reason_is_not_sent_to_another_front_door() -> None:
-    failed, other = _Door({"/v1/settle": {"Status": "failed"}}), _Door({"/v1/settle": SETTLE_WON})
+@pytest.mark.parametrize("said", [{}, {"Unpublished": False}], ids=["left out", "false"])
+def test_a_settle_that_failed_for_another_reason_is_not_sent_to_another_front_door(said: dict[str, Any]) -> None:
+    failed, other = _Door({"/v1/settle": {"Status": "failed", **said}}), _Door({"/v1/settle": SETTLE_WON})
     client = _client({"10.0.0.1:8080": failed, "10.0.0.2:8080": other})
     assert _settle(client).status == fd.FAILED
     assert other.seen == [] and client._breakers["10.0.0.1:8080"].failures == 0
