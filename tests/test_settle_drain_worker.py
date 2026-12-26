@@ -40,7 +40,7 @@ PINS = dict(settle_outbox_poll_interval_seconds=1, settle_outbox_pass_budget_sec
 
 
 @pytest.fixture(autouse=True)
-def leases_and_reads_stand_still(monkeypatch, shadow_deadline_clock):
+def leases_and_reads_stand_still(monkeypatch, deadline_clock):
     """A row's lease is written and checked by the UTC clock, and a health read
     has 500 ms of the store's clock. In this file only a test moves either: a
     slow runner ends neither. The test's own monkeypatch, so that what a test
@@ -411,6 +411,10 @@ def test_existing_surfaces_match_main_inventory(surface, enabled):
     delta = json.loads((Path(__file__).parent / "fixtures/retired_creator_route_delta.json").read_text())
     assert delta["base_revision"] == "43f8cf6e73c999bc2140147e854f2ff96b2f124b"
     app = create_app(inventory_settings(surface, enabled), configure_store_arg=False, init_observability=False)
+    # The settlement shadow's startup latch was removed with it (2026-12-25).
+    pinned = frozen[f"{surface}/{enabled}"]
+    for name in ("async_settle_shadow_startup", "async_settle_shadow_startup_begin"):
+        pinned["state"].remove(name)
     # The public feed is retired; compare the actual routes without substituting a stub.
     assert frozen["removed_public_routes"] == ["/ai-iq/models.json"]
     assert all(path not in frozen["removed_public_routes"] for path, _ in effective_routes(app))
@@ -427,7 +431,7 @@ def test_existing_surfaces_match_main_inventory(surface, enabled):
                      activity_tags=surface in {"combined", "control"},
                      request_billing=surface in {"combined", "control"},
                      pool_orders=surface in {"combined", "control"},
-                     wallet_email_verify=surface in {"combined", "control"}) == frozen[f"{surface}/{enabled}"]
+                     wallet_email_verify=surface in {"combined", "control"}) == pinned
 
 
 def test_worker_surface_excludes_every_other_starter(monkeypatch):
@@ -435,9 +439,7 @@ def test_worker_surface_excludes_every_other_starter(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("unrelated worker initialization")
     for module in ["speculation_shadow", "routing_snapshot_publisher", "edge_policy_publisher",
-                   "async_settle_admission_refresh", "async_settle_memory",
-                   "async_settle_shadow", "async_settle_shadow_cohort_runtime",
-                   "async_settle_shadow_health", "async_settle_shadow_startup_harness"]:
+                   "async_settle_admission_refresh", "async_settle_memory"]:
         monkeypatch.setattr(f"trusted_router.services.{module}.install", forbidden)
     for name in ["init_sentry", "init_axiom", "create_analytics_sink", "report_refused_manifest_rows",
                  "validate_auto_model_order", "register_http_middleware", "StageDPolicyResolver"]:
@@ -813,10 +815,23 @@ def test_claim_past_the_pass_budget_is_released_and_reclaimable_at_once(fake_sto
     assert reclaimed.authorization_id == "fast-0"
 
 
+REMOVED_SHADOW_INSTALLS = '''
+if settings.effective_async_settle_shadow_policy() == "shadow-v2" and settings.async_settle_shadow_workspace_ids and not settings.async_settle_enabled:
+    from trusted_router.services.async_settle_shadow_health import install as install_shadow_health
+    install_shadow_health(app, settings, typed_billing_store(STORE))
+    _v2_install_hook(app, settings, typed_billing_store(STORE), next(iter(settings.async_settle_shadow_workspace_ids)))
+elif settings.async_settle_shadow_workspace_ids and not settings.async_settle_shadow_policy:
+    from trusted_router.services.async_settle_shadow import install as install_settle_shadow
+    install_settle_shadow(app, settings, typed_billing_store(STORE))
+from trusted_router.services.async_settle_shadow_startup_harness import install as install_startup_harness
+install_startup_harness(app, settings)
+'''
+
+
 def test_existing_factory_code_matches_frozen_main_below_worker_branch():
-    # Covers every combination of shadow v1/v2 and other gated installers,
-    # beyond the concrete on/off inventories. Only the early worker branch
-    # differs from the pinned main factory; no existing surface code moved.
+    # Covers every combination of gated installers, beyond the concrete on/off
+    # inventories. Only the early worker branch differs from the pinned main
+    # factory; no existing surface code moved.
     frozen = json.loads((Path(__file__).parent / "fixtures/settle_drain_surface_inventory.json").read_text())
     node = ast.parse(inspect.getsource(create_app)).body[0]
     node.body = [statement for statement in node.body if not (
@@ -948,6 +963,15 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     noted, = [s for s in validation.body if ast.unparse(s)
               == "note_refusal(request, 400, ErrorType.BAD_REQUEST, lambda: schema_site(first))"]
     validation.body.remove(noted)
+    # And the settlement shadow's installs, removed on 2026-12-25: put back where
+    # they were, they give the pinned factory, so nothing else went with them.
+    serving, = [s for s in node.body if isinstance(s, ast.If)
+                and any("install_admission_refresh(app, settings)" in ast.unparse(b) for b in s.body)]
+    assert ast.unparse(serving.body[-1]) == "install_admission_refresh(app, settings)"
+    observers, latch, install_latch = ast.parse(REMOVED_SHADOW_INSTALLS).body
+    serving.body.append(observers)
+    after = node.body.index(serving) + 1
+    node.body[after:after] = [latch, install_latch]
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 

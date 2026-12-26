@@ -285,6 +285,8 @@ _SLOW_REASONING_MARKERS = (
     "/o1",
     "/o3",
     "/o4",
+    # Thinks before its first word, though its name does not say so.
+    "abliterate-0.3-clever",
 )
 _FAST_MARKERS = ("flash-lite", "haiku", "cerebras/", "groq/", "fast")
 

@@ -126,6 +126,17 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://api.lithosai.cloud/v1/models":
         assert _env_names == ("LITHOS_API_KEY",)
         return {"data": [{"id": "zai-org/GLM-5.3"}]}
+    if url == "https://api.river.ai/v1/models":
+        assert _env_names == ("RIVER_API_KEY",)
+        return {"data": [{"id": "GLM-5.3"}]}
+    if url == "https://api.subq.ai/v1/models":
+        assert _env_names == ("SUBQ_API_KEY",)
+        return {"data": [
+            {"id": "subq-savant-1.4"},
+            {"id": "subq-savant-latest"},
+            {"id": "subq-snap-1.1"},
+            {"id": "subq-snap-1.3"},
+        ]}
     if url == "https://api.doubleword.ai/v1/models?include=pricing":
         assert _env_names == ("DOUBLEWORD_API_KEY",)
         return {"data": [{"id": "moonshotai/Kimi-K3.1-Pro"}, {"id": "batch/only", "tariffs": [

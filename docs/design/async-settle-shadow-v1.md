@@ -1,5 +1,9 @@
 # PR F2 — async-settle shadow comparator
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 Status: **design appendix, round 3, 2026-10-06; dormant implementation required**.
 This implements the measurement plan in
 `docs/design/async-settle-outbox-v1.md:794` (§8) and its row F at line 837.

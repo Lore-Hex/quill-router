@@ -114,6 +114,22 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "greenference": ProviderBrand("https://greenference.com/"),
     "hetzner": ProviderBrand("https://www.hetzner.com/ai/inference-api/"),
     "lithosai": ProviderBrand("https://www.lithosai.com/"),
+    "river": ProviderBrand(
+        "https://river.ai/",
+        description="OpenAI-compatible inference for open-weight chat, reasoning, tool-calling and multimodal models.",
+        resources=(("Console", "https://console.river.ai/"),
+                   ("Public pricing API", "https://console.river.ai/api/public/pricing"),
+                   ("API terms", "https://console.river.ai/terms"),
+                   ("Service status", "https://status.river.ai/")),
+    ),
+    "subquadratic": ProviderBrand(
+        "https://subq.ai/",
+        description="Long-context SubQ Savant reasoning models and SubQ Snap decision models.",
+        resources=(("Models and pricing", "https://docs.subq.ai/using-the-api/models/"),
+                   ("Data retention", "https://docs.subq.ai/using-the-api/data-retention/"),
+                   ("Decisions API", "https://docs.subq.ai/endpoints/decisions-api/"),
+                   ("Rate limits", "https://docs.subq.ai/using-the-api/rate-limits/")),
+    ),
     "doubleword": ProviderBrand(
         "https://doubleword.ai/",
         resources=(("Realtime API", "https://docs.doubleword.ai/inference-api/realtime-inference"),

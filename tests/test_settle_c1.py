@@ -409,6 +409,7 @@ def test_http_and_all_state_differential(
 
     import uuid
     from itertools import count
+    from types import SimpleNamespace
 
     from tests.fakes.spanner import make_fake_store
     from tests.test_settle_outbox_drain import (
@@ -418,7 +419,7 @@ def test_http_and_all_state_differential(
         _client,
         _settle_json,
     )
-    from trusted_router import gateway_timing
+    from trusted_router import gateway_timing, storage_models
     from trusted_router.config import Settings
     from trusted_router.routes.internal import gateway
     from trusted_router.storage import configure_store
@@ -480,8 +481,11 @@ def test_http_and_all_state_differential(
             return impl(*args, **kwargs)
 
         with monkeypatch.context() as patch:
+            # Only the ids that the store's records take: uuid4 is every
+            # library's too, and a count that they share is no longer 1.
             ids = count(1)
-            patch.setattr(uuid, 'uuid4', lambda ids=ids: uuid.UUID(int=next(ids)))
+            patch.setattr(storage_models, 'uuid', SimpleNamespace(
+                **{**vars(uuid), 'uuid4': lambda ids=ids: uuid.UUID(int=next(ids))}))
             patch.setattr(current, 'typed_finalize_atomic', finalize)
             if scenario == 'durable_intent':
                 # A transient finalize failure after the independently committed

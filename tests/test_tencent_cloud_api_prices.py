@@ -109,11 +109,23 @@ def test_api_scheduled_model_requires_exactly_double_peak(peak: str) -> None:
         tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
 
 
-def test_api_unscheduled_model_with_peak_price_needs_review() -> None:
+def test_api_unreviewed_model_with_peak_price_is_unpriced_and_holds_back_no_other() -> None:
+    # 2026-12-15: DeepSeek-V4.1-Flash-1214 arrived with a peak price, and all of
+    # Tencent's prices stood still until its list was about to expire.
+    rows = models()
+    _, before = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    new = copy.deepcopy(model("deepseek-v4.1-flash", rows))
+    rows.append({**new, "ModelId": "deepseek-v4.1-flash-1214", "ExtraModelIds": []})
+    specs, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    assert "deepseek-v4.1-flash-1214" in specs
+    assert prices == before
+
+
+def test_api_known_model_that_gains_a_peak_price_leaves_sale() -> None:
     rows = models()
     model("hy3", rows)["ModelChargingInfo"][0]["ChargingItems"][0]["PeakPrice"] = "0.264"
-    with pytest.raises(ValueError, match="requires runtime billing support"):
-        tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    assert "hy3" not in prices and "deepseek-v4.1-flash" in prices
 
 
 @pytest.mark.parametrize("price", ["-0.1", "abc", "0.0000001"])

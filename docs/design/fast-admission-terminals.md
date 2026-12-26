@@ -1715,8 +1715,8 @@ owner's choice of 2026-12-22, and the others after it. Step 8's two took a day
 each. Each of the others' has a window of the standing comparison (§8.1). The
 gates of steps 11 and 14 are read while the last size of the step before runs:
 step 10's comparison on step 8's, and step 13's on step 12's
-(`docs/runbooks/fastpath-deploy.md`, "Marking settles", "Answering settles"
-and "Marking heartbeats").
+(`docs/runbooks/fastpath-deploy.md`, "Marking settles", "Answering settles",
+"Marking heartbeats" and "Answering heartbeats").
 
 **Match** means the synthetic match (§8.1) passes on the releases being
 gated, and then a day that counts (§8.1), in production, with no unexplained
@@ -2165,7 +2165,7 @@ reached the lease; and §4.6's pages.
 
 A comparison on a route that carries everything runs for as long as the route
 does, so since 2026-12-24 it is watched all the time, by two alerts
-(`infra/fastpath_alerts.tf`): one for each difference, and one for about two hours
+(`infra/fastpath_alerts.tf`): one for each difference, and one for about twelve hours
 without a point that says one was compared. From step 11 on, a gate or a size is read over a
 window that ends at least ten minutes before it is read, in place of a day of
 its own:
@@ -2193,7 +2193,7 @@ its own:
 A release that changes nothing on the path compared, or a node replaced, starts
 nothing again. What a window gives up is the hours of the day that are not in
 it: a fault that only those show is not seen before the step.
-`scripts/fastpath/comparison_day.py` reads a gate, and a size of step 11 or 12, over
+`scripts/fastpath/comparison_day.py` reads a gate, and a size of step 11, 12 or 14, over
 four hours or more, and refuses a shorter one. A size of step 12 is a day at
 most, since a process says its hundredth for the last 28 hours of admission
 alone.

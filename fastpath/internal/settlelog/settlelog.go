@@ -685,6 +685,19 @@ type leftRecord struct {
 	by  time.Time
 }
 
+// Reads returns an error unless subscription reads topic, both by their full
+// names. A subscription keeps the topic it was made on for good.
+func Reads(ctx context.Context, client *pubsub.Client, subscription, topic string) error {
+	got, err := client.SubscriptionAdminClient.GetSubscription(ctx, &pubsubpb.GetSubscriptionRequest{Subscription: subscription})
+	if err != nil {
+		return fmt.Errorf("settlelog: what %s reads: %w", subscription, err)
+	}
+	if got.GetTopic() != topic {
+		return fmt.Errorf("settlelog: %s reads %s, not %s", subscription, got.GetTopic(), topic)
+	}
+	return nil
+}
+
 // Subscribe opens it. maxOutstanding sets the client library's
 // MaxOutstandingMessages, which bounds only delivered, unacknowledged,
 // unexpired records inside the client; once maxExtension lapses while retained,

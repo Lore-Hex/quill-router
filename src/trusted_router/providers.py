@@ -133,6 +133,8 @@ OPENAI_COMPATIBLE_PROVIDERS: dict[str, tuple[tuple[str, ...], str]] = {
     "doubleword": (("DOUBLEWORD_API_KEY",), "https://api.doubleword.ai/v1"),
     "hetzner": (("HETZNER_API_KEY",), "https://inference.hetzner.com/v1"),
     "lithosai": (("LITHOS_API_KEY",), "https://api.lithosai.cloud/v1"),
+    "river": (("RIVER_API_KEY",), "https://api.river.ai/v1"),
+    "subquadratic": (("SUBQ_API_KEY",), "https://api.subq.ai/v1"),
     "coralbricks": (("CORALBRICKS_API_KEY",), "https://inference.coralbricks.ai/v1"),
     "boundless": (("BOUNDLESS_API_KEY",), "https://api.inference.boundless.network/v1"),
     "zro": (("ZRO_API_KEY",), "https://zro.moonmath.ai/v1"),

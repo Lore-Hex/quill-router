@@ -3065,6 +3065,8 @@ def _rotation_max_tokens(provider: str, model: str) -> int:
         for family in (
             "qwen3",
             "qwen-3",
+            "qwen4",
+            "qwen-4",
             "deepseek-v4",
             "deepseek-r1",
             "kimi-k3",
@@ -3077,6 +3079,7 @@ def _rotation_max_tokens(provider: str, model: str) -> int:
             "muse-ember",
             "mistral-large-4",
             "mistral-5",
+            "subq-savant",
         )
     ):
         return 512
@@ -3116,6 +3119,8 @@ def _rotation_omits_temperature(provider: str, model: str) -> bool:
             provider_l == "anthropic"
             and ("claude-opus-4.7" in model_l or "claude-opus-4.8" in model_l)
         )
+        # SubQ Savant rejects any temperature other than 1; omit it from probes.
+        or (provider_l == "subquadratic" and "subq-savant" in model_l)
     )
 
 

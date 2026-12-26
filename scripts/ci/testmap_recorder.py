@@ -81,8 +81,7 @@ Separate windows, each written once and inherited by the tests that use it:
       (_status_snapshot, _leaderboard_snapshot, _fleet_snapshot_cached,
       _cached_public_response, ...), measured, receipt_keys, sns_verify,
       company_affiliations, synthetic/funding.py's monitor_lookup_hash
-      (_MONITOR_HASH) and ensure_monitor_funding (_ENSURED),
-      async_settle_shadow_v2_gate_prior._resolve (_VERIFIED), the gateway's
+      (_MONITOR_HASH) and ensure_monitor_funding (_ENSURED), the gateway's
       broadcast and fast path singletons, the snapshot publishers.
       routes/public.py's _STATIC_ASSET_BYTES_BY_ROOT is filled in
       _CachedStaticFiles.__init__, at import (the app is built then): the

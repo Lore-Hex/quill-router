@@ -5,6 +5,7 @@ never writes a list of its own."""
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import runpy
@@ -15,6 +16,7 @@ from typing import Any
 import pytest
 
 from trusted_router.config import Settings
+from trusted_router.services import edge_policy_publisher
 
 ROOT = Path(__file__).resolve().parents[1]
 LISTS = ROOT / "scripts" / "deploy" / "fastpath_lists.sh"
@@ -144,12 +146,12 @@ def _every_region() -> dict[str, str]:
 
 
 def _every_region_with_the_plan_on() -> dict[str, str]:
-    """As once steps 9 to 13 have all, whichever of the switches is off now: a
+    """As once steps 9 to 14 have all, whichever of the switches is off now: a
     way back starts from there."""
     return _every_region() | {f"TR_FASTPATH_{name}": "true" for name in (
         "FULL_RECORD", "HEARTBEAT_FIELDS", "HEARTBEAT_RULES", "MARKED_SETTLES", "SETTLE_FOLLOWUPS",
         "MARKED_HEARTBEATS", "EDGE_SETTLES", "EDGE_HEARTBEATS",
-    )} | {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "100"}
+    )} | {f"TR_FASTPATH_EDGE_{of}_PERCENT": "100" for of in ("SETTLE", "HEARTBEAT")}
 
 
 def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -245,6 +247,42 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
         assert sized.fastpath_edge_settle_percent == percent and not sized.fastpath_edge_settle_workspace_ids
 
 
+@pytest.mark.parametrize("percent", [10, 50, 100])
+def test_a_size_of_step_14_is_published_with_the_settings_that_a_deploy_gives(
+    monkeypatch: pytest.MonkeyPatch, percent: int,
+) -> None:
+    """The publisher withholds the heartbeats' answers under some settings. Each
+    that it looks at is taken as rollout.sh gives it to every region, or else is
+    the default, and none of them is one that withholds: a size would then answer
+    nothing, with nothing to show for it."""
+    for name in list(os.environ):
+        if name.upper().startswith("TR_"):
+            monkeypatch.delenv(name)
+    looked_at = {f"TR_{field.upper()}" for field in re.findall(
+        r"settings\.(\w+)", inspect.getsource(edge_policy_publisher.edge_heartbeats))}
+    assert {"TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS"} < looked_at
+    script = "\n".join(
+        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
+    given = re.findall(r'"(TR_[A-Z0-9_]+)=([^"$`]*)"', script)
+    for name in looked_at:
+        # A literal, given once, or the default.
+        assert len(re.findall(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", script)) == len(
+            [value for key, value in given if key == name]) <= 1, name
+    for name, value in _every_region_with_the_plan_on().items():
+        monkeypatch.setenv(name, value)
+    for name, value in given:
+        if name in looked_at:
+            monkeypatch.setenv(name, value)
+    for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
+        monkeypatch.setenv(name, "true")
+    for of in ("SETTLE", "HEARTBEAT"):
+        monkeypatch.setenv(f"TR_FASTPATH_{of}_MARK_PERCENT", "100")
+    monkeypatch.setenv("TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", str(percent))
+    settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+    assert edge_policy_publisher.edge_heartbeats(settings) == {
+        "fastpath_edge_heartbeats": {"answer_percent": percent}}
+
+
 @pytest.mark.parametrize(
     ("step", "marks", "refused"),
     [
@@ -266,9 +304,12 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
     for name in list(os.environ):
         if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
             monkeypatch.delenv(name)
-    # Step 11's own stop is no "false".
-    stopped = {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES": ""}
-    assert off.isdisjoint(stopped) or set(stopped) < off
+    # Steps 11 and 14 have stops of their own, which are no "false".
+    stopped = {f"TR_FASTPATH_EDGE_{of}_{what}": value for of in ("SETTLE", "HEARTBEAT")
+               for what, value in (("PERCENT", "0"), ("WORKSPACES", ""))}
+    for of in ("SETTLE", "HEARTBEAT"):
+        its = {name for name in stopped if of in name}
+        assert its < off or off.isdisjoint(its)
     for name, value in _every_region_with_the_plan_on().items():
         monkeypatch.setenv(name, stopped.get(name, "false") if name in off else value)
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
