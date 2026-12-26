@@ -1154,6 +1154,7 @@ admission rollback, through the same frozen-money apply and resolution helpers.
 | Setting (`TR_` environment prefix) | Default | Meaning and read point |
 |---|---:|---|
 | `async_settle_decide_route` | false | Permit ordinary `decide` ticket issuance and async acceptance; never gates frozen apply. |
+| `async_settle_image_input` | false | Give a chat or responses request a ticket when its `input_modalities` name nothing but text and images; off, any `input_modalities` keep one from it. Read at authorize, and by the edge in its policy. |
 | `settle_outbox_fast_drain_enabled` | false | Select fast pass at the drain entry; required by the callable warm loop. |
 | `settle_outbox_poll_interval_seconds` | 300 | Warm-loop interruptible start-to-start poll interval; unused in legacy mode. |
 | `settle_outbox_health_publish_interval_seconds` | 2 | Fleet publisher cadence; validated positive and at most `CACHE_SECONDS=5`. Fast mode only. |

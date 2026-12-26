@@ -133,8 +133,8 @@ func TestTheLeasedAnswerGate(t *testing.T) {
 	}
 	t.Logf("%d leased answers, %d overlap passes, %d outside admission, %d without the header", leased, overlap,
 		outside, plain)
-	// 63 answered async-v1 goldens and the one without the header.
-	if leased != 4*63 || overlap != 2*63 || outside != 2*63 || plain != 8 {
+	// 73 answered async-v1 goldens and the one without the header.
+	if leased != 4*73 || overlap != 2*73 || outside != 2*73 || plain != 8 {
 		t.Fatalf("leased %d, overlap %d, outside %d, plain %d: not the goldens' counts", leased, overlap, outside, plain)
 	}
 }
@@ -589,10 +589,11 @@ func TestTheShadowComparesATicketWantedAnswerWithPythonsAnswerLessItsTicket(t *t
 		}
 		compared++
 	}
-	// The ticketed goldens answered from a fresh insert: four that are not
+	// The ticketed goldens answered from a fresh insert: five that are not
 	// eligible (plain, a stream, one with a request-log id, one leased on
-	// the overlap list) and the two eligible ones (plain and a stream).
-	if compared != 6 {
+	// the overlap list, one with an image) and the four eligible ones (plain
+	// and a stream, each without an image and with one).
+	if compared != 9 {
 		t.Fatalf("%d ticketed goldens compared", compared)
 	}
 }
