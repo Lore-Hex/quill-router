@@ -143,7 +143,7 @@ def test_the_log_names_the_price_fields_of_a_list_and_no_value(caplog: pytest.Lo
     rows = [
         {"id": "one", "pricing": {"prompt": "0.1717"}, "decorated": 1, "rate_limit": 2},
         {"id": "two", "offers": [{"inputPrice": 1717, "cost_per_token": 1717, "USD": 1717}]},
-        {"price of 1717": 1717},  # Not a name: the log takes no text of a provider's.
+        {"price_of 1717": 1717},  # Not a name: the log takes no text of a provider's.
     ]
 
     def serve(req: httpx.Request) -> httpx.Response:
