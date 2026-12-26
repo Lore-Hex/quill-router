@@ -101,16 +101,18 @@ A percent above 0 is refused unless every workspace is marked for its streams
 
 ## 5. Order
 
-Readers first. The first release of the nodes and routers can read such a row and
-such a policy and write neither: `billing_pricing_snapshot`, `not_admitted_so`,
-the heartbeat's and the reaper's condition, `parseOpenMarkedRow`, `frozen` and
-`holdCandidates` of the auditor, the policy's three members. In it `lease_mark`
-and `Staged.Finish` ask whether the row is a stream's before they mark it as one.
+Readers first. The first change can read such a row and writes none:
+`billing_pricing_snapshot`, `not_admitted_so`, the heartbeat's and the reaper's
+condition, `parseOpenMarkedRow`, `frozen` and `holdCandidates` of the auditor. In
+it `lease_mark` and `Staged.Finish` ask whether the row is a stream's before they
+mark it as one.
 Without that, a row that only has frozen prices would be marked at once, since
 every workspace is, and with the second mark from step 12 on.
 
-The writers follow in the next change, off. Then, each in production before the
-next, and none before step 11 answers for all:
+The writers follow in the next change, off, with the settings and the policy's three
+members. A node refuses a policy with a member that it does not know, so no setting
+goes on before every node and every router runs a release with both changes. Then,
+each in production before the next, and none before step 11 answers for all:
 
 1. a tenth, a half, all of the percent, the edge comparing every settle that has a
    ticket;
