@@ -271,6 +271,10 @@ class ProviderPricingResult:
     price_index_model_ids: frozenset[str] | None = None
     # Per-model manifest holds also appear in the held-price alert section.
     price_holds: dict[str, str] = field(default_factory=dict)
+    # Models whose test request showed a broken promise (an answer from the wrong
+    # region or model), not a slow moment. One such test takes a live route off
+    # sale; any other failure needs manifest.CANARY_FAILURES_BEFORE_HOLD in a row.
+    broken_promises: frozenset[str] = frozenset()
 
 
 def read_stale_provider_manifest(
