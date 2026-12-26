@@ -61,12 +61,17 @@ func withStrictMode(c authorizeCase, mode string) authorizeCase {
 // the key's estimate on the key (its strict hold) and Go's holds nothing on
 // it. The key Python 402s for a missing row or a mirrored limit passes under
 // every mode, as do the key with two usage shards Python answers 500 and a
-// strict key with a lifetime limit.
+// strict key with a lifetime limit. The limitless key's stream (section 10)
+// is an uncapped key's with the policy's fastpath_strict_streams, Stage D's
+// reason ok, and without it passes at Stage D under enforce, as Python keeps
+// it out; with the member its request that does not stream is not_streaming.
 func TestTheStrictGoldensUnderEachMode(t *testing.T) {
 	f := authorizeGoldens(t)
 	shadow, enforce := routingsnapshot.StrictKeysShadow, routingsnapshot.StrictKeysEnforce
 	const limitless, noRow, mirrored, capped, sharded = "pass:key.budget_strict", "pass:key.budget_strict:no_row",
 		"pass:key.budget_strict:mirror_limit", "pass:key.key_cap:strict", "pass:key.budget_strict:two_shards"
+	const stream, streamDisabled = "pass:key.budget_strict:stream", "pass:key.budget_strict:stream_disabled"
+	const notStreaming = "pass:key.budget_strict:not_streaming"
 	for _, v := range []struct {
 		name, mode, pass string
 		decided          bool
@@ -86,6 +91,15 @@ func TestTheStrictGoldensUnderEachMode(t *testing.T) {
 		{capped, "", PassKeyCap, false},
 		{capped, shadow, PassKeyCap, false},
 		{capped, enforce, PassKeyCap, false},
+		{stream, "", PassKeyBudgetStrict, false},
+		{stream, shadow, PassKeyBudgetStrict, true},
+		{stream, enforce, "", true},
+		{streamDisabled, "", PassKeyBudgetStrict, false},
+		{streamDisabled, shadow, PassKeyBudgetStrict, false},
+		{streamDisabled, enforce, PassStreamStageD + "stage_d_disabled", false},
+		{notStreaming, "", PassKeyBudgetStrict, false},
+		{notStreaming, shadow, PassKeyBudgetStrict, true},
+		{notStreaming, enforce, "", true},
 	} {
 		c := withStrictMode(authorizeCaseNamed(t, v.name), v.mode)
 		label := v.name + "@" + v.mode
@@ -106,8 +120,15 @@ func TestTheStrictGoldensUnderEachMode(t *testing.T) {
 			t.Fatalf("%s: the golden holds no unleased 200 of Python's", label)
 		}
 		dec := d.ForShadow()
-		if !dec.StrictLimitless || dec.Input.StageDReason != "stage_d_disabled" {
-			t.Errorf("%s: strict %v, Stage D %q", label, dec.StrictLimitless, dec.Input.StageDReason)
+		stageD := "stage_d_disabled"
+		switch v.name {
+		case stream:
+			stageD = "ok"
+		case notStreaming:
+			stageD = "not_streaming"
+		}
+		if !dec.StrictLimitless || dec.Input.StageDReason != stageD {
+			t.Errorf("%s: strict %v, Stage D %q, want %q", label, dec.StrictLimitless, dec.Input.StageDReason, stageD)
 		}
 		if dec.Estimate != s.Estimate || dec.Reservation != s.Reservation || dec.Identity.Fingerprint != s.Fingerprint ||
 			dec.Identity.Scope != s.IdempotencyScope {

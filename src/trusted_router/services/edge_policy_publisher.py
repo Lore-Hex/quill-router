@@ -286,6 +286,7 @@ def settings_facts(
             **edge_leased(settings),
             **({"decide_route": True}
                if settings.fastpath_edge_hosted_decide in ("shadow", "on") and settings.async_settle_decide_route else {}),
+            **({"image_input": True} if settings.async_settle_image_input else {}),
         },
         # Optional, published only when not off (docs/design/
         # fast-admission-e2-key-windows.md section 5): the default body stays
@@ -312,6 +313,10 @@ def settings_facts(
         # hold (docs/design/fast-admission-streams.md section 12.4, PR 4).
         # Absent otherwise, so the default body stays byte-identical.
         **({"fastpath_stream_ceiling": True} if settings.fastpath_stream_ceiling else {}),
+        # Optional, published only while a strict key with no limit may stream
+        # on a lease (docs/design/fast-admission-e2-strict-keys.md section
+        # 10). Absent otherwise, so the default body stays byte-identical.
+        **({"fastpath_strict_streams": True} if settings.fastpath_strict_streams else {}),
         **settle_marks(settings),
         **heartbeat_marks(settings),
         **edge_settles(settings, runtime),

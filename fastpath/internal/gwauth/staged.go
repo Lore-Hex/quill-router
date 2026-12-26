@@ -168,7 +168,7 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 	// the first, when the workspace is marked for heartbeats and the
 	// authorization is not held back at step 12.
 	mark := ""
-	if in.MarksSettles && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepSettles) {
+	if in.MarksSettles && in.StageDReason == StageDOK && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepSettles) {
 		mark = marks.Settles
 		if in.MarksHeartbeats && !marks.HeldBack(in.AuthorizationID, marks.StepHeartbeats) {
 			mark = marks.SettlesAndHeartbeats
