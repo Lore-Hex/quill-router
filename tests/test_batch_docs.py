@@ -130,6 +130,12 @@ def test_batch_docs_publish_drop_in_contract(client: TestClient) -> None:
         "/v1/messages",
         "/v1/embeddings",
     ]
+    assert [_words(entry) for entry in endpoints.select("p")] == [
+        "Streaming is not available inside a batch. Embedding batches accept text, text arrays, "
+        "token arrays, and arrays of token arrays. input_type, multimodal embedding inputs, and "
+        "provider preferences are rejected before the job is created. The one exception is "
+        "provider.min_privacy, which a request of a sealed embedding batch may set."
+    ]
     assert "Keep endpoint and model before requests" in response.text
     assert "Use the provider's real Batch API" in response.text
 
@@ -324,6 +330,38 @@ def test_batch_docs_are_discoverable(client: TestClient) -> None:
     assert "<loc>https://trustedrouter.com/docs/batch</loc>" in client.get("/sitemap-core.xml").text
 
 
+def test_who_can_see_your_data_tells_sealed_batches_from_unsealed_ones(client: TestClient) -> None:
+    response = client.get("/who-can-see-your-data")
+    assert response.status_code == 200
+    section = _section(
+        BeautifulSoup(response.text, "html.parser"), "Batch has a different retention boundary"
+    )
+    assert [_words(entry) for entry in section.select("p")][:2] == [
+        "Batch is opt-in and retains encrypted artifacts. Each stored part becomes eligible for "
+        "automatic deletion 30 days after it was written. Batch does not have the same "
+        "zero-retention property as ordinary inference. For an unsealed batch, the storage "
+        "boundary depends on GCP KMS, Cloud Storage, and the project's IAM administration.",
+        "A sealed batch is end-to-end encrypted. The Python, JavaScript, or Go SDK encrypts each "
+        "request on your machine, a confidential provider runs it by default, and each answer "
+        "comes back encrypted to your key. No cloud key service can release its keys. A request "
+        "can allow other providers. If it goes to one that is not confidential, that provider "
+        "sees the request and its answer, and TrustedRouter may be able to see them through its "
+        "account with that provider.",
+    ]
+
+
+def test_the_docs_index_and_the_page_descriptions_name_encrypted_batches(client: TestClient) -> None:
+    index = client.get("/docs").text
+    assert (
+        "Submit OpenRouter-compatible inline batches through the attested gateway, or send "
+        "end-to-end encrypted batches with an SDK."
+    ) in index
+    assert "limits, encrypted retention, and end-to-end encrypted batches" in index
+    page = client.get("/docs/batch").text
+    assert "TrustedRouter gateway, or send end-to-end encrypted batches with an SDK." in page
+    assert "Submit inline batches and poll their results, or send end-to-end encrypted batches." in page
+
+
 def test_public_privacy_and_legal_pages_scope_batch_retention(client: TestClient) -> None:
     security = client.get("/security")
     assert security.status_code == 200
@@ -462,9 +500,10 @@ SEALED_CARDS = {
         "and nothing is charged for it.",
         'To allow other providers, set provider.min_privacy in the request\'s body: "zdr" for any '
         'that keeps nothing, "open" for any at all. The request\'s other routing preferences still '
-        "apply. A provider that is not confidential sees that request and its answer, and "
-        "TrustedRouter may be able to see them through its account with that provider. An encrypted "
-        "Pool order takes no provider preferences. It always runs on confidential routes.",
+        "apply. If a request goes to a provider that is not confidential, that provider sees the "
+        "request and its answer, and TrustedRouter may be able to see them through its account with "
+        "that provider. An encrypted Pool order takes no provider preferences. It always runs on "
+        "confidential routes.",
         "For now, Privatemode gets no encrypted request, and NEAR AI gets none for GLM 5.3 Flash. If "
         "these exclusions leave no eligible provider for a request outside Pool, its answer is an "
         "error with the code sealed_route_unavailable, and nothing is charged for it.",
