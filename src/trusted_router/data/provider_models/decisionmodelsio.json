@@ -305,7 +305,7 @@
       "status": 1,
       "id": "decisionmodelsio/s1-pro-3",
       "upstream_id": "s1-pro-3",
-      "retirement_at": "2026-11-30T23:00:00Z",
+      "retirement_at": "2027-01-27T23:00:00Z",
       "replacement_model_id": "decisionmodelsio/s1-pro",
       "context_length": 16384,
       "supported_features": [],

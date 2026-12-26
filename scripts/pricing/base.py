@@ -885,9 +885,9 @@ def reconcile_manifest_tombstones(
         # boundary. Treating it as sticky kept reviewed IDs dark after their
         # System One canary passed.
         BASETEN_SYSTEMONE_HOLD_REASON,
-        # Code-owned in the same way: provider_contracts names the Decision
-        # Models IDs sold outside its s1- family, and their reader reapplies
-        # this hold to every other one at the final manifest boundary.
+        # Also code-owned: their reader held every Decision Models ID outside
+        # s1- until 2026-12-26. No reader sets it now, so rows that still carry
+        # it are judged by price and test request like any other.
         "decision-model-namespace-unsupported",
     }
     today = missing_date or datetime.now(UTC).date().isoformat()

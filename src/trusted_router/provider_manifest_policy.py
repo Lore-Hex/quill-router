@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import (
-    DECISION_MODELS_TEXT_ROUTES,
+    DECISION_MODELS_PROVIDERS,
     DEEPINFRA_DECISIONS,
     DEEPSEEK_FLASH_1214,
     KEV_DECISION,
@@ -21,6 +20,7 @@ from trusted_router.provider_contracts import (
     SUBQ_SNAP_NATIVE,
     TINFOIL_DECISIONS,
     baseten_systemone_model_reviewed,
+    decision_models_id,
 )
 
 # Every provider whose live scraper can fall back to a committed manifest is
@@ -182,10 +182,11 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
     return (
         isinstance(model_id, str)
         and (
-            re.fullmatch(r"decisionmodelsio(?:-eu)?/[a-z0-9]+(?:-[a-z0-9]+)*", model_id) is not None
-            or (model_id in DECISION_MODELS_TEXT_ROUTES
-                and row.get("upstream_id") == DECISION_MODELS_TEXT_ROUTES[model_id]
-                and row.get("input_modalities") == ["text"] and image_price is None)
+            (model_id.partition("/")[0] in DECISION_MODELS_PROVIDERS
+                and model_id == decision_models_id(model_id.partition("/")[0], row.get("upstream_id"))
+                # The gateway takes an image for s1-vision alone.
+                and (row.get("routable") is False or row.get("input_modalities") == ["text"]
+                     or row.get("upstream_id") == "s1-vision"))
             or rune
             or (model_id == NEAR_SAGE2 and row.get("upstream_id") == NEAR_SAGE2
                 and row.get("input_modalities") == ["text"] and row.get("output_modalities") == ["decision"]

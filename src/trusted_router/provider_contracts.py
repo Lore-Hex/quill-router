@@ -1,5 +1,7 @@
 """Pinned provider contract identifiers shared by runtime and refresh code."""
 
+import re
+
 PEANUT_ID = "hixtube/peanut"
 PEANUT_NATIVE = "vertex-0.6-15m-instruct-q4-0"
 PEANUT_ENDPOINT = f"{PEANUT_ID}@trustedrouter/prepaid"
@@ -378,9 +380,11 @@ TINFOIL_DECISIONS = {
     "tinfoil/decision-medium": "vllm-sr/d3-flash",
     "tinfoil/decision-large": "vllm-sr/d3",
 }
-# Models we sell from Decision Models outside its own s1- family, by native id.
-# Text only: a request with an image costs about seven times as much there.
-DECISION_MODELS_TEXT_ROUTES = {"decisionmodelsio-eu/reax-1.5": "reax-1.5"}
+DECISION_MODELS_PROVIDERS = frozenset({"decisionmodelsio", "decisionmodelsio-eu"})
+# QCP #1385 takes everything in this provider's namespace as a decision model.
+# An older gateway knows only its s1- names and fails the others, and only the
+# GCP fleet runs the newer one.
+DECISION_MODELS_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
 NEAR_SAGE2 = "levanto/sage2"
@@ -628,10 +632,6 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
     ("near-ai", NEAR_AI_GATEWAY_MODEL): NEAR_AI_GATEWAY_REGIONS,
     ("near-ai", NEAR_SAGE2): NEAR_SAGE2_REGIONS,
-    # QCP #1385 takes this provider's models outside s1- as decision models. An
-    # older gateway fails them, and only the GCP fleet runs the newer one.
-    **{(mid.split("/", 1)[0], mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for mid in DECISION_MODELS_TEXT_ROUTES},
     # QCP #1305 reports these two without their cached tokens, as the settle rule
     # below expects. An older AWS gateway includes them, which would bill them twice.
     **{("azure", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
@@ -820,6 +820,38 @@ def bedrock_gateway_regions(model_id: str) -> frozenset[str]:
     return qualified_gateway_origin_names(regions)
 
 
+def decision_models_id(provider_slug: str, native_id: object) -> str | None:
+    """Our id for a model in Decision Models' catalog, or None if we cannot name it.
+
+    Models of other authors go by their Hugging Face name there. Every page
+    address and API path here has one slash in a model id, after the provider, so
+    "Author/Model-7B" is listed as "<provider>/author-model-7b". The request still
+    names the model exactly as the provider does.
+    """
+    if (
+        provider_slug not in DECISION_MODELS_PROVIDERS
+        or not isinstance(native_id, str)
+        or len(native_id) > 128
+        or native_id.count("/") > 1
+    ):
+        return None
+    name = re.sub(r"[/_]", "-", native_id.lower()) if native_id.isascii() else ""
+    return f"{provider_slug}/{name}" if re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", name) else None
+
+
+def explicit_gateway_regions(provider_slug: str, model_id: str) -> frozenset[str] | None:
+    """The gateway regions this route is limited to, or None if it has no such limit."""
+    regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
+        (provider_slug, model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug),
+    )
+    if (
+        regions is None and provider_slug in DECISION_MODELS_PROVIDERS
+        and not model_id.startswith(f"{provider_slug}/s1-")
+    ):
+        return DECISION_MODELS_GATEWAY_REGIONS
+    return regions
+
+
 def provider_model_available_from_gateway_region(
     provider_slug: str,
     model_id: str,
@@ -829,9 +861,7 @@ def provider_model_available_from_gateway_region(
         return gateway_region in qualified_gateway_origin_names(maple_gateway_regions(model_id))
     if provider_slug == "amazon-bedrock":
         return gateway_region in bedrock_gateway_regions(model_id)
-    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
-        (provider_slug, model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug),
-    )
+    required_regions = explicit_gateway_regions(provider_slug, model_id)
     if required_regions is not None:
         return gateway_region in required_regions
     unsupported = UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(

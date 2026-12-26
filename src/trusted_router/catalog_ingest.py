@@ -68,7 +68,7 @@ from trusted_router.provider_contract import (
 from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_PREFIX,
     COHERE_COMMAND_NATIVE,
-    DECISION_MODELS_TEXT_ROUTES,
+    DECISION_MODELS_PROVIDERS,
     DEEPINFRA_DECISIONS,
     FIREWORKS_NATIVE_PROTOCOLS,
     INPUT_ONLY_PROVIDER_MODELS,
@@ -79,6 +79,7 @@ from trusted_router.provider_contracts import (
     STEALTH_RED_DOLPHIN,
     SYSTEM_ONE_ROUTES,
     baseten_systemone_model_reviewed,
+    decision_models_id,
     provider_model_operator_held,
     provider_model_uses_passthrough_retail_price,
 )
@@ -1549,9 +1550,7 @@ def _supplemental_provider_models_and_endpoints(
                 continue
             if decision and (
                 not (
-                    (provider_slug in {"decisionmodelsio", "decisionmodelsio-eu"}
-                        and (model_id.startswith(provider_slug + "/s1-")
-                             or (model_id.startswith(provider_slug + "/") and model_id in DECISION_MODELS_TEXT_ROUTES)))
+                    (provider_slug in DECISION_MODELS_PROVIDERS and model_id == decision_models_id(provider_slug, upstream_id))
                     or (provider_slug == "regolo" and model_id == "cloudflare/clef-flash" and upstream_id == "clef-flash")
                     or (provider_slug == "google-ai-studio" and model_id == "google/gemini-decision-1" and upstream_id == "gemini-decision-1")
                     or (provider_slug == "baseten" and baseten_systemone_model_reviewed(model_id, upstream_id))

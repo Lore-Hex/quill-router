@@ -198,7 +198,7 @@ PROVIDER_INFERENCE_LOCATIONS = {
         slug: InferenceLocations(
             locations=(("Finland (EU)", "Poland (EU)", "Germany (EU)", "Sweden (EU)", "Denmark (EU)", "Netherlands (EU)", "Spain (EU)")
                        if tier == "eu" else ("Finland (EU)", "Poland (EU)", "Worldwide (opted-in Global keys)")),
-            scope=("EU-only tier: Finland, Poland and Germany, with on-demand servers in further EU countries when those are busy. reax-1.5 runs in Finland." if tier == "eu" else "Global uses spare EU capacity, with worldwide Lium capacity available to opted-in keys; the complete country set is not published."),
+            scope=("EU-only tier: Finland, Poland and Germany, with on-demand servers in further EU countries when those are busy." if tier == "eu" else "Global uses spare EU capacity, with worldwide Lium capacity available to opted-in keys; the complete country set is not published."),
             routing=("EU requests stay within the EU." if tier == "eu" else "Global placement depends on capacity and the key's worldwide-processing opt-in. Probes executed in Finland; this is not a residency guarantee."),
             provider_pinning="S1-Region explicitly selects the tier; incompatible API keys fail closed.",
             trustedrouter_pinning=f"Use a {slug}/ model. The gateway pins S1-Region={tier} and a separate regional key; no cross-tier fallback.",

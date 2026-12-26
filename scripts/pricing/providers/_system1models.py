@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import re
+import time
+from collections import Counter
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -20,7 +22,8 @@ from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
 from trusted_router import refreshed_data
-from trusted_router.provider_contracts import DECISION_MODELS_TEXT_ROUTES
+from trusted_router.provider_contract import PROVIDER_MODEL_DOCUMENTATION_MAX_LENGTHS
+from trusted_router.provider_contracts import decision_models_id
 
 BASE_URL = "https://api.decisionmodels.io/v1"
 URL = f"{BASE_URL}/models"
@@ -31,6 +34,12 @@ PRO_LEGACY_UNTIL = date(2026, 11, 12)
 # account's EUR receipts are dated 2026-10-12, the day Decision Models emailed
 # the November tariff to existing accounts.
 ACCOUNTS_CREATED_BY = datetime(2026, 10, 12, tzinfo=UTC)
+# A busy model answers 503 or 429 and does not bill (decisionmodels.io/openapi.json).
+# Those on attested hardware have few machines and no fallback, so one busy
+# moment must not take a model off sale until the next refresh.
+BUSY_STATUSES = {429, 503}
+BUSY_PAUSES_SECONDS = (5, 15)
+_sleep = time.sleep
 
 
 def _account_rates(rates: Any) -> Any:
@@ -120,6 +129,47 @@ def _error_code(response: httpx.Response) -> str:
     return "(no error code)"
 
 
+def _about(slug: str, item: dict[str, Any], native: str) -> str:
+    """What our listing says about one model, from the catalog's separate fields.
+
+    The provider's own description is about its own API: images, several
+    questions in a request, free requests and prices that do not apply here.
+    """
+    sentences = [
+        f"Typed yes/no, choice and score decisions with probabilities: {native} by Decision Models, "
+        + ("in the EU tier." if slug.endswith("-eu") else "in the Global tier.")
+    ]
+    version_of = decision_models_id(slug, item.get("version_of"))
+    if version_of:
+        sentences.append(f"A pinned version of {version_of}.")
+    elif item.get("kind") == "alias":
+        sentences.append("The provider may move this name to a newer version.")
+    if item.get("tee") is True:
+        sentences.append(
+            "Decision Models states that it runs only on attested hardware (a TEE). "
+            "TrustedRouter has not verified that."
+        )
+    try:
+        retires = date.fromisoformat(item["retires_at"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    else:
+        successor = decision_models_id(slug, item.get("successor"))
+        sentences.append(
+            f"Decision Models retires it on {retires.isoformat()}"
+            + (f" and names {successor} as its successor." if successor else ".")
+        )
+    attribution = item.get("attribution")
+    if isinstance(attribution, str) and attribution.strip():
+        sentences.append(" ".join(attribution.split()))
+    about = ""
+    for sentence in sentences:
+        # A longer text would cost the model its whole documentation.
+        if len(about) + 1 + len(sentence) <= PROVIDER_MODEL_DOCUMENTATION_MAX_LENGTHS["description"]:
+            about = f"{about} {sentence}".strip()
+    return about
+
+
 class System1Catalog:
     def __init__(self, tier: str) -> None:
         if tier not in {"eu", "global"}:
@@ -132,13 +182,7 @@ class System1Catalog:
         self.rows: dict[str, dict[str, Any]] = {}
 
     def canonical_model_id(self, native_id: str) -> str | None:
-        # Dotted versions are native IDs too (reax-1.2, reax-1.3 from 2026-11):
-        # rejecting one rejected the whole catalog and froze both manifests.
-        return (
-            f"{self.slug}/{native_id}"
-            if re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", native_id)
-            else None
-        )
+        return decision_models_id(self.slug, native_id)
 
     def committed_model_ids(self) -> set[str]:
         """Every model ID in the committed manifest, routable or held.
@@ -181,6 +225,8 @@ class System1Catalog:
                 raise RuntimeError(f"{self.slug}: {problem}")
             logger.warning("%s: skipping one model: %s", self.slug, problem)
 
+        natives = [item.get("id") for item in payload["data"] if isinstance(item, dict)]
+        names = Counter(self.canonical_model_id(native) for native in natives if isinstance(native, str))
         for item in payload["data"]:
             native = item.get("id") if isinstance(item, dict) else None
             if not isinstance(native, str) or native in seen:
@@ -191,6 +237,13 @@ class System1Catalog:
                 # Not a form we publish, so no model of ours can have this ID.
                 logger.warning(
                     "%s: skipping one model: unsupported model ID %.120r", self.slug, native
+                )
+                continue
+            if names[model_id] > 1 and model_id != f"{self.slug}/{native}":
+                # "Author/Model" beside "author-model": the plain ID keeps the name.
+                logger.warning(
+                    "%s: skipping one model: %.120r has the same name here as another one",
+                    self.slug, native,
                 )
                 continue
             availability = item.get("tier_availability")
@@ -255,20 +308,20 @@ class System1Catalog:
             if legacy_pro:
                 amount = {"eu": 40_000, "global": 38_000}[self.tier]
             prices[model_id] = ModelPrice(amount, 0)
-            text_route = DECISION_MODELS_TEXT_ROUTES.get(model_id) == native
-            if text_route:
-                # Sold for text alone, so the listing offers no image and
-                # carries no image price. The gateway refuses one as well.
+            if "vision" not in native.lower():
+                # Sold for text alone: the listing offers no image and carries
+                # no image price, and the gateway refuses an image. A vision
+                # model without images is not worth its price, so that waits.
                 modalities, image_amount = ["text"], None
             hold = None
             if item.get("fixed_questions") is not None:
                 hold = "decision-fixed-questions-unsupported"
-            elif not text_route and not native.startswith("s1-"):
-                hold = "decision-model-namespace-unsupported"
             elif image_amount is not None:
                 hold = "decision-image-pricing-unsupported"
             elif "image" in modalities and native != "s1-vision":
                 hold = "decision-image-contract-unsupported"
+            options = item.get("max_options")
+            limit = f" with at most {options} options" if type(options) is int and options > 0 else ""
             example = {
                 "model": model_id,
                 "state": "Mia owns a red bicycle.",
@@ -292,10 +345,8 @@ class System1Catalog:
                 "supported_features": [],
                 "supported_sampling_parameters": [],
                 "documentation": {
-                    "description": str(
-                        item.get("description") or "Typed decisions with probabilities."
-                    ),
-                    "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming."
+                    "description": _about(self.slug, item, native),
+                    "input_format": f"POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question{limit}. The model's input-token limit also applies. Text only. No streaming."
                     + (" This model is not currently routable through TrustedRouter: " + hold + "." if hold else ""),
                     "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
                     "example_input": json.dumps(example),
@@ -326,22 +377,26 @@ class System1Catalog:
 
     def probe(self, key: str, row: dict[str, Any]) -> bool:
         try:
-            response = httpx.post(
-                f"{BASE_URL}/systemone",
-                timeout=30,
-                headers={"Authorization": f"Bearer {key}", "S1-Region": self.tier},
-                json={
-                    "model": row["upstream_id"],
-                    "state": "Mia owns a red bicycle.",
-                    "questions": {
-                        "color": {
-                            "type": "choice",
-                            "instructions": "Which color is the bicycle?",
-                            "criteria": {"red": None, "blue": None},
-                        }
+            for pause in (*BUSY_PAUSES_SECONDS, None):
+                response = httpx.post(
+                    f"{BASE_URL}/systemone",
+                    timeout=40,  # They ask for at least 35 seconds.
+                    headers={"Authorization": f"Bearer {key}", "S1-Region": self.tier},
+                    json={
+                        "model": row["upstream_id"],
+                        "state": "Mia owns a red bicycle.",
+                        "questions": {
+                            "color": {
+                                "type": "choice",
+                                "instructions": "Which color is the bicycle?",
+                                "criteria": {"red": None, "blue": None},
+                            }
+                        },
                     },
-                },
-            )
+                )
+                if response.status_code not in BUSY_STATUSES or pause is None:
+                    break
+                _sleep(pause)
             if not response.is_success:
                 self._log_failed_probe(row, f"HTTP {response.status_code} {_error_code(response)}")
                 return False
