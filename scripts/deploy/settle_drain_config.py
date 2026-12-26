@@ -51,6 +51,11 @@ OPTIONAL_COPIED_MARKS = {
     "TR_FASTPATH_SETTLE_MARK_WORKSPACES": (r"(?:[A-Za-z0-9_./:@+\-]{1,64}(?:,[A-Za-z0-9_./:@+\-]{1,64}){0,31})?", ""),
     "TR_FASTPATH_SETTLE_MARK_PERCENT": (r"0|[1-9][0-9]?|100", "0"),
 }
+# Whose front doors the routers ask (Settings.fastpath_cells), copied so too: the
+# worker asks them what a lease decided, and a cell on trial is asked by neither.
+# The router that serves with it has read it, in the image that the worker gets,
+# so this refuses only what the deploy's own list of settings cannot carry.
+OPTIONAL_COPIED_CELLS = {"TR_FASTPATH_CELLS": (r"[^|\r\n]*", "")}
 
 
 def worker_plan(revision: dict[str, Any]) -> dict[str, Any]:
@@ -88,7 +93,7 @@ def worker_plan(revision: dict[str, Any]) -> dict[str, Any]:
         if "valueFrom" in entry or value not in (None, "", "true", "false"):
             raise ValueError(f"missing/unsafe plain setting: {name}")
         env[name] = "false" if not value else str(value)
-    for name, (form, nobody) in OPTIONAL_COPIED_MARKS.items():
+    for name, (form, nobody) in (OPTIONAL_COPIED_MARKS | OPTIONAL_COPIED_CELLS).items():
         same = [entry for key, entry in entries.items() if key.upper() == name]
         if len(same) > 1:
             raise ValueError(f"ambiguous plain setting: {name}")

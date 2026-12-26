@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import re
 import threading
+from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,7 +52,10 @@ def _transport(doors: dict[str, _Door], *, down: AbstractSet[str] = frozenset())
     return httpx.MockTransport(handle)
 
 
-def _client(doors: dict[str, _Door], *, down: AbstractSet[str] = frozenset(), clock: list[float] | None = None) -> fd.FrontDoorClient:
+def _client(
+    doors: dict[str, _Door], *, down: AbstractSet[str] = frozenset(), clock: list[float] | None = None,
+    cells: Sequence[str] = (),
+) -> fd.FrontDoorClient:
     ticks = clock if clock is not None else [0.0]
     return fd.FrontDoorClient(
         lambda _budget: tuple(doors),
@@ -58,6 +63,7 @@ def _client(doors: dict[str, _Door], *, down: AbstractSet[str] = frozenset(), cl
         timeout_seconds=HANG_GUARD_SECONDS,
         clock=lambda: ticks[0],
         transport=_transport(doors, down=down),
+        cells=[ipaddress.IPv4Network(cell) for cell in cells],
     )
 
 
@@ -203,6 +209,75 @@ def test_one_call_tries_at_most_two_front_doors(monkeypatch: pytest.MonkeyPatch)
     assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
     # Down doors raise before the handler records them, so count the breakers.
     assert sum(b.failures for b in client._breakers.values()) == fd.DOORS_PER_CALL
+
+
+def _authorize(client: fd.FrontDoorClient) -> bool:
+    return client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is not None
+
+
+HERE, THERE = "10.1.0.0/24", "10.2.0.0/24"
+
+
+def _cells_doors() -> dict[str, _Door]:
+    """Two front doors of each cell, as the member rows give them: by address."""
+    return {f"10.{cell}.0.{node}:8080": _Door({"/v1/authorize": ADMIT}) for cell in (1, 2) for node in (1, 2)}
+
+
+@pytest.mark.parametrize(("cells", "asked"), [
+    ((HERE, THERE), [2, 2, 0, 0]),
+    ((THERE, HERE), [0, 0, 2, 2]),
+    # A cell on trial is asked nothing, though its members serve.
+    ((HERE,), [2, 2, 0, 0]),
+    # No list is one cell.
+    ((), [1, 1, 1, 1]),
+])
+def test_the_first_cells_front_doors_are_asked_and_in_turn(cells: tuple[str, ...], asked: list[int]) -> None:
+    doors = _cells_doors()
+    client = _client(doors, cells=cells)
+    assert all(_authorize(client) for _ in range(4))
+    assert [len(door.seen) for door in doors.values()] == asked
+
+
+def test_a_cell_with_no_front_door_left_is_followed_by_the_next() -> None:
+    """While its lost front doors are still listed, a call's two tries go to them.
+    Once the breaker of one is open it is no try, and the next cell has the other
+    try; with both open, or neither listed, it has the call to itself."""
+    doors, clock = _cells_doors(), [0.0]
+    here, there = list(doors)[:2], list(doors)[2:]
+    client = _client(doors, down=set(here), clock=clock, cells=(HERE, THERE))
+    assert [_authorize(client) for _ in range(fd.BREAKER_THRESHOLD)] == [False] * fd.BREAKER_THRESHOLD
+    assert [client._breakers[address].failures for address in here] == [fd.BREAKER_THRESHOLD] * 2
+    assert all(_authorize(client) for _ in range(4))
+    assert [len(doors[address].seen) for address in there] == [2, 2]
+
+    # One of the two is down, and the other's breaker is open.
+    client._breakers[here[1]].failures = 0
+    assert _authorize(client)
+    assert client._breakers[here[1]].failures == 1
+
+    # Neither is listed any more.
+    left = {address: _Door({"/v1/authorize": ADMIT}) for address in there}
+    client = _client(left, cells=(HERE, THERE))
+    assert all(_authorize(client) for _ in range(4))
+    assert [len(door.seen) for door in left.values()] == [2, 2]
+
+
+def test_a_member_of_no_listed_cell_is_no_front_door() -> None:
+    doors = {address: _Door({"/v1/authorize": ADMIT}) for address in (
+        "10.3.0.1:8080", "[fd00::1]:8080", "node-1:8080", "10.1.0.1")}
+    client = _client(doors, cells=(HERE, THERE))
+    assert not _authorize(client)
+    assert all(not door.seen for door in doors.values())
+
+
+def test_a_front_door_whose_breaker_is_open_is_no_try() -> None:
+    doors = {f"10.0.0.{i}:8080": _Door({"/v1/authorize": ADMIT}) for i in range(1, 5)}
+    client = _client(doors, down=set(list(doors)[:3]))
+    for address in list(doors)[:2]:
+        client._breakers[address] = fd._Breaker(failures=fd.BREAKER_THRESHOLD)
+    # The first two are passed over, the third is down, and the fourth answers.
+    assert _authorize(client)
+    assert client._breakers[list(doors)[2]].failures == 1
 
 
 def test_one_call_stays_within_its_budget_whatever_the_doors_do() -> None:
@@ -665,6 +740,84 @@ def test_a_settle_carries_the_charge_and_the_full_record_and_reads_the_owners_de
     assert json.loads(base64.b64decode(sent["Money"])) == {"charge": 7, "estimate": 9}
     assert base64.b64decode(sent["Full"]) == b'{"record":1}'
     assert door.content_types == [("/v1/settle", "application/json")]
+
+
+UNPUBLISHED = {"Status": "failed", "Kind": "", "Charge": 0, "Outcome": "", "Cost": 0, "CostKnown": False, "Unpublished": True}
+SETTLE_WON = {"Status": "won", "Kind": "settle", "Charge": 55}
+
+
+def _settle(client: fd.FrontDoorClient) -> fd.Terminal:
+    return client.settle(envelope="sealed", charge=55, full=b"{}", money={})
+
+
+def test_a_settle_that_one_front_door_could_not_publish_goes_to_the_next() -> None:
+    """The same settle, and the failure is the first one's: past the threshold it
+    is not asked."""
+    lost, good = _Door({"/v1/settle": UNPUBLISHED}), _Door({"/v1/settle": SETTLE_WON})
+    client = _client({"10.0.0.1:8080": lost, "10.0.0.2:8080": good})
+    first = _settle(client)
+    assert (first.status, first.charge) == (fd.WON, 55)
+    assert lost.seen == good.seen != []
+    assert client._breakers["10.0.0.1:8080"].failures == 1 and client._breakers["10.0.0.2:8080"].failures == 0
+    for _ in range(4 * fd.BREAKER_THRESHOLD):
+        assert _settle(client).status == fd.WON
+    assert len(lost.seen) == fd.BREAKER_THRESHOLD
+
+
+@pytest.mark.parametrize("second", ["unpublished", "down", "refused", "none", "third"])
+def test_a_settle_that_no_front_door_could_publish_is_failed(second: str) -> None:
+    """As the front door said, and not as with none reached: the deploy's gate
+    tells the two apart (routes.settlements.log_settle_frontdoor_failed)."""
+    doors = {"10.0.0.1:8080": _Door({"/v1/settle": UNPUBLISHED})}
+    if second != "none":
+        doors["10.0.0.2:8080"] = (
+            _Door({"/v1/settle": UNPUBLISHED}) if second != "refused" else _Door(status_code=500, raw=b"no"))
+    if second == "third":
+        doors["10.0.0.3:8080"] = _Door({"/v1/settle": SETTLE_WON})
+    client = _client(doors, down={"10.0.0.2:8080"} if second == "down" else frozenset())
+    assert _settle(client).status == fd.FAILED
+    assert len(doors["10.0.0.1:8080"].seen) == 1
+    if second == "third":
+        assert doors["10.0.0.3:8080"].seen == [], "a call has two tries"
+
+
+@pytest.mark.parametrize("second", ["late", "hangs"])
+def test_a_settle_that_no_other_front_door_answers_in_time_is_failed(
+    monkeypatch: pytest.MonkeyPatch, second: str,
+) -> None:
+    """The second one's answer comes once the caller's budget is spent, or after
+    the caller has gone. What the first said is what the caller gets."""
+    clock, asked, entered, gate = [0.0], [], threading.Event(), threading.Event()
+
+    def answered(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.netloc.decode())
+        if len(asked) == 1:
+            return httpx.Response(200, json=UNPUBLISHED)
+        entered.set()
+        if second == "hangs":
+            assert gate.wait(HANG_GUARD_SECONDS)
+        clock[0] = HANG_GUARD_SECONDS
+        return httpx.Response(200, json=SETTLE_WON)
+
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=HANG_GUARD_SECONDS,
+        clock=lambda: clock[0], transport=httpx.MockTransport(answered))
+    if second == "hangs":
+        _gives_up_once(monkeypatch, entered)
+    try:
+        assert _settle(client).status == fd.FAILED
+        assert asked == ["10.0.0.1:8080", "10.0.0.2:8080"]
+        assert [client._breakers[address].failures for address in asked] == [1, 0]
+    finally:
+        gate.set()
+    _every_permit_comes_back(client)
+
+
+def test_a_settle_that_failed_for_another_reason_is_not_sent_to_another_front_door() -> None:
+    failed, other = _Door({"/v1/settle": {"Status": "failed"}}), _Door({"/v1/settle": SETTLE_WON})
+    client = _client({"10.0.0.1:8080": failed, "10.0.0.2:8080": other})
+    assert _settle(client).status == fd.FAILED
+    assert other.seen == [] and client._breakers["10.0.0.1:8080"].failures == 0
 
 
 def test_a_refund_carries_the_envelope() -> None:

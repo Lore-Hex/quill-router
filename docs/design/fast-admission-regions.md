@@ -234,10 +234,14 @@ has it.
    region, and us-east4's allows its own edge from the first day. That lets
    nobody in by itself: until step 10 no balancer leads to that edge, and the
    firewall lets in the test program of section 6 and no one else. *Which cells
-   Python asks* is a list, its own region's first. A Python whose region is in
-   the first setting, but has no cell in the list, takes its ordinary way. A
-   cell on trial is not in the list, and taking it out is how its nodes stop
-   getting work from Python.
+   Python asks* is a list, its own region's first: `TR_FASTPATH_CELLS`, each
+   cell a region and the range of its nodes' addresses, on every region's
+   routers and on the settle drain. A Python whose region is in the first
+   setting, but has no cell in the list, takes its ordinary way for a new
+   request, and still asks the listed cells what a lease decides. A cell on
+   trial is not in the list, and taking it out is how its nodes stop getting
+   work from Python. With an empty list, as today, there is one cell, and every
+   serving member is of it.
 
 ### In Terraform
 

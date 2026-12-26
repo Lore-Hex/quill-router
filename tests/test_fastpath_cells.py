@@ -1,0 +1,96 @@
+"""Which cells of nodes a control plane asks (docs/design/fast-admission-regions.md,
+section 5 rule 7), and that it is another setting than which regions admit."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from trusted_router.config import Settings
+from trusted_router.routes.internal import gateway
+from trusted_router.services import fastpath_frontdoor as fd
+
+HERE, THERE = "us-central1=10.128.0.0/20", "us-east4=10.150.0.0/20"
+
+
+def _settings(**fields: Any) -> Settings:
+    return Settings(environment="test", service_surface="internal", **fields)
+
+
+@pytest.mark.parametrize(("cells", "region", "asked", "admit"), [
+    # No list: one cell, and the pilot's regions as they are.
+    ("", "us-central1", [], {"us-central1", "us-east4"}),
+    (" , ", "us-east4", [], {"us-central1", "us-east4"}),
+    (HERE, "us-central1", ["10.128.0.0/20"], {"us-central1"}),
+    # Its own cell is on trial: it admits nothing, and still asks the other.
+    (HERE, "us-east4", ["10.128.0.0/20"], {"us-central1"}),
+    (f"{HERE}, {THERE}", "us-central1", ["10.128.0.0/20", "10.150.0.0/20"], {"us-central1", "us-east4"}),
+    (f"{HERE},{THERE}", "us-east4", ["10.150.0.0/20", "10.128.0.0/20"], {"us-central1", "us-east4"}),
+    # One of no cell's region asks them as listed.
+    (f"{THERE},{HERE}", "europe-west4", ["10.150.0.0/20", "10.128.0.0/20"], {"us-central1", "us-east4"}),
+])
+def test_its_own_regions_cell_is_asked_first(cells: str, region: str, asked: list[str], admit: set[str]) -> None:
+    settings = _settings(fastpath_cells=cells, serving_region=region, fastpath_pilot_regions="us-central1,us-east4")
+    assert [str(cell) for cell in settings.fastpath_cells_to_ask] == asked
+    assert settings.fastpath_admission_region_ids == admit
+    # What the edge's policy publishes is the other setting.
+    assert settings.fastpath_pilot_region_ids == {"us-central1", "us-east4"}
+
+
+@pytest.mark.parametrize("cells", [
+    "us-central1", "us-central1=", "=10.128.0.0/20", "us-central1=10.128.0.0", "us-central1=10.128.0.1/20",
+    "us-central1=10.128.0.0/33", "us-central1=10.128.0.0/020", "us-central1=10.128.0.0/255.255.240.0",
+    "us-central1=10.128.0.0/0.0.15.255", f"{HERE}\n", "us-central1=.........", "us-central1=fd00::/64", "us-central1=0.0.0.0/0", "US=10.128.0.0/20",
+    "us-central1=10.128.0.0/20=1", f"{HERE},us-central1=10.150.0.0/20", f"{HERE},us-east4=10.128.8.0/24",
+    f"{HERE};{THERE}",
+])
+def test_a_list_that_does_not_tell_its_cells_is_refused(cells: str) -> None:
+    with pytest.raises(ValueError, match="fast path cell"):
+        _settings(fastpath_cells=cells)
+
+
+def test_a_pilot_in_two_regions_needs_the_list() -> None:
+    """Without it a control plane would ask a cell on trial."""
+    both = {"fastpath_pilot_regions": "us-central1,us-east4"}
+    _settings(**both)
+    _settings(**both, fastpath_pilot_enabled=True, fastpath_cells=HERE)
+    _settings(fastpath_pilot_regions="us-east4", fastpath_pilot_enabled=True)
+    with pytest.raises(ValueError, match="several regions requires fastpath_cells"):
+        _settings(**both, fastpath_pilot_enabled=True)
+
+
+def test_the_front_doors_client_asks_the_settings_cells(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gateway, "STORE", SimpleNamespace(_database=object()))
+    client = gateway._new_front_door(_settings(fastpath_cells=f"{HERE},{THERE}", serving_region="us-east4"))
+    assert client is not None
+    try:
+        assert [str(cell) for cell in client._cells] == ["10.150.0.0/20", "10.128.0.0/20"]
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(("region", "copies"), [("us-central1", 1), ("us-east4", 0)])
+def test_the_switch_is_copied_only_where_a_request_may_be_admitted(
+    monkeypatch: pytest.MonkeyPatch, region: str, copies: int,
+) -> None:
+    started: list[object] = []
+
+    class Copy:
+        def __init__(self, read: object) -> None:
+            pass
+
+        def start(self) -> None:
+            started.append(self)
+
+    monkeypatch.setattr(gateway, "STORE", SimpleNamespace(_database=object()))
+    monkeypatch.setattr(gateway, "_fastpath_switch", None)
+    monkeypatch.setattr(fd, "EnabledWorkspaceCopy", Copy)
+    # The all mode's own rules (Settings.validate_fastpath_pilot_all) are not this test's.
+    settings = SimpleNamespace(
+        fastpath_pilot_enabled=True, fastpath_pilot_all=True, effective_serving_region=region,
+        fastpath_admission_region_ids=_settings(
+            fastpath_cells=HERE, fastpath_pilot_regions="us-central1,us-east4").fastpath_admission_region_ids)
+    assert (gateway._fastpath_switch_copy(settings) is not None) == bool(copies)  # type: ignore[arg-type]
+    assert len(started) == copies

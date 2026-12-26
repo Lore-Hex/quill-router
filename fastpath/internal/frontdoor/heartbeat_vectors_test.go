@@ -273,6 +273,9 @@ func buildPublicAnswerVectors() answerVectorFile {
 	addMarshalTerm("terminal_non_reap_failed",
 		TerminalAnswer{Status: Failed},
 		"Failed terminal answer.")
+	addMarshalTerm("terminal_failed_unpublished",
+		TerminalAnswer{Status: Failed, Unpublished: true},
+		"A settle whose full record no one acknowledged.")
 	addMarshalTerm("terminal_non_reap_invalid",
 		TerminalAnswer{Status: Invalid},
 		"Invalid terminal answer.")
@@ -517,6 +520,18 @@ func buildPublicAnswerVectors() answerVectorFile {
 		addRawTerm("terminal_reject_uncharged_won_"+end.kind, jsonObj{{"Status", `"won"`}, {"Kind", `"` + end.kind + `"`}, {"Charge", "7"}}.bytes(),
 			false, false, nil, "Won "+end.kind+" with a Charge is rejected.")
 	}
+	for _, status := range []Status{Won, Settled, Recorded, Invalid, PastCutoff} {
+		addRawTerm("terminal_reject_unpublished_"+string(status),
+			jsonObj{{"Status", `"` + string(status) + `"`}, {"Charge", "0"}, {"Unpublished", "true"}}.bytes(),
+			false, false, nil, "Only a Failed answer is unpublished.")
+	}
+	for _, v := range []struct{ name, raw string }{{"null", "null"}, {"number", "1"}, {"string", `"true"`}} {
+		addRawTerm("terminal_reject_unpublished_"+v.name,
+			jsonObj{{"Status", `"failed"`}, {"Unpublished", v.raw}}.bytes(),
+			false, false, nil, "Unpublished is a boolean.")
+	}
+	addRawTerm("terminal_unpublished_false", jsonObj{{"Status", `"failed"`}, {"Unpublished", "false"}}.bytes(),
+		false, true, &TerminalAnswer{Status: Failed}, "Unpublished false is Unpublished left out.")
 	addRawTerm("terminal_reject_non_reap_with_seq", jsonObj{{"Status", `"won"`}, {"Kind", `"settle"`}, {"Charge", "55"}, {"SnapshotSeq", "1"}}.bytes(), false, false, nil, "Non-reap TerminalAnswer carrying SnapshotSeq is rejected.")
 	addRawTerm("terminal_reject_snapshot_extra_key", termWonBase.set("Snapshot", string(snap31.add("extra", "1").bytes())).bytes(), false, false, nil, "Extra key inside Snapshot object is rejected.")
 	addRawTerm("terminal_reject_snapshot_missing_key", termWonBase.set("Snapshot", string(snap31.del("charge").bytes())).bytes(), false, false, nil, "Missing key inside Snapshot object is rejected.")
@@ -717,6 +732,9 @@ func TestTheSharedAnswerVectors(t *testing.T) {
 			var a TerminalAnswer
 			if err = readOne(bytes.NewReader(raw), &a); err == nil {
 				got, err = termExpect(a), a.Validate()
+				if a.Unpublished != bytes.Contains(raw, []byte(`"Unpublished":true`)) {
+					t.Errorf("%s: read as unpublished %t", tc.Name, a.Unpublished)
+				}
 			}
 		} else {
 			var a DispositionAnswer

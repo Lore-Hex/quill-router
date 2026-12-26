@@ -24,6 +24,7 @@ membership row is the only registry the fleet has.
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import logging
 import re
@@ -54,8 +55,9 @@ FRONT_DOORS_TTL_SECONDS = 30.0
 BREAKER_THRESHOLD = 5
 BREAKER_COOLDOWN_SECONDS = 30.0
 CONNECT_TIMEOUT_SECONDS = 0.25
-# How many front doors one call may try within its budget: the fleet has
-# two, and a stale membership row must not spend the budget on a third.
+# How many front doors one call may try within its budget: a cell has
+# two, and a stale membership row must not spend the budget on a third. One
+# whose breaker is open is passed over and is no try.
 DOORS_PER_CALL = 2
 # Calls in flight at once; past it a call is today's path at once.
 WORKERS = 64
@@ -290,9 +292,9 @@ class EnabledWorkspaceCopy:
     request takes today's path without a front door call. A read that fails
     keeps the last rows, ageing, and is logged.
 
-    Built and started only in all mode, in a process whose serving region is
-    a pilot region (gateway._fastpath_switch_copy): anywhere else nothing
-    reads the table."""
+    Built and started only in all mode, in a process whose serving region may
+    admit (gateway._fastpath_switch_copy): anywhere else nothing reads the
+    table."""
 
     def __init__(
         self, read: Callable[[], frozenset[str]], *, clock: Callable[[], float] = time.monotonic,
@@ -391,7 +393,10 @@ class FrontDoorClient:
     whole budget of one call, spent inline on a customer request.
     `names_every_row` is whether a call says what its row says of its hold also
     for a row with no mark (fastpath_settle.row_of), which a front door from
-    before marks refuses.
+    before marks refuses. `cells` are the ranges of the cells to ask, in their
+    order (Settings.fastpath_cells_to_ask): a call begins with the next one's
+    front doors only once it has none left of the one before, and an address in
+    none of them is not asked. With none given, every address is of one cell.
     """
 
     def __init__(
@@ -403,8 +408,10 @@ class FrontDoorClient:
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
         names_every_row: bool = False,
+        cells: Sequence[ipaddress.IPv4Network] = (),
     ) -> None:
         self.names_every_row = names_every_row
+        self._cells = tuple(cells)
         self._front_doors = front_doors
         self._budget = float(timeout_seconds)
         self._clock = clock
@@ -704,10 +711,13 @@ class FrontDoorClient:
             return None
         done = threading.Event()
         answer: list[dict[str, Any] | None] = [None]
+        # Of a front door that could not publish: what the caller gets if the
+        # next has not answered in time.
+        unpublished: list[dict[str, Any]] = []
 
         def run() -> None:
             try:
-                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json, budget)
+                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json, budget, unpublished)
             except Exception:  # noqa: BLE001 - a front door call must not fail the request
                 logger.exception("fastpath %s failed", path)
             finally:
@@ -730,7 +740,7 @@ class FrontDoorClient:
             if budget is not None:
                 budget.asked()
             logger.warning("fastpath %s: budget spent", path)
-            return None
+            return unpublished[-1] if unpublished else None
         return answer[0]
 
     def _call_within(
@@ -741,31 +751,40 @@ class FrontDoorClient:
         unserved_ok: bool = False,
         strict_json: bool = False,
         budget: CallersBudget | None = None,
+        unpublished: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """The call itself, tried on at most DOORS_PER_CALL front doors the
         breakers allow, in turn from a rotating start, each request given what
         remains of the budget. Past the deadline nothing is sent, and an
-        answer that comes late changes no breaker: the caller has gone. With
+        answer that comes late changes no breaker: the caller has gone.
+        A settle that its front door could not publish (`Unpublished`) is that
+        front door's failure, and the next is asked; the answer is given only
+        when no other comes in time, and is put in `unpublished` at once. With
         `unserved_ok`, a 404 is answered {"Status": "unserved"} and moves no
         breaker: a front door from before a read-only path. So is a 400 to a
         question that names its row: one from before those refuses a body with a
         field that it does not know."""
         if self._clock() >= deadline:
             return None
-        addresses = tuple(self._front_doors(self._budget))
+        serving = tuple(self._front_doors(self._budget))
+        with self._lock:
+            turn = self._turn
+            self._turn += 1
+        addresses = _in_turn(serving, self._cells, turn)
         if not addresses:
             logger.warning("fastpath %s: no serving front door", path)
             return None
-        with self._lock:
-            start = self._turn % len(addresses)
-            self._turn += 1
         payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
-        for i in range(min(len(addresses), DOORS_PER_CALL)):
-            address = addresses[(start + i) % len(addresses)]
+        unpublished = [] if unpublished is None else unpublished
+        tries = 0
+        for address in addresses:
+            if tries == DOORS_PER_CALL:
+                break
             breaker = self._breakers.setdefault(address, _Breaker())
             now = self._clock()
             if breaker.is_open(now):
                 continue
+            tries += 1
             remaining = deadline - now
             if remaining <= 0:
                 logger.warning("fastpath %s: budget spent before %s", path, address)
@@ -814,16 +833,37 @@ class FrontDoorClient:
             if self._clock() >= deadline:
                 # Too late for the caller, who has gone: neither health nor
                 # failure, the breaker is left as it was.
-                return None
+                break
+            if answer.get("Unpublished") is True:
+                self._failed(breaker, deadline)
+                logger.warning("fastpath %s via %s: not published", path, address)
+                unpublished.append(answer)
+                continue
             breaker.record_success()
             return answer
-        return None
+        return unpublished[-1] if unpublished else None
 
     def _failed(self, breaker: _Breaker, deadline: float) -> None:
         """A failure counts only while the caller is still waiting."""
         now = self._clock()
         if now < deadline:
             breaker.record_failure(now)
+
+
+def _in_turn(
+    addresses: Sequence[str], cells: Sequence[ipaddress.IPv4Network], turn: int,
+) -> tuple[str, ...]:
+    """The front doors in the order to ask them: cell by cell, each cell's from
+    a start that moves on with every turn."""
+    of_cells = [[address for address in addresses if _is_in(address, cell)] for cell in cells] if cells else [addresses]
+    return tuple(doors[(turn + i) % len(doors)] for doors in of_cells for i in range(len(doors)))
+
+
+def _is_in(address: str, cell: ipaddress.IPv4Network) -> bool:
+    try:
+        return ipaddress.IPv4Address(address.rpartition(":")[0]) in cell
+    except ValueError:
+        return False
 
 
 def _bytes(value: bytes) -> str:
@@ -886,7 +926,7 @@ def counts_fit(counts: Mapping[str, int]) -> bool:
 # fastpath/testdata/heartbeat_fields_answers_v1.json holds both sides to them.
 
 _DISPOSITION_KEYS = frozenset({"Status", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"})
-_TERMINAL_KEYS = _DISPOSITION_KEYS | {"Kind", "Charge"}
+_TERMINAL_KEYS = _DISPOSITION_KEYS | {"Kind", "Charge", "Unpublished"}
 _COUNT_KEYS = frozenset({
     "cache_creation_input_tokens", "cache_read_input_tokens", "input_tokens",
     "output_tokens", "price_tier_input_tokens", "reasoning_tokens",
@@ -1022,6 +1062,9 @@ def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
     them, and one part of such an answer was believed before any row was marked."""
     if unknown := answer.keys() - (_DISPOSITION_KEYS if disposition else _TERMINAL_KEYS):
         raise ValueError(f"an answer's keys {sorted(unknown)}")
+    unpublished = answer.get("Unpublished", False)
+    if type(unpublished) is not bool or (unpublished and answer.get("Status") != FAILED):
+        raise ValueError("an answer that is unpublished and not failed")
     digest: bytes | None = None
     if "Digest" in answer:
         raw = _text(answer["Digest"])
