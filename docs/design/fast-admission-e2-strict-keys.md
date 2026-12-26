@@ -34,8 +34,9 @@ Python.
   - a locked point read of the row decides: accepted with
     `key_reserved_micro = estimate`; 429 `key_window_limit_exceeded`; 402 for
     the lifetime limit or for a missing row (`KEY_MISSING`);
-  - Stage D eligibility is ANDed with `not budget_strict` (`gateway.py`), so
-    the 200's `stage_d.reason` is `stage_d_disabled`.
+  - no strict key is in Stage D's cohort (`gateway.py`), so the 200's
+    `stage_d.reason` is `stage_d_disabled`. Section 10 lets the key with no
+    limit in, behind a switch.
 - **Settle, refund and reap** release the recorded key hold through
   `release_key`: `reserved -= hold`, `usage += actual`, and the windows are
   booked at the settle instant.
@@ -136,9 +137,9 @@ A limitless strict key is decided as an uncapped key: every gate
 unchanged (workspace eligibility, credit state, the lease, the decide row,
 the in-flight slot). There are three differences:
 
-- **Stage D** is composed with `EligibilityEnabled && !StrictLimitless`, so
-  the 200 and the authorization row carry `stage_d_disabled` as Python's
-  do. A strict key's stream therefore passes as
+- **Stage D** stays closed to it while the policy has no
+  `fastpath_strict_streams` (section 10), so the 200 and the authorization
+  row carry `stage_d_disabled` as Python's do. Its stream then passes as
   `stream.stage_d:stage_d_disabled` and never goes on a lease.
 - **No key hold.** The reservation row's `key_reserved_micro` is 0, as for
   every leased authorization. The leased settle books the actual usage on
@@ -156,8 +157,8 @@ the in-flight slot). There are three differences:
 - **A limitless strict key whose row is missing or mirrors a limit, or
   whose `usage_shard_count` is not 1.**
 - **Every strict key when the edge passes.** This includes `owner.busy`,
-  `budget.spent`, a cold cache, and a stream. Python answers on its strict
-  path, with its slot and its key hold.
+  `budget.spent`, a cold cache, and, without section 10's switch, a stream.
+  Python answers on its strict path, with its slot and its key hold.
 - **Python's own pilot.** It keeps every strict key out under every mode:
   its leased branch reads no `tr_key_limit` row, so it could not keep the
   402 for a missing one.
@@ -258,3 +259,42 @@ policy's 60 s maximum age, then e2-decide §9's levers.
    slower ... bypasses local spend leases") stops being true for a limitless
    strict key under `enforce`. It was corrected with the switch to
    `enforce` (`spend_controls_docs.html`).
+
+## 10. Its streams
+
+Stage D kept every strict key out from the day the strict budget was added.
+For a key with a limit that stands: its limit counts what is in flight, and
+nothing here changes it. For a key with no limit there is nothing to keep. It
+cannot gain a limit (section 3), no decision reads what is held on it, and its
+requests that do not stream are leased since 2026-11-30. Its streams alone
+stayed on Python, for no reason that is written down.
+
+`fastpath_strict_streams` (`TR_FASTPATH_STRICT_STREAMS`, off) lets such a key's
+streams into Stage D's cohort. One rule, read by both sides:
+
+| Key | Switch off | Switch on |
+|---|---|---|
+| strict, no limit at all | `stage_d_disabled` | as an uncapped key |
+| strict, any lifetime, daily, weekly or monthly limit | `stage_d_disabled` | `stage_d_disabled` |
+| not strict | as today | as today |
+
+Python reads the setting when it authorizes. The edge reads the policy's
+optional member of the same name, present only as `true`, and asks it where it
+composes Stage D (`decide.go`); every other gate is the same.
+
+**What changes for the key's owner** is what every other key's streams have
+today. The prices are those of the admission. The gateway reports the stream's
+usage while it runs and stops it at the authorized amount. A stream whose
+settle never comes is charged what was last reported, where it now ends without
+a charge. This holds for a stream that Python answers on its strict path too,
+since the two sides give one answer.
+
+**Turning it on.**
+
+1. Every node runs a release that reads the member: a node from before refuses
+   the whole policy, and then answers nothing.
+2. `TR_FASTPATH_STRICT_STREAMS=true` in `rollout.sh`, and a deploy.
+3. `fastpathwatch edge` shows `stream.stage_d:stage_d_disabled` going to zero.
+
+The way back is the line removed and a deploy. Streams that are under way keep
+the row they were admitted with and are settled by it.

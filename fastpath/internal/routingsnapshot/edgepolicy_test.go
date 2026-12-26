@@ -1110,6 +1110,53 @@ func TestTheStreamCeilingMemberVectors(t *testing.T) {
 	}
 }
 
+// TestTheStrictStreamsMemberVectors: fastpath_strict_streams as Python
+// publishes and reads it (scripts/fastpath/edge_policy_vectors.py writes
+// edge_policy_strict_streams_v1.json; tests/test_edge_policy_publish.py holds
+// Python to the same cases; docs/design/fast-admission-e2-strict-keys.md
+// section 10): the publisher's body with the setting off, the golden body
+// with no member, and on, the member true, and the member's other spellings,
+// refused by both readers.
+func TestTheStrictStreamsMemberVectors(t *testing.T) {
+	var file struct {
+		Generator string `json:"generator"`
+		Cases     []struct {
+			Name          string `json:"name"`
+			Setting       *bool  `json:"setting"`
+			Body          string `json:"body"`
+			Accept        bool   `json:"accept"`
+			StrictStreams bool   `json:"strict_streams"`
+		} `json:"cases"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(testdata(t, "edge_policy_strict_streams_v1.json")))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatal(err)
+	}
+	accepted, refused, on := 0, 0, 0
+	for _, c := range file.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Errorf("%s: accepted %v, Python's %v (%v)", c.Name, err == nil, c.Accept, err)
+			continue
+		}
+		if err != nil {
+			refused++
+			continue
+		}
+		accepted++
+		if p.StrictStreams() != c.StrictStreams || (p.FastpathStrictStreams != nil) != c.StrictStreams {
+			t.Errorf("%s: StrictStreams %v, Python's %v", c.Name, p.StrictStreams(), c.StrictStreams)
+		}
+		if p.StrictStreams() {
+			on++
+		}
+	}
+	if accepted != 2 || refused != 4 || on != 1 {
+		t.Fatalf("%d accepted (%d with the member), %d refused: not the vectors' 2 (1) and 4", accepted, on, refused)
+	}
+}
+
 // TestTheSettleMarkMemberVectors: both readers take a body with the settle
 // marks' members or both refuse it, and they mark the same workspaces.
 func TestTheSettleMarkMemberVectors(t *testing.T) {

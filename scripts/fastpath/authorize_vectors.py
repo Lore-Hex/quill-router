@@ -555,6 +555,10 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
         # section 12.4, PR 4), off unless the case's policy names it.
         fastpath_stream_ceiling=policy.get("fastpath_stream_ceiling", False),
+        # Whether a strict key with no limit may stream on a lease (docs/
+        # design/fast-admission-e2-strict-keys.md section 10), off unless the
+        # case's policy names it.
+        fastpath_strict_streams=policy.get("fastpath_strict_streams", False),
         # Whose settles and stream heartbeats are marked (docs/design/
         # fast-admission-terminals.md sections 4.1 and 5.2), nobody's unless
         # the case's policy names a workspace or a percent.
@@ -625,6 +629,7 @@ def edge_policy_body(policy: dict[str, Any], key: dict[str, Any], at: real_dt.da
         **({"fastpath_edge_streams": True} if edge_streams_on(settings) else {}),
         **({"fastpath_edge_hosted_decide": True} if settings.fastpath_edge_hosted_decide == "on" else {}),
         **({"fastpath_stream_ceiling": True} if settings.fastpath_stream_ceiling else {}),
+        **({"fastpath_strict_streams": True} if settings.fastpath_strict_streams else {}),
         **settle_marks(settings),
         **heartbeat_marks(settings),
     }
@@ -1907,6 +1912,14 @@ def cases() -> list[dict[str, Any]]:
     # every mode.
     add("pass:key.budget_strict:two_shards", "key.budget_strict",
         world={"key": {"budget_strict": True, "usage_shard_count": 2}})
+    # A strict key's stream (docs/design/fast-admission-e2-strict-keys.md
+    # section 10): with fastpath_strict_streams the key with no limit is in
+    # Stage D's cohort, without it Stage D is disabled for it. Python answers
+    # both on its strict path, and records its 200 for the edge to match.
+    add("pass:key.budget_strict:stream", "key.budget_strict", body={"stream": True, "model": GEMINI},
+        world={"key": {"budget_strict": True}}, policy={**STREAMS_POLICY, "fastpath_strict_streams": True})
+    add("pass:key.budget_strict:stream_disabled", "key.budget_strict", body={"stream": True, "model": GEMINI},
+        world={"key": {"budget_strict": True}}, policy=STREAMS_POLICY)
     # A strict key with a lifetime limit: key.key_cap, whatever the mode.
     add("pass:key.key_cap:strict", "key.key_cap",
         world={"key": {"budget_strict": True, "limit_microdollars": 10_000_000}})

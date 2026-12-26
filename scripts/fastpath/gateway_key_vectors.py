@@ -84,6 +84,7 @@ from trusted_router.services.fastpath_frontdoor import (  # noqa: E402
 from trusted_router.spend_windows import enforced_window_limits  # noqa: E402
 from trusted_router.storage_codec import json_body  # noqa: E402
 from trusted_router.storage_gcp_counters import key_usage_shard_count  # noqa: E402
+from trusted_router.storage_key_patch import has_spend_limit  # noqa: E402
 from trusted_router.storage_models import (  # noqa: E402
     ApiKey,
     Workspace,
@@ -119,6 +120,10 @@ ROUTE_READS: dict[str, str] = {
     "api_key.tags": "key_tags (merge_tags called with no request tags)",
     "_oauth_app_terms_for_key": "key_app (called; reaching the app's provenance is an app key)",
     "api_key.budget_strict": "key_budget_strict; also read by Stage D eligibility (called as truthiness)",
+    "has_spend_limit": (
+        "called for a strict key by Stage D eligibility (docs/design/fast-admission-e2-strict-keys.md section 10): "
+        "Go's StrictLimitless; it never raises, and key_limit and the windows name the same four limits"
+    ),
     "api_key.include_byok_in_limit": "read as the route reads it; it never raises, and only a BYOK request uses it",
     "enforced_window_limits": "called; a raise is an error; non-empty is key_window_limit",
     "key_usage_shard_count": "called; a raise is an error",
@@ -243,8 +248,9 @@ def key_facts(body: str, at: dt.datetime) -> dict[str, Any]:
         # merge_tags(api_key.tags, body.tags): 400 on InvalidTags.
         ("key_tags", lambda: _tags(key) is None),
         ("key_app", lambda: _app_key(key)),
-        # Stage D eligibility: `not api_key.budget_strict`.
-        (None, lambda: _read(not key.budget_strict)),
+        # Stage D eligibility: `not api_key.budget_strict or
+        # (settings.fastpath_strict_streams and not has_spend_limit(api_key))`.
+        (None, lambda: _read(not key.budget_strict or not has_spend_limit(key))),
         # `{} if is_byok_request and not api_key.include_byok_in_limit else
         # enforced_window_limits(api_key)`, then key_usage_shard_count.
         (None, lambda: _read(not key.include_byok_in_limit)),
