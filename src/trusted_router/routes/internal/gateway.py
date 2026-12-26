@@ -1772,7 +1772,7 @@ def _authorize_gateway_sync_impl(
                 frozenset() if catalog_video_request
                 else effective_route_preferences.input_modalities
             ),
-            standard_only=body.standard_only,
+            aligned_only=body.aligned_only,
             available=(
                 functools.partial(available_from_gateway, body_region=body.region, region=region)
                 if moved_batch_item else None
@@ -1795,7 +1795,7 @@ def _authorize_gateway_sync_impl(
             else None
         )
         return _gateway_authorize_response(
-            standard_only=body.standard_only,
+            aligned_only=body.aligned_only,
             authorization=existing_authorization,
             workspace_id=workspace.id,
             **_openai_response_fields(request, api_key, workspace, existing_candidates),
@@ -1926,7 +1926,7 @@ def _authorize_gateway_sync_impl(
             upstream_id=route_model_id.removeprefix(featherless_on_demand.PREFIX),
         )
         # An on-demand model is anyone's upload, so it is never standard.
-        if route_preferences.standard_only or not _routing.endpoint_matches_provider(
+        if route_preferences.aligned_only or not _routing.endpoint_matches_provider(
             host, route_preferences, _routing._required_privacy_postures(route_preferences),
         ):
             raise api_error(400, "No route candidates match the requested provider filters", ErrorType.MODEL_NOT_SUPPORTED)
@@ -2955,7 +2955,7 @@ def _authorize_gateway_sync_impl(
     # Fixed categories and the gateway region; never the key or any identifier.
     logger.info("gateway.authorize_affinity affinity=%s region=%s", affinity, region)
     reply = _gateway_authorize_response(
-        standard_only=body.standard_only,
+        aligned_only=body.aligned_only,
         authorization=authorization,
         workspace_id=workspace.id,
         **_openai_response_fields(request, api_key, workspace, endpoint_candidates),
@@ -3719,7 +3719,7 @@ def _authorization_endpoint_candidates(
     video_replay: bool = False,
     measured_privacy_pool: bool = False,
     input_modalities: frozenset[str] = frozenset(),
-    standard_only: bool = False,
+    aligned_only: bool = False,
     available: Callable[[ModelEndpoint], bool] | None = None,
 ) -> list[tuple[Model, ModelEndpoint]]:
     user_model_pair = _authorized_user_model_pair(authorization)
@@ -3731,7 +3731,7 @@ def _authorization_endpoint_candidates(
         endpoint_ids = [authorization.endpoint_id]
     privacy_excluded = False
     modality_excluded = False
-    standard_excluded = False
+    aligned_excluded = False
     for endpoint_id in endpoint_ids:
         endpoint = (
             featherless_on_demand.frozen(authorization, endpoint_id)
@@ -3776,14 +3776,14 @@ def _authorization_endpoint_candidates(
             modality_excluded = True
             continue
         # The review of a model can change between a request and its replay.
-        if standard_only and not is_standard_route(model, endpoint):
-            standard_excluded = True
+        if aligned_only and not is_standard_route(model, endpoint):
+            aligned_excluded = True
             continue
         candidates.append((model, endpoint))
-    if not candidates and standard_excluded:
+    if not candidates and aligned_excluded:
         raise api_error(
             409,
-            "This authorization's routes are no longer on the standard-only list; "
+            "This authorization's routes are no longer on the /v1/standard list; "
             "retry with a new idempotency key",
             ErrorType.BAD_REQUEST,
         )
@@ -3898,7 +3898,7 @@ def _gateway_authorize_response(
     async_body: GatewayAuthorizeRequest | None = None,
     async_federated: bool = False,
     async_effective_at: dt.datetime | None = None,
-    standard_only: bool = False,
+    aligned_only: bool = False,
 ) -> dict[str, Any]:
     """Compose the authorization response with a prospective generation identity.
 
@@ -3991,9 +3991,8 @@ def _gateway_authorize_response(
                 authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
                 and billing_pricing_snapshot(authorization) is not None
             ),
-            # The gateway refuses a standard-only request without this answer.
-            # "aligned_only" is the old name, for gateways from before 2026-12-27.
-            **({"standard_only": True, "aligned_only": True} if standard_only and all(
+            # The gateway refuses an aligned-only request without this answer.
+            **({"aligned_only": True} if aligned_only and all(
                 is_standard_route(m, e) for m, e in ((model, endpoint), *endpoint_candidates)
             ) else {}),
             "request_metadata_version": REQUEST_METADATA_VERSION,

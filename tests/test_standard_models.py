@@ -79,11 +79,11 @@ def test_a_replay_drops_a_route_that_left_the_list(monkeypatch):
     endpoint = endpoints_for_model(LAB_MODEL)[0]
     stored = SimpleNamespace(candidate_endpoint_ids=[endpoint.id], endpoint_id=endpoint.id, model_id=LAB_MODEL)
     monkeypatch.setattr(gateway, "_authorized_user_model_pair", lambda _authorization: None)
-    assert gateway._authorization_endpoint_candidates(stored, [], standard_only=True)
+    assert gateway._authorization_endpoint_candidates(stored, [], aligned_only=True)
     monkeypatch.setattr(gateway, "is_standard_route", lambda _model, _endpoint: False)
     assert gateway._authorization_endpoint_candidates(stored, [])
     with pytest.raises(HTTPException) as refused:
-        gateway._authorization_endpoint_candidates(stored, [], standard_only=True)
+        gateway._authorization_endpoint_candidates(stored, [], aligned_only=True)
     assert refused.value.status_code == 409
 
 
@@ -92,21 +92,18 @@ def test_an_on_demand_model_is_refused_without_asking_its_host(client, user_head
         raise AssertionError("asked for a quote")
 
     monkeypatch.setattr(gateway.featherless_on_demand, "quoted", quoted)
-    refused = _authorize(client, user_headers, standard_only=True, model="featherless/some-lab/some-model")
+    refused = _authorize(client, user_headers, aligned_only=True, model="featherless/some-lab/some-model")
     assert refused.status_code == 400, refused.text
 
 
 def test_a_standard_request_is_acknowledged_and_an_ordinary_one_is_not(client, user_headers):
-    standard = _authorize(client, user_headers, standard_only=True)
+    standard = _authorize(client, user_headers, aligned_only=True)
     assert standard.status_code == 200, standard.text
-    assert standard.json()["data"]["standard_only"] is True
-    ordinary = _authorize(client, user_headers).json()["data"]
-    assert "standard_only" not in ordinary and "aligned_only" not in ordinary
+    assert standard.json()["data"]["aligned_only"] is True
+    assert "aligned_only" not in _authorize(client, user_headers).json()["data"]
 
 
-def test_a_gateway_that_uses_the_old_name_gets_the_same_rule(client, user_headers):
-    assert _authorize(client, user_headers, aligned_only=True).json()["data"]["aligned_only"] is True
-    assert _authorize(client, user_headers, aligned_only=True, model=UNCENSORED).status_code == 400
+def test_the_old_name_of_the_mark_agrees_with_the_new_one(client):
     rows = [row["trustedrouter"] for row in client.get("/v1/models").json()["data"]]
     assert all(row["aligned"] is row["standard"] for row in rows)
 
@@ -117,18 +114,18 @@ def test_a_gateway_that_uses_the_old_name_gets_the_same_rule(client, user_header
 ])
 def test_an_uncensored_model_is_refused(client, user_headers, more):
     assert _authorize(client, user_headers, **more).status_code == 200
-    refused = _authorize(client, user_headers, standard_only=True, **more)
+    refused = _authorize(client, user_headers, aligned_only=True, **more)
     assert refused.status_code == 400, refused.text
 
 
 @pytest.mark.parametrize("pool", ["trustedrouter/eu", "trustedrouter/zdr", "trustedrouter/auto"])
 def test_pools_and_fallbacks_only_offer_standard_models(client, user_headers, pool):
-    reply = _authorize(client, user_headers, standard_only=True, model=pool, models=[UNCENSORED])
+    reply = _authorize(client, user_headers, aligned_only=True, model=pool, models=[UNCENSORED])
     assert reply.status_code == 200, reply.text
     data = reply.json()["data"]
     names = {data["model"], *(candidate["model"] for candidate in data["route_candidates"])}
     assert names and all(is_standard_model(MODELS[name]) for name in names)
-    assert data["standard_only"] is True
+    assert data["aligned_only"] is True
 
 
 def test_a_key_cannot_replay_an_ordinary_authorization_as_standard(client, user_headers):
@@ -136,8 +133,8 @@ def test_a_key_cannot_replay_an_ordinary_authorization_as_standard(client, user_
     body = {"api_key_hash": key["hash"], "model": LAB_MODEL, "route_type": "chat.completions",
             "estimated_input_tokens": 100, "max_output_tokens": 100, "idempotency_key": "one-key"}
     assert client.post("/internal/gateway/authorize", json=body).status_code == 200
-    assert client.post("/internal/gateway/authorize", json={**body, "standard_only": True}).status_code == 409
+    assert client.post("/internal/gateway/authorize", json={**body, "aligned_only": True}).status_code == 409
 
 
 def test_a_caller_cannot_turn_it_on_as_a_provider_option(client, user_headers):
-    assert _authorize(client, user_headers, provider={"standard_only": True}).status_code == 400
+    assert _authorize(client, user_headers, provider={"aligned_only": True}).status_code == 400
