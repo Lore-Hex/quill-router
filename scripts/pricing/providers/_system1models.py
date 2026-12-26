@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -19,6 +20,8 @@ from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
 from trusted_router import refreshed_data
+from trusted_router.provider_contract import PROVIDER_MODEL_DOCUMENTATION_MAX_LENGTHS
+from trusted_router.provider_contracts import decision_models_id, decision_models_sells_text_alone
 
 BASE_URL = "https://api.decisionmodels.io/v1"
 URL = f"{BASE_URL}/models"
@@ -29,6 +32,13 @@ PRO_LEGACY_UNTIL = date(2026, 11, 12)
 # account's EUR receipts are dated 2026-10-12, the day Decision Models emailed
 # the November tariff to existing accounts.
 ACCOUNTS_CREATED_BY = datetime(2026, 10, 12, tzinfo=UTC)
+# A busy model answers 503 or 429 and does not bill (decisionmodels.io/openapi.json).
+# Those on attested hardware have few machines and no fallback, so one busy
+# moment must not take a model off sale until the next refresh.
+BUSY_STATUSES = {429, 503}
+MAX_OPTIONS = 255  # Our own limit for a choice question.
+BUSY_PAUSES_SECONDS = (5, 15)
+_sleep = time.sleep
 
 
 def _account_rates(rates: Any) -> Any:
@@ -118,6 +128,50 @@ def _error_code(response: httpx.Response) -> str:
     return "(no error code)"
 
 
+def _about(slug: str, item: dict[str, Any], native: str) -> str:
+    """What our listing says about one model, from the catalog's separate fields.
+
+    The provider's own description is about its own API: images, several
+    questions in a request, free requests and prices that do not apply here.
+    """
+    sentences = [
+        f"Typed yes/no, choice and score decisions with probabilities: {native} by Decision Models, "
+        + ("in the EU tier." if slug.endswith("-eu") else "in the Global tier.")
+    ]
+    version_of = decision_models_id(slug, item.get("version_of"))
+    if version_of:
+        sentences.append(f"A pinned version of {version_of}.")
+    elif item.get("kind") == "alias":
+        sentences.append("The provider may move this name to a newer version.")
+    if item.get("tee") is True:
+        sentences.append(
+            "Decision Models states that it runs only on attested hardware (a TEE). "
+            "TrustedRouter has not verified that."
+        )
+    try:
+        retires = date.fromisoformat(item["retires_at"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    else:
+        successor = decision_models_id(slug, item.get("successor"))
+        sentences.append(
+            f"Decision Models retires it on {retires.isoformat()}"
+            + (f" and names {successor} as its successor." if successor else ".")
+        )
+    attribution = item.get("attribution")
+    if isinstance(attribution, str):
+        # Their words on a public page: no control or text-direction characters.
+        shown = "".join(char for char in " ".join(attribution.split()) if char.isprintable())
+        if shown:
+            sentences.append(f"Attribution given by the provider: {shown}")
+    about = ""
+    for sentence in sentences:
+        # A longer text would cost the model its whole documentation.
+        if len(about) + 1 + len(sentence) <= PROVIDER_MODEL_DOCUMENTATION_MAX_LENGTHS["description"]:
+            about = f"{about} {sentence}".strip()
+    return about
+
+
 class System1Catalog:
     def __init__(self, tier: str) -> None:
         if tier not in {"eu", "global"}:
@@ -132,25 +186,31 @@ class System1Catalog:
         self.broken_promises: set[str] = set()
 
     def canonical_model_id(self, native_id: str) -> str | None:
-        # Dotted versions are native IDs too (reax-1.2, reax-1.3 from 2026-11):
-        # rejecting one rejected the whole catalog and froze both manifests.
+        return decision_models_id(self.slug, native_id)
+
+    def _offered(self, item: dict[str, Any]) -> bool:
+        availability = item.get("tier_availability")
         return (
-            f"{self.slug}/{native_id}"
-            if re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", native_id)
-            else None
+            item.get("status") == "available"
+            and isinstance(availability, dict)
+            and availability.get(self.tier) is True
         )
 
-    def committed_model_ids(self) -> set[str]:
-        """Every model ID in the committed manifest, routable or held.
+    def committed_models(self) -> dict[str, str]:
+        """The provider's ID behind each of ours in the committed manifest.
 
-        An unreadable manifest raises: when in doubt, the model counts as
-        published and the refresh fails closed.
+        Routable or held, but not delisted. An unreadable manifest raises:
+        when in doubt, the model counts as published and the refresh fails closed.
         """
         if not self.manifest_path.exists():
-            return set()
+            return {}
         try:
             models = json.loads(self.manifest_path.read_text())["models"]
-            return {row["id"] for row in models}
+            return {
+                row["id"]: row.get("upstream_id") or row["id"].partition("/")[2]
+                for row in models
+                if row.get("routable_reason") != "delisted-upstream"
+            }
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise RuntimeError(f"{self.slug}: committed manifest is unreadable") from exc
 
@@ -161,13 +221,7 @@ class System1Catalog:
         rows: dict[str, dict[str, Any]] = {}
         seen: set[str] = set()
         today = today or datetime.now(UTC).date()
-        committed: set[str] | None = None
-
-        def committed_model_ids() -> set[str]:
-            nonlocal committed
-            if committed is None:
-                committed = self.committed_model_ids()
-            return committed
+        committed = self.committed_models()
 
         def skip_unreadable(model_id: str, problem: str) -> None:
             """Leave out one model we cannot read, unless we publish it.
@@ -177,9 +231,28 @@ class System1Catalog:
             others for days. A model we do publish must not just vanish (see
             the free launch below), so that one still holds the provider.
             """
-            if model_id in committed_model_ids():
+            if model_id in committed:
                 raise RuntimeError(f"{self.slug}: {problem}")
             logger.warning("%s: skipping one model: %s", self.slug, problem)
+
+        def owner(model_id: str) -> str | None:
+            """Which of the provider's models has this name of ours, if several could.
+
+            The one we already list keeps it, so that no customer is moved to
+            another model or price by a new spelling. Then the one spelled like
+            ours, then the only one offered.
+            """
+            offered = [
+                item["id"] for item in payload["data"]
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+                and self._offered(item) and self.canonical_model_id(item["id"]) == model_id
+            ]
+            plain = model_id.partition("/")[2]
+            if model_id in committed:
+                return committed[model_id]
+            if plain in offered:
+                return plain
+            return offered[0] if len(offered) == 1 else None
 
         for item in payload["data"]:
             native = item.get("id") if isinstance(item, dict) else None
@@ -193,11 +266,16 @@ class System1Catalog:
                     "%s: skipping one model: unsupported model ID %.120r", self.slug, native
                 )
                 continue
-            availability = item.get("tier_availability")
-            if not isinstance(availability, dict):
-                skip_unreadable(model_id, f"{native} has no regional availability declaration")
+            if not isinstance(item.get("tier_availability"), dict):
+                if committed.get(model_id, native) == native:
+                    skip_unreadable(model_id, f"{native} has no regional availability declaration")
                 continue
-            if item.get("status") != "available" or availability.get(self.tier) is not True:
+            if not self._offered(item):
+                continue
+            if owner(model_id) != native:
+                logger.warning(
+                    "%s: skipping one model: the name %s is not free for %.120r", self.slug, model_id, native
+                )
                 continue
             rates = item.get("prices")
             try:
@@ -233,7 +311,7 @@ class System1Catalog:
                 # old paid route (and the mass-prune guard would keep doing
                 # so), so hold the whole provider and let route freshness
                 # expire it. Only a model we have never published is skipped.
-                if model_id in committed_model_ids():
+                if model_id in committed:
                     raise RuntimeError(
                         f"{self.slug}: published model {native} now has a free launch tariff"
                     )
@@ -255,15 +333,21 @@ class System1Catalog:
             if legacy_pro:
                 amount = {"eu": 40_000, "global": 38_000}[self.tier]
             prices[model_id] = ModelPrice(amount, 0)
+            text_alone = decision_models_sells_text_alone(native)
+            if text_alone:
+                modalities, image_amount = ["text"], None
             hold = None
             if item.get("fixed_questions") is not None:
                 hold = "decision-fixed-questions-unsupported"
-            elif not native.startswith("s1-"):
-                hold = "decision-model-namespace-unsupported"
             elif image_amount is not None:
                 hold = "decision-image-pricing-unsupported"
-            elif "image" in modalities and native != "s1-vision":
+            elif not text_alone:
                 hold = "decision-image-contract-unsupported"
+            options = item.get("max_options")
+            limit = (
+                f" with at most {min(options, MAX_OPTIONS)} options"
+                if type(options) is int and options > 0 else ""
+            )
             example = {
                 "model": model_id,
                 "state": "Mia owns a red bicycle.",
@@ -287,10 +371,8 @@ class System1Catalog:
                 "supported_features": [],
                 "supported_sampling_parameters": [],
                 "documentation": {
-                    "description": str(
-                        item.get("description") or "Typed decisions with probabilities."
-                    ),
-                    "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming."
+                    "description": _about(self.slug, item, native),
+                    "input_format": f"POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question{limit}. The model's input-token limit also applies. Text only. No streaming."
                     + (" This model is not currently routable through TrustedRouter: " + hold + "." if hold else ""),
                     "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
                     "example_input": json.dumps(example),
@@ -322,22 +404,26 @@ class System1Catalog:
     def probe(self, key: str, row: dict[str, Any]) -> bool:
         stated: list[tuple[Any, str]] = []
         try:
-            response = httpx.post(
-                f"{BASE_URL}/systemone",
-                timeout=30,
-                headers={"Authorization": f"Bearer {key}", "S1-Region": self.tier},
-                json={
-                    "model": row["upstream_id"],
-                    "state": "Mia owns a red bicycle.",
-                    "questions": {
-                        "color": {
-                            "type": "choice",
-                            "instructions": "Which color is the bicycle?",
-                            "criteria": {"red": None, "blue": None},
-                        }
+            for pause in (*BUSY_PAUSES_SECONDS, None):
+                response = httpx.post(
+                    f"{BASE_URL}/systemone",
+                    timeout=40,  # They ask for at least 35 seconds.
+                    headers={"Authorization": f"Bearer {key}", "S1-Region": self.tier},
+                    json={
+                        "model": row["upstream_id"],
+                        "state": "Mia owns a red bicycle.",
+                        "questions": {
+                            "color": {
+                                "type": "choice",
+                                "instructions": "Which color is the bicycle?",
+                                "criteria": {"red": None, "blue": None},
+                            }
+                        },
                     },
-                },
-            )
+                )
+                if response.status_code not in BUSY_STATUSES or pause is None:
+                    break
+                _sleep(pause)
             if not response.is_success:
                 self._log_failed_probe(row, f"HTTP {response.status_code} {_error_code(response)}")
                 return False
@@ -364,7 +450,14 @@ class System1Catalog:
             return False
         wrong = [name for name, right in checks.items() if not right]
         if wrong:
-            self._log_failed_probe(row, "unexpected " + ", ".join(wrong))
+            # This log is public: only what can be a model ID is repeated.
+            answered = body["model"]
+            named = (
+                f" (answered as {answered})"
+                if "model name" in wrong and isinstance(answered, str)
+                and re.fullmatch(r"[A-Za-z0-9._/-]{1,128}", answered) else ""
+            )
+            self._log_failed_probe(row, "unexpected " + ", ".join(wrong) + named)
         if not {"region header", "model name", "tier"}.isdisjoint(wrong):
             self.broken_promises.add(row["upstream_id"])
         return not wrong
