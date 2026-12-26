@@ -4887,7 +4887,8 @@ marked stream's is ("Marking settles"), and later the edge answers it too
 
 1. Step 11's last size, every workspace, is closed off ("Answering settles"), and
    no size of another step is under way: a difference is to have one cause.
-2. Each shape signature that production counted has its case, by the rule of
+2. The corpus, the calendar and the faults have passed on the releases that run,
+   and each shape signature that production counted has its case, by 1 of
    "Answering settles".
 3. Every node runs a release that reads both settings from the edge policy, by
    steps 3 and 4 of "Taking a pinned release", and the pin is one. With the pin in
@@ -4900,24 +4901,31 @@ marked stream's is ("Marking settles"), and later the edge answers it too
    A node of an older release refuses a policy with a member that it does not know,
    and answers nobody once the policy that it holds has expired.
 4. Every router has the settings, all off, and the marks of step 8 and the answers
-   of step 11 at every workspace. No router is read-only.
+   of step 11 at every workspace. No router is read-only. The settle drain, whose
+   deploy comes last, is of a release with the settings too: it settles some of
+   these rows, and counts their hundredth.
 
    ```bash
    (set -o pipefail
-   for region in us-central1 us-east4 europe-west4 southamerica-east1; do
-     rev=$(gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy \
+   for at in trusted-router/us-central1 trusted-router/us-east4 trusted-router/europe-west4 \
+     trusted-router/southamerica-east1 trusted-router-settle-drain/us-central1; do
+     rev=$(gcloud run services describe "${at%/*}" --region="${at#*/}" --project=quill-cloud-proxy \
        --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
-     said=$(gcloud run revisions describe "$rev" --region="$region" --project=quill-cloud-proxy \
+     said=$(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
        --format=json | python3 -c 'import json,sys; env=json.load(sys.stdin)["spec"]["containers"][0]["env"]; print([[v.get("value", v.get("valueFrom")) for v in env if v["name"].upper() == n] for n in ("TR_READ_ONLY", "TR_FASTPATH_SETTLE_MARK_PERCENT", "TR_FASTPATH_EDGE_SETTLE_PERCENT", "TR_FASTPATH_NOT_STREAMING_PERCENT", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING")])') || exit 1
-     echo "$region $rev $said"
+     echo "$at $rev $said"
    done) || exit 1
    ```
 
-   It exits 0, and each of the four regions prints
-   `[[], ['100'], ['100'], ['0'], ['false']]`: a revision that names the last two
-   is of a release that has them. After a size's deploy, the fourth is the size's
-   percent. The settle drain was deployed after these, by the same workflow, and
-   copies the percent.
+   It exits 0. Each of the four regions prints
+   `[[], ['100'], ['100'], ['0'], ['false']]`, and the settle drain, which has
+   neither of the edge's two, `[[], ['100'], [], ['0'], []]`: a revision that names
+   the fourth is of a release that has the settings. After a size's deploy the
+   fourth is the size's percent, in all five lines. The drain's deploy does nothing
+   while its region is held, so its own line says whether it came. The revisions
+   before these have drained away, the drain's above all, which works without
+   requests: by 6 of "Stopping, and going back" of "Marking settles", with this
+   loop's lines as `serving.txt`. One of an older release cannot read such a row.
 5. `tr_lease_quarantine` is read whole and its entries are written down, by step 5
    of "Marking settles".
 
@@ -4946,29 +4954,34 @@ any row is marked" of "Marking settles" beside them.
    with S and E in place of the times, and with `--tenth` for a tenth with too few
    alone. It holds every settle, streams too, to what "Answering settles" asks of a
    size, and of those that do not stream it asks that a thousand or more were
-   compared (`served`).
+   compared (`served`), and that the edge answered none and asked no owner of one:
+   a `not_streaming.answered` or `not_streaming.asked.<reason>` in `wrong` is an
+   edge that does what its setting is still to allow, and stops the size.
 3. The window's records are closed off by all four numbered steps of "Closing off a
-   day, or a size", with this S and E, and it has the four numbers of "A size has its
-   numbers" in "Marking settles". There N counts every marked row that a settle
-   ended, streams too: 2 has shown that a thousand of them do not stream, and the
-   comparer's windows have no fewer than N. The hundredth is step 17's own, so the
-   fourth is read of the same `held.txt` with one word more:
+   day, or a size", with this S and E and, in the third, `--size-end` with E in place
+   of `--day-end`, as "Answering settles" has it. No count of the marked rows is
+   taken: 2 has shown that a thousand of them do not stream.
+4. The hundredth had ten, compared. It is step 17's own, so it is read as the fourth
+   number of "A size has its numbers" is, in "Marking settles", of a `held.txt` taken
+   so, and with one word more:
 
    ```bash
    python3 scripts/fastpath/close_off.py held-back --not-streaming --from 2026-12-28T14:00:00Z \
      --to 2026-12-28T18:00:00Z --short 0 held.txt
    ```
 
-4. `tr_lease_quarantine` is read whole again, and has no entry but those whose cause
+   with S and E in place of the times, and the `python_short` that 3 printed in place
+   of the 0. Of a tenth with too few nothing is asked here, and this read is left out.
+5. `tr_lease_quarantine` is read whole again, and has no entry but those whose cause
    is mended and written down.
 
 **Then the answers**, once every workspace is marked so and that size is closed off:
 `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` goes to `true`, in `scripts/deploy/rollout.sh`
 and where `tests/test_fastpath_lists.py` has it, both in one change, and its deploy
-to every region. It has one size, every workspace, and is closed off as the sizes
-above are, with two differences. The logs are read with `--not-streaming answered`,
-which asks for a thousand that the edge answered (`served`) and ten that it only
-compared (`held_back_compared`):
+to every region. It has one size, every workspace, so nothing here is of a tenth, and
+is closed off as the sizes above are, with two differences. The logs are read with
+`--not-streaming answered`, which asks for a thousand that the edge answered
+(`served`) and ten of the hundredth that it only compared (`held_back_compared`):
 
 ```bash
 python3 scripts/fastpath/comparison_day.py --of settle --size --not-streaming answered \
@@ -4976,8 +4989,11 @@ python3 scripts/fastpath/comparison_day.py --of settle --size --not-streaming an
   --served served.txt --passes passes.log --apart apart.txt settles.log
 ```
 
-And in what it printed, the `asked.<reason>` of `not_streaming_ends` together are no
-more than one in a hundred of its `answered`.
+A `compared_beside_the_hundredth` in `wrong` is of settles that the edge compared
+though they are not of the hundredth: some router or node still has the setting off,
+and the window begins again, with a new S, once none has. And in what it printed, the
+`asked.<reason>` of `not_streaming_ends` together are no more than one in a hundred of
+its `answered`.
 
 Requests with an image get tickets (`TR_ASYNC_SETTLE_IMAGE_INPUT`) between the two,
 and not before every workspace is marked so (section 5 of the design). With a ticket,
@@ -4985,15 +5001,20 @@ the settle of such a request is compared or answered as any other.
 
 **To stop**, set `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` to `false`, if the fault is in
 the answers alone, or `TR_FASTPATH_NOT_STREAMING_PERCENT` to `"0"` as well, each where
-its size was set, and deploy every region, until the look at the routers above prints
-`['false']`, and `['0']`, of each. A stop is never the size before. Nothing else
+its size was set, and deploy every region, until the look above prints `['false']` in
+the fifth place of each router, and with the percent `['0']` in the fourth of all five.
+A deploy whose billing gate rolls it back, since the edge itself answers with a 5xx, is
+no stop: then the settle route goes to weight `0` first ("The way back" of "Raising the
+settle route weight", step 1). A stop is never the size before. Nothing else
 moves: a row keeps the mark and the prices that it was admitted with, its auditor
 writes it, and Python answers its settle.
 
-**The releases do not go back.** Once a percent has been above `0`, no router and no
-node goes back to a release from before the two settings: it could not read such a
-row, and rows go some thirty days after they ended (section 7 of the design). A
-fault in what reads them is mended by a newer release.
+**The releases do not go back.** Once a percent has been above `0`, no router, settle
+drain or node goes back below the first change of the design's section 5, whose
+releases know `leased_not_streaming`: one from before it cannot read such a row. Most
+rows go some thirty days after they ended, but one that waits for a dead intent or a
+quarantined settle has no such end (section 7 of the design), so no day comes by
+itself on which it could. A fault in what reads them is mended by a newer release.
 
 ## Holds: the backfill, the arm, the pause and rolling back below them
 

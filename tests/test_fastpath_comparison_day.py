@@ -3563,12 +3563,13 @@ def test_a_tenth_with_too_few_counts_with_a_hundred(of: str) -> None:
 
 
 def _step_17(
-    answered: int, compared: int, *, streams: int = 5000, end: int = SETTLE_SIZE_END, first_open: int = 0,
-    at_end: Mapping[str, int] | None = None, **more: int,
+    answered: int, compared: int, *, held: int = 0, streams: int = 5000, end: int = SETTLE_SIZE_END,
+    first_open: int = 0, at_end: Mapping[str, int] | None = None, **more: int,
 ) -> list[str]:
     """An edge that had answered 7 settles that do not stream before a size and
-    compared 40, and in it did as many as it is told, beside `streams` that it
-    answered and 60 of them that it held back."""
+    compared 40, and in it did as many as it is told, `held` of the compared as
+    of its hundredth, beside `streams` that it answered and 60 of them that it
+    held back."""
     def line(at: int, open_: int, ns: Mapping[str, int], held: int, **ends: int) -> str:
         return _line(at, of="settle", open_=open_, held_back={"same": held}, not_streaming=dict(ns), **ends)
 
@@ -3580,8 +3581,8 @@ def _step_17(
         line(START - 11 * MINUTE, 0, had, 4, **before),
         line(START - MINUTE, 0, had, 4, **before),
         line(START + MINUTE, first_open, had, 4, **before),
-        *(line(at, 0, got, 64, **after) for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
-        line(end + MINUTE, 0, last, 64, **after), line(end + 10 * MINUTE, 0, last, 64, **after),
+        *(line(at, 0, got, 64 + held, **after) for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
+        line(end + MINUTE, 0, last, 64 + held, **after), line(end + 10 * MINUTE, 0, last, 64 + held, **after),
     ]
 
 
@@ -3594,30 +3595,65 @@ def _read_step_17(lines: list[str], what: str | None, *, end: int = SETTLE_SIZE_
 @pytest.mark.parametrize(("what", "answered", "compared", "first_open", "counts", "held_back_least"), [
     # While the edge leaves them to Python: how many it compared, and the routers count the hundredth.
     ("compared", 0, 1000, 0, True, 0), ("compared", 0, 999, 0, False, 0), ("compared", 0, 1000, 1, False, 0),
-    ("compared", 1000, 0, 0, False, 0),
     # Once it answers them: how many it answered, and ten that it only compared.
     ("answered", 1000, 10, 0, True, 10), ("answered", 999, 10, 0, False, 10), ("answered", 1000, 9, 0, False, 10),
-    ("answered", 1000, 10, 1, False, 10), ("answered", 0, 1000, 0, False, 10),
+    ("answered", 1001, 10, 1, False, 10), ("answered", 1000, 11, 1, False, 10), ("answered", 1001, 11, 1, True, 10),
+    ("answered", 0, 1000, 0, False, 10),
 ])
 def test_a_size_of_step_17_is_filled_by_what_does_not_stream_alone(
     what: str, answered: int, compared: int, first_open: int, counts: bool, held_back_least: int,
 ) -> None:
-    lines = _step_17(answered, compared, first_open=first_open)
+    held = compared if what == "answered" else 0
+    lines = _step_17(answered, compared, held=held, first_open=first_open)
     found = _read_step_17(lines, what)
     assert found["whole"] and found["wrong"] == {} and found["counts"] is counts, found
     assert found["not_streaming"] == what and found["held_back_least"] == held_back_least
     assert found["served"] == max(0, (compared if what == "compared" else answered) - first_open)
+    assert found["held_back_compared"] == max(0, held - first_open) and found["held_back_ends"] == {"same": 60 + held}
     assert found["not_streaming_ends"] == {word: n for word, n in (("answered", answered), ("same", compared)) if n}
     # A size of step 11 of the same lines has the streams', and says nothing of these.
     streams = _read_step_17(lines, None)
     assert streams["counts"] and "not_streaming_ends" not in streams
 
 
-def test_a_tenth_of_step_17_needs_a_hundred_that_do_not_stream() -> None:
+@pytest.mark.parametrize("ends", [{"answered": 1}, {"asked.refused": 1}, {"answered": 2, "asked.unreachable": 3}])
+def test_a_settle_that_does_not_stream_and_is_answered_too_soon_stops_the_size(ends: dict[str, int]) -> None:
+    """The edge's own setting is still off, whatever it does with a stream's."""
+    lines = _step_17(ends.get("answered", 0), 1000, **{word: n for word, n in ends.items() if word != "answered"})
+    found = _read_step_17(lines, "compared")
+    assert found["whole"] and not found["counts"], found
+    assert found["wrong"] == {f"not_streaming.{word}": n for word, n in ends.items()}
+    # Of streams alone it is what step 11 is for.
+    assert _read_step_17(lines, None)["wrong"] == {}
+
+
+@pytest.mark.parametrize(("compared", "held", "first_open", "wrong", "hundredth"), [
+    (1000, 1000, 0, 0, 1000), (1000, 0, 0, 1000, 0), (1000, 999, 0, 1, 999), (1000, 999, 1, 0, 998),
+])
+def test_what_the_edge_compares_beside_its_hundredth_stops_the_size_of_the_answers(
+    compared: int, held: int, first_open: int, wrong: int, hundredth: int,
+) -> None:
+    """A router that has the setting off yet, or a node that has its policy: there
+    the edge answers none, and what it compares is not the hundredth. The lines do
+    not say whether such a one was a stream's, so it is taken off as if it was not."""
+    found = _read_step_17(_step_17(2000, compared, held=held, first_open=first_open), "answered")
+    assert found["whole"] and found["held_back_compared"] == hundredth, found
+    assert found["wrong"] == ({"compared_beside_the_hundredth": wrong} if wrong else {})
+    assert found["counts"] is (not wrong)
+
+
+def test_a_tenth_of_step_17_needs_a_hundred_that_do_not_stream(capsys: pytest.CaptureFixture[str]) -> None:
     end = START + DAY
     assert _read_step_17(_step_17(0, 100, end=end), "compared", end=end, tenth=True)["counts"]
     assert not _read_step_17(_step_17(0, 99, end=end), "compared", end=end, tenth=True)["counts"]
     assert not _read_step_17(_step_17(0, 100, end=end), "compared", end=end)["counts"]
+    # The answers have one size, every workspace.
+    with pytest.raises(ValueError, match="its answers have one size"):
+        _read_step_17(_step_17(1000, 10, held=10, end=end), "answered", end=end, tenth=True)
+    with pytest.raises(SystemExit) as refused:
+        comparison_day.main(["--of", "settle", "--size", "--tenth", "--not-streaming", "answered", "--start", _iso(START),
+                             "--served", "no.txt", "--passes", "no.log"])
+    assert refused.value.code == 2 and "its answers have one size" in capsys.readouterr().err
 
 
 def test_what_stops_a_size_of_step_17_is_read_of_the_streams_too() -> None:

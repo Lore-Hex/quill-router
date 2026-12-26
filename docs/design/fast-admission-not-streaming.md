@@ -152,7 +152,9 @@ edge's totals.
   what the edge does with these settles. `compared` is for the sizes of the percent,
   while it leaves them to Python: a thousand of them were compared. `answered` is for
   the one after the edge's own setting: a thousand of them were answered, and ten
-  compared. What differs anywhere in the totals stops a size as today, streams too.
+  compared. What differs anywhere in the totals stops a size as today, streams too. So
+  does an answer to one of these in the first, and a comparison beside the hundredth in
+  the second.
 
 The alerts need nothing new: a difference, a quarantined settle and a hold that is
 overdue page whichever kind of request it was.

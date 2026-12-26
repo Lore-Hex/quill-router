@@ -6,7 +6,7 @@ docs/runbooks/fastpath-deploy.md, "Closing off a day, or a size").
     close_off.py age --end E [--project P] [--region R] FILE
     close_off.py waiting FIRST LAST
     close_off.py windows --from S --through R (--day-end E | --of N | --size-end E) [--too-large N] FILE
-    close_off.py held-back --from S --to E [--short N] [--need N] FILE
+    close_off.py held-back [--not-streaming] --from S --to E [--short N] [--need N] FILE
     close_off.py heartbeat-apart --start S --end E --comparison FILE --apart FILE [--auths FILE ...] [--winners FILE ...]
 
 `age` reads Cloud Monitoring's answer for the `oldest_unacked_message_age` of
@@ -829,7 +829,7 @@ def close_held_back(
         "from": _stamp(start),
         "to": _stamp(end),
         "hours_from": _stamp(first),
-        "of": step,
+        **({"of": step} if not_streaming else {}),
         "processes": len(processes),
         "counted_processes": counted,
         "held_back_at_least": held,

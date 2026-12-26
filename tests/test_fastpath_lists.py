@@ -150,11 +150,11 @@ def _every_region() -> dict[str, str]:
 
 
 def _every_region_with_the_plan_on() -> dict[str, str]:
-    """As once steps 9 to 14 have all, whichever of the switches is off now: a
+    """As once steps 9 to 14 and 17 have all, whichever of the switches is off now: a
     way back starts from there."""
     return _every_region() | {f"TR_FASTPATH_{name}": "true" for name in (
         "FULL_RECORD", "HEARTBEAT_FIELDS", "HEARTBEAT_RULES", "MARKED_SETTLES", "SETTLE_FOLLOWUPS",
-        "MARKED_HEARTBEATS", "EDGE_SETTLES", "EDGE_HEARTBEATS",
+        "MARKED_HEARTBEATS", "EDGE_SETTLES", "EDGE_HEARTBEATS", "EDGE_SETTLE_NOT_STREAMING",
     )} | {f"TR_FASTPATH_EDGE_{of}_PERCENT": "100" for of in ("SETTLE", "HEARTBEAT")}
 
 
@@ -247,12 +247,15 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
         assert settings.fastpath_covers(workspace)
     for workspace in settings.fastpath_heartbeat_mark_workspace_ids:
         assert settings.fastpath_covers(workspace) and settings.fastpath_marks_settles_of(workspace)
-    # Step 17's sizes are a change of one number, and a router starts with them.
+    # Step 17's sizes are a change of one number, and a router starts with them while
+    # every workspace's settles are marked: a stop of the marks changes the lists alone.
+    monkeypatch.setenv("TR_FASTPATH_SETTLE_MARK_PERCENT", "100")
     for percent in (10, 50, 100):
         monkeypatch.setenv("TR_FASTPATH_NOT_STREAMING_PERCENT", str(percent))
         ns_sized = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
         assert ns_sized.fastpath_not_streaming_percent == percent
-    monkeypatch.setenv("TR_FASTPATH_NOT_STREAMING_PERCENT", lists["TR_FASTPATH_NOT_STREAMING_PERCENT"])
+    for name in ("TR_FASTPATH_NOT_STREAMING_PERCENT", "TR_FASTPATH_SETTLE_MARK_PERCENT"):
+        monkeypatch.setenv(name, lists[name])
     # Step 11's sizes are a change of one line, and a router with it starts
     # (docs/runbooks/fastpath-deploy.md, "Answering settles").
     for percent in (10, 50, 100):

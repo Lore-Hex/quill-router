@@ -863,7 +863,8 @@ def _of_both_steps(minutes: float, counts: dict[int, int], step_17: dict[int, in
 def test_each_steps_hundredth_is_read_by_itself() -> None:
     lines = [_of_both_steps(700, {0: 9, 1: 11, 13: 5}, {0: 30, 2: 12, 13: 7})]
     streams, not_streaming = _held(lines), _held(lines, not_streaming=True)
-    assert (streams["of"], streams["held_back_at_least"], streams["faults"]) == ("step=8", 11, [])
+    # Without the word the answer is as it was, and names no step.
+    assert "of" not in streams and (streams["held_back_at_least"], streams["faults"]) == (11, [])
     assert (not_streaming["of"], not_streaming["held_back_at_least"], not_streaming["faults"]) == ("step=17", 12, [])
     # Neither has the other's ten.
     assert _held([_of_both_steps(700, {1: 50}, {1: 9})], not_streaming=True)["compared_at_least"] == 9
@@ -2655,7 +2656,7 @@ def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
     # Step 17's size reads its own of the same file, over the same kind of times.
     [again] = [block for block in held if "--not-streaming" in block]
     held.remove(again)
-    assert "gcloud" not in again and "--from 2026-12-28T14:00:00Z" in again and "so the fourth is read of the same `held.txt`" in flat
+    assert "gcloud" not in again and "--from 2026-12-28T14:00:00Z" in again and "of a `held.txt` taken so, and with one word more" in flat
     assert len(held) == 1 and 'timestamp>="' in held[0] and 'timestamp<="' in held[0]
     assert "--freshness" not in held[0]
     # A short record is allowed only if a service named it as too large within the windows that count.

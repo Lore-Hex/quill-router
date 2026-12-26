@@ -4,6 +4,7 @@ that the nodes and the routers have."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -45,6 +46,8 @@ def _words(starts: str) -> list[str]:
 
 @pytest.mark.parametrize(("env", "shown"), [
     ({**ON, PERCENT: "0", ANSWERS: "false"}, "[[], ['100'], ['100'], ['0'], ['false']]"),
+    # The settle drain's, which copies the two marks' and has neither of the edge's.
+    ({"TR_FASTPATH_SETTLE_MARK_PERCENT": "100", PERCENT: "0"}, "[[], ['100'], [], ['0'], []]"),
     # A revision of a release that does not have them names neither.
     (ON, "[[], ['100'], ['100'], [], []]"),
     ({**ON, "TR_READ_ONLY": "on", PERCENT.lower(): "10", ANSWERS: "true"}, "[['on'], ['100'], ['100'], ['10'], ['true']]"),
@@ -53,13 +56,27 @@ def test_the_look_at_the_routers_shows_what_each_has(tmp_path: Path, env: dict[s
     done = _look_at_the_routers(tmp_path, _env_of(**env), block=_block("TR_READ_ONLY"))
     assert done.returncode == 0, done
     assert done.stdout.splitlines() == [
-        f"{region} trusted-router-00001 {shown}"
-        for region in ("us-central1", "us-east4", "europe-west4", "southamerica-east1")
+        f"{at} trusted-router-00001 {shown}"
+        for at in ("trusted-router/us-central1", "trusted-router/us-east4", "trusted-router/europe-west4",
+                   "trusted-router/southamerica-east1", "trusted-router-settle-drain/us-central1")
     ]
     if env.get(PERCENT) == "0":
-        assert f"each of the four regions prints `{shown}`" in TEXT
+        said = "Each of the four regions prints" if ANSWERS in env else "the settle drain, which has neither of the edge's two,"
+        assert f"{said} `{shown}`" in TEXT
         # What a stop is seen by, in the places that the look has them.
-        assert "the look at the routers above prints `['false']`, and `['0']`, of each" in TEXT
+        assert ("prints `['false']` in the fifth place of each router, and with the percent `['0']` in the fourth of all five"
+                in TEXT)
+
+
+def test_the_settle_drain_has_what_the_look_shows_of_it() -> None:
+    """So a line of its own without the percent is of a release from before it."""
+    spec = importlib.util.spec_from_file_location("settle_drain_config", ROOT / "scripts/deploy/settle_drain_config.py")
+    assert spec and spec.loader
+    drain = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(drain)
+    of_it = {*drain.PINS, *drain.COPIED, *drain.OPTIONAL_COPIED_BOOLS, *drain.OPTIONAL_COPIED_MARKS}
+    names = re.findall(r'"(TR_[A-Z_]+)"', _block("TR_READ_ONLY"))
+    assert [name in of_it for name in names] == [False, True, False, True, False]
 
 
 @pytest.mark.parametrize("fails", ["run services describe", "run revisions describe", "--region=southamerica-east1"])
@@ -72,7 +89,8 @@ def test_a_release_that_reads_the_settings_is_told_by_its_source(tmp_path: Path)
     words = _words("git grep")
     assert words[:3] == ["git", "grep", "-l"] and words[4:6] == ["HEAD", "--"]
     said = (ROOT / words[6]).read_text(encoding="utf-8")
-    assert words[3] == "fastpath_not_streaming_percent" and f"`json:\"{words[3]}" in said and "not_streaming" in said
+    assert words[3] == "fastpath_not_streaming_percent"
+    assert all(f'json:"{name}' in said for name in (words[3], "fastpath_edge_settle_not_streaming"))
     # In a repository of its own: with the name it exits 0, and without it 1.
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
     (tmp_path / words[6]).parent.mkdir(parents=True)
@@ -111,6 +129,7 @@ def _a_window(tmp_path: Path, words: list[str], *, each: dict[str, int], streams
 @pytest.mark.parametrize(("what", "each", "code"), [
     ("compared", {"same": 500}, 0),
     ("compared", {"same": 499}, 1),
+    ("compared", {"same": 500, "answered": 1}, 1),
     ("answered", {"answered": 500, "same": 5}, 0),
     ("answered", {"answered": 499, "same": 5}, 1),
     ("answered", {"answered": 500, "same": 4}, 1),
@@ -121,7 +140,8 @@ def test_a_size_is_read_by_the_command_as_it_is_written(tmp_path: Path, what: st
     words = _words(f"--not-streaming {what}")
     assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
     assert [word for word in words if word.endswith((".log", ".txt"))] == ["served.txt", "passes.log", "apart.txt", "settles.log"]
-    _a_window(tmp_path, words, each=each, streams={"answered": 9000, "same": 300}, held=300 + each["same"])
+    held = 300 + (each["same"] if what == "answered" else 0)
+    _a_window(tmp_path, words, each=each, streams={"answered": 9000, "same": 300}, held=held)
     done = subprocess.run(  # noqa: S603
         [sys.executable, str(ROOT / words[1]), *words[2:]], cwd=tmp_path, capture_output=True, text=True, check=False)
     found: dict[str, Any] = json.loads(done.stdout)

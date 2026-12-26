@@ -463,8 +463,9 @@ have been marked but for their id.
 
 A process keeps the last 48 names, by the hour that they say, and drops the ones
 before: 48 hours of step 8's alone, and 24 or more of each step's when both are
-counted. The line stays under its limit however long the process lives, and a size
-reads no hour that old. A row that says no time of admission is counted
+counted. The line stays under its limit however long the process lives. A size of a
+day or more can have hours that old, whose counts are then not read, so it counts too
+few and never too many. A row that says no time of admission is counted
 under no hour.
 
 A row admitted before its workspace was marked, and settled after, is counted
