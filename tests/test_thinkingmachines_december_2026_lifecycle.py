@@ -162,11 +162,9 @@ def test_refresh_tolerates_delisting_and_ignores_stale_inkling_after_cutoff(
         provider_lifecycle, "_utc_now",
         lambda: _CUTOFF if after_cutoff else _CUTOFF - timedelta(microseconds=1),
     )
-    if not after_cutoff and not feed_lists_inkling:
-        with pytest.raises(RuntimeError, match="missing exact model prices"):
-            thinkingmachines.fetch()
-        return
     result = thinkingmachines.fetch()
     expected = set(_RETAINED) | (set() if after_cutoff else {_INKLING[0]})
     assert set(result.prices) == expected
+    # Before the cutoff a feed without it leaves its last price in place, for a review.
+    assert set(result.price_holds) == ({_INKLING[0]} if not after_cutoff and not feed_lists_inkling else set())
     assert thinkingmachines._expected_live_models() == expected

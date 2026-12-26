@@ -56,6 +56,14 @@ def pricing_document(source: str) -> str:
     return "".join(sections)
 
 
+def standard_document(source: str) -> str:
+    """The page as headings and Standard tables, in the form that the parsers read."""
+    # Preserve the older standalone HTML tariff, parsed by its h2/h3 headings.
+    if re.search(r"<h2\b", source, re.I) and not re.search(r"<noscript\b", source, re.I):
+        return source
+    return pricing_document(source)
+
+
 def current_price_source(source: str, *, today: date | None = None) -> str:
     """Resolve adjacent dated rates; malformed schedules remain rejected by the parser."""
     today = today or datetime.now(UTC).date()
@@ -67,7 +75,4 @@ def current_price_source(source: str, *, today: date | None = None) -> str:
             raise ValueError("gemini: overlapping or discontinuous price schedule")
         return "$" + (match[1] if today <= through else match[3])
 
-    # Preserve the older standalone HTML tariff, parsed by its h2/h3 headings.
-    if not re.search(r"<h2\b", source, re.I) or re.search(r"<noscript\b", source, re.I):
-        source = pricing_document(source)
-    return _SCHEDULE.sub(select, source)
+    return _SCHEDULE.sub(select, standard_document(source))
