@@ -169,12 +169,22 @@ def test_a_sale_that_ends_by_itself_is_reported_only_if_its_routes_stay_off_sale
     assert " expired; deadline=2026-12-28T07:59:00+00:00." in message
 
 
-def test_models_whose_sales_ended_apart_are_reported_together(price_lists, alerts):
-    now = SALE_END + 12 * HOUR
+@pytest.mark.parametrize(
+    ("now", "reported"),
+    [
+        (SALE_END - 20 * HOUR, "/1 expire within 48 hours; deadline=2026-12-28T17:59:00+00:00."),
+        (SALE_END + 11 * HOUR, "/1 expired; deadline=2026-12-28T17:59:00+00:00."),
+        # Its own models are still off sale, so nothing brought their next price.
+        (SALE_END + 12 * HOUR, f"/0, {SALE_PROVIDER}/1 expired; deadline=2026-12-28T07:59:00+00:00."),
+    ],
+    ids=["before it", "after both", "after its grace"],
+)
+def test_a_sale_that_ends_by_itself_hides_no_other_end_of_its_provider(price_lists, alerts, now, reported):
     price_lists(SALE_PROVIDER, now - HOUR)
     routes = _deadlines(SALE_PROVIDER, SALE_END, SALE_END + 10 * HOUR, None)
     assert route_health.report_catalog_freshness(endpoints=routes, now=now) == [SALE_PROVIDER]
-    assert f"models {SALE_PROVIDER}/0, {SALE_PROVIDER}/1 expired" in alerts[0][0]
+    ((message, _),) = alerts
+    assert message.startswith(f"catalog-freshness: {SALE_PROVIDER} models {SALE_PROVIDER}{reported}")
 
 
 @pytest.mark.parametrize(
@@ -222,6 +232,9 @@ def test_a_price_list_with_no_known_expiry_is_reported_at_once(price_lists, aler
         ('{"generated_at": "2026-12-26T16:46:24+02:00"}', datetime(2026, 12, 26, 14, 46, 24, tzinfo=UTC)),
         ('{"generated_at": "2026-12-26T14:46:24"}', None),
         ('{"generated_at": 5}', None),
+        # No moment in UTC: before year 1, and after year 9999.
+        ('{"generated_at": "0001-01-01T00:00:00+01:00"}', None),
+        ('{"generated_at": "9999-12-31T23:59:59-01:00"}', None),
         ("{}", None),
         ("[]", None),
         ("not json", None),
@@ -242,7 +255,8 @@ def test_a_provider_with_two_price_lists_is_as_old_as_the_older_one(price_lists)
     from trusted_router import catalog_ingest
 
     price_lists("scaledown", SALE_END)
-    assert catalog_ingest.provider_manifest_refreshed_at("scaledown") is None
+    price_lists("scaledown_toolcall", "not json")
+    assert catalog_ingest.provider_manifest_refreshed_at("scaledown") == SALE_END
     price_lists("scaledown_toolcall", SALE_END - HOUR)
     assert catalog_ingest.provider_manifest_refreshed_at("scaledown") == SALE_END - HOUR
     price_lists("onton", SALE_END)

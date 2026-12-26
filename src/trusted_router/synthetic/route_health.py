@@ -1554,12 +1554,11 @@ def report_catalog_freshness(
             (deadline, route) for deadline, route in routes
             if deadline is not None
             and deadline <= (rolling_soon if getattr(route, "model_id", None) in rolling else soon)
+            and not _sale_ends_by_itself(provider, deadline, now)
         ]
         if not expiring:
             continue
         deadline = min(deadline for deadline, _route in expiring)
-        if _sale_ends_by_itself(provider, deadline, now):
-            continue
         expired = deadline <= now
         if len(expiring) == len(routes):
             state = "expired" if expired else "expires within 48 hours"

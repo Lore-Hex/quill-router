@@ -127,6 +127,8 @@ def test_every_sweep_checks_expiry_and_stuck_price_lists(
     from trusted_router.synthetic.alerts import ops_alert
 
     client = _client(monkeypatch, [[], []])
+    # Both monitors post in one hour; the claims are of the hour.
+    monkeypatch.setattr(synthetic_routes, "_sweep_hour", lambda now=None: "2026-11-21T08")
     names = ["report_catalog_freshness", "report_stuck_price_lists"]
     checked: list[str] = []
 
