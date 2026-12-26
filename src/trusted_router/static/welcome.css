@@ -81,6 +81,9 @@ body.console:has(.activation-flow) { background: var(--tr-color-surface-bg-alt);
 .activation-rotation-note { margin: 0; padding: 12px 16px; border-top: 1px solid var(--tr-color-line-rule); font-size: 14px; line-height: 1.5; }
 .activation-code-panel .copy-status { min-height: 0; margin: 0; padding: 0 16px; }
 .activation-code-panel .copy-status:not(:empty) { padding-top: 8px; padding-bottom: 8px; border-top: 1px solid var(--tr-color-line-rule); }
+.activation-plain p { margin: 0 0 16px; font-size: 15px; line-height: 1.6; text-wrap: pretty; }
+.activation-plain p:last-child { margin-bottom: 0; }
+.activation-plain .activation-security-note { margin: 16px 0 0; font-size: 12px; }
 .activation-console-link { display: flex; justify-content: flex-end; margin-top: 16px; font-size: 14px; }
 
 @media (max-width: 700px) {

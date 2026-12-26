@@ -206,6 +206,7 @@ def register(app: FastAPI) -> None:
         checkout: str = "",
         error: str = "",
         credited_to: str = "",
+        amount: str = "",
     ) -> Response:
         summary = live_credit_summary(ctx.workspace.id)
         # A PayPal return can end here for a member of the selected workspace, so
@@ -279,6 +280,10 @@ def register(app: FastAPI) -> None:
         presets, selected_preset = checkout_presets(
             verification_remaining if purpose == "identity_verification" else None
         )
+        # A link may preselect one of the presets (?amount=5). Verification's own
+        # selection wins, and any other value is ignored.
+        if purpose != "identity_verification" and amount in map(str, presets):
+            selected_preset = int(amount)
         default_rail = CHECKOUT_METHOD_RAILS["stablecoin" if wallet_only_billing else "auto"]
         default_fee = rail_processing_fee(settings, default_rail, selected_preset * 100)
         selected_microdollars = selected_preset * MICRODOLLARS_PER_DOLLAR

@@ -1,0 +1,40 @@
+{% extends "console/_layout.html" %}
+{% from "console/_api_key_reveal.html" import api_key_reveal %}
+{% block head_extra %}<link rel="stylesheet" href="/static/welcome.css?v={{ static_version|default('local') }}">{% endblock %}
+{% block body %}
+<div class="activation-flow" data-opensky-welcome>
+  <section class="panel activation-key-panel" aria-labelledby="opensky-key-heading">
+    <div class="panel-head">
+      <h2 id="opensky-key-heading">1. Copy your key</h2>
+      <span class="pill warn" data-one-time-reveal>one time reveal</span>
+    </div>
+    <div class="panel-body">
+      {{ api_key_reveal(revealed_key, "welcome", None, False) }}
+      <p class="activation-security-note">This is the only time the complete key is shown. If you lose it, create another in <a href="/console/api-keys">API Keys</a>.</p>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="opensky-paste-heading">
+    <div class="panel-head"><h2 id="opensky-paste-heading">2. Paste it into Opensky</h2></div>
+    <div class="panel-body activation-plain">
+      <p>Go back to Opensky and paste the key where it asks for one. Opensky recognizes it as a TrustedRouter key and checks it with a one-word request.</p>
+      <p>It starts with Claude Haiku 5.5. To use another model that can see your screen, open <strong>Settings → Your AI</strong> in Opensky.</p>
+    </div>
+  </section>
+
+  {% if can_manage and credit_balance_known %}
+  <section class="panel" aria-labelledby="opensky-credit-heading" data-opensky-credit>
+    <div class="panel-head"><h2 id="opensky-credit-heading">3. Add $5 so it doesn&rsquo;t stop mid-task</h2></div>
+    <div class="panel-body activation-plain">
+      <p>Opensky sends a picture of your screen with each request, and one command often takes two or more requests. {% if balance_requests %}Your balance covers about <strong>{{ "{:,}".format(balance_requests) }} requests</strong>. {% endif %}$5 covers about <strong>{{ "{:,}".format(five_dollar_requests) }}</strong>.</p>
+      <p>Built-in commands such as &ldquo;scroll down&rdquo; run on your computer and use no credit.</p>
+      <div class="activation-primary-action">
+        <a class="btn primary" href="/console/credits?amount=5">Add $5</a>
+        <span class="activation-no-card">You pay per request, with no subscription. Checkout shows the processing fee before you pay.</span>
+      </div>
+      <p class="activation-security-note">Based on what Opensky requests cost on Claude Haiku 5.5 in December 2026. Other models and longer tasks cost more or less.</p>
+    </div>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}
