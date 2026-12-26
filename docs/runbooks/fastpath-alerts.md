@@ -102,8 +102,10 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 A policy that reads the node's own lines (the differences, the silences) has no
 such label: its section below has the command.
 
-Then, on a node (`gcloud compute ssh tr-fastpath-17 --zone=us-central1-a
---project=quill-cloud-proxy --tunnel-through-iap`, with
+Then, on a node (one that `gcloud compute instances list
+--project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"'` names, by
+`gcloud compute ssh NODE --zone=ZONE --project=quill-cloud-proxy
+--tunnel-through-iap`, with
 `DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router`),
 the workspace's state and its audit, as `fastpath-p1.md` runs them:
 
@@ -1290,8 +1292,8 @@ peaks.
 Check the subscription the incident names first:
 
 - `stager`: check whether any fast path node's stager is running and
-  acknowledging. On each node (`tr-fastpath-17`, `tr-fastpath-18`), check
-  that `fastpath` is active (`systemctl status fastpath`) and read the
+  acknowledging. On each node of the subscription's region (the list above has
+  their zones), check that `fastpath` is active (`systemctl status fastpath`) and read the
   auditor's lines (`sudo journalctl -u fastpath --since '-2h' --no-pager | grep -E 'auditor:|stager|stopped after'`,
   see [The auditor's own lines](#the-auditors-own-lines)). Failed staging
   reads or writes log `auditor: spanner find lease of lease ID failed: CLASS`

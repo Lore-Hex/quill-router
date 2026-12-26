@@ -79,7 +79,9 @@ def _threshold(policy: str) -> int:
 def _condition(policy: str) -> list[str]:
     """The one condition's lines but for its name, with single spaces."""
     (block,) = re.findall(r"^  conditions \{\n(.*?)^  \}$", policy, re.M | re.S)
-    lines = [re.sub(r"(?<=\S) +", " ", line[4:]) for line in block.splitlines() if line.strip()]
+    said = [line for line in block.splitlines() if line.strip()]
+    assert all(line.startswith("    ") for line in said)
+    lines = [re.sub(r"(?<=\S) +", " ", line[4:]) for line in said]
     assert lines[0].startswith("display_name = ")
     return lines[1:]
 
@@ -364,7 +366,7 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
         "}",
     ]
     for policy in (lag, no_acks):
-        assert not re.search(r"^ *enabled *=(?! *true$)|^  (for_each|count) *=|^ *dynamic ", policy, re.M)  # On, and one.
+        assert not re.search(rf"^ *enabled *=(?! *true{_TRAILING}$)|^  (for_each|count) *=|^ *dynamic ", policy, re.M)  # On, and one.
         assert 'severity     = "ERROR"' in policy
         assert "notification_channels = local.fastpath_alert_channels" in policy
         assert "docs/runbooks/fastpath-alerts.md" in policy
@@ -507,7 +509,7 @@ def test_the_ten_minute_lag_policy_keeps_its_subscriptions_and_threshold() -> No
     assert sorted(_archive_retentions(fastpath)) == ["records", "settle-log"]
     lag = _resource(tf, "google_monitoring_alert_policy", "fastpath_subscription_lag")
     assert _condition(lag) == _lag_condition("fastpath_lag_subscriptions", 600, "300s")
-    assert not re.search(r"^ *enabled *=(?! *true$)|^  (for_each|count) *=|^ *dynamic ", lag, re.M)  # On, and one.
+    assert not re.search(rf"^ *enabled *=(?! *true{_TRAILING}$)|^  (for_each|count) *=|^ *dynamic ", lag, re.M)  # On, and one.
     assert re.search(r'^  severity\s+= "ERROR"$', lag, re.M)
     assert re.search(r'^\s+auto_close\s+= "1800s"$', lag, re.M)
     assert "notification_channels = local.fastpath_alert_channels" in lag

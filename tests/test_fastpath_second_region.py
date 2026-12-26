@@ -147,7 +147,7 @@ def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
 
 # Each says what it was asked, a call a line with a tab after each argument. No answer, so no read goes on.
 STUB = """#!/usr/bin/env bash
-[ "$2" = print-access-token ] && exit
+[ "$*" = "auth print-access-token" ] && echo a-token && exit
 { printf '%s\\t' "${0##*/}" "$@"; echo; } >>"$ASKED"
 """
 
@@ -164,6 +164,10 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
     for tool in ("gcloud", "curl"):
         (tmp_path / tool).write_text(STUB, encoding="utf-8")
         (tmp_path / tool).chmod(0o755)
+    (tmp_path / "date").write_text("""#!/usr/bin/env bash
+[ "$*" = "-u +%Y-%m-%dT%H:%M:%SZ" ] && echo NOW
+""", encoding="utf-8")
+    (tmp_path / "date").chmod(0o755)
     asked = tmp_path / "asked"
 
     def run(script: str) -> subprocess.CompletedProcess[str]:
@@ -187,34 +191,35 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
     for read in reads:
         assert run(names.replace("REGION", region) + read).returncode == 0, read
     log, of_topic, of_archive = 'logName:"cloudaudit.googleapis.com', f"projects/{PROJECT}/topics/{topic}", f"projects/{PROJECT}/subscriptions/{archive}"
-    monitoring = f"https://monitoring.googleapis.com/v3/projects/{PROJECT}/timeSeries"
-    metric = 'filter=metric.type="pubsub.googleapis.com/{}" AND resource.labels.{}="{}"'
-    # The arguments that say what is asked of whom, each whole.
-    wanted = [
-        ["gcloud", "pubsub", "subscriptions", "describe", archive],
-        ["gcloud", "pubsub", "topics", "describe", topic],
-        ["gcloud", "pubsub", "topics", "get-iam-policy", topic],
+    of = f"--project={PROJECT}"
+
+    def metric(name: str, label: str, resource: str) -> list[str]:
+        return ["curl", "-sS", "-G", "-H", "Authorization: Bearer a-token",
+                f"https://monitoring.googleapis.com/v3/projects/{PROJECT}/timeSeries",
+                "--data-urlencode", f'filter=metric.type="pubsub.googleapis.com/{name}" AND resource.labels.{label}="{resource}"',
+                "--data-urlencode", "interval.startTime=FROM", "--data-urlencode", "interval.endTime=NOW"]
+
+    # Each call whole: an argument more can ask something else, or of someone else.
+    assert [line.split("\t")[:-1] for line in asked.read_text(encoding="utf-8").splitlines()] == [
+        ["gcloud", "pubsub", "subscriptions", "describe", archive, of,
+         "--format=yaml(state,topic,messageRetentionDuration,filter,messageTransforms,deadLetterPolicy,cloudStorageConfig)"],
+        ["gcloud", "pubsub", "topics", "describe", topic, of, "--format=yaml(messageTransforms,schemaSettings)"],
+        ["gcloud", "pubsub", "topics", "get-iam-policy", topic, of],
         ["gcloud", "logging", "read", f'{log}%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" '
-                                      f'AND protoPayload.resourceName="{of_topic}"'],
+                                      f'AND protoPayload.resourceName="{of_topic}"',
+         of, "--freshness=1h", "--limit=1", "--format=value(timestamp,protoPayload.methodName)"],
         ["gcloud", "logging", "read", f'{log}" AND protoPayload.serviceName="pubsub.googleapis.com" '
                                       f'AND protoPayload.resourceName=("{of_topic}" OR "{of_archive}") '
                                       'AND NOT protoPayload.methodName:("Get" OR "List" OR "IamPolicy") '
-                                      'AND timestamp>="FROM" AND timestamp<="TO"'],
-        ["curl", monitoring, metric.format("subscription/seek_request_count", "subscription_id", archive)],
-        ["curl", monitoring, metric.format("subscription/config_updates_count", "subscription_id", archive)],
-        ["curl", monitoring, metric.format("topic/config_updates_count", "topic_id", topic)],
-        ["gcloud", "storage", "buckets", "describe", f"gs://{bucket}"],
+                                      'AND timestamp>="FROM" AND timestamp<="TO"',
+         of, "--format=value(timestamp,protoPayload.methodName,protoPayload.resourceName)"],
+        metric("subscription/seek_request_count", "subscription_id", archive),
+        metric("subscription/config_updates_count", "subscription_id", archive),
+        metric("topic/config_updates_count", "topic_id", topic),
+        ["gcloud", "storage", "buckets", "describe", f"gs://{bucket}", "--format=yaml(retention_policy,versioning_enabled)"],
         ["gcloud", "logging", "read", f'{log}%2Factivity" AND protoPayload.methodName:("storage.buckets.update" OR '
                                       '"storage.buckets.delete" OR "storage.buckets.create") '
                                       f'AND protoPayload.resourceName="projects/_/buckets/{bucket}" '
-                                      'AND timestamp>="FROM"'],
+                                      'AND timestamp>="FROM"',
+         of, "--format=value(timestamp,protoPayload.methodName,protoPayload.resourceName)"],
     ]
-    calls = [line.split("\t")[:-1] for line in asked.read_text(encoding="utf-8").splitlines()]
-    assert len(calls) == len(wanted)
-    for call, said in zip(calls, wanted, strict=True):
-        if said[0] == "gcloud":
-            assert call[:len(said)] == said
-            # A bucket's name is of one project.
-            assert (f"--project={PROJECT}" in call) is (said[1:3] != ["storage", "buckets"]), call
-        else:
-            assert [one for one in call if one.startswith(("curl", "https:", "filter="))] == said
