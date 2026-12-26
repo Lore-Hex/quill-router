@@ -276,8 +276,11 @@ def test_a_size_of_step_14_is_published_with_the_settings_that_a_deploy_gives(
     for name in list(os.environ):
         if name.upper().startswith("TR_"):
             monkeypatch.delenv(name)
-    looked_at = {f"TR_{field.upper()}" for field in re.findall(
-        r"settings\.(\w+)", inspect.getsource(edge_policy_publisher.edge_heartbeats))}
+    of = re.findall(r"settings\.(\w+)", inspect.getsource(edge_policy_publisher.edge_heartbeats))
+    # One of the names is of a set that the settings make of a list, which is what a deploy gives.
+    of = [field if field in Settings.model_fields else field.replace("_workspace_ids", "_workspaces") for field in of]
+    assert set(of) <= set(Settings.model_fields) and "fastpath_edge_heartbeat_workspaces" in of
+    looked_at = {f"TR_{field.upper()}" for field in of}
     assert {"TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS"} < looked_at
     script = "\n".join(
         line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
@@ -347,7 +350,7 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
         monkeypatch.setenv(name, "false")
 
 
-def test_stopping_the_settle_marks_stops_the_heartbeats_with_them(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch: pytest.MonkeyPatch) -> None:
     """Whatever is marked when it is done in a hurry, a router starts with what
     the runbook says to set."""
     runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
@@ -356,7 +359,7 @@ def test_stopping_the_settle_marks_stops_the_heartbeats_with_them(monkeypatch: p
     stopped = {name: value for names, value in re.findall(r'(.*?)\sto\s`"(\d*)"`', text, re.S)
                for name in re.findall(r"`(TR_\w+)`", names)}
     assert stopped == {f"TR_FASTPATH_{of}_MARK_{what}": value for of in ("SETTLE", "HEARTBEAT")
-                       for what, value in (("WORKSPACES", ""), ("PERCENT", "0"))}
+                       for what, value in (("WORKSPACES", ""), ("PERCENT", "0"))} | {"TR_FASTPATH_NOT_STREAMING_PERCENT": "0"}
     for name in list(os.environ):
         if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
             monkeypatch.delenv(name)
@@ -365,7 +368,8 @@ def test_stopping_the_settle_marks_stops_the_heartbeats_with_them(monkeypatch: p
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
         monkeypatch.setenv(name, "true")
     marked = {"TR_FASTPATH_SETTLE_MARK_WORKSPACES": "", "TR_FASTPATH_SETTLE_MARK_PERCENT": "100",
-              "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "", "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100"}
+              "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "", "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100",
+              "TR_FASTPATH_NOT_STREAMING_PERCENT": "100"}
 
     def start(values: dict[str, str]) -> None:
         for name, value in values.items():
@@ -374,8 +378,9 @@ def test_stopping_the_settle_marks_stops_the_heartbeats_with_them(monkeypatch: p
 
     start(marked)
     start(stopped)
-    with pytest.raises(ValueError, match="requires fastpath_settle_mark_percent of 100"):
-        start({**stopped, "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100"})
+    for one in ("TR_FASTPATH_HEARTBEAT_MARK_PERCENT", "TR_FASTPATH_NOT_STREAMING_PERCENT"):
+        with pytest.raises(ValueError, match="requires fastpath_settle_mark_percent of 100"):
+            start({**stopped, one: "100"})
 
 
 def test_the_deployed_marks_are_in_the_one_spelling_that_the_worker_copies() -> None:

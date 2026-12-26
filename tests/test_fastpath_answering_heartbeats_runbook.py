@@ -170,8 +170,8 @@ def test_the_sizes_are_as_the_design_and_the_settles_section_have_them() -> None
     for bold in ("**A size starts at S.**", "**A tenth with too few.**", "**A deploy that ended on the way**"):
         assert bold in SETTLES
     design = " ".join((ROOT / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8").split())
-    assert "Steps 8, 11, 12 and 14 each have two sizes, a tenth and then all, with a half between them when" in design
-    assert "reads a gate, and a size of step 11, 12 or 14, over four hours or more" in design
+    assert "Steps 8, 11, 12, 14 and 17 each have two sizes, a tenth and then all, with a half between them when" in design
+    assert "reads a gate, and a size of step 11, 12, 14 or 17, over four hours or more" in design
     assert '"Marking heartbeats" and "Answering heartbeats").' in design
 
 

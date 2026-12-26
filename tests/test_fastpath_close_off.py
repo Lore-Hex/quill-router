@@ -751,9 +751,9 @@ S, E = _at(0), _at(720)
 HEAD = "INFO trusted_router.services.shape_counts metric=settle_held_back "
 
 
-def _hour(hours: int) -> str:
+def _hour(hours: int, step: int = 8) -> str:
     """The name of the hour that begins `hours` after 10:00 of the day."""
-    return f"step=8 admitted={dt.datetime(2026, 12, 19, 10, tzinfo=dt.UTC) + dt.timedelta(hours=hours):%Y-%m-%dT%H}"
+    return f"step={step} admitted={dt.datetime(2026, 12, 19, 10, tzinfo=dt.UTC) + dt.timedelta(hours=hours):%Y-%m-%dT%H}"
 
 
 def _totals(process: str, minutes: float, counts: dict[int, int] | None = None, *, last: bool = False) -> str:
@@ -852,6 +852,47 @@ def test_ten_are_needed_after_the_short_ones_are_taken_off() -> None:
     assert _held([])["faults"] == ["0 held back and compared at least, of 10 needed"]
     # Ten of the hour in which the size began are none.
     assert _held([_totals(A, 700, {0: 10})])["faults"] == ["0 held back and compared at least, of 10 needed"]
+
+
+def _of_both_steps(minutes: float, counts: dict[int, int], step_17: dict[int, int], *, last: bool = False) -> str:
+    """A line with the hundredths of steps 8 and 17, whose names the router drops by their hour."""
+    names = {**{_hour(h): n for h, n in counts.items()}, **{_hour(h, 17): n for h, n in step_17.items()}}
+    return _totals(A, minutes, last=last).replace("totals={}", f"totals={json.dumps(names, separators=(',', ':'))}")
+
+
+def test_each_steps_hundredth_is_read_by_itself() -> None:
+    lines = [_of_both_steps(700, {0: 9, 1: 11, 13: 5}, {0: 30, 2: 12, 13: 7})]
+    streams, not_streaming = _held(lines), _held(lines, not_streaming=True)
+    assert (streams["of"], streams["held_back_at_least"], streams["faults"]) == ("step=8", 11, [])
+    assert (not_streaming["of"], not_streaming["held_back_at_least"], not_streaming["faults"]) == ("step=17", 12, [])
+    # Neither has the other's ten.
+    assert _held([_of_both_steps(700, {1: 50}, {1: 9})], not_streaming=True)["compared_at_least"] == 9
+    assert _held([_of_both_steps(700, {1: 9}, {1: 50})])["compared_at_least"] == 9
+
+
+def test_with_both_steps_a_process_drops_the_oldest_hours_name_whichever_steps_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In the order of their text every name of step 17 would come before each of step 8's. The lines are
+    the router's own, all of one millisecond, read in either order."""
+    written: list[str] = []
+    monkeypatch.setattr(shape_counts, "emit", lambda text: written.append(text) or len(text))
+    monkeypatch.setattr(shape_counts.time, "time_ns", lambda: 1_788_307_200_123_456_789)
+    held = shape_counts.HELD_BACK
+    held.on = True
+    for hour in range(30):
+        for step in (8, 17):
+            held.add(_hour(hour, step))
+            held.flush()
+    assert len(held.totals()) == close_off.HELD_BACK_KEEP
+    (_, lines), = close_off.read_held_back(written[::-1]).items()
+    assert [totals for _, totals in lines] == [json.loads(line.split("totals=")[1]) for line in written]
+    # One that goes though an older one stays was not the router's to drop.
+    both = {hour: 1 for hour in range(24)}
+    whole = [_of_both_steps(5, both, both)]
+    without_a_later_one = _of_both_steps(6, {**both, 24: 1}, {hour: 1 for hour in range(24) if hour != 1})
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([*whole, without_a_later_one])
 
 
 ONE = '{"' + _hour(1) + '":3}'
@@ -1641,9 +1682,9 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
         # With each command, the files that its block's own read writes, and what the block sets for the shell.
         made = re.findall(rf"> ({A_FILE})(?= \\\n|\n)", read + "\n")
         asked += [(command, made, dict(re.findall(r"^([A-Z]+)=(\S+)$", read, re.MULTILINE))) for command in found]
-    assert len(commands) == runbook.count("scripts/fastpath/close_off.py ") == 8
+    assert len(commands) == runbook.count("scripts/fastpath/close_off.py ") == 9
     assert sorted(command.split()[0] for command in commands) == [
-        "age", "heartbeat-apart", "heartbeat-apart", "held-back", "waiting", "windows", "windows", "windows",
+        "age", "heartbeat-apart", "heartbeat-apart", "held-back", "held-back", "waiting", "windows", "windows", "windows",
     ]
     empty = tmp_path / "nothing"
     empty.write_text("", encoding="utf-8")
@@ -2611,6 +2652,10 @@ def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
     ]
     # The routers' totals are read by times of their own, not by how fresh a line is.
     held = [block for block in blocks if "close_off.py held-back" in block]
+    # Step 17's size reads its own of the same file, over the same kind of times.
+    [again] = [block for block in held if "--not-streaming" in block]
+    held.remove(again)
+    assert "gcloud" not in again and "--from 2026-12-28T14:00:00Z" in again and "so the fourth is read of the same `held.txt`" in flat
     assert len(held) == 1 and 'timestamp>="' in held[0] and 'timestamp<="' in held[0]
     assert "--freshness" not in held[0]
     # A short record is allowed only if a service named it as too large within the windows that count.

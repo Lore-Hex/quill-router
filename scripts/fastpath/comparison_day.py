@@ -138,6 +138,18 @@ What is checked:
   the window is a day or more, the new path served at least 100 within it, and
   nothing is asked of the hundredth. All else is as of any size, and the size
   after it is a half and not all (design section 8.1).
+- With --not-streaming WHAT, for --of settle --size alone, it is a size of step 17
+  (docs/design/fast-admission-not-streaming.md), and its numbers are of the settles
+  of requests that do not stream, which the edge's line has apart in
+  not_streaming={...}, as well as in its totals. WHAT is what the edge does with
+  them. "compared": a share of the workspaces has them marked, and the edge leaves
+  each to Python and compares it. The new path served as many as were compared, and
+  nothing is asked here of the hundredth, which the routers count
+  (close_off.py held-back --not-streaming). "answered": the edge answers them, and
+  compares its hundredth alone, of which there have to be ten. What stops a size is
+  read of all settles, streams too. A size of step 11 has none of them in its
+  numbers: the edge answers them, and holds any back, only by a setting that
+  needs step 11 at every workspace.
   For --of heartbeat (step 12) those are the second-marked heartbeats that
   received an owner verdict (heartbeat_marked), and the held-back ones from
   streams admitted in UTC hours starting at least HELD_BACK_CLOCK_SKEW_MS after
@@ -204,6 +216,9 @@ SERVED = {
         "answered.owner_usage_regression",
     ),
 }
+# What the edge does with the settles that do not stream, by the two settings of step 17.
+NOT_STREAMING = {"compared": COMPARED, "answered": SERVED["settle"]}
+NOT_STREAMING_FOR = "--not-streaming is for a size of --of settle"
 # The ends that are right at a size and wrong on the day of the gate before it.
 SIZE_RIGHT = {
     "heartbeat": frozenset({"heartbeat_marked"}),
@@ -889,15 +904,18 @@ def surely_within(
     end: int,
     *,
     words: Sequence[str] = COMPARED,
+    not_streaming: bool = False,
 ) -> int:
     """How many ends of `words` from the window's own requests ended between
     the first and the last of its lines within [start, end): those in flight by
-    the first are left out, since they may have arrived before."""
+    the first are left out, since they may have arrived before. With
+    `not_streaming`, of the settles that do not stream."""
     within = [line for line in lines if start <= line.at < end]
     if not within:
         return 0
     first, last = within[0], within[-1]
-    return max(0, sum(last.totals.get(word, 0) - first.totals.get(word, 0) for word in words) - first.open)
+    had, has = (first.not_streaming, last.not_streaming) if not_streaming else (first.totals, last.totals)
+    return max(0, sum(has.get(word, 0) - had.get(word, 0) for word in words) - first.open)
 
 
 def surely_within_held_back(
@@ -950,15 +968,19 @@ def faults_of(
         if any(after.totals.get(word, 0) < n for word, n in one.totals.items()):
             found.append(f"process {process} counts less at {after.at} than at {one.at}")
         if of in EDGE_WORDS:
-            for word in sorted(one.held_back.keys() | after.held_back.keys()):
-                more = after.held_back.get(word, 0) - one.held_back.get(word, 0)
-                if more < 0:
-                    found.append(f"process {process} counts less held_back at {after.at} than at {one.at}")
-                elif more > after.totals.get(word, 0) - one.totals.get(word, 0):
-                    found.append(
-                        f"process {process} held_back increment for {word} at {after.at} "
-                        f"exceeds totals increment since {one.at}"
-                    )
+            for part, had, has in (
+                ("held_back", one.held_back, after.held_back),
+                ("not_streaming", one.not_streaming, after.not_streaming),
+            ):
+                for word in sorted(had.keys() | has.keys()):
+                    more = has.get(word, 0) - had.get(word, 0)
+                    if more < 0:
+                        found.append(f"process {process} counts less {part} at {after.at} than at {one.at}")
+                    elif more > after.totals.get(word, 0) - one.totals.get(word, 0):
+                        found.append(
+                            f"process {process} {part} increment for {word} at {after.at} "
+                            f"exceeds totals increment since {one.at}"
+                        )
         if of == "heartbeat":
             after_hours = {key.partition("@")[2] for key in after.held_back}
             min_after = min(after_hours) if after_hours else None
@@ -1017,13 +1039,17 @@ def day(
     *,
     size: bool = False,
     tenth: bool = False,
+    not_streaming: str | None = None,
     passes: Mapping[str, Passes] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """What the day (or size, when `size=True`) from `start` to `end`, in
     milliseconds, came to, and the authorizations of the requests counted
-    apart. `tenth` is a first size that has too few for the numbers of a size."""
+    apart. `tenth` is a first size that has too few for the numbers of a size;
+    `not_streaming` is what the edge does with the settles of a size of step 17."""
     if tenth and not size:
         raise ValueError("--tenth is for a size")
+    if not_streaming and not (size and of == "settle"):
+        raise ValueError(NOT_STREAMING_FOR)
     if size:
         fault = size_fault(of, start, end, tenth=tenth)
         if fault:
@@ -1048,6 +1074,7 @@ def day(
 
     ends: Counter[str] = Counter()
     held_back_ends: Counter[str] = Counter()
+    not_streaming_ends: Counter[str] = Counter()
     parsed = read(lines, of, size=size)
     totals, instances, numbered, diffs = parsed.totals, parsed.instances, parsed.apart, parsed.diffs
     faults: list[str] = list(parsed.faults)
@@ -1136,7 +1163,14 @@ def day(
             forced_by_instance[inst].append((process, said[-1].at))
         faults += faults_of(process, said, start, end, of=of, gaps=passes is None)
         compared += surely_within(said, start, end)
-        if size:
+        if not_streaming:
+            size_served += surely_within(said, start, end, words=NOT_STREAMING[not_streaming], not_streaming=True)
+            size_held_back_compared += surely_within(said, start, end, not_streaming=True)
+            had_ns = before_line.not_streaming if before_line is not None else {}
+            not_streaming_ends.update({
+                word: n - had_ns.get(word, 0) for word, n in close.not_streaming.items() if n > had_ns.get(word, 0)
+            })
+        elif size:
             size_served += surely_within(said, start, end, words=SERVED[of])
             size_held_back_compared += surely_within_held_back(said, start, end, words=COMPARED)
             had_held = before_line.held_back if before_line is not None else {}
@@ -1282,7 +1316,8 @@ def day(
     }
     if size:
         served_least = TENTH_SERVED_LEAST if tenth else SIZE_SERVED_LEAST
-        held_back_least = 0 if tenth else SIZE_HELD_BACK_LEAST
+        # While the edge compares each of step 17's, its hundredth is for close_off.py.
+        held_back_least = 0 if tenth or not_streaming == "compared" else SIZE_HELD_BACK_LEAST
         result.update({
             "size": True,
             "tenth": tenth,
@@ -1291,6 +1326,8 @@ def day(
             "held_back_compared": size_held_back_compared,
             "held_back_least": held_back_least,
             "held_back_ends": dict(sorted(held_back_ends.items())),
+            **({"not_streaming": not_streaming, "not_streaming_ends": dict(sorted(not_streaming_ends.items()))}
+               if not_streaming else {}),
             "counts": (
                 whole
                 and not wrong
@@ -1311,6 +1348,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--end", type=boundary_milliseconds)
     parser.add_argument("--size", action="store_true")
     parser.add_argument("--tenth", action="store_true")
+    parser.add_argument("--not-streaming", choices=sorted(NOT_STREAMING))
     parser.add_argument("--served", type=Path, required=True, metavar="FILE")
     parser.add_argument("--passes", type=Path, metavar="FILE")
     parser.add_argument("--apart", type=Path)
@@ -1330,6 +1368,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(fault)
     if args.tenth and not args.size:
         parser.error("--tenth is for a size")
+    if args.not_streaming and not (args.size and args.of == "settle"):
+        parser.error(NOT_STREAMING_FOR)
     if args.end is not None and not args.size:
         if end - args.start < WINDOW_MS:
             parser.error("a gate's window is four hours or more")
@@ -1355,6 +1395,7 @@ def main(argv: list[str] | None = None) -> int:
             args.earlier,
             size=args.size,
             tenth=args.tenth,
+            not_streaming=args.not_streaming,
             passes=passes,
         )
     if args.apart:

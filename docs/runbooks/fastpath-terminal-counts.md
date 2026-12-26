@@ -456,9 +456,15 @@ says that the server had drained:
 INFO trusted_router.services.shape_counts metric=settle_held_back process=<hex> last=<0|1> at_ms=<epoch> totals={"step=8 admitted=2026-12-21T14":<n>,"step=8 admitted=2026-12-21T15":<n>}
 ```
 
-A process keeps its last 48 hours' names, by their text, and drops the ones
-before: the line stays under its limit however long the process lives, and a
-size reads no hour that old. A row that says no time of admission is counted
+Step 17's hundredth ("Requests that do not stream" in `fastpath-deploy.md`) is
+counted in the same line under names of its own, `step=17 admitted=2026-12-28T14`:
+the rows of requests that do not stream, which had their prices frozen and would
+have been marked but for their id.
+
+A process keeps the last 48 names, by the hour that they say, and drops the ones
+before: 48 hours of step 8's alone, and 24 or more of each step's when both are
+counted. The line stays under its limit however long the process lives, and a size
+reads no hour that old. A row that says no time of admission is counted
 under no hour.
 
 A row admitted before its workspace was marked, and settled after, is counted
@@ -470,7 +476,8 @@ size's deploy of the routers and of the worker it counts by the list before,
 which leaves some out and adds none.
 
 A size of step 8 needs ten of them compared (`fastpath-deploy.md`, "A size has
-its numbers"). The comparer's windows are by when a lease's pack was done, and
+its numbers"), and one of step 17 ten of its own, by the same command with
+`--not-streaming`: each reads its step's names alone. The comparer's windows are by when a lease's pack was done, and
 a settle's row may be written long after that, so the time at which a settle
 was counted says nothing of the window that it is in. Its admission does:
 a lease lets a settle win only after it admitted the request, so one admitted

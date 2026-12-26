@@ -55,6 +55,9 @@ and compared, and no count of them. Left at 0, it takes none off. A read
 that lost
 a line can have lost the one that shows a process's total to have fallen,
 which refuses the read: the runbook runs this only after a read that is whole.
+Each name says its step: the hundredth of step 8 is of streams, and with
+`--not-streaming` step 17's is taken, of the requests that do not stream
+(docs/design/fast-admission-not-streaming.md). The two are never summed.
 
 An input that is not whole, or says what cannot be, refuses the read (exit 2):
 nothing is summed around it. Exit 1 is a read that was made and does not pass;
@@ -192,8 +195,10 @@ HELD_BACK_LINE = re.compile(
     r"INFO trusted_router\.services\.shape_counts metric=settle_held_back process=(?P<process>[0-9a-f]{16}) "
     r"last=(?P<last>[01]) at_ms=(?P<at_ms>0|[1-9][0-9]{0,14}) totals=(?P<totals>\{.*\})"
 )
-# src/trusted_router/services/leased_wire.py, settled: the hour of admission.
-HELD_BACK_NAME = re.compile(r"step=8 admitted=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})")
+# src/trusted_router/services/leased_wire.py, settled: the step and the hour of admission.
+HELD_BACK_NAME = re.compile(r"(step=(?:8|17)) admitted=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})")
+HELD_BACK_STEP = "step=8"
+HELD_BACK_NOT_STREAMING_STEP = "step=17"
 # src/trusted_router/services/shape_counts.py, HELD_BACK (keep=HELD_BACK_HOURS).
 HELD_BACK_KEEP = 48
 # How far a router's clock may be from the store's, and more.
@@ -708,12 +713,18 @@ def close_windows(
     return out
 
 
-def _held_back_hour(name: str, where: str = "") -> dt.datetime:
-    hour = HELD_BACK_NAME.fullmatch(name)
-    if not hour:
+def _held_back_hour(name: str, where: str = "") -> tuple[str, dt.datetime]:
+    """A name's step and its hour of admission."""
+    found = HELD_BACK_NAME.fullmatch(name)
+    if not found:
         prefix = f"{where}: " if where else ""
         raise Refused(f"{prefix}a name that is not a step's hour of admission: {name!r}")
-    return instant(hour[1] + ":00:00Z")
+    return found[1], instant(found[2] + ":00:00Z")
+
+
+def _held_back_order(name: str) -> tuple[str, str]:
+    """The order in which RunningTotals drops names: by the hour, whichever step's."""
+    return name.partition(" admitted=")[2], name
 
 
 def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, int]]]]:
@@ -752,7 +763,9 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, 
         # lines in their unique valid order when one exists.
         ordered = sorted(
             ((at, is_last, json.loads(text)) for at, is_last, text in seen),
-            key=lambda line: (line[0], line[1], len(line[2]), sorted(line[2]), sum(line[2].values())),
+            key=lambda line: (
+                line[0], line[1], len(line[2]), sorted(map(_held_back_order, line[2])), sum(line[2].values())
+            ),
         )
         for (_, before_last, before), (_, after_last, after) in zip(ordered, ordered[1:], strict=False):
             if before_last:
@@ -760,15 +773,16 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, 
                     raise Refused(f"process {process}: a line with last=0 after last=1")
                 if after != before:
                     raise Refused(f"process {process}: totals change after last=1")
-            # A process keeps HELD_BACK_KEEP latest hours (shape_counts.HELD_BACK):
-            # an hour may leave only when after has all HELD_BACK_KEEP hours and
-            # every one of them is later than it; once gone it cannot return.
-            first = min(after, default="")
+            # A process keeps the HELD_BACK_KEEP names of the latest hours
+            # (shape_counts.HELD_BACK): one may leave only when after has all
+            # HELD_BACK_KEEP and every one of them comes after it; once gone it
+            # cannot return.
+            first = min(map(_held_back_order, after), default=("", ""))
             for name, count in before.items():
                 if name in after:
                     if after[name] < count:
                         raise Refused(f"process {process}: totals that fall")
-                elif len(after) != HELD_BACK_KEEP or not name < first:
+                elif len(after) != HELD_BACK_KEEP or not _held_back_order(name) < first:
                     raise Refused(
                         f"process {process}: totals that fall or drop an hour before {HELD_BACK_KEEP} later ones"
                     )
@@ -783,6 +797,7 @@ def close_held_back(
     end: dt.datetime,
     short: int = 0,
     need: int = HELD_BACK_NEED,
+    not_streaming: bool = False,
 ) -> dict[str, Any]:
     if window_of(start) != start:
         raise Refused("--from is not the start of a window: a tenth minute, and no seconds")
@@ -794,6 +809,7 @@ def close_held_back(
     guarded = int((start + dt.timedelta(seconds=CLOCK_SECONDS)).timestamp())
     first = dt.datetime.fromtimestamp(guarded + -guarded % 3600, tz=dt.UTC)
     last_ms = (end - _EPOCH) // dt.timedelta(milliseconds=1)
+    step = HELD_BACK_NOT_STREAMING_STEP if not_streaming else HELD_BACK_STEP
     held = counted = 0
     for lines in processes.values():
         # A line's time is cut to the millisecond, so one of the end's own
@@ -803,16 +819,17 @@ def close_held_back(
             counted += 1
             # Compare parsed admission hours as instants: no request was
             # admitted in an hour that began at the end or after it.
-            held += sum(
-                count for name, count in before[-1].items()
-                if first <= _held_back_hour(name) < end
-            )
+            for name, count in before[-1].items():
+                its_step, hour = _held_back_hour(name)
+                if its_step == step and first <= hour < end:
+                    held += count
     compared = held - short
     faults = [] if compared >= need else [f"{compared} held back and compared at least, of {need} needed"]
     return {
         "from": _stamp(start),
         "to": _stamp(end),
         "hours_from": _stamp(first),
+        "of": step,
         "processes": len(processes),
         "counted_processes": counted,
         "held_back_at_least": held,
@@ -3357,6 +3374,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     held.add_argument("--to", required=True)
     held.add_argument("--short", type=_count, default=0)
     held.add_argument("--need", type=_count, default=HELD_BACK_NEED)
+    held.add_argument("--not-streaming", action="store_true")
     held.add_argument("file")
     hb_apart = commands.add_parser("heartbeat-apart")
     hb_apart.add_argument("--start", required=True)
@@ -3404,6 +3422,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 end=_boundary_datetime(args.to, error=f"not a time: {args.to!r}"),
                 short=args.short,
                 need=args.need,
+                not_streaming=args.not_streaming,
             )
         else:
             want_start = _boundary_moment(args.start, error="invalid --start timestamp")
