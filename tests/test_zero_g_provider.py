@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from scripts.pricing import openai_catalog
-from scripts.pricing.base import ProviderPricingResult
+from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.providers import zero_g
 from scripts.pricing.refresh import (
     _PRICING_RESULT_PROVIDER_ALIASES,
@@ -30,7 +30,8 @@ from trusted_router.providers import OPENAI_COMPATIBLE_PROVIDERS, ProviderClient
 from trusted_router.services.inference_errors import default_provider_secret_ref
 
 
-def _marketplace_html() -> str:
+def _marketplace() -> dict[str, Any]:
+    """0G's two lists, each at the address that serves it."""
     models = [
         {
             "id": "0gm-1.0-35b-a3b",
@@ -145,24 +146,19 @@ def _marketplace_html() -> str:
             healthy=False,
         ),
     ]
-    flight = {
-        "dehydratedState": {
-            "queries": [
-                {"queryKey": ["models"], "state": {"data": models}},
-                {"queryKey": ["providers"], "state": {"data": providers}},
-            ]
-        }
+    return {
+        "https://router-api.0g.ai/v1/models": {"object": "list", "data": models},
+        "https://router-api.0g.ai/v1/providers": {"object": "list", "data": providers},
     }
-    pushed = [1, "1:" + json.dumps(flight, separators=(",", ":"))]
-    return (
-        "<html><body><script>self.__next_f.push("
-        + json.dumps(pushed, separators=(",", ":"))
-        + ")</script></body></html>"
-    )
+
+
+def _catalog() -> tuple[dict[str, ModelPrice], dict[str, dict[str, Any]]]:
+    models, providers = (reply["data"] for reply in _marketplace().values())
+    return zero_g.parse_private_catalog(models, providers)
 
 
 def test_zero_g_parser_admits_only_healthy_private_teeml_chat_routes() -> None:
-    prices, rows = zero_g.parse_private_catalog(_marketplace_html())
+    prices, rows = _catalog()
 
     assert set(rows) == {
         "zero-g/0gm-1.0-35b-a3b",
@@ -210,7 +206,7 @@ def test_zero_g_fetch_forces_private_canary_and_enables_only_after_pong(
         return True
 
     monkeypatch.setenv("ZERO_G_API_KEY", "test-key")
-    monkeypatch.setattr(zero_g, "fetch_html", lambda _url: _marketplace_html())
+    monkeypatch.setattr(zero_g, "fetch_json", lambda url, *, single_page: _marketplace()[url])
     monkeypatch.setattr(zero_g, "probe_openai_chat", probe)
     monkeypatch.setattr(zero_g, "_DISCOVERED_MANIFEST_ROWS", {})
     monkeypatch.setattr(zero_g, "_LIVE_CANARY_OK", False)
@@ -218,6 +214,7 @@ def test_zero_g_fetch_forces_private_canary_and_enables_only_after_pong(
     result = zero_g.fetch()
 
     assert result.slug == "zero-g"
+    assert result.prices == _catalog()[0]
     assert captured == {
         "base_url": "https://router-api.0g.ai/v1",
         "api_key": "test-key",
@@ -279,11 +276,27 @@ def test_zero_g_canary_requires_exact_openai_pong(
     assert captured["json"]["max_tokens"] == 256
 
 
+@pytest.mark.parametrize("url", ["https://router-api.0g.ai/v1/models", "https://router-api.0g.ai/v1/providers"])
+@pytest.mark.parametrize("reply", [[], {}, {"data": None}, {"data": {}}])
+def test_zero_g_an_answer_without_its_list_changes_nothing(
+    url: str, reply: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        zero_g, "fetch_json", lambda asked, *, single_page: reply if asked == url else _marketplace()[asked]
+    )
+    monkeypatch.setattr(zero_g, "probe_openai_chat", lambda **_kwargs: pytest.fail("no list, no canary"))
+    monkeypatch.setattr(zero_g, "_DISCOVERED_MANIFEST_ROWS", before := {"kept": {}})
+
+    with pytest.raises(RuntimeError, match="has no data list"):
+        zero_g.fetch()
+    assert zero_g._DISCOVERED_MANIFEST_ROWS is before
+
+
 def test_zero_g_missing_key_keeps_every_route_dark(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("ZERO_G_API_KEY", raising=False)
-    monkeypatch.setattr(zero_g, "fetch_html", lambda _url: _marketplace_html())
+    monkeypatch.setattr(zero_g, "fetch_json", lambda url, *, single_page: _marketplace()[url])
     monkeypatch.setattr(zero_g, "probe_openai_chat", lambda **_kwargs: False)
     monkeypatch.setattr(zero_g, "_DISCOVERED_MANIFEST_ROWS", {})
     monkeypatch.setattr(zero_g, "_LIVE_CANARY_OK", True)
@@ -303,7 +316,7 @@ def test_zero_g_manifest_writer_preserves_dark_launch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    prices, rows = zero_g.parse_private_catalog(_marketplace_html())
+    prices, rows = _catalog()
     manifest_path = tmp_path / "zero-g.json"
     manifest_path.write_text(
         json.dumps({"provider": "zero-g", "models": []}) + "\n",

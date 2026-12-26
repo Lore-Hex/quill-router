@@ -1,22 +1,18 @@
 """0G Private Computer private-route catalog and pricing refresh.
 
-0G publishes its live marketplace catalog as structured Next.js hydration data
-on the public models page. TrustedRouter intentionally ingests only healthy
-``TeeML`` chat routes and forces 0G's ``private`` trust mode at inference time.
+0G's public API lists its models, and every provider of each with its own price;
+its models page shows the same two lists. TrustedRouter intentionally ingests
+only healthy ``TeeML`` chat routes and forces 0G's ``private`` trust mode at inference time.
 ``TeeTLS`` verifies the proxy hop but not the model execution, so those rows and
 ordinary unverified routes are excluded from this provider integration.
 """
 
 from __future__ import annotations
 
-import json
 import os
-import re
-from collections.abc import Iterator
-from html.parser import HTMLParser
 from typing import Any
 
-from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, validate
+from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_json, validate
 from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
@@ -29,8 +25,9 @@ from scripts.pricing.openai_catalog import (
 from trusted_router import refreshed_data
 
 SLUG = "zero-g"
-URL = "https://pc.0g.ai/models"
 BASE_URL = "https://router-api.0g.ai/v1"
+URL = f"{BASE_URL}/providers"
+MODELS_URL = f"{BASE_URL}/models"
 PRIVATE_TRUST_HEADERS = {"X-0G-Provider-Trust-Mode": "private"}
 MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "zero-g.json"
 EXPECTED_MODELS = [
@@ -43,82 +40,12 @@ _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
 _LIVE_CANARY_OK = False
 
 
-class _ScriptCollector(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.scripts: list[str] = []
-        self._in_script = False
-        self._current: list[str] = []
-
-    def handle_starttag(
-        self, tag: str, _attrs: list[tuple[str, str | None]]
-    ) -> None:
-        if tag == "script":
-            self._in_script = True
-            self._current = []
-
-    def handle_data(self, data: str) -> None:
-        if self._in_script:
-            self._current.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "script" and self._in_script:
-            self.scripts.append("".join(self._current))
-            self._in_script = False
-            self._current = []
-
-
-def _walk_json(value: object) -> Iterator[dict[str, Any]]:
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from _walk_json(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _walk_json(child)
-
-
-def _flight_values(html: str) -> Iterator[object]:
-    collector = _ScriptCollector()
-    collector.feed(html)
-    decoder = json.JSONDecoder()
-    for script in collector.scripts:
-        match = re.fullmatch(r"self\.__next_f\.push\((.*)\)", script, flags=re.DOTALL)
-        if match is None:
-            continue
-        try:
-            flight_call = json.loads(match.group(1))
-        except (TypeError, ValueError):
-            continue
-        if (
-            not isinstance(flight_call, list)
-            or len(flight_call) < 2
-            or not isinstance(flight_call[1], str)
-            or ":" not in flight_call[1]
-        ):
-            continue
-        encoded_value = flight_call[1].split(":", 1)[1].lstrip()
-        try:
-            value, _end = decoder.raw_decode(encoded_value)
-        except ValueError:
-            continue
-        yield value
-
-
-def _query_rows(html: str, query_name: str) -> list[dict[str, Any]]:
-    for value in _flight_values(html):
-        for candidate in _walk_json(value):
-            query_key = candidate.get("queryKey")
-            if not isinstance(query_key, list) or not query_key:
-                continue
-            if query_key[0] != query_name:
-                continue
-            state = candidate.get("state")
-            rows = state.get("data") if isinstance(state, dict) else None
-            if not isinstance(rows, list):
-                raise RuntimeError(f"0G {query_name} query has no data list")
-            return [row for row in rows if isinstance(row, dict)]
-    raise RuntimeError(f"0G page has no {query_name} catalog query")
+def _rows(url: str) -> list[dict[str, Any]]:
+    payload = fetch_json(url, single_page=True)
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise RuntimeError(f"0G: {url} has no data list")
+    return [row for row in rows if isinstance(row, dict)]
 
 
 def _canonical_model_id(native_id: str) -> str | None:
@@ -165,7 +92,7 @@ def _private_chat_route(row: dict[str, Any]) -> bool:
 
 
 def parse_private_catalog(
-    html: str,
+    models: list[dict[str, Any]], providers: list[dict[str, Any]],
 ) -> tuple[dict[str, ModelPrice], dict[str, dict[str, Any]]]:
     """Return healthy private chat prices and manifest rows.
 
@@ -176,11 +103,11 @@ def parse_private_catalog(
 
     model_rows = {
         str(row.get("id")): row
-        for row in _query_rows(html, "models")
+        for row in models
         if isinstance(row.get("id"), str)
     }
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for route in _query_rows(html, "providers"):
+    for route in providers:
         if not _private_chat_route(route):
             continue
         native_id = route.get("canonical_id") or route.get("model_id")
@@ -287,8 +214,7 @@ def parse_private_catalog(
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS, _LIVE_CANARY_OK  # noqa: PLW0603
 
-    html = fetch_html(URL)
-    prices, discovered = parse_private_catalog(html)
+    prices, discovered = parse_private_catalog(_rows(MODELS_URL), _rows(URL))
     errors = validate(prices, EXPECTED_MODELS)
     if errors:
         raise RuntimeError("; ".join(errors))
