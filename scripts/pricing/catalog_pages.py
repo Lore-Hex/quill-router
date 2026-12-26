@@ -170,24 +170,19 @@ def _page_contract(payload: Any) -> tuple[str, Any, Any] | None:
     return None
 
 
-def price_fields(payload: Any, depth: int = 5) -> set[str]:
-    """The price-like field names in the first rows of a list.
+def price_fields(reply: bytes) -> list[str]:
+    """The price-like field names in the first 200 kB of a JSON reply.
 
     The refresh's log is public, and a reply can use a private name as a key.
     So only a name made wholly of the words above is returned, never a value.
     """
-    if depth <= 0:
-        return set()
-    if isinstance(payload, list):
-        return set().union(*(price_fields(row, depth - 1) for row in payload[:50]))
-    found: set[str] = set()
-    for key, value in list(payload.items())[:200] if isinstance(payload, dict) else ():
-        words = set(re.sub(r"(?<=[a-z])(?=[A-Z0-9])", "_", key).lower().split("_"))
+    names = {name.decode() for name in re.findall(rb'"([A-Za-z0-9_]{1,40})"\s{0,9}:', reply[:200_000])}
+    found = []
+    for name in sorted(names):
+        words = set(re.sub(r"(?<=[a-z])(?=[A-Z0-9])", "_", name).lower().split("_"))
         if words & _PRICE_WORDS and words <= _PRICE_WORDS | _PLAIN_WORDS:
-            found.add(key)
-        else:
-            found |= price_fields(value, depth - 1)
-    return found
+            found.append(name)
+    return found[:12]
 
 
 @lru_cache(maxsize=1024)
@@ -213,7 +208,7 @@ def collect_catalog(
         payload = response.json()
         if page == 1:
             # So that a person can see which lists carry prices that we still read from a page.
-            _say_price_fields(urlsplit(url).hostname, tuple(sorted(price_fields(payload))))
+            _say_price_fields(urlsplit(url).hostname, tuple(price_fields(getattr(response, "content", b""))))
             contract = _page_contract(payload)
         elif _page_contract(payload) != contract:
             raise ValueError("catalog pagination contract changed between pages")
