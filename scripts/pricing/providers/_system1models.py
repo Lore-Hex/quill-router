@@ -321,6 +321,7 @@ class System1Catalog:
         return prices, rows
 
     def probe(self, key: str, row: dict[str, Any]) -> bool:
+        stated: list[tuple[Any, str]] = []
         try:
             response = httpx.post(
                 f"{BASE_URL}/systemone",
@@ -341,7 +342,12 @@ class System1Catalog:
             if not response.is_success:
                 self._log_failed_probe(row, f"HTTP {response.status_code} {_error_code(response)}")
                 return False
+            # A wrong region, tier or model counts also in an answer that is
+            # otherwise unreadable.
+            stated = [(response.headers.get("S1-Region"), self.tier)]
             body = response.json()
+            if isinstance(body, dict):
+                stated += [(body.get("model"), row["upstream_id"]), (body.get("tier"), self.tier)]
             usage = body["usage"]
             checks = {
                 "region header": response.headers.get("S1-Region") == self.tier,
@@ -354,6 +360,8 @@ class System1Catalog:
             }
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             self._log_failed_probe(row, type(exc).__name__)
+            if any(name is not None and name != promised for name, promised in stated):
+                self.broken_promises.add(row["upstream_id"])
             return False
         wrong = [name for name, right in checks.items() if not right]
         if wrong:

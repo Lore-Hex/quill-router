@@ -69,6 +69,7 @@ from scripts.pricing.manifest import (
     CANARY_FAILURES_BEFORE_HOLD,
     keep_lost_tiers,
     keep_routes_until_repeated_failure,
+    proven_canary_holds,
     require_kept_tiers,
 )
 from scripts.pricing.quarantine import (
@@ -1644,9 +1645,11 @@ def _write_provider_manifests(
             if not isinstance(after_rows, list) or not after_rows:
                 raise ValueError("manifest writer produced no model rows")
             kept: dict[str, int] = {}
+            proven: frozenset[str] = frozenset()
             # A provider that refused our key gave no list and ran no test.
             if before_rows is not None and result.source != "api_auth_failed":
                 written = json.dumps(after_rows)
+                proven = proven_canary_holds(before_rows, after_rows, hold_now=result.broken_promises)
                 kept = keep_routes_until_repeated_failure(before_rows, after_rows, hold_now=result.broken_promises)
                 if json.dumps(after_rows) != written:
                     manifest_path.write_text(
@@ -1664,7 +1667,7 @@ def _write_provider_manifests(
                     allow_confirmed_delistings=bool(
                         getattr(module, "ALLOW_CONFIRMED_MASS_DELISTINGS", False)
                     ),
-                    confirmed_disabled_ids=confirmed_ids,
+                    confirmed_disabled_ids={*confirmed_ids, *proven},
                 )
                 if guarded is before_rows:
                     raise ValueError("manifest writer triggered mass-prune guard")
