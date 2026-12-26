@@ -335,17 +335,20 @@ def test_the_lists_of_the_frozen_catalog_are_found_by_their_providers():
 
 @pytest.mark.live_catalog
 def test_each_packaged_price_list_on_sale_can_be_read():
-    """Names no provider: any of them can leave sale with the next refresh."""
+    """Names no provider: any of them can leave sale with the next refresh. A
+    provider's second list counts too: its first one would answer for both."""
     from trusted_router import catalog, catalog_ingest
 
-    on_sale = {route.provider for route in catalog.MODEL_ENDPOINTS.values()}
-    with_a_list = {
-        provider for provider in on_sale
-        if any((catalog_ingest._PROVIDER_MODELS_DIR / f"{name}.json").exists()
-               for name in catalog_ingest._PRICE_LIST_FILES.get(provider, (provider,)))
+    lists = {
+        path: provider
+        for provider in {route.provider for route in catalog.MODEL_ENDPOINTS.values()}
+        for name in catalog_ingest._PRICE_LIST_FILES.get(provider, (provider,))
+        if (path := catalog_ingest._PROVIDER_MODELS_DIR / f"{name}.json").exists()
     }
-    assert with_a_list
-    assert with_a_list <= route_health._price_lists_on_sale().keys()
+    assert lists
+    assert set(lists.values()) <= route_health._price_lists_on_sale().keys()
+    for path in lists:
+        assert catalog_ingest.price_list_time(json.loads(path.read_text(encoding="utf-8"))["generated_at"]), path.name
 
 
 @pytest.mark.parametrize("kind", ["availability", "degradation"])
