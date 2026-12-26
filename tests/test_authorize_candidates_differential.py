@@ -23,7 +23,8 @@ too, without changing the frozen file.
 
 The frozen leg also applies an independent search-processor privacy contract:
 Trusted, NYTE aliases, suffixes and fallback lists cannot authorize search.
-And it calls the fast path's pilot_reason through a stand-in that supplies the
+It accepts a hosted-tool reservation on the Messages route, for Claude's own
+web search. And it calls the fast path's pilot_reason through a stand-in that supplies the
 three edge reasons the frozen route predates, each false, as that route had them.
 """
 
@@ -50,7 +51,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from starlette.requests import Request
 
-from tests.gateway_origin_contract import CREDENTIAL_REGIONS, MODEL_REGIONS, PROVIDER_REGIONS
+from tests.gateway_origin_contract import CREDENTIAL_REGIONS, reviewed_regions
 from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
@@ -392,6 +393,8 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     and str(provider.get("min_privacy") or "").strip().lower() == "trusted"
                 )
 
+            # Claude's own web search is reserved on the Messages route since 2026-12-26.
+            scope.setattr(module, "_ADDITIONAL_COST_ROUTE_TYPES", module._ADDITIONAL_COST_ROUTE_TYPES | {"messages"})
             scope.setattr(module, "_is_web_search_restricted_model", reference_search_model)
             scope.setattr(module, "_is_web_search_restricted_provider", reference_search_provider)
             old_chat = module.chat_route_endpoint_candidates
@@ -449,7 +452,7 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                         "us-central1", "us-east4", "us-west1", "europe-west4",
                         "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
                     }
-                regions = MODEL_REGIONS.get((provider, model), PROVIDER_REGIONS.get(provider))
+                regions = reviewed_regions(provider, model)
                 if regions is not None:
                     return body.region in regions
                 return old_available(provider, model, region)
@@ -768,7 +771,7 @@ def test_the_comparison_rejects_missing_native_origin_guard(monkeypatch, caplog,
 
     serve_committed_route(monkeypatch, tmp_path, "cloudflare/clef-flash@regolo/prepaid")
 
-    monkeypatch.setattr(authorize_candidates, "EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL", {})
+    monkeypatch.setattr(authorize_candidates, "explicit_gateway_regions", lambda *_: None)
     case = {"model": "cloudflare/clef-flash", "route_type": "decide"}
     with pytest.raises(AssertionError, match="1 differences"):
         _compare([case], "memory", monkeypatch, caplog)

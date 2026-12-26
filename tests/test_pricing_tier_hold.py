@@ -10,7 +10,12 @@ import pytest
 
 from scripts.pricing import refresh
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
-from scripts.pricing.manifest import require_kept_tiers, write_discovered_chat_manifest
+from scripts.pricing.manifest import (
+    CANARY_FAILURES_BEFORE_HOLD,
+    CANARY_FAILURES_FIELD,
+    require_kept_tiers,
+    write_discovered_chat_manifest,
+)
 from scripts.pricing.parsers import anthropic as parser
 
 HAIKU = "anthropic/claude-haiku-5.5"
@@ -260,7 +265,9 @@ def test_the_hold_does_not_override_discovery_or_operator_safety_holds(
     profile = _manifest_profile(True, 1_500_000)
     held: dict = ({"discovered": {"routable": False, "routable_reason": reason}}
                   if reason == "provider-canary-failed" else {"operator_hold_reasons": {HAIKU: reason}})
-    row, _, _ = _refresh_once(tmp_path, monkeypatch, {"id": HAIKU, **profile}, _new_price(False), **held)
+    # This refresh is the third in a row that failed, which ends the sale.
+    old = {"id": HAIKU, **profile, CANARY_FAILURES_FIELD: CANARY_FAILURES_BEFORE_HOLD - 1}
+    row, _, _ = _refresh_once(tmp_path, monkeypatch, old, _new_price(False), **held)
     assert row == {"id": HAIKU, **profile, "routable": False, "routable_reason": reason}
 
 
