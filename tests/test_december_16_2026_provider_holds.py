@@ -20,6 +20,7 @@ PHALA_QWEN4 = "phala/qwen4-35b-a3b-uncensored"
 PHALA_MANAGED = {f"{m}@phala/prepaid" for m in ("moonshotai/kimi-k3", PHALA_QWEN4, PHALA_QWEN_EMBED)}
 
 
+@pytest.mark.live_catalog
 def test_atlas_listed_but_rejected_qwen_does_not_enter_rotation() -> None:
     assert f"{QWEN_122B}@atlas-cloud/prepaid" not in MODEL_ENDPOINTS
     assert provider_route_reviewed_hold("atlas-cloud", QWEN_122B)
@@ -28,6 +29,7 @@ def test_atlas_listed_but_rejected_qwen_does_not_enter_rotation() -> None:
     assert not provider_route_reviewed_hold("siliconflow", QWEN_122B)
 
 
+@pytest.mark.live_catalog
 def test_atlas_listed_but_rejected_glm_5v_turbo_stays_out_of_the_catalog() -> None:
     assert f"{GLM_5V_TURBO}@atlas-cloud/prepaid" not in MODEL_ENDPOINTS
     assert provider_route_reviewed_hold("atlas-cloud", GLM_5V_TURBO)
@@ -37,6 +39,7 @@ def test_atlas_listed_but_rejected_glm_5v_turbo_stays_out_of_the_catalog() -> No
     assert not provider_route_reviewed_hold("zai", GLM_5V_TURBO)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("model", [
     "qwen/qwen3-235b-a22b-thinking-2507", "microsoft/phi-3.5-mini-instruct",
 ])
@@ -48,12 +51,15 @@ def test_featherless_models_it_does_not_run_stay_out_of_the_catalog(model: str) 
     assert not provider_route_reviewed_hold("featherless", "microsoft/phi-4")
 
 
+@pytest.mark.live_catalog
 def test_nebius_listed_but_missing_minimax_stays_out_of_the_catalog() -> None:
     for usage in ("prepaid", "byok"):
         assert f"{MINIMAX_M31_FLASH}@nebius/{usage}" not in MODEL_ENDPOINTS
     assert provider_route_reviewed_hold("nebius", MINIMAX_M31_FLASH)
     assert MINIMAX_M31_FLASH not in rotation_candidates().get("nebius", [])
-    # Only this model at this host: the model keeps its other hosts.
+
+
+def test_the_nebius_hold_is_only_this_model_at_this_host() -> None:
     assert not provider_route_reviewed_hold("nebius", "minimax/minimax-m3")
     assert not provider_route_reviewed_hold("minimax", MINIMAX_M31_FLASH)
     assert any(key.startswith(f"{MINIMAX_M31_FLASH}@") for key in MODEL_ENDPOINTS)

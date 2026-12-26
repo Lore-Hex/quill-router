@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import re
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -14,6 +13,7 @@ from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from scripts.pricing.model_ids import canonicalize_native_model_id
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 from trusted_router.doubleword import EMBEDDING_ID, REVIEWED_MODELS
 
 SLUG = "doubleword"
@@ -22,7 +22,7 @@ BASE_URL = "https://api.doubleword.ai/v1"
 URL = f"{BASE_URL}/models?include=pricing"
 NATIVE_ID = "moonshotai/Kimi-K3.1-Pro"
 MODEL_ID = "moonshotai/kimi-k3.1-pro"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/doubleword.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "doubleword.json"
 DEDICATED_ONLY = frozenset({"RecursiveSI/flint"})
 
 

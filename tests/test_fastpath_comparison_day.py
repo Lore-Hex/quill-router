@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -120,13 +122,13 @@ def _served(
     return [*lines, _line(END + MINUTE, process, of=of, instance=instance, held_back=held_back, same=had + got, **more)]
 
 
-def _served_for(lines: Sequence[str], of: str = "heartbeat") -> dict[str, list[int]]:
-    """Build platform serving records matching the valid in-day totals lines."""
+def _served_for(lines: Sequence[str], of: str = "heartbeat", end: int = END) -> dict[str, list[int]]:
+    """Build platform serving records matching the valid totals lines before the end."""
     parsed = comparison_day.read(lines, of)
     records: dict[str, list[int]] = defaultdict(list)
     for said in parsed.totals.values():
         for line in said:
-            if START <= line.at < END:
+            if START <= line.at < end:
                 records[line.instance].append(line.at)
     return dict(records)
 
@@ -1236,6 +1238,7 @@ def test_edge_totals_with_held_back_is_read_and_ignored() -> None:
 RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md"
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
   AND labels."unit"="fastpath.service"
   AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs " OR jsonPayload.MESSAGE:"fastpath edge snapshot: expired ")
   AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \\
@@ -1243,6 +1246,7 @@ NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
 """
 PASSED_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
   AND labels."unit"="fastpath.service"
   AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
   AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \\
@@ -2518,27 +2522,31 @@ def _settle_size(
     *,
     others: int = 200,
     first_open: int = 0,
+    end: int = SETTLE_SIZE_END,
     end_held: Mapping[str, int] | None = None,
+    of: str = "settle",
     **more: int,
 ) -> list[str]:
     """An edge that answered 50 settles before a size and `answered` in it, and
     compared 23 before it, 3 of them of the hundredth, and in it `held` of the
     hundredth and `others` of workspaces that it does not answer yet. Its lines
-    go on from before the ten minutes before the size to after those after it."""
+    go on from before the ten minutes before the size to after those after it.
+    Of heartbeats, with `of`, those that it answered had their owner's accept."""
     def line(at: int, open_: int, held_back: Mapping[str, int], **ends: int) -> str:
-        return _line(at, of="settle", open_=open_, held_back=dict(held_back), **ends)
+        return _line(at, of=of, open_=open_, held_back=dict(held_back), **ends)
 
+    did = {"settle": "answered", "edge_heartbeat": "answered.accepted"}[of]
     had = {"same": 3}
     got = {"same": 3 + held}
-    before = {"answered": 50, "same": 23}
-    after = {"answered": 50 + answered, "same": 23 + held + others, **more}
+    before = {did: 50, "same": 23}
+    after = {did: 50 + answered, "same": 23 + held + others, **more}
     return [
         line(START - 11 * MINUTE, 0, had, **before),
         line(START - MINUTE, 0, had, **before),
         line(START + MINUTE, first_open, had, **before),
-        *(line(at, 0, got, **after) for at in range(START + 5 * MINUTE, SETTLE_SIZE_END, 5 * MINUTE)),
-        line(SETTLE_SIZE_END + MINUTE, 0, end_held if end_held is not None else got, **after),
-        line(SETTLE_SIZE_END + 10 * MINUTE, 0, end_held if end_held is not None else got, **after),
+        *(line(at, 0, got, **after) for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
+        line(end + MINUTE, 0, end_held if end_held is not None else got, **after),
+        line(end + 10 * MINUTE, 0, end_held if end_held is not None else got, **after),
     ]
 
 
@@ -2792,25 +2800,29 @@ A1_PASSES = _passes(START - HOUR, START - 10 * MINUTE, SETTLE_SIZE_END)
 
 
 def _read_settle_size(
-    lines: Sequence[str], explained: Sequence[str] = (), passes: Mapping[str, Any] | None = None
+    lines: Sequence[str], explained: Sequence[str] = (), passes: Mapping[str, Any] | None = None, of: str = "settle"
 ) -> dict[str, Any]:
-    served = _served_for(lines, "settle")
+    served = _served_for(lines, of)
     found, _ = comparison_day.day(
-        lines, "settle", START, SETTLE_SIZE_END, served, explained, size=True,
-        passes=_passes_for(lines, "settle") if passes is None else passes)
+        lines, of, START, SETTLE_SIZE_END, served, explained, size=True,
+        passes=_passes_for(lines, of) if passes is None else passes)
     return dict(found)
 
 
-def test_a_size_of_step_11_counts_what_the_edge_answered_and_what_it_held_back() -> None:
-    found = _read_settle_size(_settle_size())
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+def test_a_size_of_step_11_or_14_counts_what_the_edge_answered_and_what_it_held_back(of: str) -> None:
+    found = _read_settle_size(_settle_size(of=of), of=of)
     assert found["whole"] and found["counts"] and found["wrong"] == {}, found
     assert (found["served"], found["held_back_compared"]) == (1000, 10)
 
 
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
 @pytest.mark.parametrize(("answered", "held", "first_open"), [(999, 10, 0), (1000, 9, 0), (1000, 10, 1)])
-def test_a_size_of_step_11_needs_a_thousand_answers_and_ten_compared(answered: int, held: int, first_open: int) -> None:
+def test_a_size_of_step_11_or_14_needs_a_thousand_answers_and_ten_compared(
+    of: str, answered: int, held: int, first_open: int
+) -> None:
     """One that was open at the first line within the size may have come before it."""
-    found = _read_settle_size(_settle_size(answered, held, first_open=first_open))
+    found = _read_settle_size(_settle_size(answered, held, first_open=first_open, of=of), of=of)
     assert found["whole"] and found["wrong"] == {} and not found["counts"], found
     assert (found["served"], found["held_back_compared"]) == (answered - first_open, held - first_open)
 
@@ -2838,6 +2850,53 @@ def test_only_an_answer_and_a_question_are_right_at_a_size_and_wrong_on_a_day(wo
 
 
 @pytest.mark.parametrize(
+    ("word", "right"),
+    [
+        ("answered.accepted", True), ("answered.owner_stale_seq", True), ("answered.usage_exceeds_cap", True),
+        ("answered.heartbeats_disabled", True), ("unwritten", True), ("same.would_pass", True),
+        ("asked.retry", True), ("asked.decided", True), ("asked.deadline_passed", True),
+        ("passed.cached_refusal", True), ("passed.not_marked", True), ("passed.no_snapshot", True), ("retry", True),
+        ("asked.accepted", False), ("asked.stale", False), ("asked.rejected", False), ("asked.invalid", False),
+        ("differs", False), ("passed.no_rules", False), ("gap.body", False), ("failed.busy", False),
+        ("failed.panic", False),
+    ],
+)
+def test_what_is_right_of_a_heartbeat_at_a_size(word: str, right: bool) -> None:
+    """The edge writes a line of a difference with each answer of an owner that is not as the rules have it, and
+    counts it by what it asked alone: where that line is lost, this word is all that is left of it."""
+    lines = _settle_size(of="edge_heartbeat", **({} if word == "answered.accepted" else {word: 1}))
+    if word == "differs":
+        lines.append(_diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE))
+    found = _read_settle_size(lines, of="edge_heartbeat")
+    assert found["whole"] and found["counts"] is right, found
+    assert found["wrong"] == ({} if right else {word: 1})
+
+
+@pytest.mark.parametrize("word", ["asked.accepted", "asked.retry"])
+def test_an_owners_answer_that_is_not_as_the_rules_have_it_is_wrong_by_its_line_too(word: str) -> None:
+    """Here its count is lost, as with a process that was ended by force."""
+    lines = _settle_size(of="edge_heartbeat")
+    found = _read_settle_size([*lines, _diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE)], of="edge_heartbeat")
+    assert found["whole"] and found["wrong"] == {"differs": 1} and not found["counts"], found
+    lines = _settle_size(of="edge_heartbeat", **{word: 1})
+    found = _read_settle_size([*lines, _diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE)], of="edge_heartbeat")
+    assert found["wrong"] == {**({word: 1} if word == "asked.accepted" else {}), "differs": 1}, found
+
+
+@pytest.mark.parametrize("word", ["answered.usage_exceeds_cap", "answered.heartbeats_disabled", "asked.retry", "unwritten"])
+def test_a_size_of_step_14_counts_the_owners_verdicts_and_not_what_the_edge_refused_by_itself(word: str) -> None:
+    """A thousand refusals would tell nothing of how it asks a lease's owner."""
+    found = _read_settle_size(_settle_size(0, of="edge_heartbeat", **{word: 1000}), of="edge_heartbeat")
+    assert found["whole"] and found["wrong"] == {} and found["served"] == 0 and not found["counts"], found
+
+
+@pytest.mark.parametrize("rule", ["stale_seq", "endpoint_mismatch", "usage_regression"])
+def test_an_owners_refusal_that_the_edge_gave_is_an_answer_of_a_size(rule: str) -> None:
+    found = _read_settle_size(_settle_size(999, of="edge_heartbeat", **{f"answered.owner_{rule}": 1}), of="edge_heartbeat")
+    assert found["counts"] and found["served"] == 1000, found
+
+
+@pytest.mark.parametrize(
     ("end_held", "said"),
     [
         ({"same": 234}, "impossible held_back"),
@@ -2846,29 +2905,32 @@ def test_only_an_answer_and_a_question_are_right_at_a_size_and_wrong_on_a_day(wo
         ({}, "counts less held_back"),
     ],
 )
-def test_a_settles_held_back_that_cannot_be_leaves_its_size_unread(end_held: dict[str, int], said: str) -> None:
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+def test_a_held_back_that_cannot_be_leaves_its_size_unread(of: str, end_held: dict[str, int], said: str) -> None:
     """The hundredth is a part of the totals and only grows."""
-    found = _read_settle_size(_settle_size(end_held=end_held))
+    found = _read_settle_size(_settle_size(end_held=end_held, of=of), of=of)
     assert not found["whole"] and not found["counts"]
     assert any(said in fault for fault in found["first_of_them"]), found["first_of_them"]
 
 
-def test_a_hundredth_that_no_comparison_was_made_of_counts_for_nothing() -> None:
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+def test_a_hundredth_that_no_comparison_was_made_of_counts_for_nothing(of: str) -> None:
     """Ten more of it with no more compared, all told, are not ten compared."""
-    lines = _settle_size(others=-10)
-    found = _read_settle_size(lines)
+    lines = _settle_size(others=-10, of=of)
+    found = _read_settle_size(lines, of=of)
     assert not found["whole"] and not found["counts"]
     assert any("exceeds totals increment" in fault for fault in found["first_of_them"])
 
 
-def test_a_line_of_a_size_without_its_held_back_is_no_line_with_none() -> None:
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+def test_a_line_of_a_size_without_its_held_back_is_no_line_with_none(of: str) -> None:
     """The edge writes the member on every line, empty or not. Taken for none, a
     line cut off before it would make what was held back before the size new."""
-    lines = _settle_size(held=0, others=10)
-    whole = _read_settle_size(lines)
+    lines = _settle_size(held=0, others=10, of=of)
+    whole = _read_settle_size(lines, of=of)
     assert whole["whole"] and whole["held_back_compared"] == 0
     lines[1] = lines[1].split(" held_back=")[0] + "\n"
-    found = _read_settle_size(lines)
+    found = _read_settle_size(lines, of=of)
     assert not found["whole"] and not found["counts"]
     assert any("has no held_back" in fault for fault in found["first_of_them"])
 
@@ -2894,27 +2956,36 @@ def test_a_process_that_stopped_unsaid_by_a_sizes_start_is_to_explain(at: int, l
         assert found["whole"] is not (missed and of != "heartbeat"), (of, found)
 
 
-@pytest.mark.parametrize(
-    "word",
-    ["differs@2026-12-23T05", "same@2026-12-23T05", "Same", "asked.", "asked", "failed", "heartbeat_marked",
-     "differs.record", "same.record", "answered.late", "decided", "passed.no_rule", "gap.not_marked"],
-)
-def test_a_word_that_the_edge_never_writes_leaves_a_size_unread(word: str) -> None:
-    """A heartbeat's words have an hour: one here would be compared and never wrong."""
-    lines = _settle_size(end_held={"same": 13, word: 10}, **{word: 10})
-    found = _read_settle_size(lines)
+@pytest.mark.parametrize(("of", "word"), [
+    *(("settle", word) for word in (
+        "differs@2026-12-23T05", "same@2026-12-23T05", "Same", "asked.", "asked", "failed", "heartbeat_marked",
+        "differs.record", "same.record", "answered.late", "decided", "passed.no_rule", "gap.not_marked")),
+    *(("edge_heartbeat", word) for word in (
+        "differs@2026-12-23T05", "same@2026-12-23T05", "Same", "asked.", "asked", "failed", "heartbeat_marked",
+        "answered.", "answered.owner_", "answered.owner_other", "same.record", "decided", "failed.no_snapshot",
+        "passed.no_rule", "gap.not_marked")),
+])
+def test_a_word_that_the_edge_never_writes_leaves_a_size_unread(of: str, word: str) -> None:
+    """The words of Python's heartbeats have an hour: one here would be compared and never wrong."""
+    lines = _settle_size(end_held={"same": 13, word: 10}, of=of, **{word: 10})
+    found = _read_settle_size(lines, of=of)
     assert not found["whole"] and not found["counts"]
-    assert any(f"invalid settle word {word!r} in totals" in fault for fault in found["first_of_them"])
+    assert any(f"invalid {of} word {word!r} in totals" in fault for fault in found["first_of_them"])
 
 
-@pytest.mark.parametrize(
-    "word", ["answered", "asked.refused", "arrived", "passed.ticket_expired", "gap.body", "passed.no_rules", "failed.busy"],
-)
-def test_a_settle_that_the_edge_held_back_it_had_read_and_neither_asked_about_nor_answered(word: str) -> None:
-    lines = _settle_size(end_held={"same": 13, word: 1}, **({} if word in ("answered", "arrived") else {word: 1}))
-    found = _read_settle_size(lines)
+@pytest.mark.parametrize(("of", "word"), [
+    *(("settle", word) for word in (
+        "answered", "asked.refused", "arrived", "passed.ticket_expired", "gap.body", "passed.no_rules", "failed.busy")),
+    *(("edge_heartbeat", word) for word in (
+        "answered.accepted", "asked.retry", "arrived", "unwritten", "gap.body", "passed.body", "passed.not_marked",
+        "passed.row_unread", "passed.cached_refusal", "failed.busy")),
+])
+def test_one_that_the_edge_held_back_it_had_read_and_neither_asked_about_nor_answered(of: str, word: str) -> None:
+    more = {} if word in ("answered", "answered.accepted", "arrived") else {word: 1}
+    lines = _settle_size(end_held={"same": 13, word: 1}, of=of, **more)
+    found = _read_settle_size(lines, of=of)
     assert not found["whole"] and not found["counts"]
-    assert any(f"invalid settle word {word!r} in held_back" in fault for fault in found["first_of_them"])
+    assert any(f"invalid {of} word {word!r} in held_back" in fault for fault in found["first_of_them"])
 
 
 def test_a_size_reads_every_end_that_the_edge_writes_of_a_settle_and_no_other() -> None:
@@ -2954,6 +3025,55 @@ def test_a_size_reads_every_end_that_the_edge_writes_of_a_settle_and_no_other() 
     unread = {word for word, _ in re.findall(r'\.finish\("-", "([a-z_.]+)"()', edge)} - {"unanswered", "failed.panic"}
     of_read = {f"{end}.{one}" for end in ("passed", "gap") for one in comparison_day.SETTLE_READ_REASONS}
     assert comparison_day.SETTLE_HELD_BACK_WORDS == comparison_day.SETTLE_WORDS - unread - of_read - {"arrived", "answered"}
+
+
+def test_a_size_reads_every_end_that_the_edge_writes_of_a_heartbeat_and_no_other() -> None:
+    """By the Go code: what ends a heartbeat, which of them the hundredth can end in, and which has a line."""
+    internal = Path(__file__).resolve().parents[1] / "fastpath" / "internal"
+    said = {name: (internal / name).read_text(encoding="utf-8") for name in (
+        "edge/heartbeat.go", "edge/heartbeat_compare.go", "edgeheartbeat/verdict.go", "frontdoor/answers.go")}
+    edge = said["edge/heartbeat.go"] + said["edge/heartbeat_compare.go"]
+
+    def body(name: str) -> str:
+        return edge.split(f"\nfunc (h *heartbeats) {name}(", 1)[1].split("\n}\n", 1)[0]
+
+    refused = set(re.findall(r'^\tReason\w+\s+= "(\w+)"', said["edgeheartbeat/verdict.go"], re.M))
+    pre_owner = set(re.findall(r'^\tPass\w+\s+PassCause = "(\w+)"', said["edgeheartbeat/verdict.go"], re.M))
+    rules = set(re.findall(r'^\townerRule\w+\s+= "(\w+)"', edge, re.M))
+    assert len(refused) == 9 and len(pre_owner) == 3 and len(rules) == 3
+    answer = body("answer")
+    # The words that are whole, and what the ones put together begin with.
+    ended = re.findall(r'\.finish(?:WithReason)?\([^\n]*?, "([a-z_]+(?:\.[a-z_]+)?)", ', edge)
+    ended += re.findall(r'\.passObservedHeartbeat\([^\n]*, "([^"]*)"\)', edge)
+    ended += re.findall(r'seenVerdict, "([a-z_]+\.[a-z_]+)"$', answer, re.M)
+    begun = re.findall(r'seenVerdict, "([a-z_]+\.(?:owner_)?)" ?\+', answer)
+    begun += re.findall(r'\.finish\([^\n]*?, "([a-z_]+\.)" ?\+', edge)
+    assert set(begun) == {"passed.", "answered.", "answered.owner_", "asked."}
+    not_the_rules = {word for word in ended if word.startswith("asked.")}
+    words = {word for word in ended if not word.startswith("asked.")} | {"arrived"}
+    words |= {f"passed.{one}" for one in pre_owner} | {f"answered.{one}" for one in refused}
+    words |= {f"answered.owner_{one}" for one in rules}
+    assert comparison_day.EDGE_HEARTBEAT_WORDS == words
+    assert set(comparison_day.SERVED["edge_heartbeat"]) == {"answered.accepted"} | {f"answered.owner_{one}" for one in rules}
+    # Each of these comes just after its line of a difference, and none other does.
+    lined = re.findall(r'h\.logOwnerDiff\([^\n]*\)\n\s*return [^\n]*seenVerdict, "([^"]*)"', answer)
+    assert len(lined) == answer.count("h.logOwnerDiff(") == edge.count("h.logOwnerDiff(") == 4
+    assert set(lined) == not_the_rules == comparison_day.EDGE_HEARTBEAT_NOT_THE_RULES
+    # Every status that the lease's owner can give is a word of its own.
+    statuses = set(re.findall(r'^\t\w+\s+Status = "([^"]*)"', said["frontdoor/answers.go"], re.M))
+    assert {"accepted", "retry", "stale", "rejected", "decided", "deadline_passed", "invalid"} <= statuses
+    assert all(comparison_day.EDGE_HEARTBEAT_ASKED.fullmatch(f"asked.{one}") for one in statuses | {"unknown"})
+
+    # The hundredth has an open and marked row that was read, and goes to compare alone.
+    at = said["edge/heartbeat.go"].index("req.heldBack = true")
+    assert edge.count(".heldBack = true") == 1
+    assert "eligible := readErr == nil && found && rowStatus == edgeheartbeat.RowOK && " in said["edge/heartbeat.go"][:at]
+    assert said["edge/heartbeat.go"][at:].split("\n}\n", 1)[0].count("e.compareBufferedHeartbeat(") == 1
+    compared = {word for word in re.findall(
+        r'\.finish(?:WithReason)?\([^\n]*?, "([a-z_]+(?:\.[a-z_]+)?)", ', body("compare") + body("compareVerdict"))}
+    without_it = {"gap.body", "passed.body", "passed.row_canceled", "passed.row_unread", "passed.not_marked", "passed.row_unreadable"}
+    assert without_it < compared
+    assert comparison_day.EDGE_HEARTBEAT_HELD_BACK_WORDS == compared - without_it | {f"passed.{one}" for one in pre_owner}
 
 
 @pytest.mark.parametrize(
@@ -3306,23 +3426,117 @@ def test_an_explained_stop_excuses_nothing_after_the_next_process_started(next_b
     assert (said in found["first_of_them"]) is not whole, found
 
 
-@pytest.mark.parametrize("word", ["passed.other", "failed.other", "gap.other"])
-def test_a_word_for_what_a_node_did_not_tell_apart_fails_a_size(word: str) -> None:
+@pytest.mark.parametrize(("of", "word"), [
+    ("settle", "passed.other"), ("settle", "failed.other"), ("settle", "gap.other"),
+    ("edge_heartbeat", "passed.other"), ("edge_heartbeat", "answered.other"), ("edge_heartbeat", "asked.other"),
+])
+def test_a_word_for_what_a_node_did_not_tell_apart_fails_a_size(of: str, word: str) -> None:
     """A node counts 64 words, and may have put a wrong end under this one."""
-    lines = [*_settle_size(), _line(START + HOUR, "b2", last=1, of="settle", held_back={}, **{word: 1})]
-    found = _read_settle_size(lines)
+    lines = [*_settle_size(of=of), _line(START + HOUR, "b2", last=1, of=of, held_back={}, **{word: 1})]
+    found = _read_settle_size(lines, of=of)
     assert not found["counts"]
-    assert any(f"more settle words than it counts, {word!r}" in fault for fault in found["first_of_them"]), found
+    assert any(f"more {of} words than it counts, {word!r}" in fault for fault in found["first_of_them"]), found
 
 
-def test_a_size_of_settles_is_four_hours_or_more(capsys: pytest.CaptureFixture[str]) -> None:
-    served = _served_for(_settle_size(), "settle")
-    with pytest.raises(ValueError, match="four hours or more"):
-        _judge(_settle_size(), "settle", START, START + 4 * HOUR - MINUTE, served, size=True)
-    words = ["--of", "settle", "--size", "--served", "served.txt", "--passes", "passes.log", "--start", _iso(START)]
-    with pytest.raises(SystemExit):
-        comparison_day.main([*words, "--end", _iso(START + 4 * HOUR - MINUTE)])
-    assert "four hours or more" in capsys.readouterr().err
+def _size(of: str, length: int, served: int = 1000, held: int = 10, **more: Any) -> dict[str, Any]:
+    """A size of that length, as the function reads it."""
+    end = START + length
+    lines = _size_lines(of, end, served, held)
+    passes = {"passes": _passes_for(lines, of)} if of in comparison_day.PASSES else {}
+    found, _ = _judge(lines, of, START, end, _served_for(lines, of, end), size=True, **passes, **more)
+    return found
+
+
+def _size_lines(of: str, end: int, served: int, held: int) -> list[str]:
+    return (_settle_size(answered=served, held=held, end=end, of=of) if of in comparison_day.PASSES
+            else _hb_size_lines(end=end, served_delta=served, held_same_delta=held))
+
+
+def _window(of: str, length: int, *words: str) -> str | None:
+    """Why the command refuses a window, or none. It reads no file before that."""
+    said = io.StringIO()
+    argv = ["--of", of, "--size", *words, "--start", _iso(START), "--end", _iso(START + length), "--served", "no.txt"]
+    with contextlib.redirect_stderr(said), pytest.raises(SystemExit) as refused:
+        comparison_day.main([*argv, "--passes", "no.log"] if of in comparison_day.PASSES else argv)
+    assert refused.value.code == 2
+    told = said.getvalue().rsplit("error: ", 1)[1].strip()
+    return None if "no.txt" in told else told
+
+
+SHORT, LONG, EARLY = (
+    "a size's window is four hours or more", "a size of heartbeats is a day at most", "a tenth with too few has run a day or more")
+
+
+@pytest.mark.parametrize(("of", "length", "tenth", "fault"), [
+    ("settle", 4 * HOUR - 1, False, SHORT), ("heartbeat", 4 * HOUR - 1, False, SHORT),
+    ("settle", 4 * HOUR, False, None), ("heartbeat", 4 * HOUR, False, None),
+    ("settle", 2 * DAY, False, None), ("heartbeat", DAY, False, None), ("heartbeat", DAY + 1, False, LONG),
+    ("settle", DAY - 1, True, EARLY), ("heartbeat", DAY - 1, True, EARLY),
+    ("settle", DAY, True, None), ("heartbeat", DAY, True, None),
+    ("settle", 2 * DAY, True, None), ("heartbeat", DAY + 1, True, LONG),
+    ("edge_heartbeat", 4 * HOUR - 1, False, SHORT), ("edge_heartbeat", 4 * HOUR, False, None),
+    ("edge_heartbeat", 2 * DAY, False, None), ("edge_heartbeat", DAY - 1, True, EARLY),
+    ("edge_heartbeat", 2 * DAY, True, None),
+])
+def test_a_sizes_window(of: str, length: int, tenth: bool, fault: str | None) -> None:
+    """Four hours or more; for step 12's heartbeats a day at most, since a process keeps its
+    held-back ones for 28 hours of admission and a longer size would lose the first
+    of them, while the edge counts its own without their hour; and for a tenth
+    with too few a day or more. The function and the command say the same."""
+    assert _window(of, length, *(["--tenth"] if tenth else [])) == fault
+    if fault is None:
+        found = _size(of, length, tenth=tenth)
+        assert found["whole"] and found["counts"] and found["tenth"] is tenth, found
+        assert (found["served"], found["held_back_compared"]) == (1000, 10)
+    else:
+        with pytest.raises(ValueError, match=re.escape(fault)):
+            _size(of, length, tenth=tenth)
+
+
+@pytest.mark.parametrize("of", ["settle", "heartbeat", "edge_heartbeat"])
+def test_a_tenth_with_too_few_counts_with_a_hundred(of: str) -> None:
+    found = _size(of, DAY, served=100, held=0, tenth=True)
+    assert found["whole"] and found["counts"], found
+    assert (found["served"], found["served_least"]) == (100, 100)
+    assert (found["held_back_compared"], found["held_back_least"]) == (0, 0)
+    assert not _size(of, DAY, served=99, held=0, tenth=True)["counts"]
+    # As any other size it needs the thousand, and the ten of its hundredth.
+    assert not _size(of, DAY, served=100, held=10)["counts"] and not _size(of, DAY, held=0)["counts"]
+
+
+def test_a_wrong_end_fails_a_tenth() -> None:
+    end = START + DAY
+    lines = [*_settle_size(answered=100, held=0, end=end, **{"failed.busy": 1}), _apart(1, "failed.busy", "-", of="settle")]
+    found, _ = _judge(lines, "settle", START, end, _served_for(lines, "settle"), size=True, tenth=True,
+                      passes=_passes_for(lines, "settle"))
+    assert found["whole"] and found["wrong"] == {"failed.busy": 1} and not found["counts"], found
+
+
+def test_only_a_size_is_a_tenth(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(ValueError, match="--tenth is for a size"):
+        comparison_day.day([], "heartbeat", START, START + DAY, {}, tenth=True)
+    with pytest.raises(SystemExit) as refused:
+        comparison_day.main(["--of", "heartbeat", "--tenth", "--start", _iso(START), "--served", "no.txt"])
+    assert refused.value.code == 2 and "--tenth is for a size" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("of", ["settle", "heartbeat", "edge_heartbeat"])
+def test_the_command_reads_a_tenth(of: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    end = START + DAY
+    lines = _size_lines(of, end, 100, 0)
+    log = tmp_path / "totals.log"
+    log.write_text("".join(_gone_on(lines, of, end)), encoding="utf-8")
+    argv = ["--of", of, "--size", "--start", _iso(START), "--end", _iso(end),
+            "--served", str(_write_served(tmp_path / "served.txt", _served_for(lines, of)))]
+    if of in comparison_day.PASSES:
+        passes = tmp_path / "passes.log"
+        passes.write_text("".join(_pass_line(said, seen.began, at, of=of) for said, seen in _passes_for(lines, of).items()
+                                  for at in seen.at), encoding="utf-8")
+        argv += ["--passes", str(passes)]
+    assert comparison_day.main([*argv, "--tenth", str(log)]) == 0
+    assert json.loads(capsys.readouterr().out)["tenth"] is True
+    assert comparison_day.main([*argv, str(log)]) == 1
+    assert json.loads(capsys.readouterr().out)["tenth"] is False
 
 
 @pytest.mark.parametrize(("until", "whole"), [(-5, True), (-11, False)])
@@ -3437,7 +3651,7 @@ def test_heartbeat_held_back_is_validated_strictly() -> None:
     assert any("admission hours" in f for f in found_many["first_of_them"])
 
     # Decreasing held_back between lines is a fault even when totals stay monotonic.
-    end = START + 2 * HOUR
+    end = START + 4 * HOUR
     hour = _hour_at_or_after(START)
     lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10)
     assert f'held_back={{"same@{hour}":10}}' in lines[-2]
@@ -3452,7 +3666,7 @@ def test_held_back_increment_must_be_bounded_by_totals_increment() -> None:
     """Start with 20 same and no held_back; finish with 20 same, 1,000 more
     heartbeat_marked, and 10 held_back same. Even though cumulative 10 <= 20,
     the held_back increment (10) exceeds the totals increment (0) and must fail."""
-    end = START + 2 * HOUR
+    end = START + 4 * HOUR
     hour = _hour_at_or_after(START)
     hour_ms = comparison_day.milliseconds(hour + ":00:00Z")
     t0 = {"arrived": 20, "same": 20}
@@ -3605,9 +3819,9 @@ def test_heartbeat_vocabulary_and_usable_served_evidence_are_required(
 def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """--of heartbeat --size accepts any positive [start, end), requires whole +
-    zero wrong + served >= 1000 + held_back_compared >= 10 after subtracting
-    first.open, and rejects misuse on --of settle or with --earlier/--end."""
+    """--of heartbeat --size accepts [start, end) of four hours to a day, requires
+    whole + zero wrong + served >= 1000 + held_back_compared >= 10 after
+    subtracting first.open, and rejects --earlier and an end before the start."""
     end = START + 6 * HOUR
     lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10)
     served = _served_for(lines, "heartbeat")
@@ -3641,8 +3855,6 @@ def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
     assert f_failed["whole"] and not f_failed["counts"] and f_failed["wrong"] == {"failed": 1}
 
     # Direct API rejections.
-    with pytest.raises(ValueError, match="--size is not for --of edge_heartbeat"):
-        _judge(lines, "edge_heartbeat", START, end, served, size=True)
     with pytest.raises(ValueError, match="after its start"):
         _judge(lines, "heartbeat", START, START, served, size=True)
     with pytest.raises(ValueError, match="--earlier"):
@@ -3664,7 +3876,6 @@ def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
     assert apart_path.read_text(encoding="utf-8") == ""
 
     for bad_argv in (
-        ["--of", "edge_heartbeat", "--size", "--start", start_iso, "--served", str(served_path), str(log_path)],
         ["--of", "heartbeat", "--start", start_iso, "--end", _iso(START + 4 * HOUR - 1), "--served", str(served_path), str(log_path)],
         ["--of", "heartbeat", "--size", "--start", start_iso, "--earlier", "1000", "--served", str(served_path), str(log_path)],
         ["--of", "heartbeat", "--size", "--start", end_iso, "--end", start_iso, "--served", str(served_path), str(log_path)],

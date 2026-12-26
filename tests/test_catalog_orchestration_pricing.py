@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+import pytest
+
 from trusted_router.catalog import (
     AUTO_MODEL_ID,
     FREE_MODEL_ID,
@@ -144,6 +146,7 @@ def test_caller_composed_synth_publishes_variable_price_sentinel() -> None:
         assert microdollars_per_million_tokens_to_token_decimal(VARIABLE_PRICE_MICRODOLLARS) == "-1"
 
 
+@pytest.mark.live_catalog
 def test_free_pool_stays_free() -> None:
     shape = model_to_openrouter_shape(MODELS[FREE_MODEL_ID])
     assert shape["trustedrouter"]["route_kind"] == "free_pool"
@@ -152,6 +155,7 @@ def test_free_pool_stays_free() -> None:
         assert shape["trustedrouter"][field] == 0
 
 
+@pytest.mark.live_catalog
 def test_no_billed_meta_chat_model_reads_as_free() -> None:
     for model_id in sorted(META_MODEL_IDS):
         model = MODELS.get(model_id)
@@ -184,6 +188,7 @@ def test_routing_pools_keep_the_router_convention() -> None:
     _assert_range_matches(AUTO_MODEL_ID, candidates)
 
 
+@pytest.mark.live_catalog
 def test_models_page_agrees_with_the_api() -> None:
     for model_id in (FUSION_MODEL_ID, FUSION_CODE_MODEL_ID, OPEN_PATCHER_A1_MODEL_ID):
         view = _model_view(MODELS[model_id], test_mode=True)

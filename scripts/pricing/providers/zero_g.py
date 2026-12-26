@@ -14,12 +14,10 @@ import os
 import re
 from collections.abc import Iterator
 from html.parser import HTMLParser
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, validate
 from scripts.pricing.manifest import (
-    set_manifest_canary_state,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
@@ -28,19 +26,13 @@ from scripts.pricing.openai_catalog import (
     positive_int,
     probe_openai_chat,
 )
+from trusted_router import refreshed_data
 
 SLUG = "zero-g"
 URL = "https://pc.0g.ai/models"
 BASE_URL = "https://router-api.0g.ai/v1"
 PRIVATE_TRUST_HEADERS = {"X-0G-Provider-Trust-Mode": "private"}
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "zero-g.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "zero-g.json"
 EXPECTED_MODELS = [
     "zero-g/0gm-1.0-35b-a3b",
     "zero-g/0gm-1.0-35b-a3b-sia",
@@ -332,11 +324,9 @@ def fetch() -> ProviderPricingResult:
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
-    notes = write_discovered_chat_manifest(
+    return write_discovered_chat_manifest(
         result,
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=URL,
     )
-    set_manifest_canary_state(MANIFEST_PATH, healthy=_LIVE_CANARY_OK)
-    return notes

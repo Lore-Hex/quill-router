@@ -1,14 +1,14 @@
 """Arcee authenticated catalog joined to first-party token prices."""
 
-from pathlib import Path
 
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import ARCEE_FLASH_1017_MODEL_ID
 
 SLUG = "arcee"
 BASE_URL = "https://api.arcee.ai/api/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/arcee.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "arcee.json"
 MANIFEST_STALE_FALLBACK = True
 EXPLICIT_MODEL_MAP = {
     "trinity-mini": "arcee-ai/trinity-mini",

@@ -60,7 +60,7 @@ Manager with dedicated worker access and authorized operator access. No personal
 image. Operator provisioning uses the existing local login; it is never scheduled.
 The Axiom token expires in one year and must be rotated before expiry.
 
-The job uses 1 CPU and 4 GiB only while running. ClickHouse queries use at most
+The job uses 2 CPUs and 8 GiB only while running. ClickHouse queries use at most
 two threads, 512 MiB and 45 seconds. Incremental export avoids reingesting every
 historical journey each run. No data goes to Google Ads or another ad platform.
 
@@ -86,10 +86,9 @@ sent data and a heartbeat and was killed for memory before committing. Subsequen
 executions sometimes exited successfully only because a stale lease was active.
 The worker now shares immutable historical rows, sends at most 500 changed rows
 at once, compresses JSON incrementally, and emits the heartbeat **after** the
-generation-checked save. The job got 2 GiB (4 GiB since December 24). Its existing
-row limits, timeout, CPU, network and identity remain unchanged. A failed
-release execution restores the previous image, memory limit and collector
-flags. Verify two advancing committed watermarks and late-day acquisition and
+generation-checked save. The job got 2 GiB. Its row limits, memory, CPU and time
+have been raised since ("Growth capacity"). A failed release execution restores the
+previous image, CPU, memory, time and collector flags. Verify two advancing committed watermarks and late-day acquisition and
 UTC daily usage in Axiom. A successful lease skip is not a completed export.
 
 ### Growth capacity
@@ -98,9 +97,46 @@ The committed-checkpoint log includes uncompressed and compressed bytes and the
 fraction of the highest state limit. At 70% it logs a warning, and at 85% an
 alert is mailed; another is mailed when nothing was committed for an hour
 (`infra/growth_export_alerts.tf`). The limits are
-300,000 acquisition events, 100,000 usage rows, 180 MB of JSON and 60 MB of gzip.
-Do not increase the limits on rows and JSON to silence failures: memory follows
-them. The gzip limit only has to leave room for the JSON (see December 24). The November incident involved about
+500,000 acquisition events, 150,000 usage rows, 300 MB of JSON and 130 MB of gzip.
+Memory and time follow them, so they are raised only with runs at the new ones,
+which `scripts.axiom_growth.checkpoint_bench` makes over made-up rows with the
+worker's own code. On December 25 it gave, on a computer about 3.5 times as fast
+as the job (the time it takes to pack the checkpoint, against the job's own):
+
+| Events, usage rows | Events for each visitor | JSON | Peak memory | CPU, there | CPU, the job's |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 240,000, 38,500 | 3.25 | 130 MB | 1.4 GiB | 10 s | 36 s |
+| 499,000, 150,000 | 3.25 | 294 MB | 3.0 GiB | 23 s | 82 s |
+| 499,000, 100,000 | 1.05 | 297 MB | 4.7 GiB | 44 s | 155 s |
+
+The live job took 51 to 67 seconds at the size of the first row, so the sources and
+the bucket add about 25. The runs leave out what a run can have to do besides: after
+an outage it projects the rows once more for each window of gateway audits that it
+catches up with, and the billing owners add their rows. So the job may take
+540 seconds. Its lease is 600, so a run that is stopped never meets the next one. One
+that takes more than 300 makes the next scheduled run skip, and the export is then ten
+minutes old and not five. The next raise needs a faster worker, and not only a
+larger one.
+
+These go together, and each has a test:
+
+- the limits on the rows and the bytes in `runtime.py`, and `MAX_HASHES` in
+  `checkpoint_index.py`, which has to hold twice the events and the usage rows, and the
+  gateway's attempts besides;
+- the export job's CPU, memory and time in the `deploy-growth-sync` workflow;
+- the memory of each other job that reads the checkpoint: the partition shadow
+  (`ops/growth-partition-shadow/main.tf` and the workflow), the seed inventory and the
+  writer trial (`ops/growth-source-replay`, applied by hand). The trial makes the whole
+  export and compares it, so a step of it takes about twice the export's time. One
+  that takes more than 300 seconds overlaps the next, and one of the two fails: finish
+  the trial well before the limits, or make it faster first.
+
+`max_limit_pct` counts the hashes too, and the 50,000 journeys that may keep a gateway
+milestone. A run that would go over any of them fails, and the export stops.
+
+The way on is the partitioned writer, whose steps are in
+[axiom-partition-shadow.md](axiom-partition-shadow.md#independent-writer-qualification).
+The November incident involved about
 126,000 retained events. **The single-checkpoint design is not qualified for
 10x sustained volume.** Before reaching a guard, partition event and daily usage
 history, keep identity and attribution indexes across partitions, and recompute
@@ -234,9 +270,14 @@ leaves alone: give both an image with this change before they read a checkpoint,
 and apply the trial's 8 GiB, since it holds the seed and the rows that it
 rebuilds.
 
-This is room, not a cure. At the growth of the week before, the limits on events
-and on JSON are both reached around January 5, 2027. The partitioned writer must
-have taken over by then.
+This was room, not a cure: at the growth of the week before, the limits on events
+and on JSON would both have been reached around January 5, 2027. They were raised
+once more on December 25 ("Growth capacity"), which at that growth is enough until
+the first days of February. The partitioned writer must have taken over by then. An
+image from before that change reads at most 180 MB of JSON, 60 MB of gzip and
+750,000 hashes: after a larger checkpoint is committed, roll forward, and give the
+seed inventory and the writer trial an image with the change, and apply
+`ops/growth-source-replay`, which has their memory and time.
 
 ## Dense-source recovery
 

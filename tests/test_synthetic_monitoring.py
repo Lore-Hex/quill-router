@@ -3642,6 +3642,7 @@ async def test_image_generation_job_confirms_a_text_only_response(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.live_catalog
 @pytest.mark.catalog_as_built
 def test_rotation_candidates_cover_credits_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
     from trusted_router.catalog import _PROVIDER_DEPRECATED_UPSTREAM_MODELS
@@ -6850,3 +6851,11 @@ async def test_scheduled_worker_accepts_the_mode_off_answer(
     # token is a failed run.
     assert wrong_token is False
     assert "remediator check failed:" in output.err
+
+
+def test_daily_history_is_the_status_pages_daily_list_for_the_router_core(monkeypatch) -> None:
+    from trusted_router.synthetic import status
+
+    days = [{"date": "2026-12-24", "uptime_percent": 99.9}]
+    monkeypatch.setattr(status, "status_snapshot", lambda samples, *, rollups: {"daily": days, "monthly": []})
+    assert history_payload([], "daily") == {"window": "daily", "scope": status.ROUTER_CORE_SLO_ID, "data": days}

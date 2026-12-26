@@ -1154,6 +1154,7 @@ admission rollback, through the same frozen-money apply and resolution helpers.
 | Setting (`TR_` environment prefix) | Default | Meaning and read point |
 |---|---:|---|
 | `async_settle_decide_route` | false | Permit ordinary `decide` ticket issuance and async acceptance; never gates frozen apply. |
+| `async_settle_image_input` | false | Give a chat or responses request a ticket when its `input_modalities` name nothing but text and images; off, any `input_modalities` keep one from it. Read at authorize, and by the edge in its policy. |
 | `settle_outbox_fast_drain_enabled` | false | Select fast pass at the drain entry; required by the callable warm loop. |
 | `settle_outbox_poll_interval_seconds` | 300 | Warm-loop interruptible start-to-start poll interval; unused in legacy mode. |
 | `settle_outbox_health_publish_interval_seconds` | 2 | Fleet publisher cadence; validated positive and at most `CACHE_SECONDS=5`. Fast mode only. |
@@ -2102,6 +2103,12 @@ Reservation-based balance remains the money-safety invariant. No cap SQL or
 legacy settlement SQL changes in PR G.
 
 ### Evidence bundle and read boundaries
+
+> Only `post-flip` is left. The settlement shadow and the commands that read its
+> evidence (`shadow-serving`, `header-probe`, `fleet-budgets`,
+> `fleet-budgets-pre`, `pre-flip`) were removed on 2026-12-25, after the pilot
+> had become the way every workspace settles. The steps below are the record of
+> how it was turned on.
 
 > The rules identified in [v2 §§5, 7–8](async-settle-shadow-v2.md) amend this section once P5 land; v2 §1.1 defines the exact scope.
 

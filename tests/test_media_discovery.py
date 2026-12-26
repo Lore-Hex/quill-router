@@ -12,6 +12,7 @@ from trusted_router.speech import SPEECH_MODELS, speech_metadata
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 
 
+@pytest.mark.live_catalog
 def test_two_catalogs_agree_on_every_video(client: TestClient) -> None:
     resp = client.get("/v1/videos/models")
     assert resp.status_code == 200

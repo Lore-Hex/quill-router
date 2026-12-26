@@ -1225,6 +1225,31 @@ def test_the_auditor_has_taken_what_there_was_at_the_end() -> None:
     assert late["faults"] == ["no sample after the end is less than the time since it"] and "at" not in late
 
 
+def test_each_regions_auditor_is_read_by_itself() -> None:
+    """A region's settle log is taken by its own auditor alone, so the age of
+    another's says nothing of it, whichever the two are."""
+    def of(subscription: str) -> dict[str, Any]:
+        labels = {"project_id": close_off.AGE_PROJECT, "subscription_id": subscription}
+        return _ages((2, 119), resource={"type": "pubsub_subscription", "labels": labels})
+
+    assert close_off.close_age(of("auditor-us-east4"), end=E, region="us-east4") == close_off.close_age(
+        of("auditor"), end=E, region="us-central1") == close_off.close_age(of("auditor"), end=E)
+    for region, others in (
+        ("us-central1", ("auditor-us-east4", "auditor-us-central1", "stager")),
+        ("us-east4", ("auditor", "auditor-europe-west4", "stager-us-east4")),
+    ):
+        for other in others:
+            with pytest.raises(close_off.Refused, match="not of the auditor's subscription"):
+                close_off.close_age(of(other), end=E, region=region)
+    for wrong in ("", "us-east4 ", "US-EAST4", "us-east4\n", "us", "auditor", "us-east4-b"):
+        with pytest.raises(close_off.Refused, match="not a region"):
+            close_off.close_age(of(f"auditor-{wrong}"), end=E, region=wrong)
+    # The names are the ones that the nodes open.
+    names = (ROOT / "fastpath" / "internal" / "settlelog" / "settlelog.go").read_text(encoding="utf-8")
+    assert f'const FirstRegion = "{close_off.AGE_REGION}"\n' in names
+    assert '[]string{"auditor" + end, "stager" + end}\n' in names and '\treturn "-" + region\n' in names
+
+
 def test_an_age_is_read_only_of_an_answer_that_says_seconds() -> None:
     """Cloud Monitoring says what the values of an answer are. A sample of 2 a
     minute after the end passes as two seconds. Of an answer in minutes it is
@@ -1583,6 +1608,8 @@ def test_the_command_says_what_it_read_and_how_it_ended(
     assert json.loads(capsys.readouterr().out)["at"] == "2026-12-19T22:32:00Z"
     assert close_off.main(["age", "--end", _z(E), "--project", "stage", str(age)]) == 2
     assert "stage" in capsys.readouterr().err
+    assert close_off.main(["age", "--end", _z(E), "--region", "us-east4", str(age)]) == 2
+    assert "auditor-us-east4" in capsys.readouterr().err
     stage_age = tmp_path / "stage-age.json"
     stage_age.write_text(json.dumps(_ages((2, 30), project="stage")), encoding="utf-8")
     assert close_off.main(["age", "--end", _z(E), str(stage_age)]) == 2

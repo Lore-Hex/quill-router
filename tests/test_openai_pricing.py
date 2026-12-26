@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -156,6 +157,29 @@ def test_sol_luna_discovery_preserves_verified_tool_and_vision_capabilities(
     for item in (models[f"openai/{model}"], endpoints[f"openai/{model}@openai/prepaid"]):
         assert {"tools", "reasoning_effort", "structured_outputs"} <= set(item.supported_parameters)
     assert models[f"openai/{model}"].input_modalities == ("text", "image")
+
+
+@pytest.mark.parametrize("names", [
+    ("Standard", "Batch", "Flex", "Priority"),
+    ("## Standard", "## Batch", "## Flex", "## Priority"),
+    ("**Standard**", "**Batch API**", "**Fast**", "**Ultrafast**"),
+    ("### Standard processing", "### Batch API", "### Fast mode", "### Ultrafast mode"),
+])
+@pytest.mark.parametrize("standard_at", [0, 1, 3])
+def test_only_the_standard_tier_sets_prices_wherever_it_is(names: tuple[str, ...], standard_at: int) -> None:
+    images = ("| gpt-image-3 | Text | $5.00 | $1.25 | - |\n"
+              "| gpt-image-3 | Image | $8.00 | $2.00 | $32.00 |")
+    standard = f"{names[0]}\n\n{ASTRA_PRICING}\n{images}\n"
+    # Half the price, and both prompt lengths: nothing else tells it apart.
+    others = [f"{name}\n\n" + re.sub(r"\$([\d.]+)", lambda m: f"${float(m[1]) / 2}", f"{ASTRA_PRICING}\n{images}\n")
+              for name in names[1:]]
+    alone = parser.parse(standard)
+    assert alone["openai/gpt-6-astra"]["tiers"][1]["prompt_micro_per_m"] == 20_000_000
+    assert alone["openai/gpt-image-3"]["prompt_micro_per_m"] == 5_000_000
+    page = "\n".join([*others[:standard_at], standard, *others[standard_at:]])
+    assert parser.parse(page) == alone
+    unlabelled = parser.parse("\n".join(others))
+    assert not {"openai/gpt-6-astra", "openai/gpt-image-3"} & unlabelled.keys()
 
 
 @pytest.mark.parametrize(("model", "short", "long"), [

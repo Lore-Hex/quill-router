@@ -110,6 +110,8 @@ def lease_mark(settings: Settings, authorization: GatewayAuthorization) -> str |
     A stream gets the second mark only beside the first, when its workspace is
     marked for heartbeats and the authorization is not held back at step 12.
     """
+    if authorization.stage_d_reason != "ok":
+        return None
     if not settings.fastpath_marks_settles_of(authorization.workspace_id):
         return None
     if held_back(authorization.id, STEP_SETTLES) or not_admitted_so(authorization):
@@ -128,7 +130,8 @@ def held_back_of(settings: Settings, authorization: GatewayAuthorization) -> boo
     then, so a row that was admitted before its workspace was marked, and settles
     after, is one too. It is Python's the same."""
     return (
-        settings.fastpath_marks_settles_of(authorization.workspace_id)
+        authorization.stage_d_reason == "ok"
+        and settings.fastpath_marks_settles_of(authorization.workspace_id)
         and held_back(authorization.id, STEP_SETTLES)
         and authorization.lease_mark is None
         and not not_admitted_so(authorization)
@@ -174,6 +177,7 @@ def heartbeat_held_back_hour(settings: Settings, authorization: GatewayAuthoriza
     began, failing closed when created_at cannot be read."""
     if not (
         settings.fastpath_marked_heartbeats
+        and authorization.stage_d_reason == "ok"
         and authorization.fastpath_envelope is not None
         and authorization.lease_mark == SETTLES
         and settings.fastpath_marks_heartbeats_of(authorization.workspace_id)

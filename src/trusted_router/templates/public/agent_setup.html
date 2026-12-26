@@ -4,6 +4,19 @@
 {% block body %}
 {% include "public/_sdk_choice.html" %}
 <section class="public-section docs-section agent-setup">
+  {% if agent_login_public %}
+  <div class="panel" id="one-command-key">
+    <div class="panel-head"><h2>Get an API key in one command</h2></div>
+    <div class="panel-body">
+      <p>If <span class="mono">TRUSTEDROUTER_API_KEY</span> is not set yet, your coding agent can run one command to print a sign-in link. Open the link, sign in, and approve; then the agent runs the same command again to save the key to <span class="mono">.env</span>, or to <span class="mono">.env.local</span> if the project has one.</p>
+      <pre><code>{{ agent_signup_command }}</code></pre>
+      <p>Load the key into the shell without printing it:</p>
+      <pre><code>{{ agent_load_key_command }}</code></pre>
+      <p>The key can call every model and has a spending limit of <span class="mono">$0.03</span>. Start with a low-cost model such as <span class="mono">{{ agent_starter_model }}</span>: a request is refused when its estimated cost is more than what is left. You can set another limit on the approval page, and change it or revoke the key later at <a href="/console/api-keys">/console/api-keys</a>. Without Node, or for full agent instructions, see <a href="/auth.md">/auth.md</a>.</p>
+    </div>
+  </div>
+  {% endif %}
+
   <section class="public-proof-strip" aria-label="Sixty second agent setup">
     <div><strong>1. Create a key</strong><span>Use one TrustedRouter key across supported agents.</span></div>
     <div><strong>2. Set the base URL</strong><span>Choose the OpenAI or Anthropic base URL below.</span></div>
@@ -38,6 +51,7 @@
           </tbody>
         </table>
       </div>
+      <p>Leave out the first line if your key is loaded already.</p>
       <pre><code>export TRUSTEDROUTER_API_KEY="sk-tr-v1-..."
 export OPENAI_API_KEY="$TRUSTEDROUTER_API_KEY"
 export OPENAI_BASE_URL="{{ api_base_url }}"</code></pre>

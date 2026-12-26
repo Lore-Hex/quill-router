@@ -38,6 +38,7 @@ sys.path.insert(0, str(ROOT / "src"))
 # Settings must not take routing inputs from the shell that runs this.
 for _name in [name for name in os.environ if name.startswith("TR_")]:
     del os.environ[_name]
+os.environ["TR_TEST_CATALOG"] = "frozen"
 os.environ["TR_ENVIRONMENT"] = "test"
 os.environ["TR_STORAGE_BACKEND"] = "memory"
 
@@ -375,14 +376,17 @@ def cases() -> list[dict[str, Any]]:
     # non-strings, on GLM 5.3, whose hosts span the tiers: Fireworks stores
     # content, Wafer and Together are ZDR, Chutes Confidential, Tinfoil
     # Trusted. Confidential drops Wafer, the leader by rank and preference;
-    # Trusted keeps Tinfoil alone.
+    # Trusted keeps Tinfoil alone. Chutes is sold from the Google gateways
+    # only, so these requests, and Kimi K2.7's below, name one: without it
+    # Confidential and Trusted would keep the same hosts.
+    google = {"region": "us-central1"}
     for spelling in ("open", "standard", "any", "no_store", "no-store", "nostore", "zdr", "zero_retention",
                      "zero-retention", "confidential", "trusted", "e2e", "e2ee", "max", "maximum",
                      " Confidential ", "secret", ""):
-        add(f"min_privacy:{spelling or 'blank'}", {"model": GLM, "provider": {"min_privacy": spelling}})
-    add("min_privacy:null", {"model": GLM, "provider": {"min_privacy": None}})
-    add("min_privacy:number", {"model": GLM, "provider": {"min_privacy": 2}})
-    add("min_privacy:boolean", {"model": GLM, "provider": {"min_privacy": True}})
+        add(f"min_privacy:{spelling or 'blank'}", {"model": GLM, "provider": {"min_privacy": spelling}, **google})
+    add("min_privacy:null", {"model": GLM, "provider": {"min_privacy": None}, **google})
+    add("min_privacy:number", {"model": GLM, "provider": {"min_privacy": 2}, **google})
+    add("min_privacy:boolean", {"model": GLM, "provider": {"min_privacy": True}, **google})
     # Privacy over a model list drops the first model's whole run (DeepSeek
     # V4 Flash has no ZDR host, so GLM 5.3's hosts lead), empties a model
     # with no host of the tier, composes with provider.zdr and with
@@ -392,15 +396,15 @@ def cases() -> list[dict[str, Any]]:
     # Kimi K2.7's preference for Chutes applies only when Kimi is the one
     # model left, so dropping V4 Flash reorders Kimi's hosts: Tinfoil leads
     # behind V4 Flash, Chutes once privacy removes it.
-    add("min_privacy_leaves_the_second_model", {"model": FLASH, "models": [GLM], "provider": {"min_privacy": "zdr"}})
+    add("min_privacy_leaves_the_second_model", {"model": FLASH, "models": [GLM], "provider": {"min_privacy": "zdr"}, **google})
     add("min_privacy_empties", {"model": FLASH, "provider": {"min_privacy": "zdr"}})
-    add("kimi_alone", {"model": KIMI})
-    add("kimi_behind_flash", {"model": FLASH, "models": [KIMI]})
-    add("min_privacy_reorders", {"model": FLASH, "models": [KIMI], "provider": {"min_privacy": "confidential"}})
-    add("min_privacy_leaves_one_model", {"model": GLM, "models": [FLASH], "provider": {"min_privacy": "no_store"}})
-    add("min_privacy_with_zdr_flag", {"model": GLM, "provider": {"min_privacy": "confidential", "zdr": True}})
-    add("min_privacy_then_order", {"model": GLM, "provider": {"min_privacy": "zdr", "order": ["chutes", "together"]}})
-    add("min_privacy_no_fallbacks", {"model": GLM, "provider": {"min_privacy": "confidential", "allow_fallbacks": False}})
+    add("kimi_alone", {"model": KIMI, **google})
+    add("kimi_behind_flash", {"model": FLASH, "models": [KIMI], **google})
+    add("min_privacy_reorders", {"model": FLASH, "models": [KIMI], "provider": {"min_privacy": "confidential"}, **google})
+    add("min_privacy_leaves_one_model", {"model": GLM, "models": [FLASH], "provider": {"min_privacy": "no_store"}, **google})
+    add("min_privacy_with_zdr_flag", {"model": GLM, "provider": {"min_privacy": "confidential", "zdr": True}, **google})
+    add("min_privacy_then_order", {"model": GLM, "provider": {"min_privacy": "zdr", "order": ["chutes", "together"]}, **google})
+    add("min_privacy_no_fallbacks", {"model": GLM, "provider": {"min_privacy": "confidential", "allow_fallbacks": False}, **google})
     add("min_privacy_any_keeps_deny_soft", {"model": FLASH, "provider": {"data_collection": "deny", "min_privacy": "any"}})
     add("min_privacy_makes_deny_hard", {"model": FLASH, "provider": {"data_collection": "deny", "min_privacy": "no_store"}})
     # The refusals' order: the router name, then allow_fallbacks, then
@@ -474,7 +478,10 @@ def _max_price_cases(add: Any) -> None:
     repr: 0.0000005 is 5e-07 there, as Python's str() hands it to Decimal.
     Go reads a limit written with at most nine digits before the point and
     six after it, and passes any other spelling (the Go test lists each with
-    its reason); Python answers some of those and refuses the rest."""
+    its reason); Python answers some of those and refuses the rest.
+
+    GLM's cases name a Google region, the only ones where Chutes is sold."""
+    google = {"region": "us-central1"}
     for name, limits in (
         ("prompt_at_a_price", {"prompt": 0.95}),
         ("prompt_a_microdollar_below", {"prompt": 0.949999}),
@@ -503,39 +510,39 @@ def _max_price_cases(add: Any) -> None:
         ("list", {"prompt": [1]}),
         ("other_member", {"prompt": 1, "image": 1}),
     ):
-        add(f"max_price:{name}", {"model": GLM, "provider": {"max_price": limits}})
+        add(f"max_price:{name}", {"model": GLM, "provider": {"max_price": limits}, **google})
     for name, max_price in (("number", 1), ("list", [1]), ("string", "1")):
-        add(f"max_price:not_object:{name}", {"model": GLM, "provider": {"max_price": max_price}})
-    add("max_price:null", {"model": GLM, "provider": {"max_price": None}})
+        add(f"max_price:not_object:{name}", {"model": GLM, "provider": {"max_price": max_price}, **google})
+    add("max_price:null", {"model": GLM, "provider": {"max_price": None}, **google})
     # The price at the instant: Flash's is over the limit at peak, under it
     # off peak.
     for at in INSTANTS:
         add(f"max_price:flash@{at}", {"model": FLASH, "provider": {"max_price": {"prompt": 0.2}}}, at=at)
     # Beside the other filters, the order and the refusals.
     add("max_price:fallback_models", {"model": FLASH, "models": [GLM, GEMINI],
-                                      "provider": {"max_price": {"completion": 3}}})
-    add("max_price:no_fallbacks", {"model": GLM, "provider": {"max_price": {"prompt": 0.9}, "allow_fallbacks": False}})
-    add("max_price:sort_price", {"model": GLM, "provider": {"max_price": {"completion": 3}, "sort": "price"}})
-    add("max_price:order", {"model": GLM, "provider": {"max_price": {"prompt": 0.95}, "order": ["together"]}})
-    add("max_price:privacy", {"model": GLM, "provider": {"max_price": {"prompt": 0.95}, "min_privacy": "zdr"}})
+                                      "provider": {"max_price": {"completion": 3}}, **google})
+    add("max_price:no_fallbacks", {"model": GLM, "provider": {"max_price": {"prompt": 0.9}, "allow_fallbacks": False}, **google})
+    add("max_price:sort_price", {"model": GLM, "provider": {"max_price": {"completion": 3}, "sort": "price"}, **google})
+    add("max_price:order", {"model": GLM, "provider": {"max_price": {"prompt": 0.95}, "order": ["together"]}, **google})
+    add("max_price:privacy", {"model": GLM, "provider": {"max_price": {"prompt": 0.95}, "min_privacy": "zdr"}, **google})
     add("max_price:deny_relaxed", {"model": FLASH, "provider": {"max_price": {"prompt": 0.5}, "data_collection": "deny"}})
     add("max_price:deny_and_price_empty", {"model": FLASH,
                                            "provider": {"max_price": {"prompt": 0.1}, "data_collection": "deny"}})
     add("max_price:gemini_tiers", {"model": GEMINI, "provider": {"max_price": {"prompt": 2.11, "completion": 12.66}}})
     add("max_price:gemini_a_microdollar_below", {"model": GEMINI, "provider": {"max_price": {"completion": 12.659999}}})
     add("max_price:capability_parameter", {"model": GLM, "requested_parameters": ["tools"],
-                                           "provider": {"max_price": {"prompt": 0.95}, "only": ["together"]}})
+                                           "provider": {"max_price": {"prompt": 0.95}, "only": ["together"]}, **google})
     add("max_price:empties_before_capability", {"model": GLM, "requested_parameters": ["tools"],
-                                                "provider": {"max_price": {"prompt": 0.9}, "only": ["together"]}})
+                                                "provider": {"max_price": {"prompt": 0.9}, "only": ["together"]}, **google})
     add("max_price:context", {"model": GLM, "models": [FLASH], "estimated_input_tokens": 70_000,
-                              "provider": {"max_price": {"prompt": 0.9}}})
+                              "provider": {"max_price": {"prompt": 0.9}}, **google})
     # Python reads max_price after these refusals, and a performance
     # preference, which Go passes first, after max_price.
-    add("max_price:router_name_first", {"model": GLM, "provider": {"only": ["openrouter"], "max_price": {"prompt": "x"}}})
-    add("max_price:min_privacy_first", {"model": GLM, "provider": {"min_privacy": "secret", "max_price": 1}})
+    add("max_price:router_name_first", {"model": GLM, "provider": {"only": ["openrouter"], "max_price": {"prompt": "x"}}, **google})
+    add("max_price:min_privacy_first", {"model": GLM, "provider": {"min_privacy": "secret", "max_price": 1}, **google})
     add("max_price:require_parameters_first", {"model": GLM, "provider": {"require_parameters": "yes",
-                                                                          "max_price": {"prompt": -1}}})
-    add("max_price:before_perf", {"model": GLM, "provider": {"max_price": {"prompt": -1}, "preferred_max_latency": 2}})
+                                                                          "max_price": {"prompt": -1}}, **google})
+    add("max_price:before_perf", {"model": GLM, "provider": {"max_price": {"prompt": -1}, "preferred_max_latency": 2}, **google})
 
 
 def render() -> str:

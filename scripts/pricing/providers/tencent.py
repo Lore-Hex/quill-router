@@ -7,7 +7,6 @@ import os
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup, Tag
@@ -16,6 +15,7 @@ from scripts.pricing.base import ModelPrice, PriceTier, ProviderPricingResult, f
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.providers import tencent_cloud_api
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 from trusted_router.image_generation import HY_IMAGE, HY_IMAGE_NATIVE, HY_IMAGE_PRICES
 from trusted_router.provider_lifecycle import (
     TENCENT_HY4_LIST_PRICE,
@@ -45,7 +45,7 @@ _BOT_CHALLENGE_MARKER_SETS = (
     ("__tst_status", "EO_Bot_Ssid"),
     ("TEOJsChallengeSdk", "EOJsChallengeSDK"),
 )
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/tencent.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "tencent.json"
 MANIFEST_STALE_FALLBACK = True
 _METADATA: dict[str, dict[str, Any]] = {}
 _MODEL_NAMES: dict[str, str] = {}
@@ -227,7 +227,7 @@ def parse_prices(html: str) -> dict[str, ModelPrice]:
             prices[name] = ModelPrice(tiers=[entries[0][2]])
         elif [e[1] for e in entries] == ["OFF-PEAK", "PEAK"] and all(e[0] == "-" for e in entries):
             if name not in _SCHEDULED_NAMES:
-                raise ValueError("tencent: new scheduled model requires runtime billing support")
+                continue  # Unpriced until the runtime can bill its schedule.
             low, high = (entry[2] for entry in entries)
             if (high.prompt_micro_per_m, high.completion_micro_per_m, high.prompt_cached_micro_per_m) != (
                 low.prompt_micro_per_m * 2, low.completion_micro_per_m * 2,

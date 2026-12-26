@@ -41,8 +41,9 @@ from bs4 import BeautifulSoup
 
 from scripts.pricing.catalog_pages import collect_catalog, collect_text_pages
 from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD
-from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import BASETEN_SYSTEMONE_HOLD_REASON
+from trusted_router.provider_lifecycle import provider_model_retired
+from trusted_router.provider_manifest_policy import provider_manifest_row_price_is_valid
 
 log = logging.getLogger("pricing")
 
@@ -271,6 +272,10 @@ class ProviderPricingResult:
     price_index_model_ids: frozenset[str] | None = None
     # Per-model manifest holds also appear in the held-price alert section.
     price_holds: dict[str, str] = field(default_factory=dict)
+    # Models whose test request showed a broken promise (an answer from the wrong
+    # region or model), not a slow moment. One such test takes a live route off
+    # sale; any other failure needs manifest.CANARY_FAILURES_BEFORE_HOLD in a row.
+    broken_promises: frozenset[str] = frozenset()
 
 
 def read_stale_provider_manifest(
@@ -318,7 +323,7 @@ def read_stale_provider_manifest(
             continue
         if not row.get("routable", True):
             continue
-        if not provider_manifest_price_profile_is_valid(row):
+        if not provider_manifest_row_price_is_valid(row):
             invalid_rows += 1
             continue
         raw_tiers = row.get("price_tiers")
@@ -782,7 +787,11 @@ def guard_manifest_prune(
     Delisted tombstones remain in the baseline so repeated smaller upstream
     changes cannot compound against a shrinking denominator. Curated
     metadata-only rows and never-priced discovery rows were never routes and
-    therefore do not dilute that baseline.
+    therefore do not dilute that baseline. Nor is a model that
+    ``provider_lifecycle`` has retired at this provider: the catalog sells it no
+    more, so its row may be tombstoned (never deleted) however many there are.
+    ``provider_slug`` is the catalog's name of the provider, which is the name
+    of its manifest file ("google-ai-studio"), not of its reader ("gemini").
     """
 
     def routable_ids(rows: list[Any]) -> set[str]:
@@ -805,9 +814,6 @@ def guard_manifest_prune(
         and row["id"]
         and (row.get("routable") is not False or row.get("routable_reason") == "delisted-upstream")
     }
-    disabled = old_routable_ids - new_routable_ids
-    emptied_manifest = bool(old_rows) and not new_rows
-    mass_prune = bool(disabled) and len(disabled) * 2 >= len(baseline_ids)
     # Explicit adapter evidence may quarantine a retained row, never delete it.
     # Unconfirmed losses still use the unchanged availability guard.
     quarantined_ids = {
@@ -815,6 +821,15 @@ def guard_manifest_prune(
         if isinstance(row, dict) and isinstance(row.get("id"), str)
         and row.get("routable") is False
     }
+    retired_ids = {
+        row["id"] for row in old_rows
+        if provider_slug and isinstance(row, dict) and isinstance(row.get("id"), str)
+        and provider_model_retired(provider_slug, row["id"], row.get("upstream_id"))
+    }
+    baseline_ids -= retired_ids
+    disabled = old_routable_ids - new_routable_ids - (retired_ids & quarantined_ids)
+    emptied_manifest = bool(old_rows) and not new_rows
+    mass_prune = bool(disabled) and len(disabled) * 2 >= len(baseline_ids)
     confirmed_quarantine = bool(disabled) and disabled <= (set(confirmed_disabled_ids) & quarantined_ids)
     confirmed_delistings = False
     if allow_confirmed_delistings and disabled and not emptied_manifest:
@@ -886,6 +901,11 @@ def reconcile_manifest_tombstones(
         # System One canary passed.
         BASETEN_SYSTEMONE_HOLD_REASON,
     }
+    # Decision Models' reader held every ID outside s1- until 2026-12-26. No
+    # reader sets this now, so a model that is still offered is judged by price
+    # and test request like any other. One that is gone keeps the reason: it was
+    # never sold, and must not count as a lost route in guard_manifest_prune.
+    retired_hold_reasons = {"decision-model-namespace-unsupported"}
     today = missing_date or datetime.now(UTC).date().isoformat()
     existing_ids = {
         row["id"]
@@ -931,7 +951,7 @@ def reconcile_manifest_tombstones(
                 row.pop("missing_since", None)
                 if present_operator_hold:
                     row.pop("unresolved_since", None)
-                elif old_operator_hold:
+                elif old_operator_hold and old_reason not in retired_hold_reasons:
                     row["routable"] = False
                     row["routable_reason"] = old_reason
                 elif (

@@ -291,9 +291,9 @@ def test_a_refresh_dispatch_on_a_base_whose_push_run_is_running_takes_the_data_o
     assert output_value(scope_repo, "base_pending") == "false"
 
 
-@pytest.mark.parametrize("parent", [("in_progress", None), ("completed", "failure"), ("completed", "success")])
+@pytest.mark.parametrize("parent", [("in_progress", None), ("completed", "failure"), ("completed", "cancelled")])
 @pytest.mark.parametrize("merged_since", [False, True])
-def test_a_snapshot_already_on_main_runs_the_complete_matrix_whatever_its_parent_did(
+def test_a_snapshot_already_on_main_runs_the_complete_matrix_unless_its_parent_passed(
     scope_repo: ScopeRepo, parent: tuple[str, str | None], merged_since: bool,
 ) -> None:
     # The price refresh publishes a checked snapshot onto a main commit whose
@@ -314,6 +314,11 @@ def test_a_snapshot_already_on_main_runs_the_complete_matrix_whatever_its_parent
     assert "is its own base" in scope_repo.last.stdout
     assert scope_repo.flags == ALL
     assert output_value(scope_repo, "post_cutover_tests") == ""  # The whole suite.
+    # Once the parent has passed, only the data is new.
+    assert scope_repo.run(event="workflow_dispatch", head=d, runs=[*runs, run_record(b)]) == "true"
+    assert output_value(scope_repo, "base_pending") == "false"
+    assert output_value(scope_repo, "base") == b
+    assert scope_repo.flags == CATALOG
 
 
 @pytest.mark.parametrize(("event", "runs"), [
@@ -470,9 +475,14 @@ def test_a_dispatch_compares_with_the_merge_base_of_main(scope_repo: ScopeRepo) 
     scope_repo.commit("E", {GO: "package store // e\n"})
     scope_repo.push()
     assert scope_repo.run(event="workflow_dispatch", head=d, runs=[run_record(a)]) == "true"
-    # A dispatch on main's own tip is its own base: nothing to compare.
+    # A dispatch on main's own tip compares with the commit before it, as the
+    # tip's push run does, if that commit passed. Else it is its own base.
     e = scope_repo.shas["E"]
-    assert scope_repo.run(event="workflow_dispatch", head=e, runs=[run_record(a), run_record(e)]) == "false"
+    before_e = scope_repo.git("rev-parse", f"{e}^")
+    assert scope_repo.run(event="workflow_dispatch", head=e, runs=[run_record(before_e)]) == "false"
+    assert f"({before_e}..{e})" in scope_repo.last.stdout
+    assert scope_repo.flags["run_fastpath"] is True
+    assert scope_repo.run(event="workflow_dispatch", head=e, runs=[run_record(e)]) == "false"
     assert "is its own base" in scope_repo.last.stdout
     assert scope_repo.flags == ALL
     # A dispatched branch carrying unmerged code and a final data commit.

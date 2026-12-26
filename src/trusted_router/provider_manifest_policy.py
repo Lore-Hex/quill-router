@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import (
+    DECISION_MODELS_PROVIDERS,
     DEEPINFRA_DECISIONS,
     DEEPSEEK_FLASH_1214,
     KEV_DECISION,
@@ -16,8 +16,12 @@ from trusted_router.provider_contracts import (
     NEMOTRON_DECISION,
     ONTON_NEURAL,
     SOLAR_DECISIONS,
+    SUBQ_SNAP_1_3,
+    SUBQ_SNAP_NATIVE,
     TINFOIL_DECISIONS,
     baseten_systemone_model_reviewed,
+    decision_models_id,
+    decision_models_sells_text_alone,
 )
 
 # Every provider whose live scraper can fall back to a committed manifest is
@@ -67,6 +71,8 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "doubleword",
         "hetzner",
         "lithosai",
+        "river",
+        "subquadratic",
         "coralbricks",
         "boundless",
         "zro",
@@ -97,6 +103,18 @@ ROW_ONLY_PRICE_DEADLINES = {
 }
 PROVIDER_MANIFEST_MAX_AGE_DAYS = 14
 EXPIRED_PROVIDER_MANIFEST = datetime.min.replace(tzinfo=UTC)
+# SubQ's 50% off launch sale runs until 2026-12-27 23:59 PST (UTC-8).
+SUBQ_SALE_ENDS_AT = datetime(2026, 12, 28, 7, 59, tzinfo=UTC)
+# These sales end by themselves: the provider's reader has this end and the
+# price that follows, and the price change has its approval. Every other end
+# date, a later one of the same provider too, needs a person first (a review
+# date of ours, a promotion whose next price is not approved), so it is
+# reported ahead of time.
+SELF_RENEWING_SALE_ENDS = {"subquadratic": SUBQ_SALE_ENDS_AT}
+_SUBQ_SAVANT_IDS = frozenset({
+    "subquadratic/subq-savant-1.4",
+    "subquadratic/subq-savant-1.5",
+})
 # The price refresh holds one listed route the provider has refused to serve
 # for hours (scripts/pricing/unserved_route_holds.py) and lifts it on expiry.
 UNSERVED_ROUTE_HOLD_REASON = "provider-route-unserved"
@@ -128,6 +146,37 @@ DECISION_CONTRACT_HOLDS = frozenset({
 })
 
 
+def _subq_sale_deadline_is_valid(row: dict[str, Any]) -> bool:
+    """A SubQ 50%-off sale row must carry a row deadline no later than SUBQ_SALE_ENDS_AT."""
+    raw = row.get("pricing_valid_until")
+    if not isinstance(raw, str):
+        return False
+    deadline = _pricing_deadline(raw)
+    return deadline != EXPIRED_PROVIDER_MANIFEST and deadline <= SUBQ_SALE_ENDS_AT
+
+
+def _is_subq_savant_sale_row(row: dict[str, Any]) -> bool:
+    if row.get("id") not in _SUBQ_SAVANT_IDS:
+        return False
+    prompt = row.get("input_token_price_per_m")
+    completion = row.get("output_token_price_per_m")
+    cached = row.get("cached_input_token_price_per_m")
+    return (
+        (type(prompt) is int and prompt < 100_000)
+        or (type(completion) is int and completion < 500_000)
+        or (type(cached) is int and cached < 10_000)
+    )
+
+
+def is_subq_sale_row(row: dict[str, Any]) -> bool:
+    """Whether a SubQ manifest row is priced below list (the 50%-off launch sale)."""
+    return _is_subq_savant_sale_row(row) or (
+        row.get("id") == SUBQ_SNAP_1_3
+        and type(row.get("input_token_price_per_m")) is int
+        and row["input_token_price_per_m"] < 40_000
+    )
+
+
 def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
     """Only Rune's measured input can include provider-reported cache reads."""
     model_id = row.get("id")
@@ -140,7 +189,10 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
     return (
         isinstance(model_id, str)
         and (
-            re.fullmatch(r"decisionmodelsio(?:-eu)?/[a-z0-9]+(?:-[a-z0-9]+)*", model_id) is not None
+            (model_id.partition("/")[0] in DECISION_MODELS_PROVIDERS
+                and model_id == decision_models_id(model_id.partition("/")[0], row.get("upstream_id"))
+                and (row.get("routable") is False or (
+                    row.get("input_modalities") == ["text"] and decision_models_sells_text_alone(row["upstream_id"]))))
             or rune
             or (model_id == NEAR_SAGE2 and row.get("upstream_id") == NEAR_SAGE2
                 and row.get("input_modalities") == ["text"] and row.get("output_modalities") == ["decision"]
@@ -172,6 +224,11 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
             or (model_id == KEV_DECISION and row.get("upstream_id") == KEV_NATIVE
                 and isinstance(row.get("pricing_valid_until"), str)
                 and row.get("pricing_source") == "https://www.siliconflow.com/models/kev-4b")
+            or (model_id == SUBQ_SNAP_1_3 and row.get("upstream_id") == SUBQ_SNAP_NATIVE
+                and row.get("input_modalities") == ["text"] and row.get("output_modalities") == ["decision"]
+                and row.get("context_length") == 393_216
+                and row.get("pricing_source") == "https://docs.subq.ai/markdown/using-the-api/models.md"
+                and (prompt == 40_000 or (prompt == 20_000 and _subq_sale_deadline_is_valid(row))))
         )
         and (
             hold is None
@@ -240,7 +297,10 @@ def _provider_manifest_row_price_is_valid(row: dict[str, Any], *, provider_slug:
     model_type = row.get("model_type") or "chat"
     try:
         if model_type == "chat":
-            return provider_manifest_price_profile_is_valid(row)
+            return (
+                provider_manifest_price_profile_is_valid(row)
+                and (not _is_subq_savant_sale_row(row) or _subq_sale_deadline_is_valid(row))
+            )
         if model_type == "decision":
             return decision_manifest_price_is_valid(row)
         if model_type == "tts":
@@ -326,8 +386,12 @@ def provider_manifest_row_pricing_deadlines(provider_slug: str, raw: Any) -> dic
                 if model_id not in scoped_ids:
                     continue
             elif row.get("pricing_valid_until") is None:
+                if provider_slug == "subquadratic" and is_subq_sale_row(row):
+                    deadlines[model_id] = EXPIRED_PROVIDER_MANIFEST
                 continue
             deadline = _pricing_deadline(row.get("pricing_valid_until"))
+            if provider_slug == "subquadratic" and is_subq_sale_row(row) and deadline > SUBQ_SALE_ENDS_AT:
+                deadline = EXPIRED_PROVIDER_MANIFEST
             deadlines[model_id] = min(deadlines.get(model_id, deadline), deadline)
     return deadlines
 

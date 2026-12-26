@@ -1,0 +1,1042 @@
+{
+  "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
+  "provider": "chutes",
+  "source": "https://llm.chutes.ai/v1/models",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 33,
+  "models": [
+    {
+      "display_name": "deepseek-ai/DeepSeek-V3.2",
+      "title": "deepseek-ai/DeepSeek-V3.2-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v3.2",
+      "upstream_id": "deepseek-ai/DeepSeek-V3.2-TEE",
+      "routable": false,
+      "routable_reason": "provider-route-unavailable",
+      "confidential_compute": true,
+      "context_length": 131072,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "reasoning",
+        "structured_outputs"
+      ],
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 1000000,
+      "cached_input_token_price_per_m": 100000,
+      "missing_since": "2026-12-15"
+    },
+    {
+      "display_name": "google/gemma-4-31B-turbo",
+      "title": "google/gemma-4-31B-turbo-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-31b-turbo",
+      "upstream_id": "google/gemma-4-31B-turbo-TEE",
+      "confidential_compute": true,
+      "context_length": 131072,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 370000,
+      "cached_input_token_price_per_m": 70800
+    },
+    {
+      "display_name": "MiniMaxAI/MiniMax-M2.5",
+      "title": "MiniMaxAI/MiniMax-M2.5-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "minimax/minimax-m2.5",
+      "upstream_id": "MiniMaxAI/MiniMax-M2.5-TEE",
+      "confidential_compute": true,
+      "context_length": 196608,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 75000,
+      "missing_since": "2026-08-01",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "unsloth/Mistral-Nemo-Instruct-2407",
+      "title": "unsloth/Mistral-Nemo-Instruct-2407-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/mistral-nemo",
+      "upstream_id": "unsloth/Mistral-Nemo-Instruct-2407-TEE",
+      "retirement_at": "2026-11-06T19:00:00Z",
+      "replacement_model_id": "google/gemma-4-31b-turbo",
+      "routable": false,
+      "routable_reason": "provider-route-unavailable",
+      "confidential_compute": true,
+      "context_length": 131072,
+      "input_token_price_per_m": 24500,
+      "output_token_price_per_m": 97800,
+      "cached_input_token_price_per_m": 2450,
+      "missing_since": "2026-11-01"
+    },
+    {
+      "display_name": "moonshotai/Kimi-K2.5",
+      "title": "moonshotai/Kimi-K2.5-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k2.5",
+      "upstream_id": "moonshotai/Kimi-K2.5-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65535,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 440000,
+      "output_token_price_per_m": 2000000,
+      "cached_input_token_price_per_m": 220000,
+      "missing_since": "2026-08-01",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "moonshotai/Kimi-K2.6",
+      "title": "moonshotai/Kimi-K2.6-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k2.6",
+      "upstream_id": "moonshotai/Kimi-K2.6-TEE",
+      "routable": false,
+      "routable_reason": "provider-route-unavailable",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65535,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 540000,
+      "output_token_price_per_m": 2280000,
+      "cached_input_token_price_per_m": 54000,
+      "missing_since": "2026-12-15"
+    },
+    {
+      "display_name": "Qwen/Qwen3-235B-A22B-Thinking-2507",
+      "title": "Qwen/Qwen3-235B-A22B-Thinking-2507-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-235b-a22b-thinking-2507",
+      "upstream_id": "Qwen/Qwen3-235B-A22B-Thinking-2507-TEE",
+      "retirement_at": "2026-11-06T19:00:00Z",
+      "replacement_model_id": "qwen/qwen3.5-397b-a17b",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 298900,
+      "output_token_price_per_m": 1195700,
+      "cached_input_token_price_per_m": 29890,
+      "routable": false,
+      "routable_reason": "attestation-evidence-unavailable",
+      "missing_since": "2026-11-01"
+    },
+    {
+      "display_name": "Qwen/Qwen3-32B",
+      "title": "Qwen/Qwen3-32B-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-32b",
+      "upstream_id": "Qwen/Qwen3-32B-TEE",
+      "retirement_at": "2026-11-06T19:00:00Z",
+      "replacement_model_id": "qwen/qwen3.8-27b",
+      "confidential_compute": true,
+      "context_length": 40960,
+      "max_output_tokens": 40960,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 104000,
+      "output_token_price_per_m": 416000,
+      "cached_input_token_price_per_m": 10400,
+      "missing_since": "2026-11-01",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "Qwen/Qwen3.5-397B-A17B",
+      "title": "Qwen/Qwen3.5-397B-A17B-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.5-397b-a17b",
+      "upstream_id": "Qwen/Qwen3.5-397B-A17B-TEE",
+      "routable": false,
+      "routable_reason": "provider-route-unavailable",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 450000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 45000,
+      "missing_since": "2026-12-15"
+    },
+    {
+      "display_name": "Qwen/Qwen3.6-27B",
+      "title": "Qwen/Qwen3.6-27B-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.6-27b",
+      "upstream_id": "Qwen/Qwen3.6-27B-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 310000,
+      "output_token_price_per_m": 3040000,
+      "cached_input_token_price_per_m": 117800
+    },
+    {
+      "display_name": "zai-org/GLM-5",
+      "title": "zai-org/GLM-5-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5",
+      "upstream_id": "zai-org/GLM-5-TEE",
+      "confidential_compute": true,
+      "context_length": 202752,
+      "max_output_tokens": 65535,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 950000,
+      "output_token_price_per_m": 2550000,
+      "cached_input_token_price_per_m": 475000,
+      "missing_since": "2026-08-01",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "zai-org/GLM-5.1",
+      "title": "zai-org/GLM-5.1-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.1",
+      "upstream_id": "zai-org/GLM-5.1-TEE",
+      "confidential_compute": true,
+      "context_length": 202752,
+      "max_output_tokens": 65535,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 1250000,
+      "output_token_price_per_m": 4000000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "zai-org/GLM-5.2",
+      "title": "zai-org/GLM-5.2-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.2",
+      "upstream_id": "zai-org/GLM-5.2-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 65535,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 1350000,
+      "output_token_price_per_m": 4250000,
+      "cached_input_token_price_per_m": 135000
+    },
+    {
+      "display_name": "deepseek-ai/DeepSeek-V4-Flash-0731",
+      "title": "deepseek-ai/DeepSeek-V4-Flash-0731-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4-flash-0731",
+      "upstream_id": "deepseek-ai/DeepSeek-V4-Flash-0731-TEE",
+      "routable": false,
+      "routable_reason": "provider-route-unavailable",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 440000,
+      "output_token_price_per_m": 1320000,
+      "cached_input_token_price_per_m": 44000,
+      "missing_since": "2026-12-15"
+    },
+    {
+      "display_name": "moonshotai/Kimi-K3",
+      "title": "moonshotai/Kimi-K3-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3",
+      "upstream_id": "moonshotai/Kimi-K3-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 65535,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 2300000,
+      "output_token_price_per_m": 12000000,
+      "cached_input_token_price_per_m": 174110
+    },
+    {
+      "display_name": "Nemotron-3-Nano-Omni-30B",
+      "title": "Nemotron-3-Nano-Omni-30B-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/nemotron-3-nano-omni",
+      "upstream_id": "Nemotron-3-Nano-Omni-30B-TEE",
+      "confidential_compute": true,
+      "context_length": 131072,
+      "input_token_price_per_m": 24500,
+      "output_token_price_per_m": 97800,
+      "cached_input_token_price_per_m": 2450,
+      "missing_since": "2026-11-01",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "Qwen/Qwen3.8-27B",
+      "title": "Qwen/Qwen3.8-27B-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.8-27b",
+      "upstream_id": "Qwen/Qwen3.8-27B-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 75000,
+      "output_token_price_per_m": 1560000,
+      "cached_input_token_price_per_m": 20400
+    },
+    {
+      "display_name": "Qwen/Qwen3.5-27B",
+      "title": "Qwen/Qwen3.5-27B-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.5-27b",
+      "upstream_id": "Qwen/Qwen3.5-27B-TEE",
+      "routable": false,
+      "routable_reason": "provider-route-unavailable",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 225000,
+      "output_token_price_per_m": 1880000,
+      "cached_input_token_price_per_m": 56250
+    },
+    {
+      "display_name": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED",
+      "title": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "dealignai/deepseek-v4.1-flash-1017-uncensored",
+      "upstream_id": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 350000,
+      "output_token_price_per_m": 1400000,
+      "cached_input_token_price_per_m": 49000,
+      "missing_since": "2026-12-18",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "orcarouter/Qwen3.8-27B-Uncensored",
+      "title": "orcarouter/Qwen3.8-27B-Uncensored-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "orcarouter/qwen3.8-27b-uncensored",
+      "upstream_id": "orcarouter/Qwen3.8-27B-Uncensored-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 2000000,
+      "cached_input_token_price_per_m": 50000,
+      "routable": true,
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-21T09:13:36Z"
+    },
+    {
+      "display_name": "coder3101/gemma-4-31B-it-heretic",
+      "title": "coder3101/gemma-4-31B-it-heretic-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "coder3101/gemma-4-31b-it-heretic",
+      "upstream_id": "coder3101/gemma-4-31B-it-heretic-TEE",
+      "confidential_compute": true,
+      "context_length": 131072,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 200000,
+      "unserved_prior_routable": true,
+      "routable": false,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-24T23:54:40Z",
+      "unserved_hold_count": 1
+    },
+    {
+      "display_name": "dealignai/GLM-5.3-Flash-UNCENSORED",
+      "title": "dealignai/GLM-5.3-Flash-UNCENSORED-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "dealignai/glm-5.3-flash-uncensored",
+      "upstream_id": "dealignai/GLM-5.3-Flash-UNCENSORED-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 165000,
+      "output_token_price_per_m": 550000,
+      "cached_input_token_price_per_m": 76065,
+      "routable": false,
+      "routable_reason": "provider-route-unavailable"
+    },
+    {
+      "display_name": "OpenUncensored/Inkling-2-Mini-Uncensored",
+      "title": "OpenUncensored/Inkling-2-Mini-Uncensored-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openuncensored/inkling-2-mini-uncensored",
+      "upstream_id": "OpenUncensored/Inkling-2-Mini-Uncensored-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 400000,
+      "cached_input_token_price_per_m": 10000,
+      "missing_since": "2026-12-06",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "title": "deepseek-ai/DeepSeek-V4.1-Flash-1017-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1017",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 250000,
+      "output_token_price_per_m": 1070000,
+      "cached_input_token_price_per_m": 25000,
+      "missing_since": "2026-12-06",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "Amazon-FMR/Ergo",
+      "title": "Amazon-FMR/Ergo-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon/ergo",
+      "upstream_id": "Amazon-FMR/Ergo-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 850000,
+      "output_token_price_per_m": 2650000,
+      "cached_input_token_price_per_m": 28475
+    },
+    {
+      "display_name": "zai-org/GLM-5.2-TEE-H200",
+      "title": "zai-org/GLM-5.2-TEE-H200",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.2-tee-h200",
+      "upstream_id": "zai-org/GLM-5.2-TEE-H200",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "input_token_price_per_m": 1050000,
+      "output_token_price_per_m": 3350000,
+      "cached_input_token_price_per_m": 105000,
+      "max_output_tokens": 65535,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "missing_since": "2026-12-04",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "zai-org/GLM-5.2-W4AFP8",
+      "title": "zai-org/GLM-5.2-W4AFP8-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.2-w4afp8",
+      "upstream_id": "zai-org/GLM-5.2-W4AFP8-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 65535,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 550000,
+      "output_token_price_per_m": 1750000,
+      "cached_input_token_price_per_m": 55000,
+      "missing_since": "2026-12-08",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "google/gemma-4-26B-A4B-it",
+      "title": "google/gemma-4-26B-A4B-it-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-26b-a4b-it",
+      "upstream_id": "google/gemma-4-26B-A4B-it-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 146000,
+      "cached_input_token_price_per_m": 10800
+    },
+    {
+      "display_name": "Qwen/Qwen4-35B-A3B",
+      "title": "Qwen/Qwen4-35B-A3B-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "Qwen/Qwen4-35B-A3B-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 36000,
+      "output_token_price_per_m": 220000,
+      "cached_input_token_price_per_m": 1800
+    },
+    {
+      "display_name": "thinkingmachines/Inkling-2-Mini",
+      "title": "thinkingmachines/Inkling-2-Mini-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "thinkingmachines/inkling-2-mini",
+      "upstream_id": "thinkingmachines/Inkling-2-Mini-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 240000,
+      "cached_input_token_price_per_m": 28380
+    },
+    {
+      "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "title": "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 550000,
+      "output_token_price_per_m": 1400000,
+      "cached_input_token_price_per_m": 77000
+    },
+    {
+      "display_name": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED",
+      "title": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "dealignai/deepseek-v4.1-flash-1214-uncensored",
+      "upstream_id": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "input_token_price_per_m": 550000,
+      "output_token_price_per_m": 1400000,
+      "cached_input_token_price_per_m": 77000,
+      "max_output_tokens": 393216,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ]
+    },
+    {
+      "display_name": "sn120/SN120-I-9B",
+      "title": "sn120/SN120-I-9B-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "sn120/sn120-i-9b",
+      "upstream_id": "sn120/SN120-I-9B-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 30600,
+      "output_token_price_per_m": 122300,
+      "cached_input_token_price_per_m": 3060,
+      "routable": true
+    }
+  ]
+}

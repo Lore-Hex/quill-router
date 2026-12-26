@@ -43,15 +43,16 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cache
-from pathlib import Path
 from typing import Any
+
+from trusted_router import refreshed_data
 
 EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _ALL = frozenset(EFFORTS)
 # The route leaves the default to the upstream, which is what OpenRouter reports.
 KEEP_SOURCE_DEFAULT = "<source>"
 
-_DATA_PATH = Path(__file__).parent / "data" / "openrouter_reasoning.json"
+_DATA_PATH = refreshed_data.DIRECTORY / "openrouter_reasoning.json"
 
 # anthropic_reasoning.go: substrings over the lower-cased upstream id with "." -> "-".
 _ANTHROPIC_ADAPTIVE = (

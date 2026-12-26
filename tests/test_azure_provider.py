@@ -703,6 +703,7 @@ def _assert_manifest_holds_the_launch_set(rows: list[dict[str, object]]) -> None
     )
 
 
+@pytest.mark.live_catalog
 def test_azure_manifest_versions_match_retail_contract() -> None:
     raw = json.loads(azure.MANIFEST_PATH.read_text(encoding="utf-8"))
 
@@ -1882,6 +1883,7 @@ def test_azure_openai_text_canary_requires_terminal_usage_for_all_launch_routes(
     assert all(request["stream_options"] == {"include_usage": True} for request in requests)
 
 
+@pytest.mark.live_catalog
 def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
     raw = json.loads(azure.MANIFEST_PATH.read_text(encoding="utf-8"))
     rows = raw["models"]
@@ -1932,6 +1934,7 @@ def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
         assert (f"{model_id}@azure/byok" in built) == (model_id not in azure.DECISION_DEPLOYMENTS)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize(
     "model_id",
     [

@@ -2,24 +2,21 @@
 
 from __future__ import annotations
 
-import re
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
-from bs4 import BeautifulSoup
-
-from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
+from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.providers._direct_openai import DirectOpenAIProviderSpec
 from scripts.pricing.providers._reviewed_catalog import ReviewedCatalog, chat_price
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 
 SLUG = "lithosai"
 MANIFEST_STALE_FALLBACK = True
 BASE_URL = "https://api.lithosai.cloud/v1"
 URL = BASE_URL + "/models"
-PRICING_URL = "https://www.lithosai.com/pricing"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/lithosai.json"
+PRICING_URL = "https://console.lithosai.cloud/models"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "lithosai.json"
 # The console identifies the rolling Flash IDs as the December 14 release.
 DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash"
 GLM = "zai-org/GLM-5.3"
@@ -36,58 +33,34 @@ MODELS = {
     GLM + "-Flash-ultra-chat": "z-ai/glm-5.3-flash-ultra-chat",
     GLM + "-ultra-chat": "z-ai/glm-5.3-ultra-chat",
 }
-_FAMILIES = {
-    "DeepSeek V4.1 Flash": DEEPSEEK,
-    "GLM-5.3": GLM,
-    "GLM-5.3-Flash": GLM + "-Flash",
-    "Kimi K3.1 Pro": KIMI,
-}
-# https://console.lithosai.cloud/models, checked 2026-12-16 and 2026-12-21. Neither /models
-# nor the public pricing table lists Ultra Chat rates. Never derive from Ultra.
+# LithosAI states its rates in one place: the model cards of its signed-in
+# console. The public page (www.lithosai.com/pricing) returned 404 from
+# 2026-12-20, the docs send readers to the console, and /v1/models carries no
+# rate. So these are typed in by hand from the console, all ten checked on
+# 2026-12-26 (current rates, not the crossed-out list prices), and they stop
+# being sold at _CONSOLE_REVIEW_BY unless somebody checks them again and moves
+# the date. If /v1/models starts to state rates, ReviewedCatalog refuses the
+# list ("unexpected API tariff"): read them from there then.
+# USD per million tokens: input, output, cached input.
 _CONSOLE_RATES = {
+    DEEPSEEK: ("0.15", "0.60", "0.003"),
+    DEEPSEEK + "-fast": ("0.25", "1.00", "0.005"),
+    DEEPSEEK + "-ultra": ("0.35", "1.40", "0.007"),
     DEEPSEEK + "-ultra-chat": ("1.05", "4.20", "0.021"),
+    KIMI + "-ultra": ("6.00", "30.00", "0.30"),
+    GLM: ("1.05", "3.30", "0.195"),
+    GLM + "-Flash": ("0.15", "0.50", "0.03"),
+    GLM + "-Flash-ultra": ("0.30", "1.00", "0.06"),
     GLM + "-Flash-ultra-chat": ("0.90", "3.00", "0.18"),
     GLM + "-ultra-chat": ("3.15", "9.90", "0.585"),
 }
-_CONSOLE_REVIEW_BY = datetime(2026, 12, 30, tzinfo=UTC)
+_CONSOLE_REVIEW_BY = datetime(2027, 1, 9, tzinfo=UTC)
 
 
-def parse_prices(html: str, now: datetime) -> tuple[dict[str, ModelPrice], set[str]]:
-    page = BeautifulSoup(html, "html.parser")
-    for old in page.select("s, del"):
-        old.decompose()
-    prices: dict[str, ModelPrice] = {}
-    for panel in page.select('[role="tabpanel"]'):
-        title = panel.find("h2")
-        if title is None:
-            continue
-        heading = title.get_text(" ", strip=True)
-        suffix = " pricing per 1M tokens"
-        family = _FAMILIES.get(heading.removesuffix(suffix))
-        if not family or not heading.endswith(suffix):
-            continue
-        text = " ".join(panel.stripped_strings)
-        tiers = list(re.finditer(r"\b(Ultra Chat|Ultra|Fast|Base)\b", text))
-        for i, match in enumerate(tiers):
-            tier = match[1]
-            key = family + ("" if tier == "Base" else "-" + tier.lower().replace(" ", "-"))
-            if key not in MODELS:
-                continue
-            card = text[match.end():tiers[i + 1].start() if i + 1 < len(tiers) else None]
-            rates = re.findall(r"\$\s*([0-9.]+)\s*/\s*1M\s+(output|input|cached)\b", card)
-            by_kind = {kind: value for value, kind in rates}
-            if len(rates) != 3 or len(by_kind) != 3 or MODELS[key] in prices:
-                raise ValueError(f"lithosai: ambiguous pricing for {key}")
-            prices[MODELS[key]] = chat_price(by_kind["input"], by_kind["output"], by_kind["cached"])
-    if set(MODELS.values()) - {MODELS[k] for k in _CONSOLE_RATES} - prices.keys():
-        raise ValueError("lithosai: incomplete public price table")
-    console_only: set[str] = set()
-    if now < _CONSOLE_REVIEW_BY:
-        for native, rates_from_console in _CONSOLE_RATES.items():
-            if MODELS[native] not in prices:
-                console_only.add(MODELS[native])
-                prices[MODELS[native]] = chat_price(*rates_from_console)
-    return prices, console_only
+def console_prices(now: datetime) -> dict[str, ModelPrice]:
+    if now >= _CONSOLE_REVIEW_BY:
+        raise RuntimeError(f"lithosai: check the rates at {PRICING_URL} again and move _CONSOLE_REVIEW_BY")
+    return {MODELS[native]: chat_price(*rates) for native, rates in _CONSOLE_RATES.items()}
 
 
 def _normalize(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -99,19 +72,15 @@ def _normalize(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 class LithosCatalog(ReviewedCatalog):
     def _joined_prices(self) -> dict[str, ModelPrice]:
-        prices, self.console_only = parse_prices(fetch_html(PRICING_URL), datetime.now(UTC))
-        return prices
+        return console_prices(datetime.now(UTC))
 
     def _price_reviewed_rows(
         self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
     ) -> ProviderPricingResult:
         result = super()._price_reviewed_rows(api_key, catalog_url, rows)
         for mid, row in self.discovered_rows.items():
-            if mid in self.console_only:
+            if mid in result.prices:
                 row["pricing_valid_until"] = _CONSOLE_REVIEW_BY.isoformat()
-                row["pricing_source"] = "https://console.lithosai.cloud/models"
-            elif mid in result.prices:
-                row["pricing_valid_until"] = None
                 row["pricing_source"] = PRICING_URL
         return result
 
@@ -119,7 +88,6 @@ class LithosCatalog(ReviewedCatalog):
 CATALOG = LithosCatalog(DirectOpenAIProviderSpec(
     slug=SLUG, base_url=BASE_URL, api_key_env="LITHOS_API_KEY", explicit_model_map=MODELS,
     pricing_source_url=PRICING_URL, normalize_rows=_normalize,
-    reviewed_unpriced_model_ids=frozenset(MODELS[k] for k in _CONSOLE_RATES),
     canary_max_tokens=256, canary_expected_content="PONG", canary_require_message=True,
     canary_prompt="Reply with only PONG.", canary_require_usage=True, canary_require_model_match=True,
 ), manifest_path=MANIFEST_PATH)

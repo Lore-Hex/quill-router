@@ -8,22 +8,19 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal
-from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import ModelPrice, fetch_html
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "abliterate"
 BASE_URL = "https://abliterate.ai/api/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://abliterate.ai/docs"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src/trusted_router/data/provider_models/abliterate.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "abliterate.json"
 MANIFEST_STALE_FALLBACK = True
 EXPLICIT_MODEL_MAP = {
     name: f"abliterate/{name}"

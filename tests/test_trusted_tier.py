@@ -147,6 +147,7 @@ def test_empty_trusted_pool_never_falls_back_to_other_confidential_providers(mon
         }, Settings())
 
 
+@pytest.mark.live_catalog
 def test_catalog_and_snapshot_publish_the_same_trusted_contract() -> None:
     assert resolve_model_alias("nyte/trusted") == TRUSTED_MODEL_ID
     payload = model_to_openrouter_shape(MODELS[TRUSTED_MODEL_ID])
@@ -162,6 +163,7 @@ def test_catalog_and_snapshot_publish_the_same_trusted_contract() -> None:
         assert provider_to_openrouter_shape(provider)["trusted_provider"] is (slug in TRUSTED_PROVIDER_SLUGS)
 
 
+@pytest.mark.live_catalog
 def test_all_catalog_trusted_endpoints_are_also_confidential() -> None:
     for endpoint in MODEL_ENDPOINTS.values():
         reviewed = endpoint.provider in TRUSTED_PROVIDER_SLUGS or (

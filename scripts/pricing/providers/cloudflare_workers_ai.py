@@ -7,7 +7,6 @@ import os
 import re
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -23,9 +22,14 @@ from scripts.pricing.base import (
     validate,
 )
 from scripts.pricing.catalog_pages import collect_catalog
-from scripts.pricing.manifest import apply_canary_results, write_discovered_chat_manifest
+from scripts.pricing.manifest import (
+    apply_canary_results,
+    published_prices,
+    write_discovered_chat_manifest,
+)
 from scripts.pricing.model_ids import remember_upstream_id
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import (
     CLOUDFLARE_CLAIRIC_MODELS,
     THIRD_PARTY_PASSTHROUGH_HOLD_REASON,
@@ -41,14 +45,7 @@ _TABLE_CHAT = frozenset({
     "@cf/ibm-granite/granite-4.0-h-micro",
     "@cf/daily-co/phonellm-mini-alpha-2",
 })
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "cloudflare-workers-ai.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "cloudflare-workers-ai.json"
 EXPECTED_MODELS = ["moonshotai/kimi-k2.7-code"]
 CLAIRIC_MODEL = "cloudflare/clairic"
 CLAIRIC_UPSTREAM = "@cf/cloudflare/clairic"
@@ -267,6 +264,14 @@ def _price_amount(item: dict[str, Any]) -> int | None:
     return None
 
 
+# All the price units that Cloudflare's text models have. Some rows left "per M" out.
+_TOKEN_UNITS = {
+    f"{per}{tokens}": axis
+    for per in ("per m ", "")
+    for tokens, axis in (("input tokens", "input"), ("cached input tokens", "cached"), ("output tokens", "output"))
+}
+
+
 def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_chat: bool = False) -> ModelPrice | None:
     if table_chat and "price" in properties and "pricing" in properties:
         return None
@@ -275,9 +280,7 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_
         raw = raw.get("items") or raw.get("prices") or raw.get("value")
     if not isinstance(raw, list):
         return None
-    prompt: int | None = None
-    cached: int | None = None
-    completion: int | None = None
+    amounts: dict[str, int] = {}
     units: set[str] = set()
     for item in raw:
         if not isinstance(item, dict):
@@ -285,12 +288,17 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_
                 return None
             continue
         unit = str(item.get("unit") or item.get("name") or "").lower()
-        if table_chat:
-            if unit in units or unit not in {"per m input tokens", "per m cached input tokens", "per m output tokens"}:
-                return None
-            units.add(unit)
-        if input_only and unit not in {"per m input tokens", "per m output tokens"}:
+        axis = _TOKEN_UNITS.get(unit)
+        if axis is None:
+            # A charge that we do not bill, or a price for other than a million
+            # tokens. Looking only for the words "input" and "output" let such
+            # an item replace the token price before it.
             return None
+        if (table_chat or input_only) and not unit.startswith("per m "):
+            return None
+        if table_chat and unit in units:
+            return None
+        units.add(unit)
         if item.get("currency", "USD") != "USD":
             return None
         amount = _price_amount(item)
@@ -298,16 +306,11 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_
             if table_chat:
                 return None
             continue
-        if "cached" in unit and "input" in unit:
-            cached = amount
-        elif "input" in unit:
-            if input_only and prompt is not None:
-                return None
-            prompt = amount
-        elif "output" in unit:
-            if input_only and completion is not None:
-                return None
-            completion = amount
+        if amounts.get(axis, amount) != amount or (input_only and axis in amounts):
+            # Two prices for the same tokens: neither is known to be ours.
+            return None
+        amounts[axis] = amount
+    prompt, cached, completion = (amounts.get(axis) for axis in ("input", "cached", "output"))
     if input_only:
         # Only reviewed native task adapters have this contract. Omission for an
         # ordinary chat model is NOT evidence that output is free.
@@ -408,6 +411,8 @@ def fetch() -> ProviderPricingResult:
         source_rows = []
     account_enabled = os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1"
     discovered = {model_id: dict(row) for model_id, row in _EARLY_ACCESS_MODELS.items()}
+    holds: dict[str, str] = {}
+    on_sale = published_prices(MANIFEST_PATH, on_sale=True)
     prices = dict(_EARLY_ACCESS_PRICES)
     table: dict[str, ModelPrice] | None = None
     for source in source_rows:
@@ -448,6 +453,12 @@ def fetch() -> ProviderPricingResult:
         discovered[model_id] = row
         price = _model_price(properties, input_only=model_id in CLOUDFLARE_CLAIRIC_MODELS or model_id in CLEF_MODELS,
                              table_chat=native_id in _TABLE_CHAT)
+        # One quote that cannot be right must not hold the other models, or take
+        # this one off sale: it keeps its price, and the review list names it.
+        last = on_sale.get(model_id) if "price" in properties or "pricing" in properties else None
+        if last is not None and price is None:
+            price = last
+            holds[model_id] = f"kept the price of {model_id}: Cloudflare's account API quotes none that we can bill"
         if native_id in _TABLE_CHAT:
             if "price" not in properties and "pricing" not in properties:
                 if table is None:
@@ -457,7 +468,20 @@ def fetch() -> ProviderPricingResult:
                 row["pricing_source"] = PRICE_TABLE
             else:
                 # Never mask malformed account pricing with scraped prices.
-                row["pricing_source"] = "Workers AI account API"
+                if price is not None and price != last:
+                    # From 2026-12-21 on the account API said $0.0011 for the
+                    # phone model's output, and Cloudflare's pages say $0.24.
+                    if table is None:
+                        table = _table_chat_prices(fetch_html(PRICE_TABLE))
+                    if table.get(native_id) != price:
+                        # One that is off sale has no price to keep, and no sale
+                        # starts at this one.
+                        kept = f"kept the price of {model_id}" if last is not None else f"kept {model_id} off sale"
+                        holds[model_id] = (f"{kept}: Cloudflare's account API quotes a price that its price table "
+                                           "does not confirm")
+                        price = last
+                if model_id not in holds:
+                    row["pricing_source"] = "Workers AI account API"
             native_health[model_id] = bool(
                 account_enabled and price and context and probe_openai_chat(
                     base_url=base_url + "/ai/v1", api_key=token, model=native_id,
@@ -467,6 +491,13 @@ def fetch() -> ProviderPricingResult:
             )
         if price is not None:
             prices[model_id] = price
+
+    quoted = prices.keys() - _EARLY_ACCESS_PRICES.keys()
+    kept_prices = holds.keys() & quoted
+    if kept_prices and len(kept_prices) * 2 >= len(quoted):
+        # Not one odd quote: the account API is not what this reader knows.
+        raise RuntimeError(
+            f"cloudflare-workers-ai: no usable quote for {len(kept_prices)} of {len(quoted)} priced models")
 
     for model_id, row in discovered.items():
         if account_enabled and model_id in prices:
@@ -495,6 +526,7 @@ def fetch() -> ProviderPricingResult:
         source="api",
         fetched_url=url,
         notes=[f"discovered {len(discovered)} Workers AI text-generation models"],
+        price_holds=holds,
     )
 
 

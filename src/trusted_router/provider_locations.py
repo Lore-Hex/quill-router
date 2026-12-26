@@ -11,8 +11,8 @@ import json
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import lru_cache
-from pathlib import Path
 
+from trusted_router import refreshed_data
 from trusted_router.catalog_data import PROVIDERS
 from trusted_router.provider_contracts import PEANUT_ID
 from trusted_router.public_catalog_aliases import provider_page_slug
@@ -196,14 +196,15 @@ PROVIDER_INFERENCE_LOCATIONS = {
     ),
     **{
         slug: InferenceLocations(
-            locations=(("Finland (EU)",) if tier == "eu" else ("Finland (EU)", "Worldwide (opted-in Global keys)")),
-            scope=("EU-only tier, currently Finland." if tier == "eu" else "Global uses spare EU capacity, with worldwide Lium capacity available to opted-in keys; the complete country set is not published."),
+            locations=(("Finland (EU)", "Poland (EU)", "Germany (EU)", "Sweden (EU)", "Denmark (EU)", "Netherlands (EU)", "Spain (EU)")
+                       if tier == "eu" else ("Finland (EU)", "Poland (EU)", "Worldwide (opted-in Global keys)")),
+            scope=("EU-only tier: Finland, Poland and Germany, with on-demand servers in further EU countries when those are busy." if tier == "eu" else "Global uses spare EU capacity, with worldwide Lium capacity available to opted-in keys; the complete country set is not published."),
             routing=("EU requests stay within the EU." if tier == "eu" else "Global placement depends on capacity and the key's worldwide-processing opt-in. Probes executed in Finland; this is not a residency guarantee."),
             provider_pinning="S1-Region explicitly selects the tier; incompatible API keys fail closed.",
-            trustedrouter_pinning=f"Use {slug}/s1-fast, s1-pro or s1-vision. The gateway pins S1-Region={tier} and a separate regional key; no cross-tier fallback.",
-            declaration=("EU-only inference, currently Finland." if tier == "eu" else "Global, dynamically scheduled inference; no fixed-country residency commitment."),
+            trustedrouter_pinning=f"Use a {slug}/ model. The gateway pins S1-Region={tier} and a separate regional key; no cross-tier fallback.",
+            declaration=("EU-only inference in the EU countries of the provider's sub-processor list." if tier == "eu" else "Global, dynamically scheduled inference; no fixed-country residency commitment."),
             evidence="Public API and regional documentation; authenticated tier probes",
-            reviewed_on="2026-10-09",
+            reviewed_on="2026-12-26",
             sources=(("Regional processing and pricing", "https://decisionmodels.io/models"), ("Processing locations", "https://decisionmodels.io/legal/subprocessors"), ("API contract", "https://decisionmodels.io/openapi.json")),
         ) for slug, tier in (("decisionmodelsio", "global"), ("decisionmodelsio-eu", "eu"))
     },
@@ -500,7 +501,7 @@ def telnyx_model_locations(payload: object) -> ModelLocationSnapshot:
 
 @lru_cache(maxsize=1)
 def _telnyx_location_snapshot() -> ModelLocationSnapshot:
-    path = Path(__file__).parent / "data" / "provider_models" / "telnyx.json"
+    path = refreshed_data.PROVIDER_MODELS / "telnyx.json"
     try:
         return telnyx_model_locations(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError):

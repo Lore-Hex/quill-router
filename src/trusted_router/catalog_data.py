@@ -2212,6 +2212,35 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://docs.lithosai.com/",
     ),
+    "river": Provider(
+        slug="river", name="River AI", supports_prepaid=True, supports_byok=False,
+        provider_headquarters_country=PROVIDER_JURISDICTION_US,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "Content may be kept for up to 2 days and is not used for training under "
+            "River AI's API agreement. No zero data retention, confidential compute, "
+            "provider E2EE or inference residency claim."
+        ),
+        provider_policy_url="https://console.river.ai/terms",
+    ),
+    "subquadratic": Provider(
+        slug="subquadratic", name="Subquadratic", supports_prepaid=True, supports_byok=False,
+        provider_headquarters_country=PROVIDER_JURISDICTION_US,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "Tracked as no-store for reviewed managed routes, not strict ZDR. "
+            "Zero data retention is enabled on TrustedRouter's managed Subquadratic organization "
+            "since 2026-12-25 (confirmed by 403 zero_data_retention when attempting to create a "
+            "stored conversation), covering our managed Chat Completions and Decisions routes, "
+            "not other accounts. SubQ always records model, token counts and timing; content "
+            "flagged for a possible violation of its terms or usage policy may be kept while it "
+            "investigates, or longer when the law requires; and content is not used for training "
+            "(https://subq.ai/terms). No confidential compute, provider E2EE or inference residency claim."
+        ),
+        provider_policy_url="https://docs.subq.ai/using-the-api/data-retention/",
+    ),
     "doubleword": Provider(
         slug="doubleword", name="Doubleword", supports_prepaid=True, supports_byok=False, supports_embeddings=True,
         provider_headquarters_country="GB", stores_content=True, provider_zero_data_retention=False,
@@ -2489,11 +2518,12 @@ PROVIDERS: dict[str, Provider] = {
             supports_byok=False,
             stores_content=False,
             provider_policy=(
-                "Typed decision models, not chat completions. Decision Models states that prompts "
-                "and outputs are processed in memory, never stored or used for training. "
+                "Typed decision models, not chat completions. Decision Models states that its gateway "
+                "logs and usage database hold no prompts or outputs, and that it does not train on them. It "
+                "does not rule out that content reaches a disk elsewhere, such as in swap or a crash dump. "
                 "Operational billing metadata is retained. No confidential-compute or "
                 "E2EE claim is made. "
-                + ("This route enforces the EU tier; inference stays within the EU (currently Finland)."
+                + ("This route enforces the EU tier; inference stays within the EU."
                    if tier == "EU" else
                    "Global uses spare EU capacity and may use worldwide capacity for opted-in keys; "
                    "it is not an EU residency guarantee.")
@@ -2713,6 +2743,8 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "doubleword",
         "hetzner",
         "lithosai",
+        "river",
+        "subquadratic",
         "coralbricks",
         "boundless",
         "zro",
@@ -4637,6 +4669,15 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "This describes the model developer, not inference residency."
         ),
     ),
+    "subquadratic": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Subquadratic",
+        source_url="https://docs.subq.ai/using-the-api/models/",
+        note=(
+            "Subquadratic develops the SubQ Savant and SubQ Snap models in the United States. "
+            "This describes the model developer, not inference residency."
+        ),
+    ),
     "elevenlabs": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="ElevenLabs",
@@ -5157,6 +5198,7 @@ MAKER_PROVIDER_BY_AUTHOR: dict[str, str] = {
     "runway": "runway",
     "scaledown": "scaledown",
     "stepfun": "stepfun",
+    "subquadratic": "subquadratic",
     "tencent": "tencent",
     "thinkingmachines": "thinkingmachines",
     "trustedrouter": "trustedrouter",

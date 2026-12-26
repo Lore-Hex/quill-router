@@ -10,10 +10,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import requests
@@ -21,6 +20,9 @@ from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import safe_exception_summary
 from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
+from scripts.pricing.gemini_prices import standard_document
+from scripts.pricing.hand_read import hand_read
+from trusted_router import refreshed_data
 from trusted_router.pricing_approvals import approved_dated_price_transition
 from trusted_router.provider_contracts import DEEPINFRA_TTS_NATIVE, FISH_SPEECH
 from trusted_router.provider_lifecycle import MISTRAL_VOXTRAL_TTS_2603_RETIREMENT_AT
@@ -31,7 +33,7 @@ SOURCES = {
     "x-ai/grok-voice-tts-1.0": "https://docs.x.ai/developers/models/text-to-speech",
     "mistralai/voxtral-mini-tts-2603": "https://docs.mistral.ai/inference/pricing",
 }
-SNAPSHOT = Path(__file__).resolve().parents[2] / "src/trusted_router/data/speech_pricing.json"
+SNAPSHOT = refreshed_data.DIRECTORY / "speech_pricing.json"
 GEMINI_URL = "https://ai.google.dev/gemini-api/docs/pricing"
 ELEVENLABS_URL = "https://elevenlabs.io/pricing/api"
 MINIMAX_URL = "https://platform.minimax.io/docs/pricing/overview.md"
@@ -101,6 +103,11 @@ def parse_tinfoil_request_prices(raw: str) -> dict[str, int]:
     return prices
 
 
+# The synchronous API's name in the price table, with that table's number of
+# columns: until December 2026, and since.
+_MINIMAX_SYNC = {"**T2A** (Sync)": 4, "Synchronous Text to Speech": 3}
+
+
 def parse_minimax_prices(markdown: str) -> dict[str, int]:
     wanted = {"speech-2.8-hd", "speech-2.8-turbo"}
     prices: dict[str, int] = {}
@@ -108,10 +115,10 @@ def parse_minimax_prices(markdown: str) -> dict[str, int]:
         if not line.startswith("|") or not line.rstrip().endswith("|"):
             continue
         cells = [s.strip() for s in line.strip().strip("|").split("|")]
-        if len(cells) != 4 or cells[0] != "**T2A** (Sync)" or cells[1] not in wanted:
+        if len(cells) != _MINIMAX_SYNC.get(cells[0]) or cells[1] not in wanted:
             continue
         model = "minimax/" + cells[1]
-        match = re.fullmatch(r"\\?\$(\d+(?:\.\d+)?)\s*/\s*M characters", cells[3])
+        match = re.fullmatch(r"\\?\$(\d+(?:\.\d+)?)\s*/\s*M characters", cells[-1])
         if model in prices or not match:
             raise ValueError(f"Ambiguous MiniMax sync speech character tariff: {model}")
         micro = Decimal(match[1]) * 1_000_000
@@ -282,6 +289,7 @@ def parse_gemini_token_prices(
 ) -> dict[str, dict[str, int]]:
     """Read only Standard TTS tables, respecting Google's dated price schedule."""
     today = today or datetime.now(UTC).date()
+    html = standard_document(html)
     markdoc = re.search(r"<h2\b", html, re.IGNORECASE) is None and re.search(
         r"\{%\s*(?:tabs?|table)\b", html
     ) is not None
@@ -537,6 +545,20 @@ def _review(before: dict[str, Any], updates: Updates, today: date) -> None:
                     raise ValueError(f"Speech price change requires review: {model} {kind}")
 
 
+def checked_at(before: dict[str, Any], sources: list[str], held: Collection[str], now: datetime) -> dict[str, str]:
+    """When each source's prices were last confirmed: now, or for a held one as before.
+
+    The service reports a source that nothing has confirmed for a day
+    (report_stuck_price_lists).
+    """
+    old = before.get("source_checked_at", {})
+    unknown = f"{before['checked_on']}T00:00:00+00:00"
+    return {
+        source: old.get(source, unknown) if source in held else now.replace(microsecond=0).isoformat()
+        for source in sources
+    }
+
+
 def _hold_reason(exc: Exception) -> str:
     if isinstance(exc, ValueError):
         # Parser and review messages are this module's own text and every
@@ -546,7 +568,8 @@ def _hold_reason(exc: Exception) -> str:
 
 
 def refresh() -> int:
-    today = datetime.now(UTC).date()
+    now = datetime.now(UTC)
+    today = now.date()
     before = json.loads(SNAPSHOT.read_text())
     if before.get("byte_price_unit") != "microdollars_per_million_input_bytes":
         raise ValueError("Wrong speech byte price unit")
@@ -556,11 +579,15 @@ def refresh() -> int:
     after: dict[str, dict[str, Any]] = {section: dict(before[section]) for section in _SECTIONS}
     refreshed: dict[str, list[str]] = {}
     held: dict[str, str] = {}
+    read_by_hand: list[str] = []
     for slug, load in sources:
         try:
             updates = load()
             _review(before, updates, today)
         except Exception as exc:  # noqa: BLE001 - one source's failure holds only its own models
+            if hand_read(slug, exc, today):
+                read_by_hand.append(slug)
+                continue
             held[slug] = f"refresh failed: {_hold_reason(exc)}"
             continue
         for section, rows in updates.items():
@@ -581,6 +608,7 @@ def refresh() -> int:
         "byte_price_unit": "microdollars_per_million_input_bytes",
         **after,
         "request_price_unit": "microdollars_per_request",
+        "source_checked_at": checked_at(before, [slug for slug, _load in sources], held, now),
     }
     SNAPSHOT.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n")
     print(f"Speech price refresh — {len(sources)} sources, {len(held)} held")
@@ -589,6 +617,8 @@ def refresh() -> int:
             print(f"  {slug}: refreshed {', '.join(models)}")
         else:
             print(f"  {slug}: kept committed prices (deprecated model, no published tariff)")
+    for slug in read_by_hand:
+        print(f"  {slug}: kept committed prices (the page refuses our runner; read by hand)")
     if held:
         _print_held(held)
         print()
@@ -609,4 +639,5 @@ def _print_held(held: dict[str, str]) -> None:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(refresh())

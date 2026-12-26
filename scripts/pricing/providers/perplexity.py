@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -12,14 +11,13 @@ from bs4 import BeautifulSoup
 from scripts.pricing.base import ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import guard_fixed_output_prices
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "perplexity"
 BASE_URL = "https://api.perplexity.ai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://docs.perplexity.ai/docs/getting-started/pricing"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/perplexity.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "perplexity.json"
 MANIFEST_STALE_FALLBACK = True
 
 

@@ -2,17 +2,17 @@
 
 import re
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import fetch_html
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "inception"
 BASE_URL = "https://api.inceptionlabs.ai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://docs.inceptionlabs.ai/get-started/models.md"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/inception.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "inception.json"
 MANIFEST_STALE_FALLBACK = True
 EXPLICIT_MODEL_MAP = {"mercury-2": "inception/mercury-2", "mercury-3": "inception/mercury-3"}
 

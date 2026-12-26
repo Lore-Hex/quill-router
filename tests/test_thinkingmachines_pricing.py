@@ -67,7 +67,7 @@ def test_json_rejects_missing_or_invalid_prices(bad):
         thinkingmachines._json_prices([row], {row["tinker_id"]: "z-ai/glm-5.3"}, ("prefill", "cached_prefill", "sample"))
 
 
-def test_json_rejects_conflicts_missing_models_and_excessive_cache():
+def test_json_rejects_conflicts_an_empty_feed_and_excessive_cache():
     ids = {SAMPLER[0]["tinker_id"]: "z-ai/glm-5.3"}
     for rows in [[], {}, [SAMPLER[0], {**SAMPLER[0], "sample": "$99"}], [{**SAMPLER[0], "cached_prefill": "$5"}]]:
         with pytest.raises(RuntimeError, match="thinkingmachines"):
@@ -114,7 +114,18 @@ def test_fetch_prices_inkling_2_models_from_their_exact_sampler_tinker_ids(monke
 INKLING_2_MINI_FREE_ID = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 
 
-def test_free_inkling_2_mini_tier_is_never_priced_or_routed(monkeypatch):
+def _sells_at(monkeypatch, tmp_path: Path, prices: dict[str, tuple[int, int, int]]) -> None:  # noqa: ANN001
+    """The committed list has these models, at (prompt, cached, completion)."""
+    manifest = tmp_path / "thinkingmachines.json"
+    manifest.write_text(json.dumps({"models": [
+        {"id": model_id, "input_token_price_per_m": prompt, "cached_input_token_price_per_m": cached,
+         "output_token_price_per_m": completion}
+        for model_id, (prompt, cached, completion) in prices.items()
+    ]}), encoding="utf-8")
+    monkeypatch.setattr(thinkingmachines, "MANIFEST_PATH", manifest)
+
+
+def test_free_inkling_2_mini_tier_is_never_priced_or_routed(monkeypatch, tmp_path):
     # Tinker's free row ($0.00, 64K, rate-limited, needs a positive balance)
     # is not a route TR can sell: it maps to no catalog model, so it can
     # neither price Inkling 2 Mini nor stand in for the missing paid row.
@@ -130,18 +141,20 @@ def test_free_inkling_2_mini_tier_is_never_priced_or_routed(monkeypatch):
         if row["tinker_id"] != "thinkingmachines/Inkling-2-Mini:peft:262144"
     ]
     monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
-    with pytest.raises(RuntimeError, match=r"missing exact model prices: \['thinkingmachines/inkling-2-mini'\]"):
-        thinkingmachines.fetch()
+    _sells_at(monkeypatch, tmp_path, {"thinkingmachines/inkling-2-mini": (150_000, 15_000, 500_000)})
+    result = thinkingmachines.fetch()
+    assert result.prices["thinkingmachines/inkling-2-mini"] == ModelPrice(150_000, 500_000, prompt_cached_micro_per_m=15_000)
+    assert set(result.price_holds) == {"thinkingmachines/inkling-2-mini"}
 
 
 @pytest.mark.parametrize("tinker_id", [
     "thinkingmachines/Inkling-2-Small:peft:262144",
     "thinkingmachines/Inkling-2-Mini:peft:262144",
 ])
-def test_inkling_2_routes_price_only_from_their_exact_ids(monkeypatch, tinker_id):
+def test_inkling_2_routes_price_only_from_their_exact_ids(monkeypatch, tmp_path, tinker_id):
     # The gate stays exact: a feed that only carries a retired
-    # ":sampling-nvfp4" spelling of the ID, or only the 64K base row, leaves
-    # the route unpriced and fails the provider closed.
+    # ":sampling-nvfp4" spelling of the ID, or only the 64K base row, gives
+    # the route no price. It keeps the one it has, and the review names it.
     model_id = _SAMPLER_IDS[tinker_id]
     for replacement in (f"{tinker_id}:sampling-nvfp4", tinker_id.removesuffix(":peft:262144")):
         feeds = _live_feeds()
@@ -152,8 +165,65 @@ def test_inkling_2_routes_price_only_from_their_exact_ids(monkeypatch, tinker_id
         ]
         monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
 
+        _sells_at(monkeypatch, tmp_path, {model_id: (7_000_000, 700_000, 9_000_000)})
+        result = thinkingmachines.fetch()
+        assert result.prices[model_id] == ModelPrice(7_000_000, 9_000_000, prompt_cached_micro_per_m=700_000)
+        assert result.price_holds == {
+            model_id: f"kept the price of {model_id}: the price feeds no longer list {tinker_id}"
+        }
+
+        # With no price to keep, the provider is held whole.
+        _sells_at(monkeypatch, tmp_path, {"z-ai/glm-5.3": (1, 1, 1)})
         with pytest.raises(RuntimeError, match=rf"missing exact model prices: \['{model_id}'\]"):
             thinkingmachines.fetch()
+
+
+def _feeds_of_december_26() -> dict[str, object]:
+    # serverless.json whole, models.json's Inkling and GLM-5.3 rows.
+    return {
+        url: json.loads((FIXTURE_DIR / f"thinkingmachines_{name}_2026-12-26.json").read_text(encoding="utf-8"))
+        for url, name in ((thinkingmachines.SERVERLESS_URL, "serverless"), (thinkingmachines.SAMPLER_URL, "models"))
+    }
+
+
+def test_a_model_that_left_the_feeds_does_not_hold_the_others(monkeypatch, tmp_path):
+    # From 2026-12-10 serverless.json no longer lists Inkling Small's exact ID,
+    # and every Tinker price stood still for 17 days.
+    feeds = _feeds_of_december_26()
+    glm = next(row for row in feeds[thinkingmachines.SAMPLER_URL] if row["tinker_id"] == GLM_SAMPLER_ID)
+    glm["sample"] = "$12.16"  # a new price must arrive
+    monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
+    manifest = tmp_path / "thinkingmachines.json"
+    manifest.write_text(thinkingmachines.MANIFEST_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(thinkingmachines, "MANIFEST_PATH", manifest)
+    for name in thinkingmachines.API_KEY_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    before = {row["id"]: row for row in raw["models"]}
+
+    result = thinkingmachines.fetch()
+    small = "thinkingmachines/inkling-small"
+    assert result.price_holds == {
+        small: f"kept the price of {small}: the price feeds no longer list {INKLING_SMALL_SERVERLESS_ID}"
+    }
+    assert result.price_holds[small] in result.notes
+    thinkingmachines.write_provider_manifest(result)
+    written = json.loads(manifest.read_text(encoding="utf-8"))
+    after = {row["id"]: row for row in written["models"]}
+    assert after["z-ai/glm-5.3"]["output_token_price_per_m"] == 12_160_000
+    assert after[small] == before[small]
+    assert written["generated_at"] != raw["generated_at"]
+
+
+def test_feeds_without_half_of_the_models_hold_the_provider(monkeypatch):
+    feeds = _feeds_of_december_26()
+    feeds[thinkingmachines.SAMPLER_URL] = [
+        row for row in feeds[thinkingmachines.SAMPLER_URL]
+        if row["tinker_id"] != "thinkingmachines/Inkling-2-Mini:peft:262144"
+    ]
+    monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
+    with pytest.raises(RuntimeError, match="missing exact model prices: .*inkling-2-mini.*inkling-small"):
+        thinkingmachines.fetch()
 
 
 def _with_extra_fields(feeds: dict[str, object], url: str, tinker_id: str, extra: dict) -> dict[str, object]:
@@ -343,6 +413,7 @@ def test_discount_note_without_all_original_prices_is_refused(monkeypatch, origi
         thinkingmachines.fetch()
 
 
+@pytest.mark.live_catalog
 def test_committed_manifest_upstream_ids_are_the_exact_priced_ids() -> None:
     # A refresh writes prices onto manifest rows by catalog id. Each priced
     # row's upstream_id must be the exact Tinker ID the price was read for,

@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.provider_manifest_policy import (
     UNSERVED_ROUTE_HELD_AT_FIELD,
@@ -34,7 +35,7 @@ from trusted_router.provider_manifest_policy import (
     provider_manifest_row_price_is_valid,
 )
 
-PACKAGED_MANIFEST_DIR = Path(__file__).parent / "data" / "provider_models"
+PACKAGED_MANIFEST_DIR = refreshed_data.PROVIDER_MODELS
 MAX_ROUTES = 25
 MAX_PROVIDER_FRACTION = 0.5
 HOLD_HOURS = 24

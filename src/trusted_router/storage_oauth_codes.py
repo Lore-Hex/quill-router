@@ -53,9 +53,10 @@ class InMemoryOAuthCodes:
         spawn_cloud: str | None = None,
         client_app_id: str = "",
         scopes: list[str] | None = None,
+        raw_code: str | None = None,
     ) -> tuple[str, OAuthAuthorizationCode]:
         with self._lock:
-            raw = new_api_key(prefix="auth_code")
+            raw = raw_code or new_api_key(prefix="auth_code")
             code_id = new_key_id(prefix="oauth")
             salt = new_hash_salt()
             lookup_hash = lookup_hash_api_key(raw)

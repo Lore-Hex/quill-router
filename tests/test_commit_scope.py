@@ -148,7 +148,7 @@ def needs(outputs: dict[str, str] | None = None, **results: str) -> dict[str, di
     """The summary job's NEEDS. The scope job's flags default to `true`, so
     only the data-only rule can excuse a skip unless a test sets one."""
     base: dict[str, dict[str, object]] = {name: {"result": "success"} for name in
-                                          ("lint", "production-import", "test", "test-post-cutover", "browser", "browser-post-cutover",
+                                          ("lint", "production-import", "live-catalog",
                                            *SKIPPED_FOR_DATA_ONLY)}
     base["scope"] = {"result": "success",
                      "outputs": {"data_only": "false", **dict.fromkeys(PATH_FLAGS, "true"), **(outputs or {})}}
@@ -172,16 +172,21 @@ def test_heavy_jobs_may_skip_only_on_a_data_only_commit() -> None:
     assert summarize(needs(proof_oracle="skipped"), "TRUE") == ["proof-oracle: skipped"]
 
 
-@pytest.mark.parametrize("job", ["lint", "production-import", "test", "browser"])
+@pytest.mark.parametrize("job", ["lint", "production-import", "live-catalog"])
 def test_a_job_that_reads_the_data_may_never_skip(job: str) -> None:
     every_flag_false = dict.fromkeys(PATH_FLAGS, "false")
     assert summarize(needs(every_flag_false, **{job: "skipped"}), "true") == [f"{job}: skipped"]
 
 
-def test_the_post_cutover_suite_reads_the_data_and_skips_only_on_its_flag() -> None:
-    # Not a data-only job: a data-only commit does not excuse its skip.
-    assert "test-post-cutover" not in SKIPPED_FOR_DATA_ONLY
-    assert summarize(needs(test_post_cutover="skipped"), "true") == ["test-post-cutover: skipped"]
+@pytest.mark.parametrize("job", ["test", "test_heavy", "test_post_cutover", "browser", "browser_post_cutover"])
+def test_a_suite_on_the_frozen_catalog_skips_for_a_data_only_commit_alone(job: str) -> None:
+    name = job.replace("_", "-")
+    assert name in SKIPPED_FOR_DATA_ONLY
+    assert summarize(needs(**{job: "skipped"}), "true") == []
+    assert summarize(needs(**{job: "skipped"}), "false") == [f"{name}: skipped"]
+
+
+def test_the_post_cutover_suite_skips_on_its_flag() -> None:
     assert summarize(needs({"run_post_cutover": "false"}, test_post_cutover="skipped"), "false") == []
 
 
@@ -345,7 +350,7 @@ def provider_price_microdollars(provider_slug, model_id, *, at=None):
         return 3
 '''
 
-ORACLE_FILE, GATE_FILE = "tests/test_async_settle_proof_oracle.py", "tests/test_async_settle_shadow_v2_gate_window.py"
+ORACLE_FILE = "tests/test_async_settle_proof_oracle.py"
 
 
 def write(root: Path, files: dict[str, str]) -> None:
@@ -368,8 +373,8 @@ def tree(tmp_path: Path) -> Path:
         "tests/harness_helper.py": "from tests.fakes import store\n",
         "tests/fakes/__init__.py": "",
         "tests/fakes/store.py": "",
-        ORACLE_FILE: "from tests.oracle_helper import CASES\nfrom . import relative_helper\n",
-        GATE_FILE: "import importlib\nNAMES = ('tests.string_named',)\n",
+        ORACLE_FILE: ("import importlib\nfrom tests.oracle_helper import CASES\nfrom . import relative_helper\n"
+                      "NAMES = ('tests.string_named',)\n"),
         "tests/oracle_helper.py": "from scripts.oracle_tool import run\nfrom tests.removed_module import x\n",
         "tests/relative_helper.py": "",
         "tests/string_named.py": "",
@@ -558,9 +563,9 @@ def test_the_model_checks_skip_what_the_manifest_does_not_name(tree: Path, path:
 
 @pytest.mark.parametrize("path", [
     "src/trusted_router/main.py", "src/trusted_router/storage_gcp_settle_outbox.py",
-    "src/trusted_router/data/model_routing_evidence.json", "src/trusted_router/templates/x.html",
+    "src/trusted_router/templates/x.html",
     "src/sibling_package/module.py", "src/README.md", "pytest.ini", "tox.ini", "setup.cfg",
-    ORACLE_FILE, GATE_FILE, "tests/conftest.py", "tests/harness_helper.py", "tests/fakes/store.py",
+    ORACLE_FILE, "tests/conftest.py", "tests/harness_helper.py", "tests/fakes/store.py",
     "tests/fakes/__init__.py", "tests/__init__.py", "tests/oracle_helper.py", "tests/relative_helper.py",
     "tests/string_named.py", "scripts/oracle_tool.py", "tests/removed_module.py",
     "tests/fakes/frozen_main/BASE", "tests/fixtures/async_settlement/billing_v1.json",
@@ -860,8 +865,7 @@ def test_the_oracle_closure_reaches_what_its_tests_import() -> None:
     for path in ("tests/test_billing_snapshot.py", "tests/test_async_settle_handler.py",
                  "tests/test_async_settle_proof.py", "tests/fakes/frozen_package.py", "tests/fakes/spanner.py",
                  "tests/settle_drain_trace.py", "tests/test_async_settle_ticket.py", "tests/proof_oracle_ci.py",
-                 "tests/catalog_vehicles.py", "tests/lifecycle_freeze.py",
-                 "tests/test_async_settle_shadow_v2_gate_loading.py", "tests/__init__.py"):
+                 "tests/catalog_vehicles.py", "tests/lifecycle_freeze.py", "tests/__init__.py"):
         assert path in closure, path
     assert "tests/test_ci_workflow.py" not in closure
 
@@ -1272,9 +1276,7 @@ def test_the_real_heavy_closure_reaches_what_the_lane_imports_and_reads() -> Non
     closure = heavy_closure(ROOT)
     assert set(HEAVY_TESTS) <= closure
     for path in ("tests/conftest.py", "tests/test_async_settle_handler.py", "tests/test_billing_snapshot.py",
-                 "tests/shadow_v2_gate_fixture_generator.py", "tests/shadow_v2_import_guard.py",
-                 "scripts/async_settle/shadow_report.py", "tests/test_resold_claude_cache_accounting.py",
-                 "tests/fixtures/async_settlement/p4a_lifecycle_recorder.py"):
+                 "tests/fakes/frozen_package.py", "tests/test_resold_claude_cache_accounting.py"):
         assert path in closure, path
     assert all(heavy_covers(path, closure) for path in ("src/trusted_router/main.py", ".test_durations",
                                                          "tests/fixtures/async_settlement/billing_v1.json"))

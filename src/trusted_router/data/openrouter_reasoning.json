@@ -1583,17 +1583,6 @@
       ],
       "default_effort": "max"
     },
-    "moonshotai/kimi-k3:tee": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "max",
-        "high",
-        "low",
-        "none"
-      ],
-      "default_effort": "max"
-    },
     "motif-technologies/motif-3": {
       "mandatory": false,
       "default_enabled": false,
@@ -3065,6 +3054,15 @@
       ],
       "default_effort": "high"
     },
+    "tencent/hy4.1-flash:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "high",
+        "none"
+      ],
+      "default_effort": "high"
+    },
     "thinkingmachines/inkling": {
       "mandatory": false,
       "default_enabled": true,
@@ -3629,17 +3627,6 @@
       "default_effort": "medium"
     },
     "~moonshotai/kimi-latest": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "max",
-        "high",
-        "low",
-        "none"
-      ],
-      "default_effort": "max"
-    },
-    "~moonshotai/kimi-latest:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [

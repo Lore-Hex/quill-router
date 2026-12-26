@@ -29,6 +29,7 @@ from urllib.parse import quote
 
 import httpx
 
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1278,4 +1279,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(main())

@@ -84,6 +84,7 @@ sys.path.insert(0, str(ROOT))
 # Settings must not take routing inputs from the shell that runs this.
 for _name in [name for name in os.environ if name.startswith("TR_")]:
     del os.environ[_name]
+os.environ["TR_TEST_CATALOG"] = "frozen"
 os.environ["TR_ENVIRONMENT"] = "test"
 os.environ["TR_STORAGE_BACKEND"] = "memory"
 
@@ -494,6 +495,7 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         # neither; the journal region is primary_region; the edge's switch.
         async_settle_enabled=facts["admission_enabled"],
         async_settle_decide_route=facts.get("decide_route", False),
+        async_settle_image_input=facts.get("image_input", False),
         fastpath_edge_hosted_decide="on" if policy.get("fastpath_edge_hosted_decide", False) else "off",
         async_settle_negotiation_regions=facts.get("negotiation_regions", ""),
         async_settle_protection=facts["admission_enabled"],
@@ -554,6 +556,10 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
         # section 12.4, PR 4), off unless the case's policy names it.
         fastpath_stream_ceiling=policy.get("fastpath_stream_ceiling", False),
+        # Whether a strict key with no limit may stream on a lease (docs/
+        # design/fast-admission-e2-strict-keys.md section 10), off unless the
+        # case's policy names it.
+        fastpath_strict_streams=policy.get("fastpath_strict_streams", False),
         # Whose settles and stream heartbeats are marked (docs/design/
         # fast-admission-terminals.md sections 4.1 and 5.2), nobody's unless
         # the case's policy names a workspace or a percent.
@@ -593,6 +599,7 @@ def edge_policy_body(policy: dict[str, Any], key: dict[str, Any], at: real_dt.da
         **edge_leased(settings),
         **({"decide_route": True}
            if settings.fastpath_edge_hosted_decide in ("shadow", "on") and settings.async_settle_decide_route else {}),
+        **({"image_input": True} if settings.async_settle_image_input else {}),
     }} if "async_settle" in policy else {}
     return {
         **async_settle,
@@ -624,6 +631,7 @@ def edge_policy_body(policy: dict[str, Any], key: dict[str, Any], at: real_dt.da
         **({"fastpath_edge_streams": True} if edge_streams_on(settings) else {}),
         **({"fastpath_edge_hosted_decide": True} if settings.fastpath_edge_hosted_decide == "on" else {}),
         **({"fastpath_stream_ceiling": True} if settings.fastpath_stream_ceiling else {}),
+        **({"fastpath_strict_streams": True} if settings.fastpath_strict_streams else {}),
         **settle_marks(settings),
         **heartbeat_marks(settings),
     }
@@ -1653,14 +1661,15 @@ def cases() -> list[dict[str, Any]]:
     # are Tinfoil 0.80/2.80, Chutes 0.85/2.70, Together 0.95/3.30, Wafer
     # 1.00/3.20 and Fireworks 1.10/3.00, so each limit leaves another set of
     # candidates, and the estimate and the reservation are the largest
-    # survivor's. The fingerprint holds each float as Python's repr.
+    # survivor's. The region is a Google one, where Chutes is sold. The
+    # fingerprint holds each float as Python's repr.
     for name, limits in (
         ("float_at_a_price", {"prompt": 0.95}),
         ("floats_at_their_prices", {"prompt": 1.0, "completion": 3.2}),
         ("null_and_float", {"prompt": None, "completion": 2.8}),
         ("largest_go_reads", {"prompt": 999999999.999999}),
     ):
-        add(f"answer:provider:max_price:{name}", body={"provider": {"max_price": limits}})
+        add(f"answer:provider:max_price:{name}", body={"region": "us-central1", "provider": {"max_price": limits}})
     add("answer:provider:max_price:hold_cap", body={"max_output_tokens": HOLD_OUTPUT_TOKENS + 1,
                                                     "provider": {"max_price": {"completion": 3.0}}})
     add("answer:provider:max_price:flash@off_peak", at="off_peak",
@@ -1680,13 +1689,15 @@ def cases() -> list[dict[str, Any]]:
     # spellings, so these are answered: a capability-required parameter drops
     # the GLM 5.3 route that does not declare it; require_parameters holds
     # every route to the requested names through their aliases; min_privacy
-    # keeps the hosts of its tier.
+    # keeps the hosts of its tier (Chutes, the one Confidential host that is
+    # not Trusted, is sold to a request that names a Google gateway's region).
     add("answer:requested_parameters:tools", body={"requested_parameters": ["tools"]})
     add("answer:require_parameters:structured_alias",
         body={"requested_parameters": ["response_format"], "provider": {"require_parameters": True}})
     for spelling in ("zdr", "confidential", "trusted", " E2E "):
-        add(f"answer:provider:min_privacy:{spelling.strip().lower()}", body={"provider": {"min_privacy": spelling}})
-    add("answer:provider:min_privacy_and_order", body={"provider": {"min_privacy": "zdr", "order": ["chutes", "together"]}})
+        add(f"answer:provider:min_privacy:{spelling.strip().lower()}", body={"region": "us-central1", "provider": {"min_privacy": spelling}})
+    add("answer:provider:min_privacy_and_order",
+        body={"region": "us-central1", "provider": {"min_privacy": "zdr", "order": ["chutes", "together"]}})
     # The region a request routes to, and the regions payload.
     for region in ("us-east4", "europe-west4", "us-west1", " us-east4 ", "", "unknown-region"):
         add(f"answer:region:{region.strip() or 'empty'}{':spaced' if region != region.strip() else ''}",
@@ -1903,6 +1914,18 @@ def cases() -> list[dict[str, Any]]:
     # every mode.
     add("pass:key.budget_strict:two_shards", "key.budget_strict",
         world={"key": {"budget_strict": True, "usage_shard_count": 2}})
+    # A strict key's stream (docs/design/fast-admission-e2-strict-keys.md
+    # section 10): with fastpath_strict_streams the key with no limit is in
+    # Stage D's cohort, without it Stage D is disabled for it. Python answers
+    # both on its strict path, and records its 200 for the edge to match.
+    add("pass:key.budget_strict:stream", "key.budget_strict", body={"stream": True, "model": GEMINI},
+        world={"key": {"budget_strict": True}}, policy={**STREAMS_POLICY, "fastpath_strict_streams": True})
+    add("pass:key.budget_strict:stream_disabled", "key.budget_strict", body={"stream": True, "model": GEMINI},
+        world={"key": {"budget_strict": True}}, policy=STREAMS_POLICY)
+    # The same key's request that does not stream, with the switch: Stage D says
+    # not_streaming of it, as of an uncapped key's.
+    add("pass:key.budget_strict:not_streaming", "key.budget_strict", body={"model": GEMINI},
+        world={"key": {"budget_strict": True}}, policy={**STREAMS_POLICY, "fastpath_strict_streams": True})
     # A strict key with a lifetime limit: key.key_cap, whatever the mode.
     add("pass:key.key_cap:strict", "key.key_cap",
         world={"key": {"budget_strict": True, "limit_microdollars": 10_000_000}})
@@ -2254,6 +2277,20 @@ def async_cases() -> list[dict[str, Any]]:
     add("answer:async.A:input_modalities:text", body={"input_modalities": ["text"]})
     add("answer:async.A:input_modalities:null", None, raw_body(
         lookup, f'"model":"{GPT41}"', '"estimated_input_tokens":1000', '"input_modalities":null', PLAIN_TAIL))
+    # An image, without async_settle_image_input and with it: then a list of
+    # nothing but text and images no longer keeps a ticket from the request.
+    # (No fixture route takes audio or video; the tests of the rule have those.)
+    pictures = {"model": TENCENT_FLASH, "input_modalities": ["text", "image"]}
+    images: dict[str, Any] = {"async_settle": {"image_input": True}}
+    add("answer:async.A:input_modalities:text+image", body=pictures)
+    add("answer:async.B:image_input:text+image", body=pictures, policy=images)
+    add("answer:async.B:image_input:image", body={**pictures, "input_modalities": ["image"]}, policy=images)
+    add("answer:async.B:image_input:text", body={"input_modalities": ["text"]}, policy=images)
+    add("answer:async.B:image_input:responses", body={**pictures, "route_type": "responses"}, policy=images)
+    add("answer:async.A:input_modalities:empty:image_input", body={"input_modalities": []}, policy=images)
+    add("answer:async.A:input_modalities:null:image_input", None, raw_body(
+        lookup, f'"model":"{GPT41}"', '"estimated_input_tokens":1000', '"input_modalities":null', PLAIN_TAIL),
+        policy=images)
     # A requested parameter outside ORDINARY_PARAMETERS, alone and among
     # ordinary ones: shape A. Tools, a reasoning setting and the sampling
     # parameters are ordinary (shape B). A cost reservation beside them
@@ -2394,6 +2431,13 @@ def async_cases() -> list[dict[str, Any]]:
         body={"stream": True, "invocation_nonce": "nonce-e2-async-admission"},
         policy={"fastpath_edge_streams": True, "fastpath_pilot_streams": True, "reap_snapshot_booking_enabled": True,
                 "async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True}}, admits=True)
+    # The same with an image in the request.
+    for label, stream, admits in (("", False, False), (":eligible", False, True), (":eligible:stream", True, True)):
+        add(f"answer:async.C:edge_tickets:image_input{label}",
+            body={**pictures, "invocation_nonce": "nonce-e2-async-admission", **({"stream": True} if stream else {})},
+            policy={**({"fastpath_edge_streams": True, "fastpath_pilot_streams": True,
+                        "reap_snapshot_booking_enabled": True} if stream else {}),
+                    "async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True, "image_input": True}}, admits=admits)
     leased_cases(add)
     async_streams_cases(add)
     # Any header list but exactly ["async-v1"] adds nothing (§2.1). With no
@@ -3196,6 +3240,8 @@ def hosted_cases() -> list[dict[str, Any]]:
     add("answer:hosted:B")
     add("answer:hosted:A:parameters", body={"requested_parameters": [UNLISTED_PARAMETER]})
     add("answer:hosted:A:modalities", body={"input_modalities": ["text"]})
+    add("answer:hosted:A:modalities:image_input", body={"input_modalities": ["text"]},
+        policy={"async_settle": {"image_input": True}})
     add("answer:hosted:A:undeclared", body={"future_feature": True})
     add("pass:hosted:receipt", "body.priced_extra", body={"inference_receipt": True})
     add("pass:hosted:tier", "body.service_tier", body={"service_tier": "default"})

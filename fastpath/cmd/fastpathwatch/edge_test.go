@@ -53,8 +53,8 @@ var edgeEntries = []logEntry{
 func edgeDeps(entries []logEntry, failWith error) (deps, *[]string) {
 	var asked []string
 	d := deps{clock: func() time.Time { return time.Date(2026, 10, 24, 13, 0, 0, 0, time.UTC) },
-		entries: func(_ context.Context, project string, since, until time.Time, each func(logEntry) error) error {
-			asked = append(asked, edgeFilter(project, since, until))
+		entries: func(_ context.Context, project, region string, since, until time.Time, each func(logEntry) error) error {
+			asked = append(asked, edgeFilter(project, region, since, until))
 			for _, e := range entries {
 				if err := each(e); err != nil {
 					return err
@@ -82,7 +82,7 @@ func TestTheEdgeReportSumsTheSpansLines(t *testing.T) {
 		t.Fatalf("%d %v", code, err)
 	}
 	if len(*asked) != 1 || (*asked)[0] != `logName="projects/p/logs/fastpath_journal" AND `+
-		`timestamp>="2026-10-24T11:00:00Z" AND timestamp<"2026-10-24T13:00:00Z" AND `+
+		`resource.labels.zone:"us-central1-" AND timestamp>="2026-10-24T11:00:00Z" AND timestamp<"2026-10-24T13:00:00Z" AND `+
 		`jsonPayload.MESSAGE:"fastpath edge decide"` {
 		t.Fatalf("the filter: %q", *asked)
 	}
@@ -251,6 +251,27 @@ func TestTheEdgeReportFailsRatherThanUndercount(t *testing.T) {
 	}
 }
 
+// TestTheEdgeReportIsOfOneRegion: the read takes the nodes of the region
+// named, by their zones, and the report says which that was.
+func TestTheEdgeReportIsOfOneRegion(t *testing.T) {
+	for region, args := range map[string][]string{"us-central1": nil, "us-east4": {"-region", "us-east4"}} {
+		d, asked := edgeDeps(edgeEntries, nil)
+		var out bytes.Buffer
+		code, err := run(context.Background(),
+			append([]string{"edge", "-project", "p", "-since", "2026-10-24T11:00:00Z"}, args...), &out, d)
+		if code != 0 || err != nil {
+			t.Fatalf("%s: %d %v", region, code, err)
+		}
+		if len(*asked) != 1 || !strings.Contains((*asked)[0], ` AND resource.labels.zone:"`+region+`-" AND `) {
+			t.Errorf("%s: the filter: %q", region, *asked)
+		}
+		var r edgeReport
+		if err := json.Unmarshal(out.Bytes(), &r); err != nil || r.Region != region {
+			t.Errorf("%s: the report's region is %q: %v", region, r.Region, err)
+		}
+	}
+}
+
 func TestTheEdgeReportsUsage(t *testing.T) {
 	d, asked := edgeDeps(edgeEntries, nil)
 	for _, args := range [][]string{
@@ -260,6 +281,9 @@ func TestTheEdgeReportsUsage(t *testing.T) {
 		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "-until", "noon"},
 		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "-until", "2026-10-24T11:00:00Z"},
 		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "extra"},
+		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "-region", ""},
+		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "-region", "us-central1-a"},
+		{"-project", "p", "-since", "2026-10-24T11:00:00Z", "-region", `us-east4" OR "`},
 	} {
 		code, err := run(context.Background(), append([]string{"edge"}, args...), &bytes.Buffer{}, d)
 		if code != 2 || err == nil {
@@ -342,7 +366,7 @@ func TestTheLogReaderPagesPacesAndBacksOff(t *testing.T) {
 		}}
 		lr := f.reader(pace)
 		var got []logEntry
-		err := lr.entries(context.Background(), "p", since, until, func(e logEntry) error { got = append(got, e); return nil })
+		err := lr.entries(context.Background(), "p", "us-east4", since, until, func(e logEntry) error { got = append(got, e); return nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -354,7 +378,7 @@ func TestTheLogReaderPagesPacesAndBacksOff(t *testing.T) {
 			t.Fatalf("%d reads", len(f.asked))
 		}
 		for i, a := range f.asked {
-			if a["filter"] != edgeFilter("p", since, until) || a["orderBy"] != "timestamp asc" || a["pageSize"] != 1000.0 ||
+			if a["filter"] != edgeFilter("p", "us-east4", since, until) || a["orderBy"] != "timestamp asc" || a["pageSize"] != 1000.0 ||
 				!slices.Equal(a["resourceNames"].([]any), []any{"projects/p"}) {
 				t.Errorf("read %d: %v", i, a)
 			}
@@ -376,7 +400,7 @@ func TestTheLogReaderPagesPacesAndBacksOff(t *testing.T) {
 			"5xx always": nil,
 		} {
 			f := &fakeLogging{t: t, answers: answers}
-			err := f.reader(pace).entries(context.Background(), "p", since, until, func(logEntry) error { return nil })
+			err := f.reader(pace).entries(context.Background(), "p", "us-east4", since, until, func(logEntry) error { return nil })
 			want := []time.Duration{0}
 			if answers == nil {
 				want = []time.Duration{0, 2 * pace, 4 * pace, 8 * pace, 16 * pace, 32 * pace}

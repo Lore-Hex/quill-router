@@ -61,6 +61,7 @@ def test_every_voyage_rerank_page_uses_catalog_price_context_and_examples(client
         assert "Prepaid reranking through POST /v1/rerank" in response_text
 
 
+@pytest.mark.live_catalog
 def test_rerank_listing_matches_embedding_projections(client):
     ids = {m.id for m in MODELS.values() if m.supports_rerank and is_publicly_listed(m)}
     assert ids
@@ -87,6 +88,7 @@ def test_rerank_listing_matches_embedding_projections(client):
     assert ids <= {m.id for pair in pairs for m in pair}
 
 
+@pytest.mark.live_catalog
 def test_public_visibility_keeps_provider_opt_in(client, monkeypatch):
     model = next(m for m in MODELS.values() if m.supports_rerank)
     assert is_publicly_listed(model)
@@ -152,6 +154,7 @@ def test_rerank_openapi_contract(client):
     assert response["properties"]["usage"]["required"] == ["total_tokens"]
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("capability", ["supports_chat", "supports_embeddings"])
 def test_rerank_models_keep_distinct_capabilities(capability):
     assert all(not getattr(m, capability) for m in catalog.MODELS.values() if m.supports_rerank)

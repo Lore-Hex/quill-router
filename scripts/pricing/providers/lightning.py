@@ -25,7 +25,6 @@ cache hits."
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -42,6 +41,7 @@ from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import positive_int
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import (
     PROVIDER_INCIDENT_HOLD_REASONS,
     THIRD_PARTY_PASSTHROUGH_HOLD_REASON,
@@ -50,14 +50,7 @@ from trusted_router.provider_contracts import (
 
 SLUG = "lightning"
 URL = "https://lightning.ai/api/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "lightning.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "lightning.json"
 
 EXPECTED_MODELS = [
     # gemma-4 is the headline model in this batch; if the parser

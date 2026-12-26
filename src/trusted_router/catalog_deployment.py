@@ -23,6 +23,7 @@ from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
     CREDENTIAL_GATEWAY_REGIONS,
+    DECISION_MODELS_PROVIDERS,
     DEEPINFRA_ADDITIONAL_AUDIO,
     DEEPINFRA_RERANK_ADDITIONS,
     DEEPINFRA_TTS_NATIVE,
@@ -216,8 +217,9 @@ def apply_gateway_admission_holds(
         runtime_unavailable = (
             (endpoint.provider in {
                 "maple", "confidential-ai", "friendli", "phala", "inceptron", "wandb", "thinkingmachines",
+                "chutes",
             } or bedrock_runtime or google_decision
-             or tinfoil_scoped or xai_image
+             or tinfoil_scoped or xai_image or endpoint.provider in DECISION_MODELS_PROVIDERS
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio or route in USAGE_TRAILER_ROUTES
              or endpoint.model_id == PEANUT_ID or endpoint.model_id in SYSTEM_ONE_ROUTES
              or endpoint.model_id == HY_IMAGE or endpoint.model_id in GOOGLE_SQUARE_IMAGES

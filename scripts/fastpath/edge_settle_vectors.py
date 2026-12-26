@@ -71,7 +71,11 @@ from trusted_router.services.async_settle import (  # noqa: E402
     Runtime,
     sign_ticket,
 )
-from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document  # noqa: E402
+from trusted_router.stage_d import (  # noqa: E402
+    NOT_STREAMING_SNAPSHOT_REASON,
+    canonical_pricing_snapshot,
+    endpoint_pricing_document,
+)
 from trusted_router.storage_codec import json_body  # noqa: E402
 from trusted_router.storage_gcp_request_records import (  # noqa: E402
     AUTHORIZATION_READ_TYPED_COLUMNS,
@@ -2130,6 +2134,27 @@ def _good_cases() -> list[dict[str, Any]]:
         )
     )
 
+    # 33. Leased non-streaming row with frozen prices and lease_mark="settle".
+    a_not_streaming = _auth(
+        "gwa-edge-leased-not-streaming",
+        stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
+        lease_mark="settle",
+        region="us-central1",
+        requested_model_id=MODEL_ID,
+    )
+    out.append(
+        _run_case(
+            "leased_not_streaming_chat",
+            db_row=_db_row_from_auth(a_not_streaming),
+            ticket_auth=a_not_streaming,
+            snapshot=base_snap,
+            selected_endpoint=ENDPOINT_ID,
+            raw_usage=std_usage,
+            route_type="chat.completions",
+            streamed=False,
+        )
+    )
+
     return out
 
 
@@ -3008,6 +3033,18 @@ def _refused_cases() -> list[dict[str, Any]]:
         reason="body",
         rule="intent:model_id_over_128",
         status=400,
+    )
+
+    # A leased non-streaming row never carries the second heartbeat mark.
+    refuse(
+        "refuse_leased_not_streaming_second_mark",
+        db_row=row_with(
+            payload=mut_payload({"stage_d_reason": NOT_STREAMING_SNAPSHOT_REASON, "lease_mark": "settle,hb"}),
+            cols={"lease_mark": "settle,hb"},
+        ),
+        reason="not_as_written",
+        rule="not_admitted_so:lease_mark_not_streaming_second_mark",
+        status=503,
     )
 
     return out

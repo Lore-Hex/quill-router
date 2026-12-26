@@ -40,8 +40,9 @@ Source: https://openrouter.ai/docs/guides/best-practices/prompt-caching
 `budget_strict` is an immutable creation-time API-key flag, default false.
 Strict keys use one key counter and include outstanding estimates in each
 enforced UTC window. GCP performs a single
-conditional counter update followed by a locked point read in the same credit
-reservation transaction. PostgreSQL uses a conditional update with transaction
+conditional counter update in the same credit reservation transaction, as that
+transaction's last call, and the update returns the row it wrote; a refusal
+reads the row to name the window. PostgreSQL uses a conditional update with transaction
 retries. Existing settlement and refund paths release each recorded key hold.
 In-flight holds continue to count across window resets.
 

@@ -200,6 +200,7 @@ def test_full_and_default_lists_revalidate_with_their_own_validators(
     )
 
 
+@pytest.mark.live_catalog
 def test_filtered_lists_apply_the_same_projection(client: TestClient) -> None:
     full_rows = client.get("/v1/models?include=endpoints", headers=IDENTITY).json()["data"]
     filtered = client.get("/v1/models?open_weights=true")
@@ -254,6 +255,7 @@ def unthrottled_client(test_settings: Settings) -> TestClient:
     return TestClient(create_app(settings, init_observability=False))
 
 
+@pytest.mark.live_catalog
 def test_public_endpoints_route_serves_every_listed_route_without_a_key(
     unthrottled_client: TestClient,
 ) -> None:

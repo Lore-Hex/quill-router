@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
@@ -22,6 +21,7 @@ from scripts.pricing.providers._direct_openai import (
     DirectOpenAIProvider,
     DirectOpenAIProviderSpec,
 )
+from trusted_router import refreshed_data
 
 SLUG = "scaleway"
 BASE_URL = "https://api.scaleway.ai/v1"
@@ -33,10 +33,7 @@ PRICING_URL = "https://api.scaleway.com/product-catalog/v2alpha1/public-catalog/
 PRICING_QUERY = {"product_types": "generative_apis", "page_size": 500}
 PRICING_REGION = "fr-par"
 MAX_PRICING_PAGES = 10
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src/trusted_router/data/provider_models/scaleway.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "scaleway.json"
 MANIFEST_STALE_FALLBACK = True
 
 MODEL_MAP = {

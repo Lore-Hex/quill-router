@@ -8,7 +8,6 @@ import os
 import re
 import unicodedata
 from decimal import Decimal
-from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -16,14 +15,13 @@ from bs4 import BeautifulSoup
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import apply_canary_results, write_discovered_chat_manifest
+from trusted_router import refreshed_data
 
 SLUG = "scaledown"
 BASE_URL = "https://api.scaledown.xyz"
 URL = "https://scaledown.ai/llms.txt"
 PRICING_URL = "https://scaledown.ai/#pricing"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/scaledown.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "scaledown.json"
 MANIFEST_STALE_FALLBACK = True
 
 # Native paths are necessary: /v1/models and /v1/chat/completions in the docs
@@ -528,53 +526,70 @@ def _valid_result(task: str, payload: object) -> bool:
     )
 
 
+def _canary_passed(client: httpx.Client, key: str, task: str) -> bool:
+    spec = TASKS[task]
+    try:
+        response = client.post(
+            BASE_URL + str(spec["path"]), headers={"x-api-key": key}, json=spec["input"]
+        )
+        return response.status_code == 200 and _valid_result(task, response.json())
+    except (httpx.HTTPError, ValueError):
+        # Never log upstream bodies, keys, or task content.
+        return False
+
+
 def fetch() -> ProviderPricingResult:
     global _ROWS  # noqa: PLW0603
     key = os.environ.get("SCALEDOWN_API_KEY")
     if not key:
         raise RuntimeError("scaledown: SCALEDOWN_API_KEY required for native task canaries")
     price = _input_price(fetch_html(URL), _website_code())
-    rows = {}
-    healthy = set()
+    rows: dict[str, dict] = {}
+    for task, spec in TASKS.items():
+        model_id = f"scaledown/{task}"
+        rows[model_id] = {
+            "id": model_id,
+            "upstream_id": task,
+            "display_name": f"ScaleDown {task.title()}",
+            "model_type": "chat",
+            "context_length": 1_000_000,
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+            "endpoints": ["chat/completions"],
+            "supported_features": ["chat", "completion"],
+            "documentation": {
+                "description": str(spec["description"])
+                + " Input-only billing; no output-token charge.",
+                "input_format": "Send the native task JSON object as the content of one user message. Summarize also accepts plain text. Text only; tools, chat history, response_format, and image blocks are not supported by this adapter.",
+                "output_format": "A JSON object in choices[0].message.content, including native task results. Stream responses deliver the completed result together, not incremental upstream tokens. Usage reports the provider's billable input tokens; completion_tokens is zero.",
+                "example_input": json.dumps(spec["input"], indent=2),
+                "example_output": json.dumps(spec["output"], indent=2),
+            },
+        }
+    healthy: set[str] = set()
+    retry: list[str] = []
     with httpx.Client(timeout=45, follow_redirects=False) as client:
-        for task, spec in TASKS.items():
-            model_id = f"scaledown/{task}"
-            rows[model_id] = {
-                "id": model_id,
-                "upstream_id": task,
-                "display_name": f"ScaleDown {task.title()}",
-                "model_type": "chat",
-                "context_length": 1_000_000,
-                "input_modalities": ["text"],
-                "output_modalities": ["text"],
-                "endpoints": ["chat/completions"],
-                "supported_features": ["chat", "completion"],
-                "documentation": {
-                    "description": str(spec["description"])
-                    + " Input-only billing; no output-token charge.",
-                    "input_format": "Send the native task JSON object as the content of one user message. Summarize also accepts plain text. Text only; tools, chat history, response_format, and image blocks are not supported by this adapter.",
-                    "output_format": "A JSON object in choices[0].message.content, including native task results. Stream responses deliver the completed result together, not incremental upstream tokens. Usage reports the provider's billable input tokens; completion_tokens is zero.",
-                    "example_input": json.dumps(spec["input"], indent=2),
-                    "example_output": json.dumps(spec["output"], indent=2),
-                },
-            }
-            try:
-                response = client.post(
-                    BASE_URL + str(spec["path"]), headers={"x-api-key": key}, json=spec["input"]
-                )
-                if response.status_code == 200 and _valid_result(task, response.json()):
-                    healthy.add(model_id)
-            except (httpx.HTTPError, ValueError):
-                # Never log upstream bodies, keys, or task content.
-                pass
+        for task in TASKS:
+            if _canary_passed(client, key, task):
+                healthy.add(f"scaledown/{task}")
+            else:
+                retry.append(task)
+        # Ask failed tasks a second time after the first round ends so one brief
+        # failure does not take a model off sale.
+        for task in retry:
+            if _canary_passed(client, key, task):
+                healthy.add(f"scaledown/{task}")
     apply_canary_results(rows, checked_model_ids=set(rows), healthy_model_ids=healthy)
     _ROWS = rows
+    note = f"native task canaries: {len(healthy)}/{len(rows)} passed; input-only prices"
+    if retry:
+        note += "; asked twice: " + ", ".join(f"scaledown/{task}" for task in retry)
     return ProviderPricingResult(
         slug=SLUG,
         prices={model_id: price for model_id in rows},
         source="api",
         fetched_url=URL,
-        notes=[f"native task canaries: {len(healthy)}/{len(rows)} passed; input-only prices"],
+        notes=[note],
     )
 
 

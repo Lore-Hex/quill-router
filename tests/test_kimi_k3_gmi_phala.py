@@ -14,6 +14,7 @@ from tests.pinned_manifests import (
     serve_manifest_rows,
 )
 from tests.provider_holds import assert_still_served
+from trusted_router import refreshed_data
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, model_open_weights
 from trusted_router.catalog_data import PRIVACY_TIER_STANDARD, ModelEndpoint
 from trusted_router.catalog_privacy import (
@@ -304,14 +305,10 @@ def test_gmi_serves_its_verified_kimi_k3_and_hy4_preview() -> None:
     assert_still_served(f"{HY4_PREVIEW}@gmi/prepaid")
 
 
+@pytest.mark.live_catalog
 def test_every_gmi_prepaid_route_is_billed_from_provider_list_price() -> None:
     manifest_path = (
-        Path(__file__).parents[1]
-        / "src"
-        / "trusted_router"
-        / "data"
-        / "provider_models"
-        / "gmi.json"
+        refreshed_data.PROVIDER_MODELS / "gmi.json"
     )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     price_scale = _provider_manifest_price_scale(manifest)
@@ -369,6 +366,7 @@ def test_phala_glm_52_pass_through_is_standard_not_confidential() -> None:
     assert endpoint_e2ee(endpoint) is False
 
 
+@pytest.mark.live_catalog
 def test_phala_glm_53_pass_through_is_standard_not_confidential() -> None:
     # Privacy classification stays correct even while the dispatch route is held.
     assert "z-ai/glm-5.3-flash@phala/prepaid" not in MODEL_ENDPOINTS

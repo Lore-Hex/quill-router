@@ -8,11 +8,13 @@ own per-workload rules.
 _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
 PROVIDER_REGIONS = dict.fromkeys(
     ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research",
-     "hetzner", "lithosai", "onton", "stealth", "general-reasoning"), _GCP,
+     "hetzner", "lithosai", "onton", "stealth", "general-reasoning",
+     "river", "subquadratic"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
 CREDENTIAL_REGIONS = {
-    (slug, "Credits"): _GCP for slug in ("friendli", "phala", "inceptron", "wandb", "thinkingmachines")
+    (slug, "Credits"): _GCP
+    for slug in ("friendli", "phala", "inceptron", "wandb", "thinkingmachines", "chutes")
 }
 _GCP_ROUTES = {
     ("atlas-cloud", "midjourney/niji-8"),
@@ -132,6 +134,7 @@ _GCP_ROUTES = {
     ("regolo", "cloudflare/clef-flash"),
     ("scaledown", "scaledown/toolcall"),
     ("siliconflow", "jaredpalmer/kev-4b"),
+    ("subquadratic", "subquadratic/subq-snap-1.3"),
     ("tencent", "tencent/hy-image-v3.5-preview"),
     ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
     ("tinfoil", "thinkingmachines/inkling-2-small"),
@@ -154,10 +157,17 @@ MODEL_REGIONS = {
 }
 
 
+def reviewed_regions(provider: str, model: str) -> frozenset[str] | None:
+    regions = MODEL_REGIONS.get((provider, model), PROVIDER_REGIONS.get(provider))
+    if regions is None and provider in {"decisionmodelsio", "decisionmodelsio-eu"}:
+        # Gateways outside GCP know only this provider's s1- names.
+        return None if model.startswith(f"{provider}/s1-") else _GCP
+    return regions
+
+
 def requires_explicit_origin(provider: str, model: str, usage_type: str) -> bool:
     return (
         provider in {"amazon-bedrock", "maple"}
         or (provider, usage_type) in CREDENTIAL_REGIONS
-        or provider in PROVIDER_REGIONS
-        or (provider, model) in MODEL_REGIONS
+        or reviewed_regions(provider, model) is not None
     )

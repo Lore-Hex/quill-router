@@ -248,6 +248,34 @@ def test_the_gzip_limit_has_room_for_the_json_limit_at_the_measured_ratio():
     assert runtime.MAX_STATE_BYTES * 40 / 135.5 < runtime.MAX_COMPRESSED_BYTES
 
 
+def test_the_index_has_room_for_the_row_limits_with_every_visitor_another_one():
+    """Each event and usage row has a hash, and so has each visitor's journey."""
+    from scripts.axiom_growth import checkpoint_index
+
+    assert 2 * runtime.MAX_EVENTS + runtime.MAX_DAILY <= checkpoint_index.MAX_HASHES
+
+
+def test_the_bench_runs_the_workers_own_cycle_and_limits(monkeypatch, tmp_path):
+    from scripts.axiom_growth import checkpoint_bench as bench
+    from scripts.axiom_growth import gateway_attempts
+
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
+    monkeypatch.setattr(gateway_attempts, 'collect', bench.no_audits)
+    path = tmp_path / 'state.json.gz'
+    bench.make(path, 400, 60, 4)
+    before = path.read_bytes()
+    receipt = bench.run(path)
+    # 100 visitors with a journey each; then 180 new ones, each with an event and a journey.
+    assert (receipt['event_rows'], receipt['usage_rows'], receipt['projections']) == (580, 60, 920)
+    assert (receipt['changed_rows'], receipt['sent_rows']) == (360, 361)
+    assert receipt['compressed_bytes'] == path.stat().st_size and path.read_bytes() != before
+    path.write_bytes(before)
+    monkeypatch.setattr(runtime, 'MAX_EVENTS', 579)
+    with pytest.raises(ValueError, match='State bound reached'):
+        bench.run(path)
+    assert path.read_bytes() == before
+
+
 def test_a_checkpoint_of_exactly_the_gzip_limit_is_written_and_read(monkeypatch):
     value = {'events': [{'event_id': content_hash({'n': n})} for n in range(2000)], 'daily': [], 'hashes': {}}
     packed, _ = runtime.pack_checkpoint(value)

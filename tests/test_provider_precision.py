@@ -56,14 +56,18 @@ def _serve_reviewed_routes(monkeypatch, model_id: str) -> None:
     bypass_catalog_caches(monkeypatch)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("record", _records(), ids=lambda r: f"{r.provider}/{r.model_id}")
-def test_reviewed_precision_exactly_matches_catalog_and_has_pinned_sources(record) -> None:
-    # A reviewed route the catalog serves carries exactly the reviewed upstream
-    # ID; one its provider no longer lists is simply not in the catalog.
+def test_a_reviewed_route_on_sale_carries_the_reviewed_upstream_id(record) -> None:
+    # One its provider no longer lists is simply not in the catalog.
     endpoint = _endpoint(record.provider, record.model_id)
     if endpoint is not None:
         assert endpoint.upstream_id == record.upstream_id
         assert endpoint_precision(endpoint) == record
+
+
+@pytest.mark.parametrize("record", _records(), ids=lambda r: f"{r.provider}/{r.model_id}")
+def test_reviewed_precision_is_exact_and_has_pinned_sources(record) -> None:
     assert endpoint_precision(_reviewed_endpoint(record.provider, record.model_id)) == record
     assert record.reviewed_on >= date(2026, 9, 27)
     assert record.runtime_verified is False

@@ -244,16 +244,19 @@ def test_the_cases_name_their_snapshot_and_policy() -> None:
     # policy adds as the publisher would: the edge's streams
     # (docs/design/fast-admission-streams.md section 5.4) with the
     # async-settle object whose typed_records is Stage D's settlement backend.
-    # A stream's ceiling beside its hold (section 12.4, PR 4) is the third, and
+    # A stream's ceiling beside its hold (section 12.4, PR 4) is the third,
+    # whether a strict key with no limit may stream on a lease
+    # (docs/design/fast-admission-e2-strict-keys.md section 10) the fourth, and
     # whose settles are marked (docs/design/fast-admission-terminals.md section
     # 4.1) the last.
-    optional = {"fastpath_edge_streams", "async_settle", "fastpath_stream_ceiling",
+    optional = {"fastpath_edge_streams", "async_settle", "fastpath_stream_ceiling", "fastpath_strict_streams",
                 "fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent",
                 "fastpath_heartbeat_mark_workspaces", "fastpath_heartbeat_mark_percent"}
     for case in vectors["cases"]:
         assert set(case["policy_patch"]) <= set(policy) | optional, case["name"]
         assert case["policy_patch"].get("fastpath_edge_streams", True) is True, case["name"]
         assert case["policy_patch"].get("fastpath_stream_ceiling", True) is True, case["name"]
+        assert case["policy_patch"].get("fastpath_strict_streams", True) is True, case["name"]
         effective = {**policy, **case["policy_patch"]}
         assert effective["issued_at"] * 1_000_000 < case["at_us"] < effective["not_after"] * 1_000_000, case["name"]
         assert case["labels"] == sorted(case["labels"]), case["name"]
@@ -463,6 +466,19 @@ def test_the_strict_key_cases_record_pythons_strict_path() -> None:
     assert sharded["expect"]["reason"] == "key.budget_strict"
     assert sharded["expect"]["python"] == {"leased": False, "status": 500, "type": None}
     assert sharded["key_limit_row"] == limitless["key_limit_row"] and "shadow" not in sharded["expect"]
+    # Section 10: the same key's stream, with fastpath_strict_streams and
+    # without it. Python never leases it; with the switch its 200 and row are a
+    # Stage D stream's, its frozen prices among them.
+    for name, reason in (("stream", "ok"), ("stream_disabled", "stage_d_disabled")):
+        streamed = cases[f"pass:key.budget_strict:{name}"]
+        assert ("fastpath_strict_streams" in streamed["policy_patch"]) is (reason == "ok")
+        assert streamed["expect"]["python"]["leased"] is False
+        stage_d = json.loads(streamed["expect"]["shadow"]["response"])["data"]["stage_d"]
+        assert (stage_d["reason"], stage_d["eligible"]) == (reason, reason == "ok")
+        row = streamed["expect"]["shadow"]["authorization_row"]
+        assert json.loads(row["payload"])["stage_d_reason"] == reason
+        assert (row["pricing_snapshot"] is not None) is (reason == "ok") is (row["heartbeat_seq"] == 0)
+        assert streamed["key_limit_row"] == limitless["key_limit_row"]
     capped = cases["pass:key.key_cap:strict"]
     assert capped["expect"]["reason"] == "key.key_cap" and capped["key_limit_row"]["limit_micro"] == 10_000_000
     # Only strict keys carry the row.
@@ -964,7 +980,7 @@ def test_every_async_case_has_the_shape_its_name_claims() -> None:
         else:
             assert _shape(python["response"]) == claimed, name
     assert seen["B"] >= 10 and seen["A"] >= 12 and seen["none"] >= 8, seen
-    assert edge_ticketed == 8 and seen["C"] == 5 + edge_ticketed, seen
+    assert edge_ticketed == 11 and seen["C"] == 5 + edge_ticketed, seen
     assert seen["affinity.warm_A.cold_B"] == 1, seen
 
 
@@ -1013,6 +1029,8 @@ def test_the_async_header_carries_pythons_sets_snapshot_and_policy() -> None:
         # cases carry it or its workspace list.
         assert effective.get("edge_tickets", False) is edge_tickets, name
         assert ("edge_ticket_workspaces" in effective) is (":edge_tickets:listed" in name), name
+        # So is the image member: true or absent, in its own cases alone.
+        assert effective.get("image_input", False) is (":image_input" in name), name
         if edge_tickets:
             # Admission on with the edge asking for the ticket: the case
             # records Python's own signed shape C once, in the 200 alone.
@@ -1104,7 +1122,7 @@ def test_the_async_header_carries_pythons_sets_snapshot_and_policy() -> None:
             assert case["expect"]["outcome"] == "answer" and case["expect"]["async_shape"] in ("A", "B"), name
             data = json.loads(case["expect"]["response"])["data"]
             assert data["async_eligible"] is False, name
-    assert named == 1 and other == 3 and excluded == 4 and ticketed == 8 and leased == 11
+    assert named == 1 and other == 3 and excluded == 4 and ticketed == 11 and leased == 11
     # The edge's async switch off is a pass with Python's admission-off answer.
     (off,) = [case for case in vectors["cases"] if case["expect"].get("reason") == "async.off"
               and ":leased" not in case["name"]]
@@ -1273,7 +1291,23 @@ def test_an_eligible_ticket_carries_the_requests_nonce() -> None:
         else:
             assert "invocation_nonce" not in data, case["name"]
     assert eligible == ["answer:async.C:edge_tickets:eligible", "answer:async.C:edge_tickets:eligible:read_back",
-                        "answer:async.C:edge_tickets:eligible:stream"]
+                        "answer:async.C:edge_tickets:eligible:stream",
+                        "answer:async.C:edge_tickets:image_input:eligible",
+                        "answer:async.C:edge_tickets:image_input:eligible:stream"]
+
+
+def test_the_image_setting_changes_an_answers_async_members_alone() -> None:
+    """The same request with an image, with async_settle_image_input off and
+    on: Python's 200 is the same but for its ids, its timing and the members
+    of async settle, so its models, prices and hold are the same."""
+    by_name = {case["name"]: case for case in _load(ASYNC_CASES)["cases"]}
+    off = by_name["answer:async.A:input_modalities:text+image"]
+    on = by_name["answer:async.B:image_input:text+image"]
+    assert json.loads(off["request"]["body"]) == json.loads(on["request"]["body"])
+    before, after = (json.loads(case["expect"]["response"])["data"] for case in (off, on))
+    per_request = {"authorization_id", "generation_id", "credit_reservation_id", "timing"}
+    differing = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
+    assert differing - per_request == {"billing_snapshot", "billing_snapshot_hash"}
 
 
 def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
@@ -1284,7 +1318,7 @@ def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
     by_name = {case["name"]: case for case in _load(ASYNC_CASES)["cases"]}
     plain = json.loads(by_name["answer:async.B:single:openai/gpt-4.1"]["expect"]["response"])["data"]
     streamed_bodies = [case for case in by_name.values() if json.loads(case["request"]["body"]).get("stream") is True]
-    assert len(streamed_bodies) == 15
+    assert len(streamed_bodies) == 16
     # And for a leased answer's stream (G15 "Leased answers"): Python's
     # leased answer to it in a workspace admission covers is the same.
     for name in ("answer:async.B:stream", "pass:body.stream:async.B:member_absent", "answer:async.B:leased:stream",

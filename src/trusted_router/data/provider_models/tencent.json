@@ -488,7 +488,7 @@
       "replacement_model_id": "tencent/hy4-flash",
       "context_length": 262144,
       "created": 1783296000,
-      "routable": true,
+      "routable": false,
       "supported_features": [
         "function-calling",
         "json-mode",
@@ -498,7 +498,9 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 132000,
       "output_token_price_per_m": 528000,
-      "cached_input_token_price_per_m": 33000
+      "cached_input_token_price_per_m": 33000,
+      "missing_since": "2026-12-26",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Hy4",
@@ -812,7 +814,7 @@
       "cached_input_token_price_per_m": 15000
     },
     {
-      "display_name": "Hy4 flash",
+      "display_name": "Hy4.1 flash",
       "title": "hy4-flash",
       "model_type": "chat",
       "input_modalities": [
@@ -830,7 +832,7 @@
       "upstream_id": "hy4-flash",
       "context_length": 1048576,
       "max_output_tokens": 65536,
-      "created": 1794787200,
+      "created": 1798070400,
       "routable": false,
       "routable_reason": "provider-canary-failed",
       "supported_features": [
@@ -976,7 +978,7 @@
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
   "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
-  "generated_at": "2026-12-15T08:38:03Z",
+  "generated_at": "2026-12-26T20:45:50Z",
   "price_scale": "microdollars_per_million",
   "model_count": 32
 }

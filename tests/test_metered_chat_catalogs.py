@@ -128,6 +128,7 @@ def test_do_not_merge_distinct_native_tariffs():
     assert len({public_id("inference-net", row["id"]) for row in rows}) == 2
 
 
+@pytest.mark.live_catalog
 def test_standard_credits_only():
     from trusted_router.catalog import MODEL_ENDPOINTS
     from trusted_router.catalog_data import PROVIDERS

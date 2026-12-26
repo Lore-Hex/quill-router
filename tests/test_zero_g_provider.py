@@ -14,7 +14,7 @@ from scripts.pricing.refresh import (
     PROVIDER_SLUGS,
 )
 from tests import catalog_vehicles
-from trusted_router import catalog_ingest
+from trusted_router import catalog_ingest, refreshed_data
 from trusted_router.catalog import PROVIDERS
 from trusted_router.catalog_data import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
@@ -358,8 +358,7 @@ def test_zero_g_catalog_and_local_adapter_request_private_tee_without_e2ee() -> 
     assert default_provider_secret_ref("zero-g") == "env://ZERO_G_API_KEY"
 
     manifest_path = (
-        Path(__file__).resolve().parents[1]
-        / "src/trusted_router/data/provider_models/zero-g.json"
+        refreshed_data.PROVIDER_MODELS / "zero-g.json"
     )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     routable_rows = {

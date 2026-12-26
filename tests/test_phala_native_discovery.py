@@ -202,6 +202,7 @@ def test_phala_invalid_or_unpriced_feed_cannot_replace_good_catalog(
     assert phala._DISCOVERED_MANIFEST_ROWS == {}
 
 
+@pytest.mark.live_catalog
 def test_phala_audit_and_committed_manifest_use_same_first_party_source() -> None:
     discovery = next(
         entry

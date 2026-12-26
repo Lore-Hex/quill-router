@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -11,12 +10,13 @@ from bs4 import BeautifulSoup
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_catalog_json, fetch_html
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.providers._reviewed_catalog import usd_per_million
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import RELIC_MODEL, RELIC_NATIVE
 
 SLUG = "general-reasoning"
 URL = "https://api.gr.inc/v1/models"
 PRICING_URL = "https://www.gr.inc/releases/relic"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/general-reasoning.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "general-reasoning.json"
 MANIFEST_STALE_FALLBACK = True
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}
@@ -93,6 +93,6 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         raise RuntimeError("general-reasoning: fetch must succeed before publication")
     return write_discovered_chat_manifest(
         result, manifest_path=MANIFEST_PATH, discovered_rows=_DISCOVERED_ROWS,
-        source_url=URL, pricing_source_url=PRICING_URL, hold_tier_removal=True,
+        source_url=URL, pricing_source_url=PRICING_URL,
         operator_hold_reasons={mid: "review-pending" for mid in _DISCOVERED_ROWS if mid != RELIC_MODEL},
     )

@@ -9,7 +9,6 @@ import os
 import re
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from io import BytesIO
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -24,6 +23,7 @@ from scripts.pricing.manifest import (
     models_requiring_canary,
     write_discovered_chat_manifest,
 )
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import FAL_JPEG_IMAGES, FAL_KONTEXT_IMAGES, FAL_SQUARE_IMAGES
 
 SLUG = "fal"
@@ -42,9 +42,7 @@ H3_MAX_TEXT_CATALOG_URL = f"{CATALOG_URL}?endpoint_id=minimax%2Fh3-max%2Ftext-to
 H3_MAX_IMAGE_CATALOG_URL = f"{CATALOG_URL}?endpoint_id=minimax%2Fh3-max%2Fimage-to-video"
 PRICING_URL = f"{API_BASE}/models/pricing?endpoint_id=fal-ai%2Fflux%2Fschnell"
 H3_MAX_PRICING_URL = "https://fal.ai/models/minimax/h3-max/text-to-video"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/fal.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "fal.json"
 INCLUDE_IN_PRICE_INDEX = False
 MANIFEST_STALE_FALLBACK = True
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}

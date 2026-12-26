@@ -523,6 +523,53 @@ def test_flash_1214_qualification_is_independent_of_retired_ergo(monkeypatch, tm
     assert not rows["amazon/ergo"]["routable"]
 
 
+def _pages_of_december_26():
+    return {
+        maple.MODEL_DOCS_URL: (FIXTURE_DIR / "maple_proxy_models_2026-12-26.html").read_text(encoding="utf-8"),
+        maple.PRICING_URL: (FIXTURE_DIR / "maple_pricing_2026-12-26.html").read_text(encoding="utf-8"),
+    }
+
+
+PLAN_NOTE = "Max &amp; Max+ models require a Maple Max or Max+ plan."
+
+
+def test_the_fast_row_for_max_plans_is_priced_and_stays_held(monkeypatch, tmp_path):
+    # Held from 2026-12-23: the page gained a Fast row for Maple's Max plans
+    # and a sentence on what its two labels mean.
+    monkeypatch.setattr(maple, "MANIFEST_PATH", tmp_path / "maple.json")
+    monkeypatch.setattr(maple, "_DISCOVERED", {})
+    pages = _pages_of_december_26()
+    monkeypatch.setattr(maple, "fetch_html", pages.__getitem__)
+    result = maple.fetch()
+    maple.write_provider_manifest(result)
+    rows = {row["id"]: row for row in json.loads(maple.MANIFEST_PATH.read_text())["models"]}
+    fast = rows["deepseek/deepseek-v4.1-flash-1214-fast"]
+    assert fast["upstream_id"] == "deepseek-v4-1-flash-1214-fast"
+    assert fast["routable"] is False and fast["routable_reason"] == "attested-enclave-qualification-pending"
+    assert (fast["input_token_price_per_m"], fast["cached_input_token_price_per_m"], fast["output_token_price_per_m"]) == (
+        1_200_000, 56_000, 6_400_000)
+    # What is on sale keeps its own rates.
+    assert result.prices["deepseek/deepseek-v4.1-flash-1214"] == ModelPrice(150_000, 800_000, prompt_cached_micro_per_m=7_000)
+    assert result.prices[maple.MAPLE_UNCENSORED_1214_MODEL_ID] == ModelPrice(300_000, 1_600_000, prompt_cached_micro_per_m=14_000)
+    assert len(result.prices) == 12
+
+
+@pytest.mark.parametrize("before,after", [
+    (PLAN_NOTE, "Max &amp; Max+ models are billed at twice these rates."),
+    (PLAN_NOTE, PLAN_NOTE + " Cached input is billed per 1,000 cached-input tokens."),
+    ("whose availability and rates may change.", "whose rates double at peak times."),
+    # The labels on a row that is on sale, and off the Fast row.
+    ("DeepSeek V4.1 Flash 1214 Uncensored", "DeepSeek V4.1 Flash 1214 Uncensored Experimental Max &amp; Max+"),
+    ("Experimental", "Early"),
+])
+def test_other_words_about_plans_or_labels_are_refused(before, after):
+    page = _pages_of_december_26()[maple.PRICING_URL]
+    maple.verify_pricing_page(page)
+    assert before in page
+    with pytest.raises(RuntimeError, match=PIN_REFUSAL):
+        maple.verify_pricing_page(page.replace(before, after, 1))
+
+
 def test_a_price_value_change_alone_still_parses(monkeypatch, tmp_path):
     # The pin never blocks a price change: a current rate, a struck previous
     # rate, and a standard-input dash that becomes a cached rate.

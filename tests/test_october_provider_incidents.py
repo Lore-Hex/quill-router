@@ -28,6 +28,7 @@ def test_perplexity_billing_hold_survives_fresh_catalog_discovery(
     }
 
 
+@pytest.mark.live_catalog
 def test_perplexity_stays_visible_without_managed_billing_routes() -> None:
     from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS, provider_to_openrouter_shape
 

@@ -12,7 +12,6 @@ from __future__ import annotations
 import os
 import re
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -33,6 +32,7 @@ from scripts.pricing.model_ids import (
     price_aliases_for_versioned_families,
 )
 from scripts.pricing.openai_catalog import discover_available_priced_chat_catalog
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214, FIREWORKS_NATIVE_PROTOCOLS
 from trusted_router.provider_lifecycle import provider_model_retired
 
@@ -44,14 +44,7 @@ GLM53_FLASH_URL = "https://app.fireworks.ai/models/fireworks/glm-5p3-flash"
 M31_FLASH_PRICING_URL = "https://app.fireworks.ai/models/fireworks/minimax-m3p1-flash"
 FLASH_1214_URL = "https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214"
 NATIVE_SEARCH_DOC = "https://docs.fireworks.ai/guides/querying-embeddings-models.md"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "fireworks.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "fireworks.json"
 
 EXPECTED_MODELS = [
     "moonshotai/kimi-k3",

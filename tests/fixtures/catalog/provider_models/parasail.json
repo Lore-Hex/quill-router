@@ -1,0 +1,324 @@
+{
+  "_about": "Provider-native supplement for Parasail models live ahead of the shared snapshot. Prices refreshed hourly from the public pricing page (www.parasail.io/pricing); model liveness gated on api.parasail.io/v1/models.",
+  "provider": "parasail",
+  "source": "https://www.parasail.io/pricing",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "model_count": 12,
+  "models": [
+    {
+      "id": "minimax/minimax-m3.1-flash",
+      "upstream_id": "MiniMaxAI/MiniMax-M3.1-Flash",
+      "display_name": "Parasail MiniMax M3.1 Flash",
+      "title": "minimax/minimax-m3.1-flash",
+      "context_length": 1000000,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 15000,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1
+    },
+    {
+      "id": "z-ai/glm-5.2",
+      "upstream_id": "parasail-glm-52",
+      "display_name": "Parasail GLM 5.2",
+      "title": "z-ai/glm-5.2",
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1
+    },
+    {
+      "id": "qwen/qwen3.5-397b-a17b",
+      "upstream_id": "parasail-qwen35-397b-a17b",
+      "display_name": "Parasail Qwen3.5 397B A17B",
+      "title": "qwen/qwen3.5-397b-a17b",
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 3600000,
+      "cached_input_token_price_per_m": 300000,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1
+    },
+    {
+      "id": "minimax/minimax-m3",
+      "upstream_id": "parasail-minimax-m3",
+      "display_name": "Parasail MiniMax M3",
+      "title": "minimax/minimax-m3",
+      "context_length": 1048576,
+      "max_output_tokens": 65536,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 60000
+    },
+    {
+      "id": "moonshotai/kimi-k2.7-code",
+      "upstream_id": "parasail-kimi-k27-code",
+      "display_name": "Parasail Kimi K2.7 Code",
+      "title": "moonshotai/kimi-k2.7-code",
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "input_token_price_per_m": 750000,
+      "output_token_price_per_m": 3500000,
+      "cached_input_token_price_per_m": 160000,
+      "missing_since": "2026-08-30",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "z-ai/glm-5.3-flash",
+      "upstream_id": "zai-org/GLM-5.3-Flash",
+      "display_name": "Parasail GLM 5.3 Flash",
+      "title": "z-ai/glm-5.3-flash",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
+      "id": "z-ai/glm-5.3",
+      "upstream_id": "parasail-glm-53",
+      "display_name": "Parasail GLM 5.3",
+      "title": "z-ai/glm-5.3",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "display_name": "Parasail DeepSeek V4.1 Flash 1214",
+      "title": "deepseek/deepseek-v4.1-flash-1214",
+      "context_length": 1048576,
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "id": "z-ai/glm-5.3-fast",
+      "upstream_id": "zai-org/GLM-5.3-fast",
+      "display_name": "Parasail GLM 5.3 Fast",
+      "title": "z-ai/glm-5.3-fast",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-15"
+    },
+    {
+      "id": "z-ai/glm-5.3-flash-fast",
+      "upstream_id": "zai-org/GLM-5.3-Flash-fast",
+      "display_name": "Parasail GLM 5.3 Flash Fast",
+      "title": "z-ai/glm-5.3-flash-fast",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-15"
+    },
+    {
+      "display_name": "Skyfall 36B v2",
+      "title": "thedrummer/skyfall-36b-v2",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "thedrummer/skyfall-36b-v2",
+      "upstream_id": "TheDrummer/Skyfall-36B-v2",
+      "context_length": 32768,
+      "routable": true,
+      "input_token_price_per_m": 550000,
+      "output_token_price_per_m": 800000,
+      "cached_input_token_price_per_m": 250000
+    },
+    {
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "zai-org/GLM-5.4",
+      "display_name": "Parasail GLM 5.4",
+      "title": "z-ai/glm-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
+    }
+  ]
+}

@@ -731,3 +731,26 @@ def test_remediator_real_failure_still_surfaces_and_frees_the_slot(
                 slot,
             )
         )
+
+
+def test_a_run_cancelled_before_it_starts_frees_its_slot_and_is_no_failure(
+    background_runs: Any, caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def never_started() -> dict[str, Any]:
+        raise AssertionError("cancelled before its first line")
+
+    async def scenario() -> None:
+        free = threading.BoundedSemaphore(1)
+        assert free.acquire(blocking=False)
+        slot = synthetic_routes._HeldOperationSlot(free)  # noqa: SLF001
+        task = asyncio.ensure_future(never_started())
+        synthetic_routes._BACKGROUND_RUNS.add(task)  # noqa: SLF001
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        synthetic_routes._background_run_done(task, slot)  # noqa: SLF001
+        assert free.acquire(blocking=False)
+        assert task not in synthetic_routes._BACKGROUND_RUNS  # noqa: SLF001
+
+    asyncio.run(scenario())
+    assert "synthetic.background_run_failed" not in caplog.text

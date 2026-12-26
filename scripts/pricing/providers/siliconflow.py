@@ -15,7 +15,6 @@ import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -34,6 +33,7 @@ from scripts.pricing.model_ids import (
     price_aliases_for_versioned_families,
     remember_upstream_id,
 )
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import KEV_DECISION, KEV_NATIVE
 
 SLUG = "siliconflow"
@@ -41,14 +41,7 @@ URL = "https://www.siliconflow.com/models"
 MODELS_URL = "https://api.siliconflow.com/v1/models"
 KEV_CARD = f"{URL}/kev-4b"
 KEV_METER = "https://docs.siliconflow.com/en/api-reference/systemone/create-systemone.md"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "siliconflow.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "siliconflow.json"
 
 EXPECTED_MODELS: list[str] = []  # parser tolerant of upstream renames
 UPSTREAM_ID_MAP: dict[str, str] = {}

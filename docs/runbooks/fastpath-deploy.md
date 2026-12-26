@@ -1091,6 +1091,10 @@ except ValueError:
 ) || exit $?
 ```
 
+The three reads of the journal below take us-central1's nodes alone, by their
+zone. Those are the nodes that the balancer sends to and that `--nodes` names.
+In the span that it judges the gate refuses a line of any other node.
+
 Journal read covering `S - 5 minutes` through `E + 3 minutes` (or through
 `E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read
 without `--compare`), where `S` is
@@ -1107,6 +1111,7 @@ in disjoint windows and pass all files to `--journal` if a long pool approaches
 (
   mkdir -p "$HOME/.tr-settle-weight" || exit 1
   (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND resource.labels.zone:\"us-central1-\"
     AND ((labels.\"unit\"=\"fastpath.service\" AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE=~\"^fastpath[.]settle_differs \")) OR (jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"))
     AND timestamp>=\"${J_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${J_END:-2026-12-22T11:03:00Z}\"" \
     --project=quill-cloud-proxy --limit=100000 --format=json > "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}") || exit 1
@@ -1127,6 +1132,7 @@ on the commit that pinned the release the roll took), and at weights `5`,
 (
   mkdir -p "$HOME/.tr-settle-weight" || exit 1
   (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND resource.labels.zone:\"us-central1-\"
     AND jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"
     AND timestamp>=\"${RESTART_START:-2026-12-22T08:55:00Z}\" AND timestamp<=\"${RESTART_END:-2026-12-22T09:55:00Z}\"" \
     --project=quill-cloud-proxy --limit=100000 --format=json > "$HOME/.tr-settle-weight/restart_journal.json") || exit 1
@@ -1143,6 +1149,7 @@ disjoint windows and pass all files to `--compare` if a long pool approaches
 (
   mkdir -p "$HOME/.tr-settle-weight" || exit 1
   (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND resource.labels.zone:\"us-central1-\"
     AND labels.\"unit\"=\"fastpath.service\"
     AND (jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE=~\"^fastpath[.]settle_differs \")
     AND timestamp>=\"${CMP_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${CMP_END:-2026-12-22T11:07:00Z}\"" \
@@ -1645,7 +1652,8 @@ pass the edge is not compared. It is read no sooner than a quarter of an hour
 after its end, from three things, with the day's own times in place of these. A
 nonzero exit of any read below is a failed read and must not be treated as whole.
 
-What the nodes said, from twelve minutes before the day to twelve after it, since
+What the nodes said, us-central1's alone, as in the gate's reads above, from
+twelve minutes before the day to twelve after it, since
 a difference within ten minutes of either end is of the day and a node writes its
 totals once a minute: each node's totals since its process started (`fastpath edge
 settles total:`), the line of each end of its routing snapshot, and
@@ -1654,6 +1662,7 @@ node's name first and its log timestamp second:
 
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
   AND labels."unit"="fastpath.service"
   AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs " OR jsonPayload.MESSAGE:"fastpath edge snapshot: expired ")
   AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \
@@ -1667,6 +1676,7 @@ before it served anything:
 
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
   AND labels."unit"="fastpath.service"
   AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
   AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \
@@ -2023,13 +2033,12 @@ Before deploying:
   `TR_FASTPATH_EDGE_HEARTBEATS=true` without
   `TR_FASTPATH_MARKED_HEARTBEATS=true` (`src/trusted_router/config.py`), and
   the edge compares only second-marked streams and tells owner refusals apart
-  by the `X-TR-Heartbeat-Refusal-By` header that step 12 turns on. To share
-  step 12's second (all-workspaces) day without adding an extra day
-  (`docs/design/fast-admission-terminals.md`, sections 8 and 8.1), step 13's
-  code and route at weight `100` must be live before step 12's all-workspaces
-  day starts; otherwise step 13's gate takes a window of its own
-  once step 12 covers all eligible workspaces (a single-workspace or 10%
-  pilot does not satisfy step 13's gate).
+  by the `X-TR-Heartbeat-Refusal-By` header that step 12 turns on. Step 13's
+  gate is read in the window of step 12's last size, which marks every
+  workspace that it can (`docs/design/fast-admission-terminals.md`, sections 8
+  and 8.1), if step 13's code and route at weight `100` are live before that
+  size starts; otherwise it takes a window of its own after it. A tenth or a half
+  does not satisfy step 13's gate.
 
 After deploying:
 
@@ -2200,7 +2209,7 @@ What is left out of it, for this route:
 
 The comparison's window for step 14 is one at weight `100` in which step 12 marks
 every workspace that it can, from its start on: within step 12's last size, or
-after it. One workspace or a tenth is not enough, however busy. The synthetic
+after it. A tenth or a half is not enough, however busy. The synthetic
 match, the calendar and the faults have passed on the releases it runs, and
 one that changes the path compared starts them and the window again
 (`docs/design/fast-admission-terminals.md`, section 8.1).
@@ -2209,7 +2218,7 @@ Go on to step 14 (`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
 `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`) only once
 `comparison_day.py --of edge_heartbeat` has exited 0 for such a window (its end
 as `--end`), with nothing paged in it (section 4.6) and none of its latencies
-passed.
+passed ("Answering heartbeats").
 
 ## Turning the edge policy and the decide shadow on
 
@@ -2963,7 +2972,10 @@ with S the start and E the end:
    It exits 0 and prints T (`at`) and the sample: the first after E that is
    less than the time since E, to the fraction of a second. It fails while
    there is none, and refuses an answer that is not whole or is of another
-   project or subscription. No `gap` page is
+   project or subscription. This is us-central1's settle log, the only one that
+   nodes write today. Each region with nodes has its own: another's is read in
+   the same way, with `auditor-REGION` in the query and `--region REGION`, and
+   each has to pass. No `gap` page is
    open, and none of `a record the auditor
    cannot read`, `a record the auditor cannot apply` and `a record of a lease
    the store does not have`: a day or a size with one waits until that lease is
@@ -3170,7 +3182,9 @@ and in this order:
    way back of its own section. Nor does it start with `TR_FASTPATH_EDGE_SETTLES`
    off and `TR_FASTPATH_EDGE_SETTLE_PERCENT` other than `0`, or a workspace in
    `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`: step 11 is stopped before that ("To stop"
-   in "Answering settles"). Then set `TR_FASTPATH_MARKED_SETTLES` to false
+   in "Answering settles"), as step 14 is before the third goes off
+   (`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT`, `TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES`;
+   "To stop" in "Answering heartbeats"). Then set `TR_FASTPATH_MARKED_SETTLES` to false
    in `scripts/deploy/rollout.sh`, and in the two tests that hold it there
    (`test_the_deployed_marks_are_ones_the_settings_start_with` in
    `tests/test_fastpath_lists.py` and
@@ -3383,13 +3397,14 @@ edge does not answer yet.
    secret's name, and one that is there twice, in capitals or not, shows both:
    either is to be taken out first.
 
-**Then the sizes**: a tenth (`10`), and then all (`100`), each by a change of
-`TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`, and of the
-test that holds it (`tests/test_fastpath_lists.py`), and its deploy to every
+**Then the sizes**: a tenth (`10`), and then all (`100`), with a half (`50`)
+between them when the tenth has too few ("A tenth with too few", below), each by
+a change of `TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`, and
+of the test that holds it (`tests/test_fastpath_lists.py`), and its deploy to every
 region. No size is one workspace by name, since this file and that one are
 public. Each has a window of its own, four hours or more of the standing
-comparison (section 8.1 of the design), and all is answered only after the
-tenth's window is closed off.
+comparison (section 8.1 of the design), and no size begins before the window of the
+one before it is closed off.
 
 **A size starts at S.** Every node has logged `fastpath edge policy: poll
 status=200 outcome=installed` with an `issued_at` later than the end of the last
@@ -3403,6 +3418,12 @@ has begun, and every region is brought to one percent before one does ("A deploy
 that ended on the way", below). E is a tenth minute four hours or more after
 S, and is written down before anything is read for it. A window whose numbers in
 2 below are too low gets a later E, and everything is read again for that one.
+
+**A tenth with too few.** It is a tenth of the workspaces, of which a dozen or so
+run on leases, so it can be one of them, and a thousand would take days. A tenth
+that has had a day or more is then read with `--size --tenth` in 2 below. That asks
+for a hundred that the edge answered and for none of the hundredth, and for all else
+as of any size. The next size is a half, and not all, and is read without `--tenth`.
 
 **While a size runs**, look at it each hour, and stop (below) at once when any of
 these is so:
@@ -4181,10 +4202,10 @@ the row refused by one of those rules.
    started within the day is counted from nothing, also one that has its last line
    alone. `scripts/fastpath/comparison_day.py --of heartbeat` reads a day so. That
    day is no gate. Step 12's
-   asks, beside it, that every heartbeat that arrived in its day has its end, and
+   asks, beside it, that every heartbeat that arrived in its window has its end, and
    none ended `failed`; that at least a thousand were compared; and that each stream
    with one that ended `no_verdict`, `decided`, `other_sequence` or `not_asked`
-   ended in its lease's books in time. That gate and what a day needs to count
+   ended in its lease's books in time. That gate and what its window needs to count
    are in `docs/design/fast-admission-terminals.md`, section 8 (step 12) and 8.1,
    and nothing here replaces them.
 
@@ -4258,8 +4279,8 @@ its settles marked; any non-zero percent requires
    `TR_FASTPATH_SETTLE_FOLLOWUPS=true`, and `TR_FASTPATH_EDGE_SETTLES=true` are
    on in every region. Step 8's settle marks already cover any workspace to be
    second-marked (or are at 100 percent before any non-zero heartbeat mark
-   percent). Step 11 (Go answering settles across a tenth and then
-   all, with `TR_FASTPATH_EDGE_SETTLE_PERCENT=100` and both its sizes closed
+   percent). Step 11 (Go answering settles, up to all of them, with
+   `TR_FASTPATH_EDGE_SETTLE_PERCENT=100` and each of its sizes closed
    off) is live and complete before the first second mark (design
    section 8). The control-plane alert `heartbeat_divergence` in
    `infra/fastpath_control_plane_alerts.tf` is applied so both
@@ -4298,7 +4319,7 @@ its settles marked; any non-zero percent requires
    - the synthetic match has passed on the releases being gated (the corpus,
      the calendar including a stream at the reservation's longest life, and the
      faults; design section 8.1);
-   - step 11 is live and its second size is closed off;
+   - step 11 is live and its size of all is closed off;
    - a gate of `heartbeat_rules`, a window of four hours or more or a whole day,
      begun at the S of step 11's size of all or later (never while step 11 is
      still off), has passed under
@@ -4307,10 +4328,13 @@ its settles marked; any non-zero percent requires
      99 percent of timed full records ready and written under 30 seconds, and
      zero `over_2m` and zero `untimed` in `close_off.py windows`).
 
-**Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
-its deploy to every `trusted-router` region: one workspace by name and then a
-tenth (`10`, with the name kept, requiring `TR_FASTPATH_SETTLE_MARK_PERCENT=100`)
-in the first day, and all (`100`) in the second day. At every size, a hundredth
+**Then mark**, each size by a change of `TR_FASTPATH_HEARTBEAT_MARK_PERCENT` in
+`scripts/deploy/fastpath_lists.sh` and its deploy to every `trusted-router`
+region: a tenth (`10`), and then all (`100`), with a half (`50`) between them when
+the tenth has too few, and with `TR_FASTPATH_SETTLE_MARK_PERCENT=100` at each. No size is one workspace by name,
+since that file and this one are public. Each has a window of its own, four
+hours or more of the standing comparison (section 8.1 of the design), and no size
+begins before the window of the one before it is closed off. At each size, a hundredth
 of the marked stream authorizations that step 12 would give the second mark is
 left with `lease_mark = 'settle'` on Python's row path as the reference
 (`fastpath_shares.held_back(authorization_id, 12)`), and its compared heartbeat
@@ -4323,34 +4347,22 @@ credited admission hour is 12:00), excluding streams admitted before the size
 began and failing closed if `created_at` cannot be read. Every node
 takes the new signed edge policy within two minutes of the last region's deploy
 (the policy's 60 s lifetime plus refresh margin): a size begins then, and S is
-written down. Choose the first size's workspace busy enough to serve at least
-1,000 second-marked owner verdicts (`heartbeat_marked`) and compare at least 10
-of its post-S hundredth on its own.
+written down. E is four hours or more after S and a day at most, and is written
+down before anything is read for it. A size needs at least 1,000 second-marked
+owner verdicts (`heartbeat_marked`) and at least 10 compared of its post-S
+hundredth. A window with fewer gets a later E, and everything is read again for
+that one. One that has too few after a day gets a later S: a process says its
+hundredth for the last 28 hours of admission alone, and `comparison_day.py`
+refuses a longer size. But a tenth with a hundred verdicts or more in its day is
+read with `--size --tenth`, which asks for no more than those and for none of its
+hundredth. The next size is then a half, and not all, and is read without `--tenth`.
 
-**The first two sizes share a day only if the tenth begins in the day's first
-twelve hours, and every size transition keeps continuous 24-hour coverage.**
-The tenth begins two minutes after the last region's deploy of its list has
-ended, and that time is what the twelfth hour is held to. Close off the one
-workspace's size `[S1, E1)` early enough for the tenth's deploy, verifying its
-`--size` counts, `heartbeat-apart`, zero alerts, and section 4.6 latency checks
-(step 4 below: closing off delayed work past `E1` to find `R`, covering windows
-from `floor_10m(S1)` through `window_of(R)`, and verifying 99 percent of timed
-full records under 30 seconds, zero `over_2m`, and zero `untimed` via
-`close_off.py windows --size-end`) before advancing to the tenth. Once the
-tenth starts at S2 (within the first twelve hours of Day 1 `[D0, D0 + 24h)`),
-close off the tenth over `[S2, D0 + 24h)` with `--size` and `heartbeat-apart`,
-and also run `comparison_day.py --of heartbeat --size` (with `heartbeat-apart`)
-over the full unbroken 24 hours `[D0, D0 + 24h)` so the transition interval
-`[E1, S2)` between the first size's close-off and the tenth's start is checked
-with no gap. Check section 4.6 latency bounds over Day 1 (step 4 below) before
-advancing to all (`100`). Similarly, across any transition between the end of
-Day 1 (`D1`) and the start of Day 2 at `100` (`S3 > D1`), close off Day 2 over
-`[S3, S3 + 24h)` for its own size counts and also verify the continuous span
-`[D1, S3 + 24h)` (zero errors, zero `differs`, continuous ten-minute
-reporting, and `heartbeat-apart`) so no failure during `[D1, S3)` can escape.
-If the tenth cannot begin by the twelfth hour, the first day is the workspace's
-alone, the tenth takes the next day, and all takes the day after that, keeping
-continuous coverage across each transition the same way.
+A size is closed off, each before the next one begins and that of all before
+step 14, once its `[S, E)` has passed every step of "Closing off a heartbeat gate
+day, or a size" below, the list at its end included. What comes between one
+window's end and the next one's start is in neither. That list holds then too, for
+as long as a stream is second-marked, and an alert of it that fires then stops the
+step as one within a window does.
 
 ### Closing off a heartbeat gate day, or a size
 
@@ -4469,7 +4481,8 @@ unchanged until close-off finishes).
    held-back heartbeats from streams admitted in UTC hours starting at least 60
    seconds after S and before E (`[S + 60s, E)`, the clock-skew guard, so with
    S at 11:00 UTC the first credited hour is 12:00) were compared strictly
-   within `[S, E)` (`held_back_compared >= 10`).
+   within `[S, E)` (`held_back_compared >= 10`). With `--tenth`, which is for a
+   tenth with too few alone, it asks for 100 and for none of the hundredth.
 
 3. **Check every stream counted apart ended in its lease's books in time.**
    `apart.txt` names each stream with a heartbeat that ended `no_verdict`,
@@ -4566,8 +4579,9 @@ unchanged until close-off finishes).
 4. **Check section 4.6 latency bounds and include delayed work.**
    For every gate day and every heartbeat size `[S, E)`:
    - **Include delayed work past `E`.** Run steps 1 and 2 of "Closing off a
-     day, or a size" with `E` as the end: `close_off.py age --end E age.json`
-     to find `T` after `E`, then the store close-off query (`closeoff-1.json`,
+     day, or a size" with `E` as the end: `close_off.py age --end E age.json`,
+     and again with `--region REGION` for every other region with nodes, to find
+     `T` after `E`, then the store close-off query (`closeoff-1.json`,
      `closeoff-2.json`, and so on) after `T` checked with `close_off.py
      waiting` until `undecided = 0` and `still_waiting = 0`. Let `R` be when
      that last store read returned, and wait about 20 minutes after `R` so the
@@ -4606,8 +4620,8 @@ unchanged until close-off finishes).
      denominator while any late record in the covering windows counts against
      the size.
 
-**While any stream is second-marked**, all of these hold, and a day or size
-with one that does not is not a day that counts:
+**While any stream is second-marked**, all of these hold, and a size with one
+that does not does not count:
 
 - None of `heartbeat_divergence` (which pages on both
   `fastpath.heartbeat_divergence` and `fastpath.heartbeat_rules_differ`),
@@ -4618,7 +4632,7 @@ with one that does not is not a day that counts:
 - No `fastpath.heartbeat_rules_differ` line has appeared, and
   `comparison_day.py --of heartbeat --size` (step 2 above) reports zero
   `differs` and zero `failed`.
-- Section 4.6 latency checks hold over the day or size (step 4 above): delayed
+- Section 4.6 latency checks hold over the size (step 4 above): delayed
   work is closed off through `R`, every covering window from `floor_10m(S)`
   through `window_of(R)` is whole with zero `over_2m` and zero `untimed`, and
   99 percent of timed full records (`timed - short_timed` over the complete
@@ -4679,7 +4693,11 @@ before `f2d71bb2e` refuses both the second-mark policy members and
 4. Set `TR_FASTPATH_MARKED_HEARTBEATS=false` and, since a router does not
    start with it on without the marks, `TR_FASTPATH_EDGE_HEARTBEATS=false`
    (the heartbeat route at weight `0` first, by "Raising the heartbeat route
-   weight") in `scripts/deploy/rollout.sh`, together with the tests that hold
+   weight"; nor does it start with that off and
+   `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` other than `0`, or a workspace in
+   `TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES`, so step 14 is stopped before it, "To
+   stop" in "Answering heartbeats") in `scripts/deploy/rollout.sh`, together with
+   the tests that hold
    them
    (`test_the_deployed_marks_are_ones_the_settings_start_with` in
    `tests/test_fastpath_lists.py` and
@@ -4720,6 +4738,128 @@ before `f2d71bb2e` refuses both the second-mark policy members and
    12, or a Go node pin below `f2d71bb2e` (following step 10's settle route and
    `TR_FASTPATH_EDGE_SETTLES` rollback order too, and never pinning any Go node
    below `6cca24c2e` once `lease_id` has been written).
+
+## Answering heartbeats
+
+Step 14 of `docs/design/fast-admission-terminals.md` (sections 5.2 and 8): for
+the workspaces that the edge policy names, the edge answers a second-marked
+heartbeat once it has checked and priced it and the lease's owner has given its
+verdict, and Python never sees it. Whose heartbeats those are is
+`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
+`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT`, in `scripts/deploy/rollout.sh` beside
+`TR_FASTPATH_EDGE_HEARTBEATS`.
+
+A heartbeat that the edge asks the owner about and gets nothing to answer with
+(`asked.<reason>`) goes on to Python, which asks the owner itself, as it does for
+every one that the edge passes: the owner takes the same heartbeat twice as once.
+One stream in a hundred of those whose heartbeats the edge would answer is
+Python's at every size, and is compared as in step 13; so is every second-marked
+stream of a workspace that the edge does not answer yet.
+
+**Before the first size**, all of these hold:
+
+1. The corpus, the calendar and the faults have passed on the releases that run
+   (section 8.1 of the design), and each heartbeat verdict that production
+   counted has its case, by the rule of "Answering settles" for a shape.
+2. Step 12's last size, every workspace, is closed off ("Marking heartbeats").
+3. What the last two paragraphs of "Raising the heartbeat route weight", step 5,
+   ask, of a window on the releases that still run. The route is still at weight
+   `100`.
+4. No router withholds the answers. A router that is read-only, or whose limit of
+   a request's body or of the time to read one is not the edge's own, publishes a
+   policy that names nobody (`edge_heartbeats` in
+   `src/trusted_router/services/edge_policy_publisher.py`), and the edge would
+   answer in turns with whichever policy came last.
+
+   ```bash
+   (set -o pipefail
+   for region in us-central1 us-east4 europe-west4 southamerica-east1; do
+     rev=$(gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy \
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
+     said=$(gcloud run revisions describe "$rev" --region="$region" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; env=json.load(sys.stdin)["spec"]["containers"][0]["env"]; print([[v.get("value", v.get("valueFrom")) for v in env if v["name"].upper() == n] for n in ("TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "TR_FASTPATH_EDGE_HEARTBEATS", "TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES", "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT")])') || exit 1
+     echo "$region $rev $said"
+   done) || exit 1
+   ```
+
+   It exits 0, and each of the four regions prints
+   `[[], [], [], ['true'], [], []]`. After a size's deploy, the last is the
+   size's percent, as `['10']`, and the others are as they were. A setting that is
+   read from a secret, or is there twice, is to be taken out first.
+
+**Then the sizes**: a tenth (`10`), and then all (`100`), with a half (`50`)
+between them when the tenth has too few, each by a change of
+`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`, where the
+first size adds it, and of the test that holds it (`tests/test_fastpath_lists.py`),
+and its deploy to every region. No size is one workspace by name, since this file
+and that one are public. Each has a window of its own, four hours or more of the
+standing comparison (section 8.1 of the design), and no size begins before the
+window of the one before it is closed off. When a size starts and may end, S and
+E, and what a tenth with too few is, are as "Answering settles" has them.
+
+**While a size runs**, look at it each hour, and stop (below) at once when any of
+these is so:
+
+- a `fastpath.heartbeat_differs` line, which pages (`fastpath-alerts.md`). It
+  blocks the next size, and the size's window begins again, with a new S, once
+  its cause is mended on every node and router;
+- a page of a policy whose name begins `TR Fast path`, or of `TR Gateway:
+  billing path 5xx`;
+- a page that section 4.6 of the design names, or one of those in the list
+  "While any stream is second-marked" of "Marking heartbeats";
+- a node that is not `HEALTHY` in `tr-fastpath-edge-backend` when nobody is
+  replacing it.
+
+**A size is closed off** a quarter of an hour or more after E:
+
+1. Take `heartbeats.log`, `heartbeat_passes.log`, `heartbeat_nodes.txt` and
+   `heartbeat_served.txt` by the reads of `$HOME/.tr-heartbeat-weight/steps.md`
+   ("Raising the heartbeat route weight", step 5), with this window's times, and
+   hold each to its limit as there.
+
+2. Read them as a size:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of edge_heartbeat --size \
+     --start 2026-12-30T14:00:00Z --end 2026-12-30T18:00:00Z \
+     --served heartbeat_served.txt --passes heartbeat_passes.log heartbeats.log
+   ```
+
+   with S and E in place of the times, and with `--tenth` for a tenth with too few
+   alone. It exits 0 only if every heartbeat that arrived has its end and every
+   node reported, as in step 13; none differs, failed or hit `passed.no_rules`,
+   and no owner gave a verdict that is not as the rules have it (`asked.accepted`,
+   `asked.stale`, `asked.rejected`, `asked.invalid`); the edge answered a thousand
+   or more by their owner's verdict (`served`), which leaves out what it refused
+   by itself; and ten or more of the hundredth were compared
+   (`held_back_compared`). A process whose totals stop without `last=1` is
+   explained as in step 13.
+3. In what it printed, the `asked.<reason>` ends and `unwritten` together are no
+   more than one in a hundred of the `answered.<reason>` ends. More is no wrong
+   answer: Python gave the first theirs, and the second's caller had gone. But the
+   edge is not doing what the step is for: find out why before the next size.
+4. All of the list "While any stream is second-marked" held in the window, with
+   its latencies read by step 4 of "Closing off a heartbeat gate day, or a size"
+   for this S and E. Its `comparison_day.py --of heartbeat --size` is of step 12's
+   sizes, and is not read again.
+
+**A deploy that ended on the way** is undone as in "Answering settles", with the
+heartbeat route in the place of the settle route.
+
+**To stop**, set `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` to `0`, in
+`scripts/deploy/rollout.sh` and where `tests/test_fastpath_lists.py` has the size,
+both in one change, since CI refuses the one without the other, and deploy every
+region, until the look at the routers above prints
+`[[], [], [], ['true'], [], ['0']]` of each. A deploy whose billing gate rolls it
+back, since the edge itself answers with a 5xx, is no stop: then the heartbeat
+route goes to weight `0` first ("6. The way back" in
+`$HOME/.tr-heartbeat-weight/steps.md`, step 2). A stop is never the size before:
+the workspaces of that one would still be answered by the edge. Python answers
+every heartbeat that arrives once every node has installed a policy from after
+the last region's deploy, or, for a node that does not say so, two minutes after
+that deploy. Nothing else moves: a stream keeps its marks, and its next heartbeat
+goes through Python to the same owner. The marks stay on: they stop only for a
+fault of theirs ("Stopping heartbeat marks, and going back").
 
 ## Holds: the backfill, the arm, the pause and rolling back below them
 

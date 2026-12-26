@@ -12,7 +12,6 @@ import json
 import os
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -33,18 +32,12 @@ from scripts.pricing.model_ids import (
     mapped_or_canonical_model_id,
     remember_upstream_id,
 )
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "wafer"
 URL = "https://pass.wafer.ai/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "wafer.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "wafer.json"
 
 EXPECTED_MODELS = [
     "z-ai/glm-5.2",

@@ -25,6 +25,7 @@ from trusted_router.provider_contracts import (
 ENDPOINT_ID = f"{GROK_IMAGINE_VIDEO_MODEL_ID}@grok/prepaid"
 
 
+@pytest.mark.live_catalog
 def test_grok_video_route_is_held_for_provider_access() -> None:
     assert GROK_IMAGINE_VIDEO_MODEL_ID == "x-ai/grok-imagine-video"
     assert GROK_IMAGINE_VIDEO_HOLD_REASON == "provider-access-unavailable"
@@ -39,6 +40,7 @@ def test_grok_video_route_is_held_for_provider_access() -> None:
     )
 
 
+@pytest.mark.live_catalog
 def test_grok_video_route_is_out_of_routing_and_catalog() -> None:
     from trusted_router.catalog import MODEL_ENDPOINTS, endpoint_for_id
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -27,7 +28,10 @@ import (
 // Logging: periods gives each node's lines, to hold against the span's
 // minutes. It reads; it stops nothing.
 //
-//	fastpathwatch edge -project P -since 2026-10-17T00:00:00Z [-until 2026-10-24T00:00:00Z]
+//	fastpathwatch edge -project P -since 2026-10-17T00:00:00Z [-until 2026-10-24T00:00:00Z] [-region us-central1]
+//
+// It counts one region's nodes: a second region's have a front door and
+// traffic of their own, so their counts say nothing of the first's.
 
 // logEntry is what the report reads of a log entry: its id (Cloud Logging
 // can hand an entry over twice), its node and its message.
@@ -218,6 +222,8 @@ type i3 struct {
 type edgeReport struct {
 	Since time.Time `json:"since"`
 	Until time.Time `json:"until"`
+	// Region is the one whose nodes' lines the report sums.
+	Region string `json:"region"`
 	// Periods are each node's period lines, by kind: a line of the decide
 	// path, and the shadow's line of the requests it did not follow, one
 	// each a period.
@@ -452,12 +458,16 @@ func ratio(n, of int64) *float64 {
 }
 
 // edgeFilter selects the span's lines of the edge's decide path and shadow
-// from the nodes' journal; the report reads which are count lines.
-func edgeFilter(project string, since, until time.Time) string {
-	return fmt.Sprintf(`logName="projects/%s/logs/fastpath_journal" AND timestamp>="%s" AND timestamp<"%s" AND `+
-		`jsonPayload.MESSAGE:"fastpath edge decide"`, project, since.UTC().Format(time.RFC3339),
-		until.UTC().Format(time.RFC3339))
+// from the journal of one region's nodes, told by their zones; the report
+// reads which are count lines.
+func edgeFilter(project, region string, since, until time.Time) string {
+	return fmt.Sprintf(`logName="projects/%s/logs/fastpath_journal" AND resource.labels.zone:"%s-" AND `+
+		`timestamp>="%s" AND timestamp<"%s" AND jsonPayload.MESSAGE:"fastpath edge decide"`, project, region,
+		since.UTC().Format(time.RFC3339), until.UTC().Format(time.RFC3339))
 }
+
+// regionName is a region as Google writes it: us-central1.
+var regionName = regexp.MustCompile(`^[a-z]+(-[a-z]+)+[0-9]+$`)
 
 // logReader reads a span's entries from Cloud Logging, oldest first, a
 // page at a time: at least pace apart, since entries.list allows 60 calls a
@@ -473,13 +483,13 @@ var productionLogs = logReader{pace: 1100 * time.Millisecond}
 
 const readAttempts = 6
 
-func (lr logReader) entries(ctx context.Context, project string, since, until time.Time, each func(logEntry) error) error {
+func (lr logReader) entries(ctx context.Context, project, region string, since, until time.Time, each func(logEntry) error) error {
 	svc, err := logging.NewService(ctx, lr.opts...)
 	if err != nil {
 		return err
 	}
 	req := &logging.ListLogEntriesRequest{ResourceNames: []string{"projects/" + project},
-		Filter: edgeFilter(project, since, until), OrderBy: "timestamp asc", PageSize: 1000}
+		Filter: edgeFilter(project, region, since, until), OrderBy: "timestamp asc", PageSize: 1000}
 	for first := true; ; first = false {
 		resp, err := lr.page(ctx, svc, req, first)
 		if err != nil {
@@ -536,6 +546,7 @@ func (lr logReader) page(ctx context.Context, svc *logging.Service, req *logging
 func runEdge(ctx context.Context, args []string, out io.Writer, d deps) (int, error) {
 	fs := flag.NewFlagSet("fastpathwatch edge", flag.ContinueOnError)
 	project := fs.String("project", "", "the project whose Cloud Logging has the nodes' journal")
+	region := fs.String("region", "us-central1", "the region whose nodes' lines are summed")
 	since := fs.String("since", "", "the span's start, RFC 3339")
 	until := fs.String("until", "", "the span's end, RFC 3339; now when empty")
 	if err := fs.Parse(args); err != nil {
@@ -544,11 +555,14 @@ func runEdge(ctx context.Context, args []string, out io.Writer, d deps) (int, er
 		}
 		return 2, err
 	}
-	r := &edgeReport{Until: d.clock().UTC(), Periods: map[string]map[string]int64{}, DecideShadow: newEdgeSums(),
-		Decide: newEdgeSums(), seen: map[string]bool{}}
+	r := &edgeReport{Until: d.clock().UTC(), Region: *region, Periods: map[string]map[string]int64{},
+		DecideShadow: newEdgeSums(), Decide: newEdgeSums(), seen: map[string]bool{}}
 	var err error
 	if r.Since, err = time.Parse(time.RFC3339, *since); err != nil || *project == "" || fs.NArg() != 0 {
 		return 2, errors.New("edge: -project, and -since in RFC 3339; no arguments past the flags")
+	}
+	if !regionName.MatchString(*region) {
+		return 2, fmt.Errorf("edge: -region %q is no region's name", *region)
 	}
 	if *until != "" {
 		if r.Until, err = time.Parse(time.RFC3339, *until); err != nil {
@@ -558,7 +572,7 @@ func runEdge(ctx context.Context, args []string, out io.Writer, d deps) (int, er
 	if !r.Since.Before(r.Until) {
 		return 2, errors.New("edge: -since must be before -until")
 	}
-	if err := d.entries(ctx, *project, r.Since, r.Until, r.add); err != nil {
+	if err := d.entries(ctx, *project, r.Region, r.Since, r.Until, r.add); err != nil {
 		return 1, err
 	}
 	r.gates()

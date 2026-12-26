@@ -435,14 +435,14 @@ def test_drain_and_status_ownership(env, kind):
 
 @pytest.mark.parametrize('header', [None, 'async-v1', 'sync'])
 @pytest.mark.parametrize('enabled', [False, True])
-def test_dispatch_before_legacy_parser(env, header, enabled, monkeypatch, shadow_deadline_clock):
+def test_dispatch_before_legacy_parser(env, header, enabled, monkeypatch, deadline_clock):
     from trusted_router import storage_gcp_async_settle
     from trusted_router.routes import settlements
 
     # This checks dispatch, not runner scheduling latency. Keep the fake store
     # in one clock domain without freezing the event loop or its timeout tests.
     for module in (handler, settlements, storage_gcp_async_settle):
-        monkeypatch.setattr(module, 'time', shadow_deadline_clock)
+        monkeypatch.setattr(module, 'time', deadline_clock)
     body, _, _ = prepare(env)
     cfg = settings(settle_outbox_enabled=True)
     env[0].trust_settings = cfg
@@ -1413,7 +1413,7 @@ def test_recovered_legacy_second_finish_and_shared_trace_cannot_forgedly_excuse(
 
 @pytest.mark.parametrize('elapsed', [1.999, 2.0])
 def test_settle_frontdoor_failed_mark_respects_route_deadline_boundary(
-    env, matrix_client, monkeypatch, shadow_deadline_clock, caplog, elapsed,
+    env, matrix_client, monkeypatch, deadline_clock, caplog, elapsed,
 ):
     """Should-fix 3: a frontdoor `failed` answer that finishes past the route's
     2 s budget keeps its 503 and warning but writes no gate mark."""
@@ -1427,7 +1427,7 @@ def test_settle_frontdoor_failed_mark_respects_route_deadline_boundary(
     from trusted_router.services import fastpath_frontdoor as fd
 
     for module in (handler, settlements_route, storage_gcp_async_settle):
-        monkeypatch.setattr(module, 'time', shadow_deadline_clock)
+        monkeypatch.setattr(module, 'time', deadline_clock)
     store, _db, rt, cfg = env
     cfg.fastpath_pilot_workspaces = 'ws-v1'
     cfg.parse_fastpath_pilot()
@@ -1444,11 +1444,11 @@ def test_settle_frontdoor_failed_mark_respects_route_deadline_boundary(
     monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
 
     answer = handler.response
-    started_at = shadow_deadline_clock.now
+    started_at = deadline_clock.now
 
     def late(row: Any, **kwargs: Any) -> Any:
         result = answer(row, **kwargs)
-        shadow_deadline_clock.now = started_at + elapsed
+        deadline_clock.now = started_at + elapsed
         return result
 
     monkeypatch.setattr(handler, 'response', late)

@@ -1,5 +1,5 @@
 {
-  "checked_on": "2026-12-08",
+  "checked_on": "2026-12-26",
   "hour_prices": {
     "fish-audio/transcribe-1-pro": 360000,
     "fish-audio/transcribe-2-pro": 160000,
@@ -32,6 +32,20 @@
   },
   "request_prices": {
     "openai/whisper-large-v3-turbo": 10000
+  },
+  "source_checked_at": {
+    "deepinfra": "2026-12-26T20:42:42+00:00",
+    "elevenlabs": "2026-12-26T20:42:42+00:00",
+    "fish-audio": "2026-12-26T20:42:42+00:00",
+    "google-ai-studio": "2026-12-26T20:42:42+00:00",
+    "google-cloud-speech": "2026-12-26T20:42:42+00:00",
+    "grok": "2026-12-26T20:42:42+00:00",
+    "meta": "2026-12-26T20:42:42+00:00",
+    "mistral": "2026-12-26T20:42:42+00:00",
+    "openai": "2026-12-26T20:42:42+00:00",
+    "privatemode": "2026-12-26T20:42:42+00:00",
+    "tinfoil": "2026-12-26T20:42:42+00:00",
+    "together": "2026-12-26T20:42:42+00:00"
   },
   "token_prices": {
     "google/gemini-3.5-transcribe": {

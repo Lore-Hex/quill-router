@@ -3836,6 +3836,13 @@ RUNBOOK_GCLOUD = (
     "start = re.search(r'timestamp>=?\"([^\"]+)\"', query).group(1)\n"
     "end = re.search(r'timestamp<=?\"([^\"]+)\"', query).group(1)\n"
     "if 'fastpath_journal' in query:\n"
+    # As gcloud gets it, after bash: a clause of its own, joined with AND to every other.
+    "    assert query.count('resource.labels.zone:\"us-central1-\"\\n') == 1, query\n"
+    "    outside = re.sub(r'\"[^\"]*\"', '', query)\n"
+    "    while re.search(r'[(][^()]*[)]', outside):\n"
+    "        outside = re.sub(r'[(][^()]*[)]', '', outside)\n"
+    "    assert outside.count(' AND resource.labels.zone:\\n') == 1, query\n"
+    "    assert re.search(r'\\bOR\\b', outside) is None, query\n"
     "    if 'fastpath edge settle pass total: ' in query:\n"
     "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
     "        assert 'fastpath edge settles total: metric=edge_settles ' in query, query\n"
@@ -17000,6 +17007,25 @@ def test_the_heartbeat_routes_steps_are_the_settle_routes_with_its_own_names(tmp
         "Materiality:", "Go on to step", "The route keeps its 24 s", "Each settle that was counted apart must have its line",
     ):
         assert left_out in settles and left_out not in steps
+
+
+def test_every_read_of_a_routes_steps_takes_its_own_regions_nodes_alone(tmp_path: Path) -> None:
+    """A node of another region, which the balancer does not send to, has to be
+    out of every read of the journal that the gate or the counted day is made
+    from: the counted day has no list of nodes that would refuse its lines.
+    What gcloud is told by the gate's reads, RUNBOOK_GCLOUD checks."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    settles = doc[doc.index("### 5. Steps of the weight\n") : doc.index("\n## Raising the heartbeat route weight\n")]
+    nodes = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+    (region,) = re.findall(r'^  fastpath_region\s*= "([a-z0-9-]+)"$', nodes, flags=re.M)
+    for steps in (settles, _heartbeat_steps(tmp_path)):
+        blocks = re.findall(r"```bash\n(.*?)```", steps, flags=re.S)
+        reads = [read for block in blocks for read in block.split("gcloud logging read ")[1:]]
+        journals = [read for read in reads if "fastpath_journal" in read]
+        assert journals
+        for read in journals:
+            assert re.search(rf'AND resource\.labels\.zone:\\?"{region}-\\?"', read), read
+
 
 
 def test_the_heartbeat_routes_commands_run_end_to_end_into_the_script(tmp_path: Path) -> None:

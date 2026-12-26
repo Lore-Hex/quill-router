@@ -13,16 +13,18 @@ from scripts.pricing.base import ModelPrice, ProviderPricingResult, validate
 from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import (
     apply_canary_results,
+    refresh_refused,
     set_manifest_model_canary_states,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.openai_catalog import probe_openai_chat
 from scripts.pricing.provider_contract_catalog import discover_provider_contract_catalog
+from trusted_router import refreshed_data
 
 SLUG = "hixtube"
 BASE_URL = "https://api.hixtube.com/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/hixtube.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "hixtube.json"
 MANIFEST_STALE_FALLBACK = True
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}
@@ -131,10 +133,11 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         # Keep the shared writer's reasonless curated holds untouched while
         # ensuring a mass-prune guard cannot override a direct failed probe.
         checked = _DISCOVERED_ROWS.keys() - curated_ids
-        set_manifest_model_canary_states(
-            candidate, checked_model_ids=checked,
-            healthy_model_ids={model_id for model_id in checked if _DISCOVERED_ROWS[model_id].get("routable") is True},
-        )
+        if not refresh_refused(notes):
+            set_manifest_model_canary_states(
+                candidate, checked_model_ids=checked,
+                healthy_model_ids={model_id for model_id in checked if _DISCOVERED_ROWS[model_id].get("routable") is True},
+            )
         raw = json.loads(candidate.read_text(encoding="utf-8"))
         now = datetime.now(UTC)
         for row in raw["models"]:

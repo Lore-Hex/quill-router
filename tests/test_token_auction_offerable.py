@@ -348,6 +348,7 @@ def _qualifying_triples() -> set[tuple[str, str, str]]:
     return qualifying
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("grade", OFFERABLE_GRADES)
 def test_real_catalog_is_offerable_exactly_when_it_qualifies(grade: str) -> None:
     qualifying = _qualifying_triples()
@@ -355,6 +356,7 @@ def test_real_catalog_is_offerable_exactly_when_it_qualifies(grade: str) -> None
         assert is_offerable(grade, *identity) is ((grade, *identity) in qualifying), identity
 
 
+@pytest.mark.live_catalog
 def test_real_catalog_offerable_biconditional_invariant() -> None:
     pairs = offerable_pairs()
     assert len(pairs) == len(set(pairs))

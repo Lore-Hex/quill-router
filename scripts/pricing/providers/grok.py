@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -17,20 +16,14 @@ from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
 from scripts.pricing.openai_catalog import positive_int, probe_openai_chat
+from trusted_router import refreshed_data
 from trusted_router.image_generation import XAI_IMAGE_PRICES, XAI_IMAGINE_2
 
 SLUG = "grok"
 BASE_URL = "https://api.x.ai/v1"
 URL = f"{BASE_URL}/language-models"
 IMAGE_URL = f"{BASE_URL}/image-generation-models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "grok.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "grok.json"
 EXPECTED_MODELS = ["x-ai/grok-4.6", "x-ai/grok-4.5"]
 
 # /language-models currently omits these fields for Grok 4.7.
@@ -86,6 +79,12 @@ def _price(row: dict[str, Any]) -> ModelPrice | None:
     long_cached = _microdollars_per_million(
         row.get("cached_prompt_text_token_price_long_context")
     )
+    long_context = (threshold, long_prompt, long_completion)
+    complete = all(long_context) and (cached is None or long_cached is not None)
+    if any((*long_context, long_cached)) and not complete:
+        # Selling long prompts at the short price would charge half of what xAI
+        # does. Failing keeps every xAI price as published.
+        raise RuntimeError(f"xAI states only part of the long-context tariff of {row.get('id')}")
     if threshold is None or long_prompt is None or long_completion is None:
         return ModelPrice(
             prompt,
@@ -97,7 +96,7 @@ def _price(row: dict[str, Any]) -> ModelPrice | None:
             # xAI's threshold is the first long-context token count; our
             # max_prompt_tokens bounds are inclusive.
             PriceTier(threshold - 1, prompt, completion, cached),
-            PriceTier(None, long_prompt, long_completion, long_cached or cached),
+            PriceTier(None, long_prompt, long_completion, long_cached),
         ]
     )
 

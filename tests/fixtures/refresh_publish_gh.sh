@@ -188,7 +188,7 @@ if [ "${command}" = workflow ] && [ "${subcommand}" = run ]; then
         touch_path=$(jq -r '.path // empty' <<<"${advance}")
         "${REAL_GIT}" -C "${peer}" pull -q --ff-only origin main
         if [ -n "${touch_path}" ]; then
-          printf 'concurrent %s\n' "${dispatch}" >> "${peer}/${touch_path}"
+          printf '%s %s\n' "$(jq -r '.text // "concurrent"' <<<"${advance}")" "${dispatch}" >> "${peer}/${touch_path}"
           "${REAL_GIT}" -C "${peer}" add -- "${touch_path}"
           "${REAL_GIT}" -C "${peer}" commit -qm "Concurrent main update ${dispatch}"
         else

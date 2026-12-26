@@ -93,6 +93,7 @@ def test_doubleword_exact_managed_zdr_endpoint() -> None:
         assert not provider_model_available_from_gateway_region(ep.provider, ep.model_id, region)
 
 
+@pytest.mark.live_catalog
 def test_reviewed_realtime_routes_are_exact() -> None:
     from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
     from trusted_router.catalog_privacy import endpoint_privacy_tier

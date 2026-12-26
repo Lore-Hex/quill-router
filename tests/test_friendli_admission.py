@@ -39,6 +39,7 @@ def test_friendli_serverless_is_policy_zdr(monkeypatch, client):
     ("inceptron", MODEL, "zai-org/GLM-5.3"),
     ("wandb", "deepseek/deepseek-v3.1", "deepseek-ai/DeepSeek-V3.1"),
     ("thinkingmachines", "thinkingmachines/inkling-2-small", "thinkingmachines/Inkling-2-Small:peft:262144"),
+    ("chutes", "dealignai/deepseek-v4.1-flash-1214-uncensored", "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE"),
 ])
 @pytest.mark.parametrize("region", [*GCP, "southamerica-east1", "eu-west-1", "eu-west-3", "uaenorth", "australiaeast", ""])
 def test_only_the_managed_key_needs_the_upgraded_fleet(monkeypatch, region, provider, model, native):

@@ -53,6 +53,10 @@ jobs:
       - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
+      - name: Churn the live catalog
+        # The suite reads its own copy (tests/frozen_catalog.py). A test that
+        # reads the live files would fail some later price refresh instead.
+        run: uv run python -m tests.frozen_catalog --churn-live
       - &enclave-source
         name: Check out enclave source for the mandatory Sentry guard
         id: enclave-source
@@ -124,13 +128,17 @@ jobs:
       fail-fast: false
       matrix:
         clock: [post-cutover]
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
       - *checkout
       - *checkout-again
       - uses: ./.github/actions/setup-uv
       - name: Sync
         run: uv sync --frozen
+      - name: Churn the live catalog
+        # The suite reads its own copy (tests/frozen_catalog.py). A test that
+        # reads the live files would fail some later price refresh instead.
+        run: uv run python -m tests.frozen_catalog --churn-live
       - name: Pin the lifecycle clock past the latest scheduled cutover
         if: matrix.clock == 'post-cutover'
         run: |
@@ -147,7 +155,7 @@ jobs:
       - name: Choose this shard's part of the oracle's files
         run: |
           set -euo pipefail
-          files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/40 --weights .test_durations-oracle tests/test_async_settle_proof_oracle.py tests/test_async_settle_shadow_v2_gate_window.py)
+          files=$(python3 scripts/ci/shard_files.py --shard ${{ matrix.shard }}/20 --weights .test_durations-oracle tests/test_async_settle_proof_oracle.py)
           echo "SHARD_FILES=${files}" >> "$GITHUB_ENV"
       - name: Copy oracle split weights for recording
         run: cp .test_durations-oracle durations-${{ matrix.shard }}.json

@@ -9,13 +9,13 @@ from __future__ import annotations
 import json
 import re
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import write_discovered_chat_manifest
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import (
     DEEPSEEK_FLASH_1214,
     MAPLE_ERGO_MODEL_ID,
@@ -45,7 +45,7 @@ MODEL_DOCS_URL = "https://maple.ai/docs/proxy/models"
 MODEL_ID = MAPLE_MODEL_ID
 NATIVE_ID = MAPLE_NATIVE_ID
 DISPLAY_NAME = "DeepSeek V4.1 Flash Uncensored"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/maple.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "maple.json"
 MANIFEST_STALE_FALLBACK = True
 INCLUDE_IN_PRICE_INDEX = True
 _CHAT_MODELS = {
@@ -57,6 +57,11 @@ _CHAT_MODELS = {
     "deepseek-v4-1-flash": ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
     MAPLE_FLASH_1214_NATIVE_ID: (DEEPSEEK_FLASH_1214, "DeepSeek V4.1 Flash 1214"),
     MAPLE_UNCENSORED_1214_NATIVE_ID: (MAPLE_UNCENSORED_1214_MODEL_ID, "DeepSeek V4.1 Flash 1214 Uncensored"),
+    # Listed by 2026-12-23, for Maple's Max plans alone and at rates that "may
+    # change". The page's two labels are part of the name that is read, so the
+    # row stops matching when they go. Held like the other unqualified rows.
+    MAPLE_FLASH_1214_NATIVE_ID + "-fast": (
+        DEEPSEEK_FLASH_1214 + "-fast", "DeepSeek V4.1 Flash 1214 Fast Experimental Max & Max+"),
     "gpt-oss-120b": ("openai/gpt-oss-120b", "OpenAI GPT-OSS 120B"),
     "gemma4-31b": ("google/gemma-4-31b-it", "Gemma 4 31B"),
     "llama3-3-70b": ("meta-llama/llama-3.3-70b-instruct", "Llama 3.3 70B"),
@@ -105,10 +110,17 @@ _PRICING_TERMS = " ".join((
 # 2026-12-15: the sale ended. This exact footnote is outside the chat
 # table and does not qualify either embedding route for encrypted serving.
 _REGULAR_TERMS = _PRICING_TERMS.replace(_SALE_NOTICE, "Prices on every plan")
-_QWEN_TERMS = _REGULAR_TERMS + (
-    " Embeddings (API only, per 1M input tokens): Qwen3 Embedding 0.6B (qwen-embed-text) $0.03"
+_QWEN_NOTE = " Embeddings (API only, per 1M input tokens): Qwen3 Embedding 0.6B (qwen-embed-text) $0.03"
+_NOMIC_NOTE = "; Nomic Embed Text (nomic-embed-text) $0.02 until 15 December 2026."
+# 2026-12-23: what the two labels of the Fast row mean. No other row has them.
+_PLAN_NOTE = (
+    " Max & Max+ models require a Maple Max or Max+ plan. "
+    "Experimental models are early releases whose availability and rates may change."
 )
-_DECEMBER_TERMS = _QWEN_TERMS + "; Nomic Embed Text (nomic-embed-text) $0.02 until 15 December 2026."
+_REVIEWED_TERMS = frozenset({
+    _PRICING_TERMS, _REGULAR_TERMS, _REGULAR_TERMS + _PLAN_NOTE,
+    *(_REGULAR_TERMS + plan + _QWEN_NOTE + end for plan in ("", _PLAN_NOTE) for end in ("", ".", _NOMIC_NOTE)),
+})
 _PRICE_NAMES = frozenset(display for _, display in _CHAT_MODELS.values())
 
 
@@ -162,7 +174,7 @@ def verify_pricing_page(html: str) -> set[str]:
             raise RuntimeError("maple: pricing section text changed; review")
         row.decompose()
     terms = " ".join(section.get_text(" ", strip=True).split())
-    if not seen or terms not in {_PRICING_TERMS, _REGULAR_TERMS, _QWEN_TERMS, _QWEN_TERMS + ".", _DECEMBER_TERMS}:
+    if not seen or terms not in _REVIEWED_TERMS:
         raise RuntimeError("maple: pricing section text changed; review")
     return seen
 
