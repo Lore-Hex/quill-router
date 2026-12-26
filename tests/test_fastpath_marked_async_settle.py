@@ -47,7 +47,11 @@ from trusted_router.services import (
     settle_followups,
 )
 from trusted_router.services import fastpath_frontdoor as fd
-from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
+from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
+    canonical_pricing_snapshot,
+    endpoint_pricing_document,
+)
 from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
@@ -71,7 +75,7 @@ COUNTS = {"input_tokens": 1, "output_tokens": 0, "cache_read_input_tokens": 0, "
 class Held:
     """One marked hold with a live ticket, and all that its store holds."""
 
-    def __init__(self, env: Any, kind: str = "settle", **authorize: Any) -> None:
+    def __init__(self, env: Any, kind: str = "settle", *, streamed: bool = True, **authorize: Any) -> None:
         self.env = env
         self.store, self.database, self.runtime, self.settings = env
         self.database.fastpath_leases[LEASE_ID] = {
@@ -90,7 +94,7 @@ class Held:
             "idempotency_key": "held", "idempotency_fingerprint": "f" * 64,
             "stage_d_prompt_tokens": 8, "stage_d_max_output_tokens": 16,
             "pricing_snapshot": canonical_pricing_snapshot(endpoint_pricing_document([PRICES])), **authorize},
-            context={"streamed": True})
+            context={"streamed": streamed})
         self.key = str(key.hash)
         self.other = copy.deepcopy(self.sent)
         self.other["raw_usage"] = dict(OTHER_USAGE)
@@ -963,3 +967,44 @@ def test_the_gate_is_told_when_the_front_door_failed_however_long_it_took(
     answer = client.post("/v1/internal/gateway/settle", json=held.sent, headers={"X-TR-Settlement-Mode": "sync"})
     assert (answer.status_code, answer.headers["Retry-After"]) == (503, "1")
     assert [r for r in caplog.records if r.getMessage().startswith("billing.settle_frontdoor_failed ")]
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_leased_not_streaming_marked_settle_works_with_streamed_false(
+    env: Any, lease: Lease, mode: str,
+) -> None:
+    held = Held(env, streamed=False, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+    assert held.row().stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+    assert held.row().lease_mark == "settle"
+    status, body = held.ask(mode)
+    assert status == 200
+    assert not held.written()
+    (sent,) = lease.settles()
+    assert sent["Origin"] == mode and sent["Charge"] == 2
+    record = json.loads(base64.b64decode(sent["Full"]))
+    assert record["v"] == 1
+    assert json.loads(record["authorization"]["payload"])["stage_d_reason"] == NOT_STREAMING_SNAPSHOT_REASON
+    assert json.loads(record["authorization"]["payload"])["lease_mark"] == "settle"
+    assert json.loads(record["generation"]["payload"])["streamed"] is False
+    assert json.loads(record["activity"]["payload"])["streamed"] is False
+    assert json.loads(record["benchmark"]["payload"])["streamed"] is False
+    if mode == "async_v1":
+        assert body["data"]["acceptance"]["status"] == "duplicate"
+        assert body["data"]["trusted_router_settlement"]["settlement_status"] == "settled"
+    else:
+        assert body["data"]["finalization_outcome"] == "settled"
+        assert body["data"]["cost_microdollars"] == 2
+
+
+def test_leased_not_streaming_marked_refund_on_async_and_sync(env: Any, lease: Lease) -> None:
+    held = Held(env, kind="refund", streamed=False, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+    status, body = held.ask("async_v1")
+    assert status == 200 and body["data"]["acceptance"]["status"] == "sync_required"
+    assert not lease.seen and not held.written()
+
+    status, body = held.ask("sync")
+    assert status == 200
+    assert body["data"]["trusted_router_settlement"]["settlement_status"] == "refunded"
+    assert [path for path, _sent in lease.seen] == ["/v1/refund"]
+    assert held.row().settled and held.row().finalization_outcome == "refunded"
+    assert held.row().finalized_cost_microdollars == 0

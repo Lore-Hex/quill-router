@@ -21,6 +21,7 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -1389,5 +1390,45 @@ func assertOwnerAskMatchesVector(t *testing.T, got frontdoor.HeartbeatOf, want *
 		if gotCounts[k] != v {
 			t.Errorf("Counts[%s] = %d, want %d", k, gotCounts[k], v)
 		}
+	}
+}
+
+func TestLeasedNotStreamingNeverAnsweredAsStream(t *testing.T) {
+	f := loadVectors(t)
+	var baseVerdict *verdictCase
+	for i := range f.VerdictCases {
+		if f.VerdictCases[i].Name == "accept_under_cap_unclamped" {
+			baseVerdict = &f.VerdictCases[i]
+			break
+		}
+	}
+	if baseVerdict == nil || baseVerdict.Row == nil {
+		t.Fatal("missing accept_under_cap_unclamped verdict case")
+	}
+	req, err := ParseRequest([]byte(baseVerdict.RequestBody))
+	if err != nil {
+		t.Fatalf("ParseRequest: %v", err)
+	}
+	row, st := ParseRowForAnswer(baseVerdict.Row.toSettleRow(t))
+	if st != RowOK || row == nil {
+		t.Fatalf("ParseRowForAnswer status=%v", st)
+	}
+
+	// BillingPricingSnapshotEligible accepts StageDLeasedNotStreaming under ok's rules.
+	row.StageDReason = gwauth.StageDLeasedNotStreaming
+	if !BillingPricingSnapshotEligible(row) {
+		t.Fatal("BillingPricingSnapshotEligible = false for StageDLeasedNotStreaming, want true")
+	}
+	row.BillingSnapshotEligible = true
+
+	// EvaluatePure and EvaluatePreOwner both refuse StageDLeasedNotStreaming with out_of_cohort.
+	gotPure := EvaluatePure(row, big.NewInt(1), req.SelectedEndpointID, IntCounts{InputTokens: 10, OutputTokens: 5}, true, nil)
+	if gotPure.Accepted || gotPure.Reason != ReasonOutOfCohort {
+		t.Fatalf("EvaluatePure = {accepted:%v reason:%q}, want out_of_cohort", gotPure.Accepted, gotPure.Reason)
+	}
+	env := Env{HeartbeatEnabled: true, TypedRecords: true}
+	gotPre, pass := EvaluatePreOwner(req, row, true, baseVerdict.Boot.toBootCheck(t), env)
+	if pass != PassNone || gotPre.Accepted || gotPre.Reason != ReasonOutOfCohort {
+		t.Fatalf("EvaluatePreOwner = ({accepted:%v reason:%q}, pass=%q), want out_of_cohort", gotPre.Accepted, gotPre.Reason, pass)
 	}
 }

@@ -934,7 +934,9 @@ const (
 // (billing_pricing_snapshot in stage_d.py). At OpenAI's priority tier it is billed
 // by the catalog all the same, though only at an endpoint it was let in to.
 func (c *settleCompare) frozen() bool {
-	return c.admission["stage_d_reason"] == gwauth.StageDOK && c.admission["receipt_fee_basis_points"] != number(receiptFee)
+	reason := c.admission["stage_d_reason"]
+	return (reason == gwauth.StageDOK || reason == gwauth.StageDLeasedNotStreaming) &&
+		c.admission["receipt_fee_basis_points"] != number(receiptFee)
 }
 
 // receiptFee is what a signed receipt costs, in basis points
@@ -974,7 +976,7 @@ func (c *settleCompare) holdCandidates(prefix string) {
 	}
 	diffs.when(!named, prefix+"candidate_endpoint_ids")
 
-	if auth["stage_d_reason"] == gwauth.StageDOK {
+	if reason := auth["stage_d_reason"]; reason == gwauth.StageDOK || reason == gwauth.StageDLeasedNotStreaming {
 		prices, _ := auth["pricing_snapshot"].(string)
 		diffs.when(!slices.Equal(gwauth.FrozenEndpoints(prices), ids), prefix+"pricing_snapshot")
 		// One that is empty too keeps Python from billing by the frozen prices.

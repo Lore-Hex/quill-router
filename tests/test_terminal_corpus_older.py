@@ -1880,7 +1880,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("stage_d.endpoint_cost_microdollars_from_document", stage_d.endpoint_cost_microdollars_from_document, _SD, "endpoint_cost_microdollars_from_document", "e36ddd9a1234df22"),
     ("stage_d.pricing_candidate_for_endpoint", stage_d.pricing_candidate_for_endpoint, _SD, "pricing_candidate_for_endpoint", "7413574654d58964"),
     ("stage_d.endpoint_cost_microdollars_from_candidate", stage_d.endpoint_cost_microdollars_from_candidate, _SD, "endpoint_cost_microdollars_from_candidate", "e85ad191b3dc6c97"),
-    ("stage_d.billing_pricing_snapshot", stage_d.billing_pricing_snapshot, _SD, "billing_pricing_snapshot", "cdc735daf34d8234"),
+    ("stage_d.billing_pricing_snapshot", stage_d.billing_pricing_snapshot, _SD, "billing_pricing_snapshot", "d9a4e62b55ca0cfc"),
     ("openai_service_tiers._customer_priority_pricing", openai_service_tiers._customer_priority_pricing, _OST, "_customer_priority_pricing", "457e64c24a71ba02"),
     ("openai_service_tiers.openai_priority_pricing", openai_service_tiers.openai_priority_pricing, _OST, "openai_priority_pricing", "1e9d4ddc58ad4749"),
     ("openai_service_tiers.openai_priority_cost_microdollars", openai_service_tiers.openai_priority_cost_microdollars, _OST, "openai_priority_cost_microdollars", "09465c62b1086de5"),

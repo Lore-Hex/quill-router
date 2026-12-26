@@ -38,6 +38,7 @@ from trusted_router.services import (
 )
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services.leased_wire import _instant
+from trusted_router.stage_d import NOT_STREAMING_SNAPSHOT_REASON
 from trusted_router.storage_models import CreditAccount
 from trusted_router.types import UsageType
 
@@ -598,3 +599,31 @@ def test_an_unmarked_row_is_not_asked_of_its_lease(env: Any, door: Door) -> None
         _status(held)
     assert caught.value.status_code == 404
     assert _recovered(held) == "intent_durable" and not door.seen
+
+
+def test_leased_not_streaming_marked_status_and_recovery_reads(env: Any, door: Door) -> None:
+    held = Held(env, streamed=False, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+    assert held.row().stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+    assert held.row().lease_mark == "settle"
+
+    door.decided = PENDING
+    assert _status(held) == _view(held, "pending", None)
+    assert _recovered(held) == "intent_durable"
+
+    door.decided = {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}
+    assert _status(held) == _view(held, "refunded", 0)
+    assert _recovered(held) == "already_finalized"
+
+    assert held.older(streamed=False, elapsed_seconds=12.0)["disposition"] == "finalized"
+    (sent,) = door.settles()
+    record = json.loads(base64.b64decode(sent["Full"]))
+    assert json.loads(record["generation"]["payload"])["streamed"] is False
+    door.decided = {"Status": "settled", "Outcome": "settled", "Cost": sent["Charge"], "CostKnown": True}
+    assert _status(held) == _view(held, "settled", sent["Charge"])
+    assert _recovered(held) == "already_finalized"
+
+    write_winner(held.database, "auth-v1", sent)
+    asked = len(door.seen)
+    assert _status(held) == _view(held, "settled", sent["Charge"], record["finished_at"])
+    assert _recovered(held) == "already_finalized"
+    assert len(door.seen) == asked

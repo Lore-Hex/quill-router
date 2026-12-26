@@ -73,7 +73,11 @@ from trusted_router.routes.internal import gateway  # noqa: E402
 from trusted_router.schemas import GatewayAuthorizeRequest, GatewayHeartbeatRequest  # noqa: E402
 from trusted_router.services import fastpath_frontdoor as fd  # noqa: E402
 from trusted_router.services import fastpath_heartbeat as fh  # noqa: E402
-from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document  # noqa: E402
+from trusted_router.stage_d import (  # noqa: E402
+    NOT_STREAMING_SNAPSHOT_REASON,
+    canonical_pricing_snapshot,
+    endpoint_pricing_document,
+)
 from trusted_router.storage_gcp_request_records import (  # noqa: E402
     AUTHORIZATION_READ_TYPED_COLUMNS,
     AuthorizationDataError,
@@ -1722,6 +1726,12 @@ def _build_pure_cases() -> list[dict[str, Any]]:
             max_output_tokens=100,
             usage={"input_tokens": 120, "output_tokens": 10, "price_tier_input_tokens": 50},
         )
+    add_pure(
+        "leased_not_streaming_refused",
+        pricing_snapshot=legacy_snap,
+        stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
+        stream=True,
+    )
     return cases
 
 
@@ -1921,6 +1931,29 @@ def _build_row_cases() -> list[dict[str, Any]]:
         settled_base,
         base_payload,
         typed_overrides={"idempotency_fingerprint": None},
+    )
+
+    ns_open_settle = _auth(
+        "gwa-row-ns-settle",
+        endpoints=[OPENAI_EP],
+        stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
+        lease_mark="settle",
+    )
+    check_case("open_not_marked_leased_not_streaming", _db_row_tuple(ns_open_settle), "not_marked")
+
+    ns_open_hb = _auth(
+        "gwa-row-ns-hb",
+        endpoints=[OPENAI_EP],
+        stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
+        lease_mark="settle,hb",
+    )
+    check_case("open_unreadable_leased_not_streaming_second_mark", _db_row_tuple(ns_open_hb), "unreadable")
+
+    mutate_settled(
+        "settled_unreadable_leased_not_streaming_second_mark",
+        settled_base,
+        base_payload,
+        set_fields={"stage_d_reason": NOT_STREAMING_SNAPSHOT_REASON},
     )
 
     return cases

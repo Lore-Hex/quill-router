@@ -710,9 +710,11 @@ func parseOpenMarkedRow(row store.SettleRow) (openRow, Reason) {
 	}
 
 	// Admission invariants from _not_as_written, not_admitted_so and compare_record.go.
+	reasonOK := stageDReasonVal == gwauth.StageDOK ||
+		(stageDReasonVal == gwauth.StageDLeasedNotStreaming && leaseMarkVal == marks.Settles)
 	if settlementVal != "local" || nativeBatchVal ||
 		appMarkupVal != 0 || receiptFeeVal != 0 || customMarkupVal != 0 || addCostVal != 0 ||
-		heartbeatSeqVal != 0 || stageDReasonVal != gwauth.StageDOK ||
+		heartbeatSeqVal != 0 || !reasonOK ||
 		stageDPromptVal < 0 || stageDMaxOutputVal <= 0 ||
 		out.stageDBootKid == "" || out.fastpathEnvelope == "" {
 		return openRow{}, ReasonNotAsWritten

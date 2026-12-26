@@ -848,6 +848,7 @@ func TestSecondMarkRequiresFirstMarkAndExtendsReservationExpiry(t *testing.T) {
 	}{
 		{"heartbeats_without_settles", bothID, StageDOK, false, true, "", wantDefault, false},
 		{"non_stream_with_both", bothID, "not_streaming", true, true, "", wantDefault, true},
+		{"leased_not_streaming_with_both", bothID, StageDLeasedNotStreaming, true, true, "", wantDefault, true},
 		{"held_back_step8", held8ID, StageDOK, true, true, "", wantDefault, true},
 		{"held_back_step12", held12ID, StageDOK, true, true, marks.Settles, wantDefault, true},
 		{"first_mark_only", bothID, StageDOK, true, false, marks.Settles, wantDefault, true},
@@ -885,4 +886,49 @@ func TestSecondMarkRequiresFirstMarkAndExtendsReservationExpiry(t *testing.T) {
 			}
 		})
 	}
+
+	// Frozen prices alone never mark a row whose reason is not StageDOK.
+	t.Run("frozen_prices_with_leased_not_streaming_not_marked", func(t *testing.T) {
+		if StageDLeasedNotStreaming != "leased_not_streaming" {
+			t.Fatalf("StageDLeasedNotStreaming = %q, want leased_not_streaming", StageDLeasedNotStreaming)
+		}
+		in := base
+		in.AuthorizationID = bothID
+		in.StageDReason = StageDOK
+		in.MarksSettles = true
+		in.MarksHeartbeats = true
+		staged, err := Stage(in)
+		if err != nil {
+			t.Fatalf("Stage: %v", err)
+		}
+		if staged.pricing == "" {
+			t.Fatal("expected staged.pricing to be populated for StageDOK")
+		}
+		// Control: StageDOK marks both.
+		okComposed, err := staged.Finish(streamCase.Admitted.Envelope, eolOffset)
+		if err != nil {
+			t.Fatalf("Finish(StageDOK): %v", err)
+		}
+		if okComposed.Authorization.LeaseMark != marks.SettlesAndHeartbeats {
+			t.Fatalf("StageDOK LeaseMark = %q, want %q", okComposed.Authorization.LeaseMark, marks.SettlesAndHeartbeats)
+		}
+		// With frozen prices still present, StageDLeasedNotStreaming must not be marked.
+		staged.in.StageDReason = StageDLeasedNotStreaming
+		composed, err := staged.Finish(streamCase.Admitted.Envelope, eolOffset)
+		if err != nil {
+			t.Fatalf("Finish(StageDLeasedNotStreaming): %v", err)
+		}
+		if composed.Authorization.LeaseMark != "" {
+			t.Errorf("LeaseMark = %q, want empty", composed.Authorization.LeaseMark)
+		}
+		if composed.Authorization.LeaseID != "" {
+			t.Errorf("LeaseID = %q, want empty", composed.Authorization.LeaseID)
+		}
+		if strings.Contains(composed.Authorization.Payload, `"lease_mark":`) {
+			t.Errorf("payload unexpectedly contains lease_mark: %s", composed.Authorization.Payload)
+		}
+		if !composed.Reservation.ExpiresAt.Equal(wantDefault) {
+			t.Errorf("ExpiresAt = %v, want %v", composed.Reservation.ExpiresAt, wantDefault)
+		}
+	})
 }

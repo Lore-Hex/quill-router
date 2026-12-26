@@ -240,6 +240,7 @@ from trusted_router.stage_d import (
     ESTIMATED_USAGE_SNAPSHOT_MODELS,
     ESTIMATED_USAGE_SNAPSHOT_REASON,
     FETCH_SNAPSHOT_REASON,
+    NOT_STREAMING_SNAPSHOT_REASON,
     SPEECH_SNAPSHOT_REASON,
     TRANSCRIPTION_SNAPSHOT_REASON,
     billing_pricing_snapshot,
@@ -4019,7 +4020,10 @@ def _gateway_authorize_response(
                if authorization.rampart_fee_basis_points else {}),
             # Eligible requests bill the served endpoint's authorization-time
             # snapshot, including on retries after a catalog refresh.
-            "candidate_cost_reporting": billing_pricing_snapshot(authorization) is not None,
+            "candidate_cost_reporting": (
+                authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
+                and billing_pricing_snapshot(authorization) is not None
+            ),
             "request_metadata_version": REQUEST_METADATA_VERSION,
             "native_batch_eligible": authorization.native_batch_eligible,
             **({"video_token_billing": True} if authorization.video_pricing_snapshot else {}),
@@ -4124,9 +4128,16 @@ def _gateway_stage_d_payload(
         if billing_snapshot is not None and authorization.stage_d_reason == ESTIMATED_USAGE_SNAPSHOT_REASON else {}
     )
     if reason_override is not None and reason_override != "ok":
-        return {"stage_d": {"eligible": False, "reason": reason_override}, **billing_fields}
+        reason = "not_streaming" if reason_override == NOT_STREAMING_SNAPSHOT_REASON else reason_override
+        return {"stage_d": {"eligible": False, "reason": reason}, **billing_fields}
     snapshot = authorization.pricing_snapshot
-    reason = reason_override or authorization.stage_d_reason or "settlement_backend"
+    reason = (
+        authorization.stage_d_reason
+        if authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+        else (reason_override or authorization.stage_d_reason or "settlement_backend")
+    )
+    if reason == NOT_STREAMING_SNAPSHOT_REASON:
+        reason = "not_streaming"
     if snapshot is None or reason != "ok":
         return {"stage_d": {"eligible": False, "reason": reason}, **billing_fields}
     document = parse_pricing_snapshot(snapshot)
