@@ -59,7 +59,7 @@ a row that nobody expects one on. The reaper gets the same condition.
 credits at standard prices; no receipt fee, markup, extra cost, partner or batch
 price, and no `priority` or `auto` tier; an accepted boot. Of these only "leased"
 and "does not stream" are new. A key with a strict budget and no limit is let in
-too: what keeps its streams out is the heartbeat.
+too, whatever the switch for its streams says.
 
 **Images.** `input_modalities` with nothing but `text` and `image` no longer keeps
 a ticket from a request. Audio, video and `null` do, as today.
@@ -163,8 +163,8 @@ below that release before then.
 
 ## 9. Looked at and left
 
-- **Streams of strict keys without a limit.** Python keeps every strict key out of
-  Stage D, so their streams are not leased at the edge. Why a key without a limit
-  should be kept out is not written down; it is the next thing to look at.
+- **Streams of strict keys without a limit** have a switch of their own
+  ([`fast-admission-e2-strict-keys.md`](fast-admission-e2-strict-keys.md),
+  section 10). Nothing here waits for it.
 - **Workspaces below the trust tier that leases ask for** stay on Python. That is
   a decision about risk and not a gap.
