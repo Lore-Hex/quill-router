@@ -244,16 +244,19 @@ def test_the_cases_name_their_snapshot_and_policy() -> None:
     # policy adds as the publisher would: the edge's streams
     # (docs/design/fast-admission-streams.md section 5.4) with the
     # async-settle object whose typed_records is Stage D's settlement backend.
-    # A stream's ceiling beside its hold (section 12.4, PR 4) is the third, and
+    # A stream's ceiling beside its hold (section 12.4, PR 4) is the third,
+    # whether a strict key with no limit may stream on a lease
+    # (docs/design/fast-admission-e2-strict-keys.md section 10) the fourth, and
     # whose settles are marked (docs/design/fast-admission-terminals.md section
     # 4.1) the last.
-    optional = {"fastpath_edge_streams", "async_settle", "fastpath_stream_ceiling",
+    optional = {"fastpath_edge_streams", "async_settle", "fastpath_stream_ceiling", "fastpath_strict_streams",
                 "fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent",
                 "fastpath_heartbeat_mark_workspaces", "fastpath_heartbeat_mark_percent"}
     for case in vectors["cases"]:
         assert set(case["policy_patch"]) <= set(policy) | optional, case["name"]
         assert case["policy_patch"].get("fastpath_edge_streams", True) is True, case["name"]
         assert case["policy_patch"].get("fastpath_stream_ceiling", True) is True, case["name"]
+        assert case["policy_patch"].get("fastpath_strict_streams", True) is True, case["name"]
         effective = {**policy, **case["policy_patch"]}
         assert effective["issued_at"] * 1_000_000 < case["at_us"] < effective["not_after"] * 1_000_000, case["name"]
         assert case["labels"] == sorted(case["labels"]), case["name"]
@@ -463,6 +466,19 @@ def test_the_strict_key_cases_record_pythons_strict_path() -> None:
     assert sharded["expect"]["reason"] == "key.budget_strict"
     assert sharded["expect"]["python"] == {"leased": False, "status": 500, "type": None}
     assert sharded["key_limit_row"] == limitless["key_limit_row"] and "shadow" not in sharded["expect"]
+    # Section 10: the same key's stream, with fastpath_strict_streams and
+    # without it. Python never leases it; with the switch its 200 and row are a
+    # Stage D stream's, its frozen prices among them.
+    for name, reason in (("stream", "ok"), ("stream_disabled", "stage_d_disabled")):
+        streamed = cases[f"pass:key.budget_strict:{name}"]
+        assert ("fastpath_strict_streams" in streamed["policy_patch"]) is (reason == "ok")
+        assert streamed["expect"]["python"]["leased"] is False
+        stage_d = json.loads(streamed["expect"]["shadow"]["response"])["data"]["stage_d"]
+        assert (stage_d["reason"], stage_d["eligible"]) == (reason, reason == "ok")
+        row = streamed["expect"]["shadow"]["authorization_row"]
+        assert json.loads(row["payload"])["stage_d_reason"] == reason
+        assert (row["pricing_snapshot"] is not None) is (reason == "ok") is (row["heartbeat_seq"] == 0)
+        assert streamed["key_limit_row"] == limitless["key_limit_row"]
     capped = cases["pass:key.key_cap:strict"]
     assert capped["expect"]["reason"] == "key.key_cap" and capped["key_limit_row"]["limit_micro"] == 10_000_000
     # Only strict keys carry the row.

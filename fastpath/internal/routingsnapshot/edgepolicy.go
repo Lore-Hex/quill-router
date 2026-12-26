@@ -43,8 +43,8 @@ var (
 // edge_leased, overlap_workspaces, decide_route, fastpath_pilot_key_windows,
 // fastpath_pilot_strict_keys, fastpath_pilot_soft_caps,
 // fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude,
-// fastpath_stream_ceiling, fastpath_settle_mark_workspaces,
-// fastpath_settle_mark_percent, fastpath_heartbeat_mark_workspaces,
+// fastpath_stream_ceiling, fastpath_strict_streams,
+// fastpath_settle_mark_workspaces, fastpath_settle_mark_percent, fastpath_heartbeat_mark_workspaces,
 // fastpath_heartbeat_mark_percent, fastpath_edge_settles,
 // fastpath_edge_heartbeats and fastpath_edge_hosted_decide alone may be
 // absent), a float, a duplicate key,
@@ -133,6 +133,17 @@ type EdgePolicy struct {
 	// the setting that publishes it moves only once every node reads it, as
 	// a node from before refuses the whole policy.
 	FastpathStreamCeiling *bool `json:"fastpath_stream_ceiling,omitempty"`
+	// FastpathStrictStreams is optional: true when the control plane's
+	// fastpath_strict_streams is on (docs/design/
+	// fast-admission-e2-strict-keys.md section 10). With it a budget_strict
+	// key with no limit at all joins Stage D's cohort as an uncapped key
+	// does, where without it such a key's stream passes as
+	// stream.stage_d:stage_d_disabled. Absent is off, the only form of off:
+	// the publisher leaves the member out rather than write false, and false
+	// is refused. Go ships first (StrictStreams): the setting that publishes
+	// it moves only once every node reads it, as a node from before refuses
+	// the whole policy.
+	FastpathStrictStreams *bool `json:"fastpath_strict_streams,omitempty"`
 	// FastpathSettleMarkWorkspaces and FastpathSettleMarkPercent are optional,
 	// each for itself: whose leased authorizations the edge marks at admission,
 	// so that the auditor writes their settles' records
@@ -230,6 +241,12 @@ func (p *EdgePolicy) HostedDecide() bool {
 // publisher does not carry it.
 func (p *EdgePolicy) StreamCeiling() bool {
 	return p.FastpathStreamCeiling != nil && *p.FastpathStreamCeiling
+}
+
+// StrictStreams is the policy's fastpath_strict_streams, false when the
+// publisher does not carry it.
+func (p *EdgePolicy) StrictStreams() bool {
+	return p.FastpathStrictStreams != nil && *p.FastpathStrictStreams
 }
 
 // MarksSettles is whether the workspace's leased authorizations are to be
@@ -796,6 +813,9 @@ func (p *EdgePolicy) validate() error {
 	}
 	if c := p.FastpathStreamCeiling; c != nil && !*c {
 		return errors.New("fastpath_stream_ceiling is absent when off, never false")
+	}
+	if s := p.FastpathStrictStreams; s != nil && !*s {
+		return errors.New("fastpath_strict_streams is absent when off, never false")
 	}
 	if err := p.validatePilotAll(); err != nil {
 		return err

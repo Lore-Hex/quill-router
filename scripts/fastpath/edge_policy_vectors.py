@@ -38,7 +38,10 @@ optional fastpath_stream_ceiling member's vectors
 (docs/design/fast-admission-streams.md section 12.4, PR 4) to
 fastpath/testdata/edge_policy_stream_ceiling_v1.json: the publisher's body
 with the setting off and on, and the member's other spellings, each with
-whether both readers accept it and what the member says, and the settle
+whether both readers accept it and what the member says, the optional
+fastpath_strict_streams member's (docs/design/fast-admission-e2-strict-keys.md
+section 10) in the same shape to
+fastpath/testdata/edge_policy_strict_streams_v1.json, and the settle
 marks' (docs/design/fast-admission-terminals.md section 4.1) to
 fastpath/testdata/settle_marks_v1.json: the publisher's body for each of some
 settings with the workspaces that Python marks, the members' other spellings,
@@ -114,6 +117,7 @@ OUTPUT_ALL_BODY = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.body.json
 OUTPUT_ALL_MANIFEST = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.manifest.json"
 OUTPUT_HOSTED = ROOT / "fastpath/testdata/edge_policy_hosted_decide_v1.json"
 OUTPUT_STREAM_CEILING = ROOT / "fastpath" / "testdata" / "edge_policy_stream_ceiling_v1.json"
+OUTPUT_STRICT_STREAMS = ROOT / "fastpath" / "testdata" / "edge_policy_strict_streams_v1.json"
 OUTPUT_SETTLE_MARKS = ROOT / "fastpath" / "testdata" / "settle_marks_v1.json"
 OUTPUT_HEARTBEAT_MARKS = ROOT / "fastpath" / "testdata" / "heartbeat_marks_v1.json"
 OUTPUT_SETTLES = ROOT / "fastpath" / "testdata" / "edge_policy_settles_v1.json"
@@ -283,36 +287,46 @@ def render_streams() -> str:
     return json.dumps({"generator": GENERATOR, "cases": streams_cases()}, indent=1, sort_keys=True) + "\n"
 
 
-# fastpath_stream_ceiling's spellings the publisher never writes, each refused
-# by both readers: present only as true, as fastpath_edge_streams.
-STREAM_CEILING_REFUSED = STREAMS_REFUSED
+# The spellings of a member that is present only as true (fastpath_stream_ceiling,
+# fastpath_strict_streams) which the publisher never writes, each refused by
+# both readers, as fastpath_edge_streams.
+FLAG_REFUSED = STREAMS_REFUSED
 
 
-def stream_ceiling_cases() -> list[dict[str, object]]:
-    """The member's vectors (docs/design/fast-admission-streams.md section
-    12.4, PR 4): the publisher's body with the setting off (no member) and
-    on, then the on body with the member spelled every other way."""
+def flag_cases(member: str, says: str) -> list[dict[str, object]]:
+    """The vectors of such a member, whose setting has its name: the
+    publisher's body with the setting off (no member) and on, then the on body
+    with the member spelled every other way. `says` names what a reader must
+    read."""
     cases: list[dict[str, object]] = []
     bodies: dict[bool, str] = {}
     for on in (False, True):
-        settings = fixture_settings().model_copy(update={"fastpath_stream_ceiling": on})
+        settings = fixture_settings().model_copy(update={member: on})
         bodies[on] = canonical_edge_policy_bytes(policy(settings)).decode("ascii")
         cases.append({"name": f"publisher:{'on' if on else 'off'}", "setting": on, "body": bodies[on],
-                      "accept": True, "stream_ceiling": on})
-    member_text = '"fastpath_stream_ceiling":true'
-    if bodies[True].count(member_text) != 1 or "fastpath_stream_ceiling" in bodies[False]:
+                      "accept": True, says: on})
+    member_text = f'"{member}":true'
+    if bodies[True].count(member_text) != 1 or member in bodies[False]:
         raise AssertionError("the member is not in the on body once, or is in the off body")
     if bodies[False] != render_body().decode("ascii"):
         raise AssertionError("the off body is not the golden body")
-    for name, spelling in STREAM_CEILING_REFUSED:
+    for name, spelling in FLAG_REFUSED:
         cases.append({"name": f"refused:{name}", "setting": None,
-                      "body": bodies[True].replace(member_text, f'"fastpath_stream_ceiling":{spelling}'),
-                      "accept": False, "stream_ceiling": False})
+                      "body": bodies[True].replace(member_text, f'"{member}":{spelling}'),
+                      "accept": False, says: False})
     return cases
 
 
+def _render_flag(member: str, says: str) -> str:
+    return json.dumps({"generator": GENERATOR, "cases": flag_cases(member, says)}, indent=1, sort_keys=True) + "\n"
+
+
 def render_stream_ceiling() -> str:
-    return json.dumps({"generator": GENERATOR, "cases": stream_ceiling_cases()}, indent=1, sort_keys=True) + "\n"
+    return _render_flag("fastpath_stream_ceiling", "stream_ceiling")
+
+
+def render_strict_streams() -> str:
+    return _render_flag("fastpath_strict_streams", "strict_streams")
 
 
 # The settle marks' two members (docs/design/fast-admission-terminals.md section
@@ -1113,6 +1127,7 @@ if __name__ == "__main__":
     OUTPUT_ALL_BODY.write_bytes(render_all_body())
     OUTPUT_ALL_MANIFEST.write_text(render_all_manifest())
     OUTPUT_STREAM_CEILING.write_text(render_stream_ceiling())
+    OUTPUT_STRICT_STREAMS.write_text(render_strict_streams())
     OUTPUT_SETTLE_MARKS.write_text(render_settle_marks())
     OUTPUT_HEARTBEAT_MARKS.write_text(render_heartbeat_marks())
     OUTPUT_SETTLES.write_text(render_settles())
@@ -1120,6 +1135,7 @@ if __name__ == "__main__":
     print(f"wrote {OUTPUT_BODY.relative_to(ROOT)}, {OUTPUT_MANIFEST.relative_to(ROOT)}, "
           f"{OUTPUT_STREAMS.relative_to(ROOT)}, {OUTPUT_ADMISSION.relative_to(ROOT)}, "
           f"{OUTPUT_ALL_BODY.relative_to(ROOT)}, {OUTPUT_ALL_MANIFEST.relative_to(ROOT)}, "
-          f"{OUTPUT_STREAM_CEILING.relative_to(ROOT)}, {OUTPUT_TICKETS.relative_to(ROOT)}, "
+          f"{OUTPUT_STREAM_CEILING.relative_to(ROOT)}, {OUTPUT_STRICT_STREAMS.relative_to(ROOT)}, "
+          f"{OUTPUT_TICKETS.relative_to(ROOT)}, "
           f"{OUTPUT_SETTLE_MARKS.relative_to(ROOT)}, {OUTPUT_HEARTBEAT_MARKS.relative_to(ROOT)}, "
           f"{OUTPUT_SETTLES.relative_to(ROOT)} and {OUTPUT_HEARTBEATS.relative_to(ROOT)}")

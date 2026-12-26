@@ -85,7 +85,7 @@ Fields, all required:
   ticketed, so the edge passes them. Both members are absent with the switch
   off; null and false are refused.
 
-Fourteen top-level fields are optional:
+Fifteen top-level fields are optional:
 
 - ``fastpath_pilot_key_windows``: ``"alert"`` or ``"enforce"``, the setting of
   that name (docs/design/fast-admission-e2-key-windows.md section 5): which
@@ -139,6 +139,13 @@ Fourteen top-level fields are optional:
   the field existed, and Go reads absent as off; ``null`` and ``false`` are
   refused. Go reads it in the same release; the setting moves only once
   every node runs that release.
+- ``fastpath_strict_streams``: ``true`` when the setting of that name is on
+  (docs/design/fast-admission-e2-strict-keys.md section 10): a
+  ``budget_strict`` key with no limit at all joins Stage D's cohort as an
+  uncapped key does, so its streams may go on a lease. Absent otherwise, so
+  the default body is byte-identical to one from before the field existed,
+  and Go reads absent as off; ``null`` and ``false`` are refused. Go reads it
+  first: the setting moves only once every node does.
 - ``fastpath_settle_mark_workspaces`` (sorted, unique, 1 to 32) and
   ``fastpath_settle_mark_percent`` (1 to 100): whose leased authorizations the
   edge marks at admission, so that the auditor writes their settles' records
@@ -443,6 +450,10 @@ class EdgePolicyV1(Frozen):
     fastpath_stream_ceiling: Flag | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    # Optional: absent is off, and the canonical bytes omit it then.
+    fastpath_strict_streams: Flag | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     # Optional, each for itself: absent is none, and the canonical bytes omit
     # it then.
     fastpath_settle_mark_workspaces: tuple[WorkspaceId, ...] | None = Field(
@@ -480,6 +491,8 @@ class EdgePolicyV1(Frozen):
             raise ValueError("fastpath_edge_streams is absent when off, never null or false")
         if self.fastpath_stream_ceiling is not True and "fastpath_stream_ceiling" in self.model_fields_set:
             raise ValueError("fastpath_stream_ceiling is absent when off, never null or false")
+        if self.fastpath_strict_streams is not True and "fastpath_strict_streams" in self.model_fields_set:
+            raise ValueError("fastpath_strict_streams is absent when off, never null or false")
         self._pilot_all_consistent()
         if self.fastpath_settle_mark_workspaces is None and "fastpath_settle_mark_workspaces" in self.model_fields_set:
             raise ValueError("fastpath_settle_mark_workspaces is absent when it names none, never null")

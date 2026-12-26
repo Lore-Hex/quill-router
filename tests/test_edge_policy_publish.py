@@ -2715,7 +2715,7 @@ def test_every_stream_ceiling_member_vector_is_what_python_reads() -> None:
     published = [c for c in cases if c["setting"] is not None]
     assert [c["setting"] for c in published] == [False, True]
     assert [c["stream_ceiling"] for c in published] == [False, True]
-    assert len(cases) - len(published) == len(VECTORS.STREAM_CEILING_REFUSED)
+    assert len(cases) - len(published) == len(VECTORS.FLAG_REFUSED)
     # Off, the body is the golden body from before the member: byte for byte.
     assert published[0]["body"].encode("ascii") == VECTORS.OUTPUT_BODY.read_bytes()
     for case in cases:
@@ -2727,6 +2727,48 @@ def test_every_stream_ceiling_member_vector_is_what_python_reads() -> None:
         assert (parsed.fastpath_stream_ceiling is True) is case["stream_ceiling"], case["name"]
         assert ("fastpath_stream_ceiling" in case["body"]) is case["stream_ceiling"], case["name"]
         assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+
+
+# ----------------------------------------- the fastpath_strict_streams member --
+
+
+def test_the_strict_streams_member_vectors_are_what_the_python_publisher_writes_now() -> None:
+    # fastpath/testdata/edge_policy_strict_streams_v1.json is the member's
+    # shared vector (docs/design/fast-admission-e2-strict-keys.md section 10);
+    # the Go reader holds every case too (routingsnapshot's
+    # TestTheStrictStreamsMemberVectors).
+    assert VECTORS.OUTPUT_STRICT_STREAMS.read_text() == VECTORS.render_strict_streams(), (
+        "fastpath/testdata/edge_policy_strict_streams_v1.json is stale: run "
+        "`uv run python scripts/fastpath/edge_policy_vectors.py` and check the Go reader"
+    )
+
+
+def test_every_strict_streams_member_vector_is_what_python_reads() -> None:
+    cases = json.loads(VECTORS.OUTPUT_STRICT_STREAMS.read_text())["cases"]
+    published = [c for c in cases if c["setting"] is not None]
+    assert [(c["setting"], c["strict_streams"]) for c in published] == [(False, False), (True, True)]
+    assert len(cases) - len(published) == len(VECTORS.FLAG_REFUSED) > 0
+    # Off, the body is the golden body from before the member: byte for byte.
+    assert published[0]["body"].encode("ascii") == VECTORS.OUTPUT_BODY.read_bytes()
+    for case in cases:
+        if not case["accept"]:
+            with pytest.raises(ValidationError):
+                parse_edge_policy(case["body"])
+            continue
+        parsed = parse_edge_policy(case["body"])
+        assert (parsed.fastpath_strict_streams is True) is case["strict_streams"], case["name"]
+        assert ("fastpath_strict_streams" in case["body"]) is case["strict_streams"], case["name"]
+        assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+
+
+def test_strict_streams_is_off_by_default_and_in_every_deploy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A node that does not know the member refuses the whole policy, so no
+    deploy may carry it before every node reads it."""
+    monkeypatch.delenv("TR_FASTPATH_STRICT_STREAMS", raising=False)
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is False  # type: ignore[call-arg]
+    monkeypatch.setenv("TR_FASTPATH_STRICT_STREAMS", "true")
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is True  # type: ignore[call-arg]
+    assert "TR_FASTPATH_STRICT_STREAMS" not in (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
 
 
 # ------------------------------------------------- the settle marks' two members --
@@ -3544,6 +3586,6 @@ def test_edge_policy_docstring_optional_field_count_matches_schema() -> None:
     from trusted_router.edge_policy import EdgePolicyV1
 
     optional_count = sum(1 for field in EdgePolicyV1.model_fields.values() if not field.is_required())
-    assert optional_count == 14
+    assert optional_count == 15
     doc = edge_policy_module.__doc__ or ""
-    assert "Fourteen top-level fields are optional:" in doc
+    assert "Fifteen top-level fields are optional:" in doc
