@@ -883,7 +883,7 @@ def test_pool_docs_encrypted_example_creates_waits_and_reads(
     # The order can wait for its four hours, and what was matched by then can take up to 25 more.
     assert did == [
         "enter",
-        ("create", "summary.sealed.json"),
+        ("create", "pool-summary.sealed.json"),
         ("wait", 30 * 3600),
         "results",
         "exit",

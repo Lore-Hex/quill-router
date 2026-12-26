@@ -60,8 +60,8 @@
 
 <section class="content-section" id="batch">
   <h2>Batch has a different retention boundary</h2>
-  <p><a href="/docs/batch">Batch</a> is opt-in and retains encrypted artifacts scheduled for deletion after 30 days. Its storage boundary depends on GCP KMS, Cloud Storage, and the project's IAM administration. It does not have the same zero-retention property as ordinary inference.</p>
-  <p>A <a href="/docs/batch#sealed-batches">sealed batch</a> is end-to-end encrypted. The Python, JavaScript, or Go SDK encrypts each request on your machine, a confidential provider runs it, and each answer comes back encrypted to your key. No cloud key service can release its keys.</p>
+  <p><a href="/docs/batch">Batch</a> is opt-in and retains encrypted artifacts. Each stored part becomes eligible for automatic deletion 30 days after it was written. Batch does not have the same zero-retention property as ordinary inference. For an unsealed batch, the storage boundary depends on GCP KMS, Cloud Storage, and the project's IAM administration.</p>
+  <p>A <a href="/docs/batch#sealed-batches">sealed batch</a> is end-to-end encrypted. The Python, JavaScript, or Go SDK encrypts each request on your machine, a confidential provider runs it by default, and each answer comes back encrypted to your key. No cloud key service can release its keys. If you allow a provider that is not confidential, it sees that request and its answer, and TrustedRouter may be able to see them through its account with that provider.</p>
   <p>Provider-native Batch can retain plaintext input for up to 26 hours and provider results for up to 6 hours. That execution path is blocked for ZDR, confidential, regional, and BYOK routes. Strict EU data-residency batch execution is not included. Review the <a href="/legal/dpa">DPA</a> and obtain written approval of the applicable Batch boundary before using it for contractually restricted data.</p>
 </section>
 </div>

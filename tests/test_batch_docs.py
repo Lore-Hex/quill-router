@@ -449,24 +449,25 @@ SEALED_INTRODUCTION = [
     "the answers you need the job file that your SDK writes and the API key that created the "
     "batch, so if you lose the file, you lose the answers. By default the file also holds the "
     "private key that opens them: anyone with the file can decrypt them, so keep it where your "
-    "secrets live. If you supply your own result key (in Python, result_key), the file does not "
-    "hold its private half; whoever has that half can decrypt the answers.",
+    "secrets live. It also lists your custom ids in plain text, unless you leave them out (in "
+    "Python, keep_custom_ids=False). If you supply your own result key (in Python, result_key), "
+    "the file does not hold its private half; whoever has that half can decrypt the answers.",
 ]
 SEALED_CARDS = {
     "Providers": [
         "Confidential providers by default",
-        "Each request goes to a confidential provider. It runs the model on verified hardware, takes "
-        "the request encrypted end to end, and keeps nothing. The model list shows which models have "
-        "one. If none of them can run a request's model, its answer is an error, and nothing is "
-        "charged for it.",
-        'To allow other providers, set provider.min_privacy in the request: "zdr" for any that keeps '
-        'nothing, "open" for any at all. One that is not confidential sees that request and its '
-        "answer, and TrustedRouter may be able to see them through its account with that provider. "
-        "An encrypted Pool order takes no provider preferences. It always runs on confidential "
-        "routes.",
+        "By default, each request goes to a confidential provider. It runs the model on verified "
+        "hardware, takes the request encrypted end to end, and keeps nothing. The model list shows "
+        "which models have one. If none of them can run a request's model, its answer is an error, "
+        "and nothing is charged for it.",
+        'To allow other providers, set provider.min_privacy in the request\'s body: "zdr" for any '
+        'that keeps nothing, "open" for any at all. The request\'s other routing preferences still '
+        "apply. A provider that is not confidential sees that request and its answer, and "
+        "TrustedRouter may be able to see them through its account with that provider. An encrypted "
+        "Pool order takes no provider preferences. It always runs on confidential routes.",
         "For now, Privatemode gets no encrypted request, and NEAR AI gets none for GLM 5.3 Flash. If "
-        "these exclusions leave no eligible provider for a request, its answer is an error with the "
-        "code sealed_route_unavailable, and nothing is charged for it.",
+        "these exclusions leave no eligible provider for a request outside Pool, its answer is an "
+        "error with the code sealed_route_unavailable, and nothing is charged for it.",
         "Details that stay visible include the batch id, the sealing key's id, a hash or tag that "
         "identifies the owning API key, the endpoint, the batch's status and timing, the number and "
         "size of its requests and which have answers, the model and fallback models, the provider "
@@ -609,9 +610,10 @@ def test_batch_docs_scope_unsealed_only_statements(client: TestClient) -> None:
     )
     assert faq["Are batches end-to-end encrypted?"] == (
         "Sealed batches are. The Python, JavaScript, or Go SDK encrypts each request on your "
-        "machine, a confidential provider runs it, and each answer comes back encrypted to your "
-        "key. A batch that you send as plain JSON is unsealed: it travels over TLS, and the "
-        "attested gateway encrypts it before storing it."
+        "machine, a confidential provider runs it by default, and each answer comes back encrypted "
+        "to your key. The Providers card on this page says how to allow other providers, and what "
+        "they can see. A batch that you send as plain JSON is unsealed: it travels over TLS, and "
+        "the attested gateway encrypts it before storing it."
     )
     assert faq["Which endpoints can I use in a batch?"] == (
         "Batch items support Chat Completions, Responses, Anthropic Messages, and Embeddings. "

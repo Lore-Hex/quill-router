@@ -2010,7 +2010,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Are batches end-to-end encrypted?",
-                "Sealed batches are. The Python, JavaScript, or Go SDK encrypts each request on your machine, a confidential provider runs it, and each answer comes back encrypted to your key. A batch that you send as plain JSON is unsealed: it travels over TLS, and the attested gateway encrypts it before storing it.",
+                "Sealed batches are. The Python, JavaScript, or Go SDK encrypts each request on your machine, a confidential provider runs it by default, and each answer comes back encrypted to your key. The Providers card on this page says how to allow other providers, and what they can see. A batch that you send as plain JSON is unsealed: it travels over TLS, and the attested gateway encrypts it before storing it.",
             ),
             (
                 "Which endpoints can I use in a batch?",

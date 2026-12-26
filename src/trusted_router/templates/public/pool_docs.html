@@ -180,7 +180,7 @@ with TrustedRouter(api_key=key) as client:
             }
         ],
         # The job file opens the answers. Keep it safe.
-        job_file="summary.sealed.json",
+        job_file="pool-summary.sealed.json",
     )
     # What was matched in time can still run after the deadline.
     job.wait(timeout=30 * 3600)
