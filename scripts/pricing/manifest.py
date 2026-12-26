@@ -277,7 +277,7 @@ def write_discovered_chat_manifest(
     tombstone only after repeated fresh misses, and block mass pruning.
 
     A discovered row with ``routable`` true passed its test, unless
-    ``untested_ids`` names it.
+    ``untested_ids`` names it: that lifts no hold for a failed test.
     """
 
     if manifest_path.exists():
@@ -330,6 +330,8 @@ def write_discovered_chat_manifest(
             row.pop("unresolved_since", None)
             if model_id not in untested_ids:
                 row.pop(CANARY_FAILURES_FIELD, None)
+            elif existing is not None and existing.get("routable_reason") == CANARY_FAILED_REASON:
+                row.update(routable=False, routable_reason=CANARY_FAILED_REASON)
 
         price = result.prices.get(model_id)
         if price is not None:
@@ -566,8 +568,12 @@ def keep_routes_until_repeated_failure(
                 row[field] = old[field]
         row[CANARY_FAILURES_FIELD] = kept[row["id"]] = _canary_failures(old) + 1
     for row in after:
-        if isinstance(row, dict) and row.get("routable") is False:
-            row.pop(CANARY_FAILURES_FIELD, None)
+        if not isinstance(row, dict):
+            continue
+        # Settlement prices are for calls still open when a route leaves sale.
+        # Left on a live row, an old one makes the next hold look like a price
+        # spike, which undoes the hold.
+        row.pop(CANARY_FAILURES_FIELD if row.get("routable") is False else "settlement_prices", None)
     return kept
 
 

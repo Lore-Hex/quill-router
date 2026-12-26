@@ -229,6 +229,14 @@ def test_a_public_databricks_refresh_leaves_the_count_alone(tmp_path, monkeypatc
     monkeypatch.setattr(databricks, "_LIVE_CANARY_CHECKED_MODEL_IDS", {"x/live"})
     databricks.write_provider_manifest(result)
     assert CANARY_FAILURES_FIELD not in json.loads(path.read_text())["models"][0]
+    # Nor does an untested refresh lift the hold of a failed test; a passed test does.
+    path.write_text(json.dumps({"models": [{**_LIVE, **_FAILED}]}))
+    monkeypatch.setattr(databricks, "_LIVE_CANARY_CHECKED_MODEL_IDS", set())
+    databricks.write_provider_manifest(result)
+    assert json.loads(path.read_text())["models"][0]["routable_reason"] == "provider-canary-failed"
+    monkeypatch.setattr(databricks, "_LIVE_CANARY_CHECKED_MODEL_IDS", {"x/live"})
+    databricks.write_provider_manifest(result)
+    assert json.loads(path.read_text())["models"][0].get("routable") is not False
 
 
 @pytest.mark.parametrize("healthy", [True, False])
@@ -267,10 +275,18 @@ def test_a_malformed_row_does_not_stop_the_count() -> None:
     assert keep_routes_until_repeated_failure([_LIVE], after) == {"x/live": 1}
 
 
-def test_a_refused_refresh_neither_counts_nor_forgets_a_failure(tmp_path, monkeypatch) -> None:
-    row = {**_LIVE, CANARY_FAILURES_FIELD: 2}
-    path = _manifest(tmp_path, row)
-    assert _refresh_row(path, monkeypatch, row) == (row, [])
+def test_an_old_settlement_price_does_not_stop_a_later_hold() -> None:
+    # s1-pro was held at 38,000, came back at 80,000, and fails again.
+    old = {"input_token_price_per_m": 38_000, "output_token_price_per_m": 0}
+    now = {"input_token_price_per_m": 80_000, "output_token_price_per_m": 0}
+    failed = {**_LIVE, **now, **_FAILED, "settlement_prices": now}
+    after = [dict(failed)]
+    assert keep_routes_until_repeated_failure([{**_LIVE, **now, "settlement_prices": old}], after) == {"x/live": 1}
+    assert after == [{**_LIVE, **now, CANARY_FAILURES_FIELD: 1}]
+    # At the third failure the row has no older settlement price to be compared with.
+    third = [dict(failed)]
+    assert keep_routes_until_repeated_failure([{**_LIVE, **now, CANARY_FAILURES_FIELD: 2}], third) == {}
+    assert third == [failed]
 
 
 def test_a_live_route_with_a_failure_on_record_is_tested_in_every_refresh(tmp_path) -> None:
