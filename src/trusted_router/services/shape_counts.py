@@ -1025,10 +1025,11 @@ HEARTBEAT_RULES = RunningTotals(
 # process's last line before the size's end (scripts/fastpath/close_off.py),
 # which a minute's count that is carried from one line to the next cannot
 # give, and of it the hours that began after the size did: a settle that was
-# admitted then is in a window of the size's. Two days of hours are
-# more than a size lasts.
-HELD_BACK_HOURS = 48
-HELD_BACK = RunningTotals("settle_held_back", keep=HELD_BACK_HOURS)
+# admitted then is in a window of the size's. There is a name for each step's
+# hour: three days of one step's, and a day and a half of two (steps 8 and 17),
+# which are more than a size lasts. As many as a line under LINE_BYTES has room for.
+HELD_BACK_NAMES = 72
+HELD_BACK = RunningTotals("settle_held_back", keep=HELD_BACK_NAMES)
 ALL: tuple[MinuteCounts, ...] = ()
 FLUSHER = Flusher(lambda: (*ALL, HEARTBEAT_RULES, HELD_BACK))
 SETTLES = MinuteCounts("settle_shapes", names=_once(settle_names))

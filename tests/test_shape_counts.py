@@ -313,7 +313,7 @@ def test_totals_by_the_hour_keep_their_last_names_and_the_others_keep_all() -> N
     for number in range(200):
         every.add(f"n={number}")
     assert len(every.totals()) == 200 and every.keep is None
-    assert shape_counts.HEARTBEAT_RULES.keep is None and shape_counts.HELD_BACK.keep == 48
+    assert shape_counts.HEARTBEAT_RULES.keep is None and shape_counts.HELD_BACK.keep == 72
 
 
 def test_the_numbers_are_the_ones_the_runbook_states() -> None:

@@ -1567,8 +1567,8 @@ def test_not_streaming_exclusions_stay_unfrozen_or_keep_own_snapshot(
     door: _Door, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Requests excluded by section 2 stay unfrozen (uncovered workspace,
-    messages route, receipt fee, priority service tier) or keep their own
-    frozen snapshot and reason (Abliterate estimated usage)."""
+    messages route, receipt fee) or keep their own frozen snapshot and
+    reason (Abliterate estimated usage)."""
     from trusted_router.services.fastpath_shares import STEP_NOT_STREAMING, share
     from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_REASON
 
