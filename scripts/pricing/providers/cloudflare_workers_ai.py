@@ -264,9 +264,11 @@ def _price_amount(item: dict[str, Any]) -> int | None:
     return None
 
 
-# All the price units that Cloudflare's text models have.
+# All the price units that Cloudflare's text models have. Some rows left "per M" out.
 _TOKEN_UNITS = {
-    "per m input tokens": "input", "per m cached input tokens": "cached", "per m output tokens": "output",
+    f"{per}{tokens}": axis
+    for per in ("per m ", "")
+    for tokens, axis in (("input tokens", "input"), ("cached input tokens", "cached"), ("output tokens", "output"))
 }
 
 
@@ -291,6 +293,8 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_
             # A charge that we do not bill, or a price for other than a million
             # tokens. Looking only for the words "input" and "output" let such
             # an item replace the token price before it.
+            return None
+        if (table_chat or input_only) and not unit.startswith("per m "):
             return None
         if table_chat and unit in units:
             return None

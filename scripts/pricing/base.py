@@ -272,6 +272,10 @@ class ProviderPricingResult:
     price_index_model_ids: frozenset[str] | None = None
     # Per-model manifest holds also appear in the held-price alert section.
     price_holds: dict[str, str] = field(default_factory=dict)
+    # Models whose test request showed a broken promise (an answer from the wrong
+    # region or model), not a slow moment. One such test takes a live route off
+    # sale; any other failure needs manifest.CANARY_FAILURES_BEFORE_HOLD in a row.
+    broken_promises: frozenset[str] = frozenset()
 
 
 def read_stale_provider_manifest(
@@ -897,6 +901,11 @@ def reconcile_manifest_tombstones(
         # System One canary passed.
         BASETEN_SYSTEMONE_HOLD_REASON,
     }
+    # Decision Models' reader held every ID outside s1- until 2026-12-26. No
+    # reader sets this now, so a model that is still offered is judged by price
+    # and test request like any other. One that is gone keeps the reason: it was
+    # never sold, and must not count as a lost route in guard_manifest_prune.
+    retired_hold_reasons = {"decision-model-namespace-unsupported"}
     today = missing_date or datetime.now(UTC).date().isoformat()
     existing_ids = {
         row["id"]
@@ -942,7 +951,7 @@ def reconcile_manifest_tombstones(
                 row.pop("missing_since", None)
                 if present_operator_hold:
                     row.pop("unresolved_since", None)
-                elif old_operator_hold:
+                elif old_operator_hold and old_reason not in retired_hold_reasons:
                     row["routable"] = False
                     row["routable_reason"] = old_reason
                 elif (

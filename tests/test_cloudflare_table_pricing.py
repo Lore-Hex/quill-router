@@ -79,6 +79,13 @@ def test_a_charge_that_we_do_not_bill_is_no_price(extra, first, table_chat):
     assert cf._model_price({"price": items}, table_chat=table_chat) is None
 
 
+def test_only_an_ordinary_model_may_leave_out_per_million():
+    items = [{"unit": "input tokens", "price": 0.06}, {"unit": "output tokens", "price": 0.24}]
+    assert cf._model_price({"price": items}) == cf.ModelPrice(60_000, 240_000)
+    assert cf._model_price({"price": items}, table_chat=True) is None
+    assert cf._model_price({"price": items[:1]}, input_only=True) is None
+
+
 PHONE = "@cf/daily-co/phonellm-mini-alpha-2"
 ORDINARY = "@cf/qwen/qwen3.8-27b"
 
