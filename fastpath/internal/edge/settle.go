@@ -125,7 +125,7 @@ type settles struct {
 	// from the totals line while empty.
 	notStreaming map[string]int64
 	pending      []pendingRecordDiff
-	retrying int
+	retrying     int
 
 	// ended, if set, is told of each settle's end, by its number: a test's.
 	ended func(number int64, authID, end string)

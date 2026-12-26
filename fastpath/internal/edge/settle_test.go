@@ -6373,15 +6373,15 @@ func TestSettleTryPostReturnsErrorThroughChannel(t *testing.T) {
 }
 
 // TestSettleNotStreamingAnsweringAndTotals verifies Decision 6 of step 17:
-// - Streams and unmarked non-streaming settles keep not_streaming omitted from
-//   the totals line (byte-for-byte identical to today).
-// - Without fastpath_edge_settle_not_streaming, marked non-streaming settles
-//   pass to Python, compare (same), stay out of held_back, and are counted in
-//   both totals and not_streaming.
-// - With fastpath_edge_settle_not_streaming and answer_percent 100, marked
-//   non-streaming settles are answered by the edge (counted in totals and
-//   not_streaming), except step 11's hundredth which compares and is counted
-//   in totals, held_back and not_streaming.
+//   - Streams and unmarked non-streaming settles keep not_streaming omitted from
+//     the totals line (byte-for-byte identical to today).
+//   - Without fastpath_edge_settle_not_streaming, marked non-streaming settles
+//     pass to Python, compare (same), stay out of held_back, and are counted in
+//     both totals and not_streaming.
+//   - With fastpath_edge_settle_not_streaming and answer_percent 100, marked
+//     non-streaming settles are answered by the edge (counted in totals and
+//     not_streaming), except step 11's hundredth which compares and is counted
+//     in totals, held_back and not_streaming.
 func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 	var heldID, normalID, unmarkedID, streamID string
 	for i := 0; heldID == "" || normalID == "" || unmarkedID == "" || streamID == ""; i++ {

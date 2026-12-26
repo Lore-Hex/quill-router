@@ -475,6 +475,7 @@ def test_a_trial_hold_is_announced_although_no_alert_rule_announces_it(
     monkeypatch.setattr(plan, "PACKAGED_MANIFEST_DIR", tmp_path)
     monkeypatch.setattr(synthetic_routes, "probed_routes", lambda: routes)
     monkeypatch.setattr(synthetic_routes, "report_catalog_freshness", lambda: None)
+    monkeypatch.setattr(synthetic_routes, "report_stuck_price_lists", lambda: None)
     assert evaluate_route_health(store, routes=sorted(routes)) == []  # type: ignore[arg-type]
     # A configuration flag pages as itself and never announces the hold.
     flags = [route_health.RouteHealthFlag(

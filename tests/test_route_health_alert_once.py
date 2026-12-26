@@ -115,8 +115,33 @@ def _client(monkeypatch: pytest.MonkeyPatch, evaluations: list[Any] | None = Non
     monkeypatch.setattr(synthetic_routes, "evaluate_route_health", evaluate)
     monkeypatch.setattr(synthetic_routes, "_route_holds", lambda: (_held_evidence(), frozenset(), {}))
     monkeypatch.setattr(synthetic_routes, "report_catalog_freshness", lambda: None)
+    monkeypatch.setattr(synthetic_routes, "report_stuck_price_lists", lambda: None)
     monkeypatch.setattr(route_health, "dt", types.SimpleNamespace(**{**vars(dt), "datetime": _AtNow}))
     return TestClient(create_app(_benchmark_ingest_settings(), init_observability=False))
+
+
+def test_every_sweep_checks_expiry_and_stuck_price_lists(
+    monkeypatch: pytest.MonkeyPatch, alerts: list[list[str]],
+) -> None:
+    from trusted_router.routes.internal import synthetic as synthetic_routes
+    from trusted_router.synthetic.alerts import ops_alert
+
+    client = _client(monkeypatch, [[], []])
+    # Both monitors post in one hour; the claims are of the hour.
+    monkeypatch.setattr(synthetic_routes, "_sweep_hour", lambda now=None: "2026-11-21T08")
+    names = ["report_catalog_freshness", "report_stuck_price_lists"]
+    checked: list[str] = []
+
+    def report(name: str) -> None:
+        checked.append(name)
+        ops_alert(name, fingerprint=[name], tags={})
+
+    for name in names:
+        monkeypatch.setattr(synthetic_routes, name, lambda name=name: report(name))
+    for _monitor in range(2):
+        assert client.post("/v1/internal/synthetic/route-health", headers=HEADERS).status_code == 200
+    assert checked == names * 2
+    assert alerts == [[name] for name in names]
 
 
 def test_two_callers_in_one_sweep_emit_each_alert_once(

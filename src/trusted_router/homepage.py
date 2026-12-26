@@ -73,6 +73,10 @@ class NewModelCard:
 # release dates, and most additions are variants or old models on a new provider.
 NEWEST_MODELS: tuple[NewModelCard, ...] = (
     NewModelCard(
+        date(2026, 12, 25), "Moonshot AI's first Flash model, built for speed and low cost.",
+        "moonshotai/kimi-k3-2-flash",
+    ),
+    NewModelCard(
         date(2026, 12, 14), "A popular open-weight model, now with computer use and parallel tool calls.",
         "deepseek/deepseek-v4.1-flash-1214",
     ),
