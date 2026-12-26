@@ -459,7 +459,7 @@
   ],
   "source": "https://api.decisionmodels.io/v1/models",
   "pricing_source": "https://api.decisionmodels.io/v1/models",
-  "generated_at": "2026-12-26T00:01:46Z",
+  "generated_at": "2026-12-26T00:54:57Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }
