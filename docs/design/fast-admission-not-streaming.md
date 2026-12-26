@@ -156,12 +156,14 @@ overdue page whichever kind of request it was.
 Each setting back to what it was, and a deploy. A mark does not change, so requests
 that are under way keep theirs and are settled by it.
 
-A release from before the first change can not read such a row, settled or not. A row
-is read for as long as it is there, thirty days from its settle: by the customer's
-billing and settlement pages, the gateway's recovery, and a retry that comes late. The
-auditor writes and compares a lease's records after the lease has closed. So neither
-the routers nor the nodes go back below the first change until thirty days after the
-last such row has ended.
+**Once a percent has been above 0, neither the routers nor the nodes go back below the
+first change.** A release from before it can not read such a row, settled or not, and
+the row is read for as long as it is there: by the customer's billing and settlement
+pages, the gateway's recovery, a retry that comes late, and the auditor, which writes
+and compares a lease's records after the lease has closed. Most rows go some days after
+they have been ended for thirty; one that waits for a dead intent or a quarantined
+settle has no such end. So the settings stop new rows, and a fault in what reads them
+is mended by a newer release.
 
 ## 8. Tests
 
