@@ -709,7 +709,8 @@ def test_leased_not_streaming_authorize_answer_and_replay_match_not_streaming(
     stored["heartbeat_seq"] = 0
 
     ns_replay = gateway._authorize_gateway_sync(request, body, settings)["data"]
-    assert ns_replay == plain_replay
+    # `timing` is what each call measured of itself.
+    assert {**ns_replay, "timing": None} == {**plain_replay, "timing": None}
     assert ns_replay["stage_d"] == {"eligible": False, "reason": "replayed"}
     assert ns_replay["candidate_cost_reporting"] is False
     assert "candidate_prices" not in ns_replay
