@@ -1110,7 +1110,8 @@ def test_canary_gates_new_routes_and_failed_fetch_cannot_publish(monkeypatch, tm
 
 @pytest.mark.parametrize("tier", ["eu", "global"])
 @pytest.mark.parametrize(
-    "change", [None, "accepted", "header", "tier", "model", "tokens", "output", "decisions"]
+    "change",
+    [None, "accepted", "header", "tier", "model", "odd model", "no model", "tokens", "output", "decisions"],
 )
 def test_canary_requires_matching_tier_model_and_billable_usage(monkeypatch, caplog, tier, change):
     from scripts.pricing.providers import _system1models
@@ -1122,8 +1123,10 @@ def test_canary_requires_matching_tier_model_and_billable_usage(monkeypatch, cap
         "answers": {"color": {"choice": "red"}},
         "usage": {"input_tokens": 100, "output_tokens": 0, "decisions": 1},
     }
-    if change in {"tier", "model"}:
-        body[change] = "wrong"
+    if change == "tier":
+        body["tier"] = "wrong"
+    elif change in {"model", "odd model", "no model"}:
+        body["model"] = {"model": "s1-fast-2", "odd model": "PRIVATE\n::error::", "no model": None}[change]
     elif change == "tokens":
         body["usage"]["input_tokens"] = True
     elif change == "output":
@@ -1149,7 +1152,9 @@ def test_canary_requires_matching_tier_model_and_billable_usage(monkeypatch, cap
         "accepted": "",
         "header": "unexpected region header",
         "tier": "unexpected tier",
-        "model": "unexpected model name",
+        "model": "unexpected model name (answered as s1-fast-2)",
+        "odd model": "unexpected model name",
+        "no model": "unexpected model name",
         "tokens": "unexpected input tokens",
         "output": "unexpected output tokens",
         "decisions": "unexpected decisions",

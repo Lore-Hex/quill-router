@@ -441,7 +441,14 @@ class System1Catalog:
             return False
         wrong = [name for name, right in checks.items() if not right]
         if wrong:
-            self._log_failed_probe(row, "unexpected " + ", ".join(wrong))
+            # This log is public: only what can be a model ID is repeated.
+            answered = body["model"]
+            named = (
+                f" (answered as {answered})"
+                if "model name" in wrong and isinstance(answered, str)
+                and re.fullmatch(r"[A-Za-z0-9._/-]{1,128}", answered) else ""
+            )
+            self._log_failed_probe(row, "unexpected " + ", ".join(wrong) + named)
         return not wrong
 
     def _log_failed_probe(self, row: dict[str, Any], reason: str) -> None:
