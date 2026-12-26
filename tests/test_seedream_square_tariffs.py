@@ -66,3 +66,24 @@ def test_prices_are_for_one_square_output_not_input_or_layers(table):
 def test_wrong_unit_or_pixel_bracket_fails_closed(bad):
     with pytest.raises(RuntimeError):
         byteplus.square_image_price(bad, PRO)
+
+
+_SECOND_TABLE = """|Model |Input image |Output image |
+|---|---|---|
+|`dola-seedream-5-0-flash-260915` |Free |$0.035 |
+"""
+_NO_FLASH = TABLE.replace("|`dola-seedream-5-0-flash-260915` |Free |$0.018 |\n", "")
+
+
+@pytest.mark.parametrize("bad", [
+    # A row that does not close its last cell would lose the price's last digit or a footnote mark.
+    TABLE.replace("|$0.018 |", "|$0.018"),
+    TABLE.replace("|$0.018 |", "|$0.018*"),
+    # Another table must not supply the price, in this section or after a larger heading.
+    _NO_FLASH + "\n### Batch pricing\n" + _SECOND_TABLE,
+    _NO_FLASH + "\n# EU region pricing\n### Image generation models\n" + _SECOND_TABLE,
+])
+def test_a_price_comes_only_from_a_whole_row_of_the_one_image_table(bad):
+    assert "dola-seedream-5-0-flash-260915" in bad
+    with pytest.raises(RuntimeError):
+        byteplus.square_image_price(bad, FLASH)

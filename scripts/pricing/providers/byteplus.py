@@ -103,12 +103,20 @@ def _unwrap(cell: str) -> str:
     return re.sub(r"^(?:<br>)?(.*?)(?:<br>)?$", r"\1", cell.strip()).strip()
 
 
+def _cells(line: str) -> list[str]:
+    """The cells of one table row. A row that does not close its last cell is refused, not cut."""
+    line = line.strip()
+    if len(line) < 2 or not line.startswith("|") or not line.endswith("|"):
+        raise RuntimeError("byteplus: unclosed pricing table row")
+    return [cell.strip() for cell in line[1:-1].split("|")]
+
+
 def _table(section: str, columns: int) -> list[list[str]]:
     rows = []
     for line in section.splitlines():
         if not line.startswith("|"):
             continue
-        cells = [c.strip().replace("\\-", "-") for c in line.strip()[1:-1].split("|")]
+        cells = [c.replace("\\-", "-") for c in _cells(line)]
         # The December tariff wraps individual values for presentation. Never
         # join text across an interior line break (it may be a second rate).
         cells = [re.sub(r"^<br>([^<>]+)<br>$", r"\1", c) for c in cells]
@@ -158,7 +166,7 @@ def _check_tier_table(heading: str, lines: list[str]) -> None:
         if is_row:
             if not previous_was_row:
                 tables.append([])
-            tables[-1].append([cell.strip() for cell in line.strip()[1:-1].split("|")])
+            tables[-1].append(_cells(line))
         previous_was_row = is_row
     if len(tables) != 1 or len(tables[0]) < 3:
         raise RuntimeError(f"byteplus: {heading} pricing table missing, split or empty")
@@ -371,10 +379,11 @@ def square_image_price(md: str, native: str) -> int:
     if lines.count("## Image generation models") != 1:
         raise RuntimeError("byteplus: image generation price section changed")
     section = lines[lines.index("## Image generation models") + 1:]
-    end = next((i for i, line in enumerate(section) if line.startswith("## ")), len(section))
-    table = [[_unwrap(cell) for cell in line.strip()[1:-1].split("|")]
-             for line in section[:end] if line.startswith("|")]
-    if [row for row in table if "Model ID" in row] != [["Model ID", "Input image", "Output image"]]:
+    end = next((i for i, line in enumerate(section) if re.match(r"#{1,2} ", line)), len(section))
+    section = section[:end]
+    _check_tier_table("image generation", section)
+    table = [[_unwrap(cell) for cell in _cells(line)] for line in section if line.lstrip().startswith("|")]
+    if table[0] != ["Model ID", "Input image", "Output image"]:
         raise RuntimeError("byteplus: image price table changed")
     rows = [row for row in table if row[0] == f"`{native}`"]
     if len(rows) != 1 or len(rows[0]) != 3:
