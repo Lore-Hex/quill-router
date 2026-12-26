@@ -229,7 +229,7 @@
     "model_id_pattern": "^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._/-]*$",
     "owner_pattern": "^[a-z0-9][a-z0-9._-]*$"
   },
-  "contract_version": "9287648bed32e85209b9bc369ab35da667e51d69c56e7da79d835f7137f199e0",
+  "contract_version": "9790a26e8223d931b549bffbd74b5285c2c0340b3ffa2be02cc0a5fea32d484e",
   "decision_tables": [
     {
       "max_tokens": 512,
@@ -2542,6 +2542,21 @@
       "input": {
         "error_message": null,
         "error_status": null,
+        "error_type": "synthetic_abliterate-0.3-clever_failure",
+        "status": "error"
+      },
+      "name": "slow_reasoning_markers:abliterate-0.3-clever"
+    },
+    {
+      "attribution": {
+        "capacity_rejected": false,
+        "counts_toward_provider_availability": false,
+        "failure_class": "unknown",
+        "owner": "unknown"
+      },
+      "input": {
+        "error_message": null,
+        "error_status": null,
         "error_type": "synthetic_deep-research_failure",
         "status": "error"
       },
@@ -3661,6 +3676,7 @@
       "/o1",
       "/o3",
       "/o4",
+      "abliterate-0.3-clever",
       "deep-research",
       "deepseek-r",
       "glm-5",
@@ -4535,6 +4551,10 @@
       },
       {
         "input": "synthetic_/o4_failure",
+        "result": false
+      },
+      {
+        "input": "synthetic_abliterate-0.3-clever_failure",
         "result": false
       },
       {

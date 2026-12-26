@@ -31,6 +31,8 @@ EXPLICIT_MODEL_MAP.update({"muse-wonder-1.0": "meta/muse-wonder", "muse-ember-1.
 EMBER_11 = "meta/muse-ember-1.1"
 EXPLICIT_MODEL_MAP["muse-ember-1.1"] = EMBER_11
 EMBER_PAID_FROM = datetime(2026, 12, 16, 8, tzinfo=UTC)
+STANDARD_COLUMN = "Standard mode (per 1M tokens)"
+CONTRIBUTOR_COLUMN = "Contributor mode (per 1M tokens)"
 
 
 def _section(heading: Tag) -> list[Tag]:
@@ -52,8 +54,12 @@ def _price_section(heading: Tag) -> tuple[str, Tag]:
     return text, tables[0]
 
 
+def _headers(table: Tag) -> list[str]:
+    return [cell.get_text(" ", strip=True) for cell in table.find_all("th")]
+
+
 def _tier(table: Tag, columns: set[str], price_heading: str, ceiling: int | None = None) -> PriceTier:
-    headers = [cell.get_text(" ", strip=True) for cell in table.find_all("th")]
+    headers = _headers(table)
     expected_headers = {"Usage", *columns}
     if len(headers) != len(expected_headers) or set(headers) != expected_headers:
         raise RuntimeError("meta: missing or ambiguous per-million Standard pricing column")
@@ -79,10 +85,16 @@ def _tier(table: Tag, columns: set[str], price_heading: str, ceiling: int | None
     return PriceTier(ceiling, amounts["Input"], amounts["Output"], amounts["Cached input"])
 
 
+def _standard_tier(table: Tag) -> PriceTier:
+    # Contributor mode left the Model API in December 2026, and its column left
+    # these tables. Accept both layouts; any other column still fails closed.
+    columns = {STANDARD_COLUMN, *({CONTRIBUTOR_COLUMN} & set(_headers(table)))}
+    return _tier(table, columns, STANDARD_COLUMN)
+
+
 def _ember_prices(heading: Tag, now: datetime) -> dict[str, ModelPrice]:
     short = "Up to 200K input tokens (per 1M tokens)"
     long = "Over 200K input tokens (per 1M tokens)"
-    standard = "Standard mode (per 1M tokens)"
     section = _section(heading)
     text = " ".join(node.get_text(" ", strip=True) for node in section)
     parsed: dict[str, ModelPrice] = {}
@@ -101,7 +113,7 @@ def _ember_prices(heading: Tag, now: datetime) -> dict[str, ModelPrice]:
         if native == "muse-ember-1.0":
             tiers = [_tier(tables[0], {short, long}, short, 200_000), _tier(tables[0], {short, long}, long)]
         else:
-            tiers = [_tier(tables[0], {standard}, standard)]
+            tiers = [_tier(tables[0], {STANDARD_COLUMN}, STANDARD_COLUMN)]
         parsed[model] = ModelPrice(tiers=tiers)
     if "meta/muse-ember" not in parsed:
         raise RuntimeError("meta: missing Ember 1.0 prices")
@@ -122,10 +134,8 @@ def _parse_prices(html: str, *, now: datetime | None = None) -> dict[str, ModelP
     legacy = sparks[0].get_text(" ", strip=True) == "Standard tier"
     if not SPARK_NATIVE_IDS <= ids or (legacy and any("contributor" in name for name in ids)):
         raise RuntimeError("meta: unexpected Standard-tier model list")
-    standard = "Standard mode (per 1M tokens)"
-    standard_columns = {standard, "Contributor mode (per 1M tokens)"}
     flat = "Price per 1M tokens"
-    spark = _tier(table, {flat} if legacy else standard_columns, flat if legacy else standard)
+    spark = _tier(table, {flat}, flat) if legacy else _standard_tier(table)
     prices = {EXPLICIT_MODEL_MAP[native]: ModelPrice(tiers=[spark]) for native in SPARK_NATIVE_IDS}
     for title, native in (("Muse Wonder", "muse-wonder-1.0"), ("Muse Ember", "muse-ember-1.0")):
         sections = [h for h in headings if h.get_text(" ", strip=True) == title]
@@ -139,7 +149,7 @@ def _parse_prices(html: str, *, now: datetime | None = None) -> dict[str, ModelP
         text, table = _price_section(sections[0])
         if not re.search(r"(?<![\w.-])"+re.escape(native)+r"(?![\w.-])", text):
             raise RuntimeError("meta: missing reviewed model ID")
-        prices[EXPLICIT_MODEL_MAP[native]] = ModelPrice(tiers=[_tier(table, standard_columns, standard)])
+        prices[EXPLICIT_MODEL_MAP[native]] = ModelPrice(tiers=[_standard_tier(table)])
     return prices
 
 
