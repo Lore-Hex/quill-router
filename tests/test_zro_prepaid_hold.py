@@ -10,6 +10,10 @@ from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
 def test_zro_operator_hold_survives_fresh_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     # The hourly price refresh rewrites zro's manifest as available. The hold
     # lives in code, so fresh discovery must not restore any zro route.
+    # Before anyone lifts it: Zro says that it may retain requests that use its
+    # Free daily allowance (docs/privacy, read 2026-12-26). We tell customers
+    # that Zro retains nothing, so the account must have a paid balance, and it
+    # must never fall back to that allowance.
     assert PREPAID_PROVIDER_HOLD_REASONS.get("zro") == "operator-credit-exhausted"
     monkeypatch.setattr(catalog_ingest, "_provider_manifest_dark_model_ids", lambda: {})
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_SERVED_MODEL_ALLOWLIST", {})

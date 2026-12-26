@@ -227,7 +227,7 @@ def parse_prices(html: str) -> dict[str, ModelPrice]:
             prices[name] = ModelPrice(tiers=[entries[0][2]])
         elif [e[1] for e in entries] == ["OFF-PEAK", "PEAK"] and all(e[0] == "-" for e in entries):
             if name not in _SCHEDULED_NAMES:
-                raise ValueError("tencent: new scheduled model requires runtime billing support")
+                continue  # Unpriced until the runtime can bill its schedule.
             low, high = (entry[2] for entry in entries)
             if (high.prompt_micro_per_m, high.completion_micro_per_m, high.prompt_cached_micro_per_m) != (
                 low.prompt_micro_per_m * 2, low.completion_micro_per_m * 2,

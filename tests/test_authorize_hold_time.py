@@ -204,7 +204,51 @@ def _with_debt_marks(traces, credit):
 
 
 def expected_traces(case, parent):
+    if _strict_on_credit(case):
+        return _with_debt_marks(_strict_traces(case, parent), credit=True)
     return _with_debt_marks(_main_traces(case, parent), credit=case[1])
+
+
+def _strict_on_credit(case):
+    return case[1] and case[2] == 'strict'
+
+
+def _with_a_funded_key(case):
+    return (*case[:-1], 'accepted')
+
+
+def _writes_key(event):
+    return any(sql.removeprefix(EXCLUSIVE_SCAN_HINT).startswith(_KEY_RESERVE) or 'FROM tr_key_limit' in sql
+               for sql, *_ in event[1])
+
+
+def _strict_traces(case, parent):
+    """Main's calls with the key's moved behind the inserts, and nothing else.
+
+    Main asked the key before it inserted, so its refused transactions carry
+    no inserts: those come from the same case with a funded key, whose
+    statements are the same (one estimate, one set of ids).
+    """
+    traces = copy.deepcopy(parent.hold_traces)
+    if not any(map(_writes_key, traces[0])):
+        return traces  # a replay, a mismatch or a credit refusal: the key is never asked
+    _, _, funded = run_case(main, _with_a_funded_key(case))
+    first = funded.hold_traces[0]
+    before_the_key = first[:next(i for i, event in enumerate(first) if _writes_key(event))]
+    inserts = next(event for event in first if event[0] == 'batch')
+    if case[3] == 'race':
+        return [[*before_the_key, inserts, ('rollback', [])], *copy.deepcopy(funded.hold_traces[1:])]
+    return [[*before_the_key, inserts, *filter(_writes_key, traces[0]), traces[0][-1]]]
+
+
+def _strict_outcome(case, result, state):
+    """Main's answer and rows, but for one: a request whose twin has just been
+    admitted. Main asked the key first, and the twin's own hold could make it
+    refuse the request it had admitted. The inserts now meet the twin first,
+    so the request gets the twin's answer."""
+    if case[3] == 'race' and result['outcome'] in ('key_limit_exceeded', 'key_missing'):
+        return run_case(main, _with_a_funded_key(case))[0], _state(setup_case(case)[0])
+    return result, state
 
 
 def _main_traces(case, parent):
@@ -234,7 +278,10 @@ def _main_traces(case, parent):
 def test_frozen_main_matrix(hold_trace, case):
     old_result, old_state, parent = run_case(main, case)
     result, state, db = run_case(current, case)
-    assert (result, state) == (old_result, old_state)
+    if _strict_on_credit(case):
+        assert (result, state) == _strict_outcome(case, old_result, old_state)
+    else:
+        assert (result, state) == (old_result, old_state)
     expected = expected_traces(case, parent)
     if expected[0] is None:
         # Rollback before any classification RPC, even when INSERTs ran.
@@ -277,6 +324,29 @@ def test_only_commit_after_first_credit_write(hold_trace, armed, shape):
         assert len(trace) - first_write - 1 == after
         assert trace[-1] == ('commit', [])
         assert trace[0][1][0][0].startswith('SELECT reservation_id')
+
+
+@pytest.mark.parametrize('armed', [False, True])
+def test_a_strict_keys_row_is_locked_for_the_commit_alone(hold_trace, armed):
+    # The key has one row and every request and settle of the key writes it, so
+    # each call made while it is locked is time in which none of them can.
+    case = (armed, True, 'strict', 'fresh', 'first', False, 'accepted')
+    _, _, db = run_case(current, case)
+    (trace,) = db.hold_traces
+    assert [event[0] for event in trace] == ['sql', 'sql' if armed else 'dml', 'batch', 'sql', 'commit']
+    assert [i for i, event in enumerate(trace) if _writes_key(event)] == [3]
+    assert trace[1][1][0][0].removeprefix(EXCLUSIVE_SCAN_HINT).startswith(_CREDIT_RESERVE)
+
+
+def test_a_byok_request_of_a_strict_key_asks_the_key_before_it_records_the_hold(hold_trace):
+    # A key that excludes BYOK takes no hold, and the reservation row says so.
+    for key, held in (('accepted', 100), ('excluded', 0)):
+        _, _, db = run_case(current, (False, False, 'strict', 'fresh', 'first', False, key))
+        (trace,) = db.hold_traces
+        assert next(i for i, event in enumerate(trace) if _writes_key(event)) < [e[0] for e in trace].index('batch')
+        (reservation,) = db.reservations.values()
+        assert reservation['key_reserved_micro'] == held
+        assert db.typed['tr_key_limit'][('key', 0)]['reserved'] == held
 
 
 @pytest.mark.parametrize('causes', [None, [], [''], ['[]'], ['["x"]'], [' '], ['[ ]'], ['x'], ['x', 'y']])
