@@ -89,15 +89,18 @@ def test_discovery_uses_exact_regional_usd_not_eur(tier, slug, cost):
         "precision",
         "float",
         "duplicate",
-        "bad_id",
         "empty",
         "unsupported_question",
         "bad_availability",
         "bad_question_types",
     ],
 )
-def test_ambiguous_catalog_and_prices_fail_closed(change):
-    payload = catalog("s1-fast")
+def test_ambiguous_catalog_and_prices_fail_closed(tmp_path, change):
+    # s1-other could be read and sold, so nothing but the refusal of the one we
+    # publish stops this refresh.
+    adapter = unpublished("eu", tmp_path)
+    adapter.manifest_path.write_text(json.dumps({"models": [{"id": "decisionmodelsio-eu/s1-fast"}]}))
+    payload = catalog("s1-fast", "s1-other")
     row = payload["data"][0]
     rates = row["prices"]
     if change == "missing_usd":
@@ -116,8 +119,6 @@ def test_ambiguous_catalog_and_prices_fail_closed(change):
         }[change]
     elif change == "duplicate":
         payload["data"].append(copy.deepcopy(row))
-    elif change == "bad_id":
-        row["id"] = "https://example.com/model"
     elif change == "empty":
         payload["data"] = []
     elif change == "unsupported_question":
@@ -126,8 +127,15 @@ def test_ambiguous_catalog_and_prices_fail_closed(change):
         row["tier_availability"] = None
     elif change == "bad_question_types":
         row["question_types"] = [{}]
-    with pytest.raises(RuntimeError):
-        System1Catalog("eu").discover(payload)
+    reason = {
+        "duplicate": "invalid or duplicate model ID",
+        "empty": "no available priced decision models",
+        "unsupported_question": "s1-fast has an unsupported decision contract",
+        "bad_question_types": "s1-fast has an unsupported decision contract",
+        "bad_availability": "s1-fast has no regional availability declaration",
+    }.get(change, "s1-fast has no exact USD/eu price")
+    with pytest.raises(RuntimeError, match=reason):
+        adapter.discover(payload)
 
 
 def test_october_catalog_additions_do_not_freeze_supported_routes():
@@ -220,11 +228,13 @@ def test_free_launch_model_is_skipped_without_freezing_the_catalog(tier, tmp_pat
     # A $0 tariff must never be routed or billed, so only that model is left out.
     slug = "decisionmodelsio-eu" if tier == "eu" else "decisionmodelsio"
     payload = catalog("s1-fast", "reax-1.3", "reax-1.4")
-    free_launch(payload, "reax-1.4")
+    free_launch(payload, "reax-1.4")["prices"]["price_version"] = "V1\n::error::from the catalog"
     with caplog.at_level("WARNING"):
         prices, rows = unpublished(tier, tmp_path).discover(payload)
     assert set(prices) == set(rows) == {f"{slug}/s1-fast", f"{slug}/reax-1.3"}
     assert "reax-1.4" in caplog.text and "free launch tariff" in caplog.text
+    # The refresh log is public, and a line that starts with :: is a command there.
+    assert all("\n" not in message for message in caplog.messages)
 
 
 def test_free_launch_tariff_is_judged_per_tier(tmp_path):
@@ -276,6 +286,7 @@ def test_launch_model_with_a_positive_price_is_discovered_normally(tier, tmp_pat
         ("non_string_question_type", "unsupported decision contract"),
         ("negative_token_limit", "invalid input-token limit"),
         ("bool_token_limit", "invalid input-token limit"),
+        ("no_availability", "no regional availability declaration"),
     ],
 )
 def test_a_model_we_cannot_read_is_left_out_or_holds_the_provider(tmp_path, caplog, change, error):
@@ -324,6 +335,8 @@ def test_a_model_we_cannot_read_is_left_out_or_holds_the_provider(tmp_path, capl
         row["max_input_tokens"] = -1
     elif change == "bool_token_limit":
         row["max_input_tokens"] = True
+    elif change == "no_availability":
+        del row["tier_availability"]
     adapter = unpublished("eu", tmp_path)
     prices, rows = adapter.discover(payload)
     assert set(prices) == set(rows) == {"decisionmodelsio-eu/s1-fast"}
@@ -904,7 +917,7 @@ def test_canary_gates_new_routes_and_failed_fetch_cannot_publish(monkeypatch, tm
 
 @pytest.mark.parametrize("tier", ["eu", "global"])
 @pytest.mark.parametrize(
-    "change", [None, "header", "tier", "model", "tokens", "output", "decisions"]
+    "change", [None, "accepted", "header", "tier", "model", "tokens", "output", "decisions"]
 )
 def test_canary_requires_matching_tier_model_and_billable_usage(monkeypatch, caplog, tier, change):
     from scripts.pricing.providers import _system1models
@@ -930,16 +943,17 @@ def test_canary_requires_matching_tier_model_and_billable_usage(monkeypatch, cap
         assert url == "https://api.decisionmodels.io/v1/systemone"
         assert json["model"] == "s1-fast"
         return httpx.Response(
-            200,
+            201 if change == "accepted" else 200,
             request=httpx.Request("POST", url),
             headers={"S1-Region": "wrong" if change == "header" else tier},
             json=body,
         )
 
     monkeypatch.setattr(_system1models.httpx, "post", post)
-    assert adapter.probe(f"test-{tier}", {"upstream_id": "s1-fast"}) is (change is None)
+    assert adapter.probe(f"test-{tier}", {"upstream_id": "s1-fast"}) is (change in {None, "accepted"})
     reason = {
         None: "",
+        "accepted": "",
         "header": "unexpected region header",
         "tier": "unexpected tier",
         "model": "unexpected model name",

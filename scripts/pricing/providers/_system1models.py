@@ -238,7 +238,7 @@ class System1Catalog:
                         f"{self.slug}: published model {native} now has a free launch tariff"
                     )
                 logger.warning(
-                    "%s: skipping %s: free launch tariff (%s) is not routable or billable",
+                    "%s: skipping %s: free launch tariff (%.120r) is not routable or billable",
                     self.slug,
                     native,
                     account_rates.get("price_version"),
@@ -342,7 +342,7 @@ class System1Catalog:
                     },
                 },
             )
-            if response.status_code != 200:
+            if not response.is_success:
                 self._log_failed_probe(row, f"HTTP {response.status_code} {_error_code(response)}")
                 return False
             body = response.json()
