@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -11,10 +12,13 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 import httpx
 from bs4 import BeautifulSoup
 
+log = logging.getLogger("pricing")
+
 _MAX_PAGES = 256
 _ROW_KEYS = ("data", "models", "result", "items", "endpoints", "publisherModels")
 _CURSORS = {"next_cursor": "cursor", "nextCursor": "cursor",
             "nextPageToken": "pageToken", "next_page_token": "page_token"}
+_PRICE_NAME = re.compile(r"(?:^|_)(?:price|prices|pricing|cost|costs|tariff|usd)(?:_|$)")
 _PAGE_PARAMS = {"page", "offset", "after", "after_id", "cursor", "pageToken", "page_token"}
 
 
@@ -160,6 +164,19 @@ def _page_contract(payload: Any) -> tuple[str, Any, Any] | None:
     return None
 
 
+def price_fields(payload: Any, depth: int = 5) -> list[str]:
+    """The names of a list's fields that sound like prices, never their values: the refresh's log is public."""
+    if depth == 0:
+        return []
+    if isinstance(payload, list):
+        return sorted({name for row in payload for name in price_fields(row, depth - 1)})
+    if not isinstance(payload, dict):
+        return []
+    named = {k for k in payload if isinstance(k, str) and re.fullmatch(r"\w{1,40}", k)
+             and _PRICE_NAME.search(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", k).lower())}
+    return sorted(named.union(*(price_fields(v, depth - 1) for k, v in payload.items() if k not in named)))
+
+
 def collect_catalog(
     url: str, first: httpx.Response, get_next: Callable[[str], httpx.Response],
 ) -> tuple[Any, bool]:
@@ -176,6 +193,8 @@ def collect_catalog(
         response.raise_for_status()
         payload = response.json()
         if page == 1:
+            # So that a person can see which lists carry prices that we still read from a page.
+            log.info("pricing.list host=%s price_fields=%s", urlsplit(url).hostname, ",".join(price_fields(payload)[:12]) or "none")
             contract = _page_contract(payload)
         elif _page_contract(payload) != contract:
             raise ValueError("catalog pagination contract changed between pages")

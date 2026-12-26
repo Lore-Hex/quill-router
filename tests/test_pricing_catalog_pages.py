@@ -1,6 +1,7 @@
 """Full inventory collection is metadata-only, scoped to the original request."""
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import httpx
@@ -136,3 +137,22 @@ def test_declared_total_without_continuation_fails_closed() -> None:
         lambda req: httpx.Response(200, json={"total_count": 2, "data": [{"id": "one"}]}),
     )) as client, pytest.raises(ValueError, match="row count"):
         catalog_get(client, URL)
+
+
+def test_the_log_names_the_price_fields_of_a_list_and_no_value(caplog: pytest.LogCaptureFixture) -> None:
+    rows = [
+        {"id": "one", "pricing": {"prompt": "0.1717"}, "decorated": 1, "rate_limit": 2},
+        {"id": "two", "offers": [{"inputPrice": 1717, "cost_per_token": 1717, "USD": 1717}]},
+        {"price of 1717": 1717},  # Not a name: the log takes no text of a provider's.
+    ]
+
+    def serve(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": rows if "priced" in req.url.path else [{"id": "one"}]})
+
+    with caplog.at_level(logging.INFO, logger="pricing"), httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        catalog_get(client, "https://inventory.example/accounts/secret-account/priced?key=secret-key")
+        catalog_get(client, URL)
+    assert [r.getMessage() for r in caplog.records if r.name == "pricing"] == [
+        "pricing.list host=inventory.example price_fields=USD,cost_per_token,inputPrice,pricing",
+        "pricing.list host=inventory.example price_fields=none",
+    ]
