@@ -1001,6 +1001,11 @@ ENV_VARS=(
   "TR_FASTPATH_MARKED_HEARTBEATS=true"
   "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES=${TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES}"
   "TR_FASTPATH_HEARTBEAT_MARK_PERCENT=${TR_FASTPATH_HEARTBEAT_MARK_PERCENT}"
+  # Step 17 (docs/design/fast-admission-not-streaming.md): leased non-streaming
+  # chat and responses requests of this share of workspaces freeze their
+  # candidates' prices on the row and take lease_mark="settle" (all but step
+  # 17's hundredth). Requires TR_FASTPATH_SETTLE_MARK_PERCENT=100; off at 0.
+  "TR_FASTPATH_NOT_STREAMING_PERCENT=${TR_FASTPATH_NOT_STREAMING_PERCENT}"
   # Step 10 of the same design: the routers publish fastpath_edge_settles in the
   # signed edge policy, so the edge prices a marked async-v1 settle beside Python
   # and compares the two. On once every node and the load generator run f2d71bb2e
@@ -1019,6 +1024,11 @@ ENV_VARS=(
   # to weight 0 first (docs/runbooks/fastpath-deploy.md, "Answering settles", "To
   # stop").
   "TR_FASTPATH_EDGE_SETTLE_PERCENT=50"
+  # Step 17 (docs/design/fast-admission-not-streaming.md): when true, the edge
+  # answers marked non-streaming settles where step 11 answers streams (requires
+  # TR_FASTPATH_EDGE_SETTLES=true and TR_FASTPATH_EDGE_SETTLE_PERCENT=100). Off
+  # while false, so the edge passes them to Python and compares.
+  "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=false"
   # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
   # the signed edge policy, so the edge checks and prices a second-marked
   # heartbeat beside Python and compares the two. It answers none:

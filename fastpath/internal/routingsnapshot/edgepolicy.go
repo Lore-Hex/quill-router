@@ -44,8 +44,10 @@ var (
 // fastpath_pilot_key_windows, fastpath_pilot_strict_keys, fastpath_pilot_soft_caps,
 // fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude,
 // fastpath_stream_ceiling, fastpath_strict_streams,
-// fastpath_settle_mark_workspaces, fastpath_settle_mark_percent, fastpath_heartbeat_mark_workspaces,
-// fastpath_heartbeat_mark_percent, fastpath_edge_settles,
+// fastpath_settle_mark_workspaces,
+// fastpath_settle_mark_percent, fastpath_heartbeat_mark_workspaces,
+// fastpath_heartbeat_mark_percent, fastpath_not_streaming_percent,
+// fastpath_edge_settles, fastpath_edge_settle_not_streaming,
 // fastpath_edge_heartbeats and fastpath_edge_hosted_decide alone may be
 // absent), a float, a duplicate key,
 // null anywhere but monitor_lookup_hash, and a body that is not its own
@@ -167,12 +169,23 @@ type EdgePolicy struct {
 	// the whole policy.
 	FastpathHeartbeatMarkWorkspaces *[]string `json:"fastpath_heartbeat_mark_workspaces,omitempty"`
 	FastpathHeartbeatMarkPercent    *int64    `json:"fastpath_heartbeat_mark_percent,omitempty"`
+	// FastpathNotStreamingPercent is optional: 1 to 100 percent of workspaces
+	// whose leased chat and responses requests that do not stream freeze their
+	// prices at admission and have their settles marked at step 17
+	// (docs/design/fast-admission-not-streaming.md, section 4). Absent is 0
+	// (none); requires fastpath_settle_mark_percent of 100.
+	FastpathNotStreamingPercent *int64 `json:"fastpath_not_streaming_percent,omitempty"`
 	// FastpathEdgeSettles is optional: present while the edge works marked
 	// async-v1 settles out beside Python (docs/design/
 	// fast-admission-terminals.md, section 5.1), carrying the ticket-verifying
 	// keys and authority facts, and optional answer controls naming whose
 	// settles the edge also answers. Absent is off, the only form of off.
 	FastpathEdgeSettles *EdgeSettles `json:"fastpath_edge_settles,omitempty"`
+	// FastpathEdgeSettleNotStreaming is optional: true when the edge also
+	// answers marked settles that did not stream beside streams (docs/design/
+	// fast-admission-not-streaming.md, section 4). Absent is off, the only form
+	// of off; requires fastpath_edge_settles with answer_percent of 100.
+	FastpathEdgeSettleNotStreaming *bool `json:"fastpath_edge_settle_not_streaming,omitempty"`
 	// FastpathEdgeHeartbeats is optional: present while the edge checks and
 	// prices heartbeats beside Python (docs/design/
 	// fast-admission-terminals.md, section 5.2, steps 13 and 14), carrying
@@ -270,6 +283,24 @@ func (p *EdgePolicy) MarksHeartbeats(workspace string) bool {
 	}
 	percent := p.FastpathHeartbeatMarkPercent
 	return percent != nil && int64(marks.Share(workspace, marks.StepHeartbeats)) < *percent
+}
+
+// FreezesNotStreaming is whether the workspace's leased requests that do not
+// stream freeze their prices and have their settles marked, Python's
+// freezes_not_streaming_of (src/trusted_router/services/fastpath_shares.py).
+// False when the publisher does not carry the member.
+func (p *EdgePolicy) FreezesNotStreaming(workspace string) bool {
+	if p == nil || p.FastpathNotStreamingPercent == nil {
+		return false
+	}
+	return int64(marks.Share(workspace, marks.StepNotStreaming)) < *p.FastpathNotStreamingPercent
+}
+
+// AnswersNotStreamingSettles is whether the edge also answers marked settles
+// that did not stream (docs/design/fast-admission-not-streaming.md, section 4).
+// False when the publisher does not carry the member.
+func (p *EdgePolicy) AnswersNotStreamingSettles() bool {
+	return p != nil && p.FastpathEdgeSettleNotStreaming != nil && *p.FastpathEdgeSettleNotStreaming
 }
 
 // SettleRules is what the edge reads an async-v1 settle by, and false when the policy has none.
@@ -848,6 +879,9 @@ func (p *EdgePolicy) validate() error {
 			return err
 		}
 	}
+	if err := p.validateNotStreaming(); err != nil {
+		return err
+	}
 	if h := p.FastpathEdgeHeartbeats; h != nil {
 		if p.AsyncSettle == nil {
 			return errors.New("fastpath_edge_heartbeats requires async_settle")
@@ -950,6 +984,32 @@ func (p *EdgePolicy) validateHeartbeatMarks() error {
 	for _, value := range *named {
 		if !workspaceID.MatchString(value) {
 			return fmt.Errorf("fastpath_heartbeat_mark_workspaces: %q", value)
+		}
+	}
+	return nil
+}
+
+// validateNotStreaming holds fastpath_not_streaming_percent and
+// fastpath_edge_settle_not_streaming to one encoding and the settings' rules,
+// as parse_edge_policy does.
+func (p *EdgePolicy) validateNotStreaming() error {
+	if percent := p.FastpathNotStreamingPercent; percent != nil {
+		if *percent < 1 || *percent > 100 {
+			return errors.New("fastpath_not_streaming_percent is 1 to 100, and absent for none")
+		}
+		if p.FastpathSettleMarkPercent == nil || *p.FastpathSettleMarkPercent != 100 {
+			return errors.New("fastpath_not_streaming_percent requires fastpath_settle_mark_percent of 100")
+		}
+	}
+	if flag := p.FastpathEdgeSettleNotStreaming; flag != nil {
+		if !*flag {
+			return errors.New("fastpath_edge_settle_not_streaming is absent when off, never false")
+		}
+		if p.FastpathEdgeSettles == nil || p.FastpathEdgeSettles.AnswerPercent == nil ||
+			*p.FastpathEdgeSettles.AnswerPercent != 100 {
+			return errors.New(
+				"fastpath_edge_settle_not_streaming requires fastpath_edge_settles with answer_percent of 100",
+			)
 		}
 	}
 	return nil

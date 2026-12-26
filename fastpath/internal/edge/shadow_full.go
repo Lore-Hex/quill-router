@@ -1679,6 +1679,12 @@ func authorizationDifferences(g gwauth.AuthorizationRow, p store.StoredAuthoriza
 	if g.LeaseMark == "" || !p.LeaseID.Valid {
 		mark = nil
 	}
+	// Nor has a request that does not stream its prices frozen without a lease,
+	// as a stream's are (docs/design/fast-admission-not-streaming.md).
+	snapshot := nullString(g.PricingSnapshot)
+	if !p.LeaseID.Valid && frozenByLease(g) {
+		snapshot = nil
+	}
 	cols := []struct {
 		name     string
 		go_, py_ any
@@ -1703,7 +1709,7 @@ func authorizationDifferences(g gwauth.AuthorizationRow, p store.StoredAuthoriza
 		{"heartbeat_hash", nil, ns(p.HeartbeatHash, p.HeartbeatHash.StringVal)},
 		{"selected_endpoint_id", nil, ns(p.SelectedEndpointID, p.SelectedEndpointID.StringVal)},
 		{"delivered_usage", nil, ns(p.DeliveredUsage, p.DeliveredUsage.StringVal)},
-		{"pricing_snapshot", nullString(g.PricingSnapshot), ns(p.PricingSnapshot, p.PricingSnapshot.StringVal)},
+		{"pricing_snapshot", snapshot, ns(p.PricingSnapshot, p.PricingSnapshot.StringVal)},
 		{"stage_d_boot_kid", g.StageDBootKid, ns(p.StageDBootKid, p.StageDBootKid.StringVal)},
 		{"invocation_nonce", nullString(g.InvocationNonce), ns(p.InvocationNonce, p.InvocationNonce.StringVal)},
 		{"gateway_request_id", nullString(g.GatewayRequestID), ns(p.GatewayRequestID, p.GatewayRequestID.StringVal)},
@@ -1742,6 +1748,14 @@ func authorizationDifferences(g gwauth.AuthorizationRow, p store.StoredAuthoriza
 		}
 	}
 	return out
+}
+
+// frozenByLease is whether the row's prices are frozen because a lease admits
+// it, and not because it streams: its payload has that as the reason.
+func frozenByLease(g gwauth.AuthorizationRow) bool {
+	tree, _ := pyjson.Decode([]byte(g.Payload))
+	payload, _ := tree.(pyjson.Object)
+	return memberOf(payload, "stage_d_reason") == gwauth.StageDLeasedNotStreaming
 }
 
 // settleStable are the columns of either row that settle, refund and
