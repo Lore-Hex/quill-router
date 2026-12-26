@@ -22,10 +22,12 @@ from trusted_router.catalog import (
 from trusted_router.config import Settings
 from trusted_router.routing import (
     _MODEL_PROVIDER_PREFERENCE,
+    NO_CURRENT_ROUTES_MESSAGE,
     _sort_endpoint_candidates,
     catalog_endpoint_candidates,
     chat_route_candidates,
     chat_route_endpoint_candidates,
+    decide_route_endpoint_candidates,
     embeddings_route_endpoint_candidates,
     provider_route_preferences,
 )
@@ -196,6 +198,43 @@ def test_provider_order_is_soft_while_fallbacks_are_enabled() -> None:
     assert candidates
     assert "kimi" not in {endpoint.provider for _model, endpoint in candidates}
     assert len(candidates) > 1
+
+
+@pytest.mark.parametrize("provider", [None, {"only": ["google-vertex"]}])
+def test_a_model_with_no_route_left_is_not_blamed_on_provider_filters(
+    monkeypatch: pytest.MonkeyPatch, provider: dict[str, list[str]] | None,
+) -> None:
+    """An empty pool such as trustedrouter/free answered "No route candidates
+    match the requested provider filters" to a caller who sent none. With no
+    route at all, no filter emptied the list. The Go evaluator's
+    TestAModelWithNoRouteLeftSaysSo holds it to the same message."""
+    model_id = "google/gemma-4-31b-it"
+    assert chat_route_endpoint_candidates({"model": model_id}, _settings())
+    drop_routes(monkeypatch, model_id)
+    body = {"model": model_id, **({"provider": provider} if provider else {})}
+    with pytest.raises(HTTPException) as ctx:
+        chat_route_endpoint_candidates(body, _settings())
+
+    assert ctx.value.status_code == 400
+    assert ctx.value.detail["error"] == {
+        "code": 400,
+        "message": "The requested model has no routes available right now",
+        "type": "model_not_supported",
+        "source": "router",
+    }
+
+
+def test_a_decision_model_with_no_route_left_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hosted decide shares the refusal: the Go evaluator answers both with one function."""
+    model_id = "typesafe-ai/jev"
+    assert decide_route_endpoint_candidates({"model": model_id}, _settings())
+    drop_routes(monkeypatch, model_id)
+    with pytest.raises(HTTPException) as ctx:
+        decide_route_endpoint_candidates({"model": model_id}, _settings())
+
+    assert ctx.value.status_code == 400
+    assert ctx.value.detail["error"]["type"] == "model_not_supported"
+    assert ctx.value.detail["error"]["message"] == NO_CURRENT_ROUTES_MESSAGE
 
 
 def test_provider_order_with_fallbacks_disabled_never_escapes_ordered_set() -> None:

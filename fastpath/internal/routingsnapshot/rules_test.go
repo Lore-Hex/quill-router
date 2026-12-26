@@ -360,3 +360,25 @@ func TestANonStringMinPrivacyIsRefusedOnlyWhenNoSpellingCouldBeIt(t *testing.T) 
 		t.Errorf("a table spelling \"true\": %+v", got)
 	}
 }
+
+// TestAModelWithNoRouteLeftSaysSo: routing._no_route_error with no candidate
+// at all. No provider filter emptied the list, so the refusal does not name
+// one, with or without filters on the request. tests/test_routing_unit.py
+// holds Python to the same message.
+func TestAModelWithNoRouteLeftSaysSo(t *testing.T) {
+	s := goldenSnapshot(t)
+	retired := int64(0)
+	for _, i := range s.endpointsByModel[baseRequest().Model] {
+		s.Endpoints[i].RetiredAt = &retired
+	}
+	want := Refusal{Status: 400, Type: "model_not_supported",
+		Message: "The requested model has no routes available right now"}
+	if got := s.Evaluate(baseRequest()); got.Outcome != Refused || *got.Refusal != want {
+		t.Fatalf("no filters: %+v %+v", got, got.Refusal)
+	}
+	filtered := baseRequest()
+	filtered.Provider = json.RawMessage(`{"only":["deepseek"]}`)
+	if got := s.Evaluate(filtered); got.Outcome != Refused || *got.Refusal != want {
+		t.Fatalf("provider.only: %+v %+v", got, got.Refusal)
+	}
+}
