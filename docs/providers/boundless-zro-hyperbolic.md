@@ -36,6 +36,11 @@ and do not warrant third-party retention. US company registration is not GPU
 residency. Zro's public privacy documentation declares no content retention or
 training, including by subprocessors; short-lived account caches and operational
 metadata are distinct. Mark Zro provider-declared ZDR, not confidential/E2EE.
+Since December 2026 there is one exception: requests that use Zro's Free daily
+allowance (DeepSeek V4.1 Flash) may be retained. All Zro routes are held since
+2026-11-19 because the account has no credit. Lift that hold only with a paid
+balance, and only if an empty balance refuses requests instead of using the
+allowance.
 Zro supports Europe/US placement restrictions at its own key level; TR does not
 expose a verified request-level region pin for this integration.
 

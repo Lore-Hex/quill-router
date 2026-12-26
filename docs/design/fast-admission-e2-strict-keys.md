@@ -31,7 +31,12 @@ Python.
     reserved + @est` on shard 0. The update matches if `limit_micro` and
     each enforced window's `<w>_limit_micro` is NULL or leaves room for
     `reserved + est`;
-  - a locked point read of the row decides: accepted with
+  - since 2026-12-26 that `UPDATE` is the transaction's last call before the
+    commit (a BYOK request's still comes before the inserts, which record
+    whether a hold was taken) and returns the row it wrote; only a refusal
+    reads the row again. The row is locked across the commit alone; before,
+    it was across a read, the inserts and the commit;
+  - the row decides: accepted with
     `key_reserved_micro = estimate`; 429 `key_window_limit_exceeded`; 402 for
     the lifetime limit or for a missing row (`KEY_MISSING`);
   - no strict key is in Stage D's cohort (`gateway.py`), so the 200's
