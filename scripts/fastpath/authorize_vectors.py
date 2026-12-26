@@ -151,12 +151,14 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     edge_leased,
     edge_streams_on,
     heartbeat_marks,
+    not_streaming_marks,
     settle_marks,
     ticket_authority,
     typed_records,
 )
 from trusted_router.services.fastpath_shares import (  # noqa: E402
     STEP_HEARTBEATS,
+    STEP_NOT_STREAMING,
     STEP_SETTLES,
     held_back,
     share,
@@ -222,6 +224,7 @@ ADMIT_LEASE = {**ADMIT, "Lease": "lease-e2-marks-0000000"}
 # The edge policy's members that say whose settles and heartbeats are marked.
 SETTLE_MARK_MEMBERS = ("fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent")
 HEARTBEAT_MARK_MEMBERS = ("fastpath_heartbeat_mark_workspaces", "fastpath_heartbeat_mark_percent")
+NOT_STREAMING_MARK_MEMBERS = ("fastpath_not_streaming_percent",)
 REFUND_WON = {"Status": "won", "Kind": "refund", "Charge": 0}
 SALT = hashlib.sha256(b"e2 p1 synthetic salt").hexdigest()
 FRONT_DOOR = "10.0.0.1:8080"
@@ -562,12 +565,19 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         fastpath_settle_mark_percent=policy.get("fastpath_settle_mark_percent", 0),
         fastpath_heartbeat_mark_workspaces=",".join(policy.get("fastpath_heartbeat_mark_workspaces", ())),
         fastpath_heartbeat_mark_percent=policy.get("fastpath_heartbeat_mark_percent", 0),
+        fastpath_not_streaming_percent=policy.get("fastpath_not_streaming_percent", 0),
         fastpath_heartbeat_fields=any(name in policy for name in HEARTBEAT_MARK_MEMBERS),
         fastpath_heartbeat_rules=any(name in policy for name in HEARTBEAT_MARK_MEMBERS),
         fastpath_marked_heartbeats=any(name in policy for name in HEARTBEAT_MARK_MEMBERS),
-        fastpath_full_record=any(name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS)),
-        fastpath_marked_settles=any(name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS)),
-        fastpath_settle_followups=any(name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS)),
+        fastpath_full_record=any(
+            name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS, *NOT_STREAMING_MARK_MEMBERS)
+        ),
+        fastpath_marked_settles=any(
+            name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS, *NOT_STREAMING_MARK_MEMBERS)
+        ),
+        fastpath_settle_followups=any(
+            name in policy for name in (*SETTLE_MARK_MEMBERS, *HEARTBEAT_MARK_MEMBERS, *NOT_STREAMING_MARK_MEMBERS)
+        ),
     )
 
 
@@ -627,6 +637,7 @@ def edge_policy_body(policy: dict[str, Any], key: dict[str, Any], at: real_dt.da
         **({"fastpath_stream_ceiling": True} if settings.fastpath_stream_ceiling else {}),
         **settle_marks(settings),
         **heartbeat_marks(settings),
+        **not_streaming_marks(settings),
     }
 
 
@@ -1569,6 +1580,54 @@ def settle_mark_cases(add: Any) -> None:
         body=stream,
     )
 
+    # Step 17: leased non-streaming chat and responses requests freeze prices
+    # and take lease_mark="settle" alone (never settle,hb), governed by
+    # step 17's workspace share and hundredth (never step 8's).
+    ns_base = {**STREAMS_POLICY, "fastpath_settle_mark_percent": 100}
+    ns_all = {**ns_base, "fastpath_not_streaming_percent": 100}
+    plain = {"model": GEMINI}
+
+    def ns_mark(
+        name: str,
+        *,
+        policy: dict[str, Any],
+        body: dict[str, Any],
+        held_step17: bool = False,
+        held_step8: bool = False,
+        **more: Any,
+    ) -> None:
+        tries = (f"answer:mark:ns:{name}:{n}" for n in itertools.count())
+        case = next(
+            c for c in tries
+            if held_back(case_ids(c)["authorization_id"], STEP_NOT_STREAMING) is held_step17
+            and held_back(case_ids(c)["authorization_id"], STEP_SETTLES) is held_step8
+        )
+        add(case, body=body, policy=policy, door=ADMIT_LEASE, **more)
+
+    ns_edge = share(COHORT_WS, STEP_NOT_STREAMING)
+    for percent in (ns_edge, ns_edge + 1, 100):
+        ns_mark(
+            f"percent:{percent}",
+            policy={**ns_base, "fastpath_not_streaming_percent": percent},
+            body=plain,
+        )
+    ns_mark("held_back_step17", policy=ns_all, body=plain, held_step17=True)
+    ns_mark("held_back_step8", policy=ns_all, body=plain, held_step8=True)
+    ns_mark(
+        "with_hb_percent",
+        policy={**ns_all, "fastpath_heartbeat_mark_percent": 100},
+        body=plain,
+    )
+    ns_mark(
+        "stage_d_disabled",
+        policy={**ns_all, "stage_d": {"eligibility_enabled": False}},
+        body=plain,
+    )
+    ns_mark("route_responses", policy=ns_all, body={**plain, "route_type": "responses"})
+    ns_mark("route_messages", policy=ns_all, body={**plain, "route_type": "messages"})
+    ns_mark("two_candidates_tiers", policy=ns_all, body={"model": GEMINI, "models": [FLASH]})
+    ns_mark("read_back", policy=ns_all, body=plain, insert="unknown_landed")
+
 
 def cases() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
@@ -1894,6 +1953,21 @@ def cases() -> list[dict[str, Any]]:
     add("pass:key.key_window_alert", "key.key_window_alert",
         world={"key": {"limit_daily_microdollars": 1_000, "budget_alert_only": True}})
     add("pass:key.budget_strict", "key.budget_strict", world={"key": {"budget_strict": True}})
+    # A strict key with no limit under step 17: Python does not lease it
+    # (unfrozen row, stage_d_disabled); Go under enforce leases it, matches
+    # Python's 200 byte for byte, and freezes and marks its row.
+    add(
+        "pass:key.budget_strict:not_streaming",
+        "key.budget_strict",
+        world={"key": {"budget_strict": True}},
+        policy={
+            "async_settle": NO_ASYNC_AUTHORITY,
+            "fastpath_settle_mark_percent": 100,
+            "fastpath_not_streaming_percent": 100,
+        },
+        body={"model": GEMINI},
+        door=ADMIT_LEASE,
+    )
     # A strict key with no limit whose counter row Python's strict reserve
     # would not match as limitless: no shard 0 (KEY_MISSING, a 402), or a
     # mirrored limit the entity does not carry (KEY_INSUFFICIENT, a 402).

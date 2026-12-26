@@ -749,6 +749,7 @@ func Decide(in DecideInputs) Decided {
 		return pass(p.Reason)
 	}
 	sd := policy.StageD
+	typedSettlement := policy.AsyncSettle != nil && policy.AsyncSettle.TypedRecords
 	stageD := gwauth.StageDReasonOf(gwauth.StageDSettings{
 		// Python ANDs the switch with not budget_strict (gateway.py,
 		// _stage_d_eligibility_reason's caller): a strict key with a limit
@@ -768,7 +769,7 @@ func Decide(in DecideInputs) Decided {
 		BootDeclaresHeartbeat: in.Request.Boot.Boot.DeclaresUsageHeartbeat,
 		Stream:                r.Streamed(), RouteType: r.Routing.RouteType,
 		CreditsOnly: true, StandardPricing: true, ServiceTier: res.ServiceTier,
-		TypedSettlement: policy.AsyncSettle != nil && policy.AsyncSettle.TypedRecords,
+		TypedSettlement: typedSettlement,
 	})
 	if r.Streamed() {
 		if reason := streamGate(stageD, in.Request.Boot.Boot.DeclaresUsageHeartbeat, res,
@@ -802,6 +803,21 @@ func Decide(in DecideInputs) Decided {
 		BootKid:                in.Request.Boot.Kid,
 		MarksSettles:           policy.MarksSettles(key.WorkspaceID),
 		MarksHeartbeats:        policy.MarksHeartbeats(key.WorkspaceID),
+		// Step 17 (docs/design/fast-admission-not-streaming.md section 2):
+		// every other condition of the rule is held by the gates above:
+		// credits-only candidates (snap.CreditsOnly), standard pricing
+		// (request cohort and PassCandidatesPrivate), no receipt fee, rampart
+		// or extra cost (request cohort), no app markup (key.At / PassKeyApp),
+		// no service_tier (request cohort and res.ServiceTier), accepted
+		// verified boot (bootPass and PassDigestNotAccepted), no Abliterate
+		// estimated usage (PassCandidatesEstimated), no Featherless quote
+		// (absent from routing snapshot, PassEvaluateRefused), and leased
+		// (Decided.Admit). The request cohort still permits messages,
+		// embeddings, decide and omitted route_type, and fastpath_edge_streams
+		// permits streams, so route type, non-streaming and typed records are
+		// checked here.
+		FreezesNotStreaming: !r.Streamed() && gwauth.IsChatOrResponsesRoute(r.Routing.RouteType) &&
+			typedSettlement && policy.FreezesNotStreaming(key.WorkspaceID),
 	}
 	if r.Async.V1 {
 		// The additions Python splices in (shape A or B). Edge tickets

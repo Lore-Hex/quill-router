@@ -47,6 +47,11 @@ const StepHeartbeats = 12
 // heartbeats (section 8).
 const StepHeartbeatAnswers = 14
 
+// StepNotStreaming is the number of the step that freezes and marks leased
+// requests that do not stream (docs/design/fast-admission-not-streaming.md,
+// section 4).
+const StepNotStreaming = 17
+
 // Share is which of a hundred equal shares an id falls in at a step, from 0 to
 // 99. Each step has shares of its own, so that a step leaves as it was a
 // hundredth of what it would change, and not the hundredth that an earlier

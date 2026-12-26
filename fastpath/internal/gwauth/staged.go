@@ -20,9 +20,10 @@ type Staged struct {
 	inserted     []byte
 	readBack     []byte
 	async        Async
-	// pricing is a stream's pricing snapshot (StageDOK), "" for any other
-	// request.
-	pricing string
+	// pricing is the frozen pricing snapshot (StageDOK stream or step 17
+	// non-streaming), "" for any other request.
+	pricing            string
+	notStreamingFrozen bool
 }
 
 // Stage builds the rows' fields and encodes the 200 body but its timing.
@@ -61,14 +62,28 @@ func Stage(in ComposeInput) (Staged, error) {
 		return Staged{}, err
 	}
 
-	// A stream Stage D lets in: the frozen prices at the estimate's epoch.
+	// A stream Stage D lets in, or a non-streaming request covered at step 17:
+	// freeze prices at the estimate's epoch. Step 17 leaves stream nil so
+	// responseData stays byte-for-byte identical to today's answer.
 	var stream *streamPricing
+	var frozenSnapshot string
+	rowStageDReason := in.StageDReason
+	notStreamingFrozen := false
 	if in.StageDReason == StageDOK {
 		canonical, candidates, err := pricingSnapshot(in.Candidates, in.At.Unix())
 		if err != nil {
 			return Staged{}, err
 		}
 		stream = &streamPricing{snapshot: canonical, candidates: candidates}
+		frozenSnapshot = canonical
+	} else if in.FreezesNotStreaming {
+		canonical, _, err := pricingSnapshot(in.Candidates, in.At.Unix())
+		if err != nil {
+			return Staged{}, err
+		}
+		frozenSnapshot = canonical
+		rowStageDReason = StageDLeasedNotStreaming
+		notStreamingFrozen = true
 	}
 
 	generationID := GenerationID(in.AuthorizationID)
@@ -97,15 +112,14 @@ func Stage(in ComposeInput) (Staged, error) {
 		return Staged{}, err
 	}
 	staged := Staged{
-		in:           in,
-		generationID: generationID,
-		payload:      payloadMembers(in, tags, stream),
-		inserted:     inserted,
-		readBack:     readBack,
-		async:        async,
-	}
-	if stream != nil {
-		staged.pricing = stream.snapshot
+		in:                 in,
+		generationID:       generationID,
+		payload:            payloadMembers(in, tags, rowStageDReason, frozenSnapshot),
+		inserted:           inserted,
+		readBack:           readBack,
+		async:              async,
+		pricing:            frozenSnapshot,
+		notStreamingFrozen: notStreamingFrozen,
 	}
 	return staged, nil
 }
@@ -121,9 +135,9 @@ type streamPricing struct {
 func (s Staged) Input() ComposeInput { return s.in }
 
 // Admission is what the lease is told that the authorization is admitted with
-// (marks.Admission): "" for a workspace whose settles are not marked.
+// (marks.Admission): "" when the workspace's settles are not marked.
 func (in ComposeInput) Admission() string {
-	if !in.MarksSettles {
+	if !in.MarksSettles && !in.FreezesNotStreaming {
 		return ""
 	}
 	return marks.Admission(in.AuthorizationID, in.ReservationID, in.IdempotencyScope, in.IdempotencyFingerprint, in.Estimate)
@@ -162,17 +176,18 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 		text, zero := s.pricing, int64(0)
 		pricing, heartbeatSeq = &text, &zero
 	}
-	// Python's fastpath_marks.lease_mark. A row that freezes its prices is a
-	// stream's that Stage D let in, and the edge decides no request whose price
-	// is not of its tokens (RequestCohort). A second mark is set only beside
-	// the first, when the workspace is marked for heartbeats and the
-	// authorization is not held back at step 12.
+	// Python's fastpath_marks.lease_mark. A stream Stage D let in is marked by
+	// step 8's hundredth and may also carry the second mark at step 12. A
+	// non-streaming request that froze its prices at step 17 gets settles alone,
+	// never the second mark, by step 17's hundredth (never step 8's).
 	mark := ""
 	if in.MarksSettles && in.StageDReason == StageDOK && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepSettles) {
 		mark = marks.Settles
 		if in.MarksHeartbeats && !marks.HeldBack(in.AuthorizationID, marks.StepHeartbeats) {
 			mark = marks.SettlesAndHeartbeats
 		}
+	} else if s.notStreamingFrozen && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepNotStreaming) {
+		mark = marks.Settles
 	}
 	expiresAt := in.At.Add(reservationTTL)
 	if marks.HasHeartbeats(mark) {

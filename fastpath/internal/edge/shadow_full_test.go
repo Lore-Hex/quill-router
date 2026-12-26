@@ -576,8 +576,9 @@ func TestEveryGoldenCaseThroughTheDecideShadow(t *testing.T) {
 	// unavailable; the two past the hold bound pass as stream.hold. With the
 	// policy's fastpath_stream_ceiling (section 12.4, PR 4) three more
 	// streams and one request that does not stream are answered, and so are the
-	// settle marks' nine and the step-12 heartbeat marks' eleven.
-	if classes[ClassAgreeFull] != 203+31+1+5+2+9+11+notLeasedRows || rowsAgree != 203+31+1+9+11 || notLeasedRows != 1 ||
+	// settle marks' nine, the step-12 heartbeat marks' eleven, and the step-17
+	// non-streaming marks' eleven.
+	if classes[ClassAgreeFull] != 203+31+1+5+2+9+11+11+notLeasedRows || rowsAgree != 203+31+1+9+11+11 || notLeasedRows != 1 ||
 		affinityAgree != 18 || readBack != 1 ||
 		classes[ClassPythonUnavailable] != 2+1 || classes[ClassPythonAnsweredGoPassed+"."+PassEvaluate] != 1 ||
 		classes[ClassPythonAnsweredGoPassed+"."+PassStreamHold] != 2 {

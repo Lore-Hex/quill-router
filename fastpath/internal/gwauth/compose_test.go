@@ -264,7 +264,7 @@ func inputOf(t *testing.T, f goldenFile, snap snapshotFacts, c goldenCase) Compo
 	if len(keyTags) != len(c.Facts.Key.Tags) {
 		t.Fatalf("%s: the key body has %d tags, the facts %d", c.Name, len(keyTags), len(c.Facts.Key.Tags))
 	}
-	marksSettles, marksHeartbeats := policyMarks(t, c)
+	marksSettles, marksHeartbeats, freezesNotStreaming := policyMarks(t, f, c, body)
 	in := ComposeInput{
 		At:                     time.UnixMicro(c.AtUS),
 		AuthorizationID:        c.IDs.AuthorizationID,
@@ -285,6 +285,7 @@ func inputOf(t *testing.T, f goldenFile, snap snapshotFacts, c goldenCase) Compo
 		BootKid:                c.Boot.Kid,
 		MarksSettles:           marksSettles,
 		MarksHeartbeats:        marksHeartbeats,
+		FreezesNotStreaming:    freezesNotStreaming,
 	}
 	for _, h := range c.Request.Headers {
 		if h[0] == "idempotency-key" && strings.TrimSpace(h[1]) != "" {
@@ -331,8 +332,9 @@ func inputOf(t *testing.T, f goldenFile, snap snapshotFacts, c goldenCase) Compo
 	return in
 }
 
-// policyMarks is whether the case's policy marks its workspace's settles and heartbeats.
-func policyMarks(t *testing.T, c goldenCase) (settles, heartbeats bool) {
+// policyMarks is whether the case's policy marks its workspace's settles and
+// heartbeats, and whether step 17 freezes its non-streaming request.
+func policyMarks(t *testing.T, f goldenFile, c goldenCase, body pyjson.Object) (settles, heartbeats, freezesNotStreaming bool) {
 	t.Helper()
 	var policy routingsnapshot.EdgePolicy
 	for member, into := range map[string]any{
@@ -340,6 +342,7 @@ func policyMarks(t *testing.T, c goldenCase) (settles, heartbeats bool) {
 		"fastpath_settle_mark_percent":       &policy.FastpathSettleMarkPercent,
 		"fastpath_heartbeat_mark_workspaces": &policy.FastpathHeartbeatMarkWorkspaces,
 		"fastpath_heartbeat_mark_percent":    &policy.FastpathHeartbeatMarkPercent,
+		"fastpath_not_streaming_percent":     &policy.FastpathNotStreamingPercent,
 	} {
 		if raw, ok := c.PolicyPatch[member]; ok {
 			if err := json.Unmarshal(raw, into); err != nil {
@@ -347,8 +350,27 @@ func policyMarks(t *testing.T, c goldenCase) (settles, heartbeats bool) {
 			}
 		}
 	}
+	typedRecords := false
+	if a := f.Policy.AsyncSettle; a != nil {
+		typedRecords = a.TypedRecords
+	}
+	if raw, ok := c.PolicyPatch["async_settle"]; ok {
+		var a struct {
+			TypedRecords bool `json:"typed_records"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			t.Fatal(err)
+		}
+		typedRecords = a.TypedRecords
+	}
+	var routeType *string
+	if rt, ok := member(body, "route_type").(string); ok {
+		routeType = &rt
+	}
 	ws := c.Facts.Key.WorkspaceID
-	return policy.MarksSettles(ws), policy.MarksHeartbeats(ws)
+	streamed := member(body, "stream") == true
+	freezes := !streamed && IsChatOrResponsesRoute(routeType) && typedRecords && policy.FreezesNotStreaming(ws)
+	return policy.MarksSettles(ws), policy.MarksHeartbeats(ws), freezes
 }
 
 // candidatesOf is each endpoint's facts, the snapshot's, in the order given.
@@ -931,4 +953,110 @@ func TestSecondMarkRequiresFirstMarkAndExtendsReservationExpiry(t *testing.T) {
 			t.Errorf("ExpiresAt = %v, want %v", composed.Reservation.ExpiresAt, wantDefault)
 		}
 	})
+}
+
+// TestNotStreamingFreezesAndMarksAtStep17 checks Stage and Finish for
+// ComposeInput.FreezesNotStreaming: prices are frozen onto the row and
+// payload with StageDLeasedNotStreaming and heartbeat_seq 0 while responseData
+// stays byte-for-byte identical (including stage_d_disabled); Finish marks
+// "settle" alone (never "settle,hb"), asks step 17's hundredth (never step
+// 8's), and keeps the 7200 s reservation expiry.
+func TestNotStreamingFreezesAndMarksAtStep17(t *testing.T) {
+	f, snap := loadGoldens(t), loadSnapshot(t)
+	var plainCase goldenCase
+	for _, c := range answered(f) {
+		if c.Name == "answer:mark:ns:percent:100:0" {
+			plainCase = c
+			break
+		}
+	}
+	if plainCase.Name == "" {
+		t.Fatal("missing answer:mark:ns:percent:100:0 golden")
+	}
+	base := inputOf(t, f, snap, plainCase)
+	findID := func(held8, held17 bool) string {
+		for n := 0; n < 100000; n++ {
+			hexN := strings.Repeat("0", 12) + "4" + strings.Repeat("0", 3) + "8" +
+				strings.Repeat("0", 15-len(strconv.FormatInt(int64(n), 16))) + strconv.FormatInt(int64(n), 16)
+			id := "gwa-" + hexN
+			if marks.HeldBack(id, marks.StepSettles) == held8 && marks.HeldBack(id, marks.StepNotStreaming) == held17 {
+				return id
+			}
+		}
+		t.Fatalf("no authorization id found for held8=%v held17=%v", held8, held17)
+		return ""
+	}
+	normalID := findID(false, false)
+	held8OnlyID := findID(true, false)
+	held17ID := findID(false, true)
+	eol := endOfLife(t, plainCase)
+	wantDefault := base.At.UTC().Truncate(time.Microsecond).Add(reservationTTL)
+
+	// Baseline without FreezesNotStreaming to verify 200 response byte parity.
+	unfrozenIn := base
+	unfrozenIn.AuthorizationID = normalID
+	unfrozenIn.FreezesNotStreaming = false
+	unfrozenIn.StageDReason = "stage_d_disabled"
+	unfrozenStaged, err := Stage(unfrozenIn)
+	if err != nil {
+		t.Fatalf("Stage(unfrozen): %v", err)
+	}
+	unfrozenComposed, err := unfrozenStaged.Finish(plainCase.Admitted.Envelope, eol)
+	if err != nil {
+		t.Fatalf("Finish(unfrozen): %v", err)
+	}
+	unfrozenBody := unfrozenComposed.Render(Timing{}, false)
+
+	for _, tc := range []struct {
+		name     string
+		id       string
+		wantMark string
+	}{
+		{"normal_with_hb_on", normalID, marks.Settles},
+		{"held_back_step8_still_marked", held8OnlyID, marks.Settles},
+		{"held_back_step17_unmarked", held17ID, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := unfrozenIn
+			in.AuthorizationID = tc.id
+			in.FreezesNotStreaming = true
+			in.MarksSettles = true
+			in.MarksHeartbeats = true
+			if in.Admission() == "" {
+				t.Fatal("Admission() empty with FreezesNotStreaming")
+			}
+			staged, err := Stage(in)
+			if err != nil {
+				t.Fatalf("Stage: %v", err)
+			}
+			composed, err := staged.Finish(plainCase.Admitted.Envelope, eol)
+			if err != nil {
+				t.Fatalf("Finish: %v", err)
+			}
+			if tc.id == normalID {
+				gotBody := composed.Render(Timing{}, false)
+				if string(gotBody) != string(unfrozenBody) {
+					t.Errorf("200 body changed under FreezesNotStreaming:\n got %s\nwant %s", gotBody, unfrozenBody)
+				}
+			}
+			if composed.Authorization.PricingSnapshot == nil || *composed.Authorization.PricingSnapshot == "" {
+				t.Fatal("expected PricingSnapshot on row")
+			}
+			if composed.Authorization.HeartbeatSeq == nil || *composed.Authorization.HeartbeatSeq != 0 {
+				t.Fatalf("HeartbeatSeq = %v, want 0", composed.Authorization.HeartbeatSeq)
+			}
+			if !strings.Contains(composed.Authorization.Payload, `"stage_d_reason":"leased_not_streaming"`) {
+				t.Errorf("payload missing stage_d_reason leased_not_streaming: %s", composed.Authorization.Payload)
+			}
+			if !strings.Contains(composed.Authorization.Payload, `"heartbeat_seq":0`) {
+				t.Errorf("payload missing heartbeat_seq 0: %s", composed.Authorization.Payload)
+			}
+			if composed.Authorization.LeaseMark != tc.wantMark {
+				t.Errorf("LeaseMark = %q, want %q", composed.Authorization.LeaseMark, tc.wantMark)
+			}
+			if !composed.Reservation.ExpiresAt.Equal(wantDefault) {
+				t.Errorf("ExpiresAt = %v, want %v", composed.Reservation.ExpiresAt, wantDefault)
+			}
+		})
+	}
 }

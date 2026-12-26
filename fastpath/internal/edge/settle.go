@@ -120,7 +120,11 @@ type settles struct {
 	// heldBack counts the ends of settles the edge would have answered but
 	// for their id (step 11's held-back hundredth). They stay in totals too.
 	heldBack map[string]int64
-	pending  []pendingRecordDiff
+	// notStreaming counts the ends of marked settles whose ticket did not
+	// stream (step 17). They stay in totals too, and the member is omitted
+	// from the totals line while empty.
+	notStreaming map[string]int64
+	pending      []pendingRecordDiff
 	retrying int
 
 	// ended, if set, is told of each settle's end, by its number: a test's.
@@ -177,6 +181,7 @@ func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...a
 		period:          newSettleTally(),
 		totals:          map[string]int64{},
 		heldBack:        map[string]int64{},
+		notStreaming:    map[string]int64{},
 	}
 	s.apartIdle = sync.NewCond(&s.apartMu)
 	return s, nil
@@ -184,10 +189,11 @@ func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...a
 
 // settleReq counts one request's end, the first that is said.
 type settleReq struct {
-	s        *settles
-	number   int64
-	heldBack bool
-	once     sync.Once
+	s            *settles
+	number       int64
+	heldBack     bool
+	notStreaming bool
+	once         sync.Once
 }
 
 func (s *settles) beginRequest() *settleReq {
@@ -208,7 +214,7 @@ func (r *settleReq) finish(authID, end string) {
 		if authID == "" {
 			authID = "-"
 		}
-		r.s.recordEnd(authID, end, r.heldBack)
+		r.s.recordEnd(authID, end, r.heldBack, r.notStreaming)
 		if r.s.ended != nil {
 			r.s.ended(r.number, authID, end)
 		}
@@ -277,7 +283,7 @@ func (s *settles) countWire(wire string, noRules bool) {
 // while holding mu (lock order: mu before apartMu) so no other finish takes a
 // number between numbering and queueing. Lines enter apartQueue in their
 // numbers' order, and a full queue leaves out the highest number.
-func (s *settles) recordEnd(authID, end string, heldBack bool) {
+func (s *settles) recordEnd(authID, end string, heldBack, notStreaming bool) {
 	head, rest, hasDot := strings.Cut(end, ".")
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -300,6 +306,9 @@ func (s *settles) recordEnd(authID, end string, heldBack bool) {
 	number := s.totals[word]
 	if heldBack {
 		s.heldBack[word]++
+	}
+	if notStreaming {
+		s.notStreaming[word]++
 	}
 	if settleApart(word) {
 		if s.beforeApart != nil {
@@ -391,15 +400,19 @@ func (s *settles) flush(last bool) {
 	if s.flushedLast {
 		return
 	}
-	// The time, totals and held-back counts are taken under the lock that a
-	// count takes: none comes between them, so a line has exactly what was
-	// counted by its time.
+	// The time, totals, held-back and not-streaming counts are taken under
+	// the lock that a count takes: none comes between them, so a line has
+	// exactly what was counted by its time.
 	s.mu.Lock()
 	p := s.period
 	s.period = newSettleTally()
 	at := s.clock().UnixMilli()
 	totals := jsonOf(s.totals)
 	heldBack := jsonOf(s.heldBack)
+	notStreaming := ""
+	if len(s.notStreaming) > 0 {
+		notStreaming = " not_streaming=" + jsonOf(s.notStreaming)
+	}
 	s.mu.Unlock()
 	s.logf("fastpath edge settles: arrived=%d answered=%d wires=%s ends=%s reasons=%s",
 		p.arrived, p.answered, jsonOf(p.wires), jsonOf(p.ends), jsonOf(p.reasons))
@@ -408,8 +421,8 @@ func (s *settles) flush(last bool) {
 		ended = 1
 		s.flushedLast = true
 	}
-	s.logf(settlesTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back=%s",
-		s.process, ended, at, totals, heldBack)
+	s.logf(settlesTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back=%s%s",
+		s.process, ended, at, totals, heldBack, notStreaming)
 }
 
 func settleWire(h http.Header) string {
@@ -574,11 +587,17 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request, pass *passTr
 			e.forwardSettle(w, r, body, nil, pass)
 			return true
 		}
-		// The edge answers streams alone. Any other settle is Python's, compared
-		// where its row has a mark (docs/design/fast-admission-not-streaming.md).
-		if parsed != nil && parsed.Streamed && pol.AnswersSettles(parsed.WorkspaceID) {
+		// The edge answers streams for covered workspaces, and non-streaming
+		// settles only when fastpath_edge_settle_not_streaming is also on
+		// (docs/design/fast-admission-not-streaming.md). Without the flag,
+		// non-streaming settles pass to Python and are compared where marked.
+		if parsed != nil && pol.AnswersSettles(parsed.WorkspaceID) &&
+			(parsed.Streamed || pol.AnswersNotStreamingSettles()) {
 			if !marks.HeldBack(parsed.AuthorizationID, marks.StepAnswers) {
-				won, end := s.answer(r.Context(), parsed, pol, snap, admitter)
+				won, end, marked := s.answer(r.Context(), parsed, pol, snap, admitter)
+				if !parsed.Streamed && marked {
+					req.notStreaming = true
+				}
 				if won != nil {
 					slot.release()
 					slot = nil
@@ -698,23 +717,24 @@ func safeSettleRead(body []byte, rules asyncsettle.Rules, now int64) (parsed *as
 
 // prepare runs the steps after Read: policy workspace check, row read within
 // ReadWithin, provider display name from the request's snapshot, Compose, and
-// admitter presence.
+// admitter presence. marked reports whether the row carries a settle mark.
 func (s *settles) prepare(ctx context.Context, parsed *asyncsettle.Settle, pol *routingsnapshot.EdgePolicy,
-	snap *routingsnapshot.Snapshot, admitter Admitter) (ask *asyncsettle.Ask, reason string, failed string) {
+	snap *routingsnapshot.Snapshot, admitter Admitter) (ask *asyncsettle.Ask, reason string, failed string, marked bool) {
 	if !pol.AsyncSettle.TakesSettles(parsed.WorkspaceID) {
-		return nil, "not_taken", ""
+		return nil, "not_taken", "", false
 	}
 	rowCtx, cancel := context.WithTimeout(ctx, s.cfg.ReadWithin)
 	row, found, err := s.cfg.Rows.ReadSettleRow(rowCtx, parsed.AuthorizationID)
 	cancel()
 	if err != nil {
-		return nil, "", "row_unread"
+		return nil, "", "row_unread", false
 	}
 	if !found {
-		return nil, "no_row", ""
+		return nil, "no_row", "", false
 	}
+	marked = row.LeaseMark.Valid && marks.HasSettles(row.LeaseMark.StringVal)
 	if snap == nil {
-		return nil, "", "no_snapshot"
+		return nil, "", "no_snapshot", marked
 	}
 	provider := ""
 	if ep, ok := snap.Endpoint(parsed.Endpoint); ok {
@@ -722,29 +742,29 @@ func (s *settles) prepare(ctx context.Context, parsed *asyncsettle.Settle, pol *
 	}
 	ask, why := asyncsettle.Compose(parsed, row, provider)
 	if why != asyncsettle.ReasonNone {
-		return nil, string(why), ""
+		return nil, string(why), "", marked
 	}
 	if admitter == nil {
-		return nil, "", "no_admitter"
+		return nil, "", "no_admitter", marked
 	}
-	return ask, "", ""
+	return ask, "", "", marked
 }
 
 // answer works out a settle on the request path and asks the lease owner.
 // A non-nil won slice means the edge answers 200 with won.
 func (s *settles) answer(ctx context.Context, parsed *asyncsettle.Settle, pol *routingsnapshot.EdgePolicy,
-	snap *routingsnapshot.Snapshot, admitter Admitter) (won []byte, end string) {
+	snap *routingsnapshot.Snapshot, admitter Admitter) (won []byte, end string, marked bool) {
 	defer func() {
 		if recover() != nil {
-			won, end = nil, "failed.panic"
+			won, end, marked = nil, "failed.panic", false
 		}
 	}()
-	ask, reason, failed := s.prepare(ctx, parsed, pol, snap, admitter)
+	ask, reason, failed, marked := s.prepare(ctx, parsed, pol, snap, admitter)
 	if failed != "" {
-		return nil, "failed." + failed
+		return nil, "failed." + failed, marked
 	}
 	if reason != "" {
-		return nil, "passed." + reason
+		return nil, "passed." + reason, marked
 	}
 	settle := ask.Settle
 	// Who sent the settle, and not who answers it: should this reply be lost,
@@ -754,7 +774,7 @@ func (s *settles) answer(ctx context.Context, parsed *asyncsettle.Settle, pol *r
 	wantDigest := sha256.Sum256(settle.Full)
 	if ans.Status == frontdoor.Won && ans.Kind == record.Settle && ans.Charge == settle.Charge &&
 		len(ans.Digest) == sha256.Size && bytes.Equal(ans.Digest, wantDigest[:]) {
-		return ask.Won, "answered"
+		return ask.Won, "answered", marked
 	}
 	why := cleanReasonToken(cause)
 	if why == "" {
@@ -763,7 +783,7 @@ func (s *settles) answer(ctx context.Context, parsed *asyncsettle.Settle, pol *r
 	if why == "" {
 		why = "unknown"
 	}
-	return nil, "asked." + why
+	return nil, "asked." + why, marked
 }
 
 func cleanReasonToken(s string) string {

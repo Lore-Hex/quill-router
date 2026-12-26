@@ -2239,6 +2239,35 @@ def _authorize_gateway_sync_impl(
             enabled=settings.fastpath_stream_ceiling, stream=bool(body.stream),
             reservation=reservation, estimate=estimate,
         )
+        # Step 17 (docs/design/fast-admission-not-streaming.md section 2):
+        # compute the frozen snapshot before admission so nothing that can raise
+        # comes between admission and the row write. Attached only if a lease
+        # admits the request; the local stage_d_reason and the response stay
+        # unchanged.
+        not_streaming_snapshot = None
+        if (
+            settings.fastpath_freezes_not_streaming_of(workspace.id)
+            and body.stream is not True
+            and body.route_type in {"chat.completions", "responses"}
+            and pricing_snapshot is None
+            and standard_endpoint_pricing
+            and endpoint_candidates
+            and all(
+                UsageType.for_endpoint(candidate_endpoint) == UsageType.CREDITS
+                for _candidate_model, candidate_endpoint in endpoint_candidates
+            )
+            and receipt_fee_basis_points == 0
+            and app_markup_basis_points == 0
+            and service_tier not in {"priority", "auto"}
+            and bool(boot_context["boot_verified"])
+            and getattr(_typed_store, "request_record_write_mode", "legacy") == "typed"
+        ):
+            not_streaming_snapshot = canonical_pricing_snapshot(
+                endpoint_pricing_document(
+                    effective_endpoint(candidate_endpoint, at=pricing_effective_at)
+                    for _candidate_model, candidate_endpoint in endpoint_candidates
+                )
+            )
         # The fast path's pilot (docs/design/fast-admission-pilot.md): a
         # request in the cohort is admitted by the front door under a lease,
         # and the typed store then reserves nothing for it; any other answer,
@@ -2246,7 +2275,11 @@ def _authorize_gateway_sync_impl(
         # the key's caps and the boot in hand, before any hold is taken.
         # Made here only where the lease is to be told of it.
         fastpath_reservation_id = (
-            fastpath_marks.new_reservation_id() if settings.fastpath_marks_settles_of(workspace.id) else None)
+            fastpath_marks.new_reservation_id()
+            if settings.fastpath_marks_settles_of(workspace.id)
+            or settings.fastpath_freezes_not_streaming_of(workspace.id)
+            else None
+        )
         try:
             admitted = _fastpath_admission(
                 settings,
@@ -2376,9 +2409,17 @@ def _authorize_gateway_sync_impl(
                     native_batch_eligible=native_batch_eligible,
                     expires_at=expires_at,
                     window_limits=window_limits or None,
-                    pricing_snapshot=pricing_snapshot,
+                    pricing_snapshot=(
+                        not_streaming_snapshot
+                        if admitted is not None and not_streaming_snapshot is not None
+                        else pricing_snapshot
+                    ),
                     video_pricing_snapshot=video_snapshot,
-                    stage_d_reason=stage_d_reason,
+                    stage_d_reason=(
+                        NOT_STREAMING_SNAPSHOT_REASON
+                        if admitted is not None and not_streaming_snapshot is not None
+                        else stage_d_reason
+                    ),
                     stage_d_prompt_tokens=input_tokens,
                     **({"peanut_open_ms": opening_ms} if opening_ms is not None else {}),
                     stage_d_max_output_tokens=output_tokens,

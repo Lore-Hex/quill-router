@@ -125,11 +125,12 @@ def test_the_worker_has_all_three_on_as_the_routers_have_them_for_a_mark():
 
 # Whose settles the routers mark, which the worker has to count the hundredth by.
 MARK_LIST, MARK_PERCENT = "TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT"
+NOT_STREAMING_PERCENT = "TR_FASTPATH_NOT_STREAMING_PERCENT"
 ALL_ON = [{"name": name, "value": "true"} for name in COPIED_SWITCHES]
 
 
 def test_the_worker_copies_these_marks_alone():
-    assert tuple(CONFIG["OPTIONAL_COPIED_MARKS"]) == (MARK_LIST, MARK_PERCENT)
+    assert tuple(CONFIG["OPTIONAL_COPIED_MARKS"]) == (MARK_LIST, MARK_PERCENT, NOT_STREAMING_PERCENT)
 
 
 def test_the_worker_does_not_copy_step_12_heartbeat_mark_settings():
@@ -142,6 +143,7 @@ def test_the_worker_does_not_copy_step_12_heartbeat_mark_settings():
         {"name": "TR_FASTPATH_MARKED_HEARTBEATS", "value": "true"},
         {"name": "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES", "value": "ws-one"},
         {"name": "TR_FASTPATH_HEARTBEAT_MARK_PERCENT", "value": "10"},
+        {"name": "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING", "value": "true"},
     ]
     plan = worker_plan(revision)
     for name in (
@@ -149,6 +151,7 @@ def test_the_worker_does_not_copy_step_12_heartbeat_mark_settings():
         "TR_FASTPATH_MARKED_HEARTBEATS",
         "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES",
         "TR_FASTPATH_HEARTBEAT_MARK_PERCENT",
+        "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING",
     ):
         assert name not in plan["env"], name
     cfg = Settings(
@@ -159,12 +162,14 @@ def test_the_worker_does_not_copy_step_12_heartbeat_mark_settings():
 
 
 @pytest.mark.parametrize(("given", "expected"), [
-    ({}, ("", "0")),
-    ({MARK_LIST: "", MARK_PERCENT: ""}, ("", "0")),
-    ({MARK_LIST: "ws-one", MARK_PERCENT: "0"}, ("ws-one", "0")),
-    ({MARK_LIST: "ws-one,ws.two:3", MARK_PERCENT: "10"}, ("ws-one,ws.two:3", "10")),
-    ({MARK_PERCENT: "100"}, ("", "100")),
-    ({MARK_LIST.lower(): "ws-one"}, ("ws-one", "0")),
+    ({}, ("", "0", "0")),
+    ({MARK_LIST: "", MARK_PERCENT: "", NOT_STREAMING_PERCENT: ""}, ("", "0", "0")),
+    ({MARK_LIST: "ws-one", MARK_PERCENT: "0"}, ("ws-one", "0", "0")),
+    ({MARK_LIST: "ws-one,ws.two:3", MARK_PERCENT: "10"}, ("ws-one,ws.two:3", "10", "0")),
+    ({MARK_PERCENT: "100"}, ("", "100", "0")),
+    ({MARK_PERCENT: "100", NOT_STREAMING_PERCENT: "10"}, ("", "100", "10")),
+    ({MARK_PERCENT: "100", NOT_STREAMING_PERCENT.lower(): "100"}, ("", "100", "100")),
+    ({MARK_LIST.lower(): "ws-one"}, ("ws-one", "0", "0")),
 ])
 def test_worker_plan_copies_whose_settles_are_marked(given, expected):
     """And the worker starts with them, with no list of the pilot's: it counts by
@@ -172,7 +177,7 @@ def test_worker_plan_copies_whose_settles_are_marked(given, expected):
     revision = router_revision()
     revision["spec"]["containers"][0]["env"] += [*ALL_ON, *({"name": n, "value": v} for n, v in given.items())]
     plan = worker_plan(revision)
-    assert (plan["env"][MARK_LIST], plan["env"][MARK_PERCENT]) == expected
+    assert (plan["env"][MARK_LIST], plan["env"][MARK_PERCENT], plan["env"][NOT_STREAMING_PERCENT]) == expected
     cfg = Settings(
         sentry_dsn="https://public@example.com/1",
         **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
@@ -180,7 +185,8 @@ def test_worker_plan_copies_whose_settles_are_marked(given, expected):
     assert cfg.service_surface == "settle-drain"
     assert cfg.fastpath_settle_mark_workspace_ids == frozenset(filter(None, expected[0].split(",")))
     assert str(cfg.fastpath_settle_mark_percent) == expected[1]
-    assert cfg.fastpath_marks_settles_of("ws-one") is (expected != ("", "0"))
+    assert str(cfg.fastpath_not_streaming_percent) == expected[2]
+    assert cfg.fastpath_marks_settles_of("ws-one") is ((expected[0], expected[1]) != ("", "0"))
 
 
 @pytest.mark.parametrize("entries", [
@@ -196,11 +202,15 @@ def test_worker_plan_copies_whose_settles_are_marked(given, expected):
     [{"name": MARK_PERCENT, "value": "-1"}],
     [{"name": MARK_PERCENT, "value": 10}],
     [{"name": MARK_PERCENT, "valueFrom": {"secretKeyRef": {"name": "s", "key": "1"}}}],
+    [{"name": NOT_STREAMING_PERCENT, "value": "101"}],
+    [{"name": NOT_STREAMING_PERCENT, "value": "010"}],
+    [{"name": NOT_STREAMING_PERCENT, "value": "10"}, {"name": NOT_STREAMING_PERCENT.lower(), "value": "20"}],
+    [{"name": NOT_STREAMING_PERCENT, "valueFrom": {"secretKeyRef": {"name": "s", "key": "1"}}}],
 ])
 def test_worker_plan_rejects_marks_it_cannot_read(entries):
     revision = router_revision()
     revision["spec"]["containers"][0]["env"] += [*ALL_ON, *entries]
-    with pytest.raises(ValueError, match="TR_FASTPATH_SETTLE_MARK"):
+    with pytest.raises(ValueError, match="TR_FASTPATH_(?:SETTLE_MARK|NOT_STREAMING)"):
         worker_plan(revision)
 
 
