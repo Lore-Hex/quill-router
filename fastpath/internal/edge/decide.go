@@ -365,7 +365,8 @@ type Decision struct {
 	LeasedAnswer bool
 	// StrictLimitless: the decision of a budget_strict key with no limit
 	// (gwstate.KeyFacts.StrictLimitless), composed as an uncapped key's,
-	// no key hold and Stage D disabled. The shadow counts its classes apart
+	// no key hold, and Stage D disabled unless the policy carries
+	// fastpath_strict_streams. The shadow counts its classes apart
 	// (its strict map), the gate of fastpath_pilot_strict_keys
 	// (docs/design/fast-admission-e2-strict-keys.md section 6).
 	StrictLimitless bool
@@ -750,13 +751,14 @@ func Decide(in DecideInputs) Decided {
 	}
 	sd := policy.StageD
 	stageD := gwauth.StageDReasonOf(gwauth.StageDSettings{
-		// Python ANDs the switch with not budget_strict (gateway.py,
+		// Python keeps every strict key out but one with no limit at all
+		// while fastpath_strict_streams is on (gateway.py,
 		// _stage_d_eligibility_reason's caller): a strict key with a limit
 		// passed above (key.budget_strict, key.key_cap or a window's
 		// reason), and a limitless one reaching here is stage_d_disabled
-		// whatever the switch, as Python answers it (e2-strict-keys
-		// section 4.3).
-		EligibilityEnabled:          sd.EligibilityEnabled && !key.StrictLimitless,
+		// without the policy's member, an uncapped key with it
+		// (e2-strict-keys sections 4.3 and 10).
+		EligibilityEnabled:          sd.EligibilityEnabled && (!key.StrictLimitless || policy.StrictStreams()),
 		HeartbeatEnabled:            sd.HeartbeatEnabled,
 		RequireHeartbeatDeclaration: sd.RequireHeartbeatDeclaration, PilotWorkspaces: sd.PilotWorkspaces,
 	}, gwauth.StageDRequest{

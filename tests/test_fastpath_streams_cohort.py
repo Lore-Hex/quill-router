@@ -22,6 +22,7 @@ from trusted_router.gateway_boot import GatewayBoot
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services.edge_policy_publisher import edge_streams_on
+from trusted_router.storage_key_patch import KEY_LIMIT_FIELDS
 
 ROOT = Path(__file__).resolve().parents[1]
 T0 = 1_792_368_000
@@ -315,6 +316,66 @@ def test_the_heartbeat_fields_setting_is_off_by_default_and_a_literal_on_in_roll
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_fields is True  # type: ignore[call-arg]
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
     assert re.findall(r'"TR_FASTPATH_HEARTBEAT_FIELDS=[^"]*"', rollout) == ['"TR_FASTPATH_HEARTBEAT_FIELDS=true"']
+
+
+@pytest.mark.parametrize(
+    ("limits", "on", "reason"),
+    [
+        ({}, True, "ok"),
+        ({}, False, "stage_d_disabled"),
+        *(({field: 10_000_000}, True, "stage_d_disabled") for field in KEY_LIMIT_FIELDS),
+        ({"limit_daily_microdollars": 10_000_000, "budget_alert_only": True}, True, "stage_d_disabled"),
+    ],
+    ids=["no_limit", "no_limit_switch_off", *KEY_LIMIT_FIELDS, "alert_only"],
+)
+def test_a_strict_keys_stream_joins_stage_d_only_with_no_limit_and_the_switch(
+    door: Any, limits: dict[str, Any], on: bool, reason: str,
+) -> None:
+    """docs/design/fast-admission-e2-strict-keys.md section 10. Python's own
+    pilot leases no strict key either way: the key's hold stays on its row."""
+    store, _database, _key = _seed()
+    _declared_boot(store, declares=True)
+    _raw, strict = store.api_keys.create(
+        workspace_id=WORKSPACE, name="strict", creator_user_id="user-pilot", budget_strict=True, **limits,
+    )
+    data = gateway._authorize_gateway_sync(
+        _request(), _body(strict.hash, stream=True), _stream_settings(fastpath_strict_streams=on),
+    )["data"]
+    assert data["stage_d"] == {"eligible": reason == "ok", "reason": reason}
+    authorization = store.get_gateway_authorization(data["authorization_id"])
+    assert authorization is not None and authorization.stage_d_reason == reason
+    assert (authorization.pricing_snapshot is not None) is (reason == "ok")
+    assert authorization.fastpath_envelope is None and door.seen == []
+
+
+@pytest.mark.parametrize(
+    ("strict", "stream", "off", "on"),
+    [
+        (False, True, "ok", "ok"),
+        (False, False, "not_streaming", "not_streaming"),
+        # Not leased for its stream, so only the word for it changes.
+        (True, False, "stage_d_disabled", "not_streaming"),
+    ],
+)
+def test_the_strict_streams_switch_freezes_no_other_requests_prices(
+    door: Any, strict: bool, stream: bool, off: str, on: str,
+) -> None:
+    """The differential: a key that is not strict is answered with the switch as
+    without it, and a strict key's request that does not stream gets the reason
+    that an uncapped key's gets, and no prices on its row."""
+    for switch, reason in ((False, off), (True, on)):
+        store, _database, _key = _seed()
+        _declared_boot(store, declares=True)
+        _raw, api_key = store.api_keys.create(
+            workspace_id=WORKSPACE, name="key", creator_user_id="user-pilot", budget_strict=strict,
+        )
+        data = gateway._authorize_gateway_sync(
+            _request(), _body(api_key.hash, stream=stream), _stream_settings(fastpath_strict_streams=switch),
+        )["data"]
+        assert data["stage_d"] == {"eligible": reason == "ok", "reason": reason}
+        authorization = store.get_gateway_authorization(data["authorization_id"])
+        assert authorization is not None
+        assert (authorization.pricing_snapshot is not None) is (reason == "ok")
 
 
 def test_the_heartbeat_rules_setting_is_off_by_default_and_requires_heartbeat_fields(

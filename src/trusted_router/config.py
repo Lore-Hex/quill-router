@@ -1582,6 +1582,15 @@ class Settings(BaseSettings):
     # its leased branch reads no tr_key_limit row. Any other spelling refuses
     # to start.
     fastpath_pilot_soft_caps: Literal["off", "shadow", "enforce"] = "off"
+    # Whether a budget_strict key with no limit at all joins Stage D's cohort
+    # as an uncapped key does (docs/design/fast-admission-e2-strict-keys.md
+    # section 10): its streams freeze their prices and are heartbeated, so the
+    # Go edge may put them on a lease. Read by authorize and published in the
+    # edge policy as `fastpath_strict_streams`. A strict key with any limit
+    # stays out whatever this says. Off by default; it moves only once every
+    # node reads the policy member, since a node from before refuses the whole
+    # policy.
+    fastpath_strict_streams: bool = False
     # Streams on the lease (docs/design/fast-admission-streams.md section
     # 5.4). `fastpath_pilot_streams`: this process's pilot admits a stream the
     # enclave heartbeats under a lease (section 5.1's rule). It moves only

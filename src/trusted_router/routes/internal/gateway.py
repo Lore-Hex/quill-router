@@ -277,6 +277,7 @@ from trusted_router.storage_gcp_settle_outbox import (
     ENQ_REFRESHED,
 )
 from trusted_router.storage_gcp_stage_d import evaluate_heartbeat_pure
+from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import (
     SYNTHETIC_APP_NAME,
     AmbiguousGatewayRequestId,
@@ -2118,7 +2119,8 @@ def _authorize_gateway_sync_impl(
         and not native_batch_eligible
     )
     stage_d_reason = _stage_d_eligibility_reason(
-        eligibility_enabled=settings.stage_d_eligibility_enabled and not api_key.budget_strict,
+        eligibility_enabled=settings.stage_d_eligibility_enabled and (
+            not api_key.budget_strict or (settings.fastpath_strict_streams and not has_spend_limit(api_key))),
         workspace_id=workspace.id,
         pilot_workspace_ids=settings.stage_d_pilot_workspaces,
         heartbeat_enabled=settings.stage_d_heartbeat_enabled,
