@@ -1906,3 +1906,83 @@ func TestEdgeHeartbeatsVerifyAndCanonicalOrder(t *testing.T) {
 		t.Errorf("misplaced inner field: %v", err)
 	}
 }
+
+// TestTheNotStreamingMemberVectors holds Go's EdgePolicy.FreezesNotStreaming,
+// EdgePolicy.AnswersNotStreamingSettles and ParseEdgePolicy to
+// fastpath/testdata/edge_policy_not_streaming_v1.json (written by
+// scripts/fastpath/edge_policy_vectors.py).
+func TestTheNotStreamingMemberVectors(t *testing.T) {
+	var file struct {
+		Generator string   `json:"generator"`
+		Asked     []string `json:"asked"`
+		Cases     []struct {
+			Name                string   `json:"name"`
+			Body                string   `json:"body"`
+			Accept              bool     `json:"accept"`
+			Freezes             []string `json:"freezes"`
+			AnswersNotStreaming bool     `json:"answers_not_streaming"`
+		} `json:"cases"`
+		Shares json.RawMessage `json:"shares"` // package marks's
+		Steps  json.RawMessage `json:"steps"`  // package marks's
+	}
+	decoder := json.NewDecoder(bytes.NewReader(testdata(t, "edge_policy_not_streaming_v1.json")))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatal(err)
+	}
+	accepted, refused, partial, answeredOn := 0, 0, 0, 0
+	for _, c := range file.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Errorf("%s: accepted %v, Python's %v (%v)", c.Name, err == nil, c.Accept, err)
+			continue
+		}
+		if err != nil {
+			refused++
+			continue
+		}
+		accepted++
+		encoded, err := json.Marshal(p)
+		var generic any
+		dec := json.NewDecoder(bytes.NewReader(encoded))
+		dec.UseNumber()
+		if err != nil || dec.Decode(&generic) != nil || !bytes.Equal(canonical(generic), []byte(c.Body)) {
+			t.Errorf("%s: does not round trip to canonical bytes", c.Name)
+		}
+		freezes := []string{}
+		for _, ws := range file.Asked {
+			if p.FreezesNotStreaming(ws) {
+				freezes = append(freezes, ws)
+			}
+		}
+		if !slices.Equal(freezes, c.Freezes) {
+			t.Errorf("%s: freezes %v, Python %v", c.Name, freezes, c.Freezes)
+		}
+		if p.AnswersNotStreamingSettles() != c.AnswersNotStreaming {
+			t.Errorf("%s: AnswersNotStreamingSettles %v, want %v", c.Name, p.AnswersNotStreamingSettles(), c.AnswersNotStreaming)
+		}
+		if len(freezes) > 0 && len(freezes) < len(file.Asked) {
+			partial++
+		}
+		if c.AnswersNotStreaming {
+			answeredOn++
+		}
+	}
+	if accepted != 11 || refused != 21 || partial != 3 || answeredOn != 2 || len(file.Asked) != 102 {
+		t.Fatalf("%d accepted (%d partial, %d answeredOn), %d refused, %d asked: want 11 (3, 2), 21, 102",
+			accepted, partial, answeredOn, refused, len(file.Asked))
+	}
+	var nilPolicy *EdgePolicy
+	if nilPolicy.FreezesNotStreaming("ws-1") || nilPolicy.AnswersNotStreamingSettles() {
+		t.Fatal("nil EdgePolicy must neither freeze nor answer non-streaming settles")
+	}
+	_, published := policyGolden(t)
+	golden, err := ParseEdgePolicy(published)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if golden.FastpathNotStreamingPercent != nil || golden.FastpathEdgeSettleNotStreaming != nil ||
+		golden.FreezesNotStreaming("ws-synthetic-pilot-1") || golden.AnswersNotStreamingSettles() {
+		t.Fatalf("golden body must not freeze or answer non-streaming settles: %+v", golden)
+	}
+}

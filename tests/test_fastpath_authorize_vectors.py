@@ -38,7 +38,7 @@ from trusted_router.catalog_data import MONITOR_MODEL_ID
 from trusted_router.catalog_registry import MODELS
 from trusted_router.gateway_boot import BOOT_AUTH_DOMAIN
 from trusted_router.receipt_keys import b64url_encode
-from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_MODELS
+from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_MODELS, NOT_STREAMING_SNAPSHOT_REASON
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / "fastpath" / "testdata" / "authorize_cases_v1.json"
@@ -251,7 +251,8 @@ def test_the_cases_name_their_snapshot_and_policy() -> None:
     # 4.1) the last.
     optional = {"fastpath_edge_streams", "async_settle", "fastpath_stream_ceiling", "fastpath_strict_streams",
                 "fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent",
-                "fastpath_heartbeat_mark_workspaces", "fastpath_heartbeat_mark_percent"}
+                "fastpath_heartbeat_mark_workspaces", "fastpath_heartbeat_mark_percent",
+                "fastpath_not_streaming_percent"}
     for case in vectors["cases"]:
         assert set(case["policy_patch"]) <= set(policy) | optional, case["name"]
         assert case["policy_patch"].get("fastpath_edge_streams", True) is True, case["name"]
@@ -330,7 +331,10 @@ def test_every_answer_agrees_with_its_rows_and_inputs() -> None:
         assert payload["candidate_endpoint_ids"] == [c["endpoint_id"] for c in data["route_candidates"]], name
         assert payload["endpoint_id"] == data["endpoint_id"] == data["route_candidates"][0]["endpoint_id"], name
         assert expect["decide_region"] == data["region"] == payload["region"], name
-        assert payload["stage_d_reason"] == data["stage_d"]["reason"], name
+        if payload["stage_d_reason"] == NOT_STREAMING_SNAPSHOT_REASON:
+            assert data["stage_d"]["eligible"] is False and data["stage_d"]["reason"] != "ok", name
+        else:
+            assert payload["stage_d_reason"] == data["stage_d"]["reason"], name
         _stage_d_members(name, json.loads(case["request"]["body"]), data, authorization, payload)
         assert f"stage_d.{data['stage_d']['reason']}" in case["labels"], name
         assert data["tags"] == payload.get("tags", {}), name
@@ -359,6 +363,15 @@ def _stage_d_members(name: str, body: dict[str, Any], data: dict[str, Any], auth
     assert eligible is (body.get("stream") is True), name
     if not eligible:
         assert "candidate_prices" not in data and "cap_micro" not in data, name
+        if payload["stage_d_reason"] == NOT_STREAMING_SNAPSHOT_REASON:
+            snapshot = authorization["pricing_snapshot"]
+            assert snapshot == payload["pricing_snapshot"], name
+            document = json.loads(snapshot)
+            assert snapshot == json.dumps(document, sort_keys=True, separators=(",", ":")), name
+            assert (document["v"], document["kind"]) == (1, "endpoint"), name
+            assert [c["endpoint_id"] for c in document["candidates"]] == payload["candidate_endpoint_ids"], name
+            assert authorization["heartbeat_seq"] == payload["heartbeat_seq"] == 0, name
+            return
         assert authorization["pricing_snapshot"] is None and authorization["heartbeat_seq"] is None, name
         assert "pricing_snapshot" not in payload and "heartbeat_seq" not in payload, name
         return

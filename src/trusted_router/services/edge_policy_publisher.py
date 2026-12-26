@@ -319,7 +319,9 @@ def settings_facts(
         **({"fastpath_strict_streams": True} if settings.fastpath_strict_streams else {}),
         **settle_marks(settings),
         **heartbeat_marks(settings),
+        **not_streaming_marks(settings),
         **edge_settles(settings, runtime),
+        **edge_settle_not_streaming(settings, runtime),
         **edge_heartbeats(settings),
     }
 
@@ -415,6 +417,32 @@ def heartbeat_marks(settings: Settings) -> dict[str, Any]:
         **({"fastpath_heartbeat_mark_percent": settings.fastpath_heartbeat_mark_percent}
            if settings.fastpath_heartbeat_mark_percent else {}),
     }
+
+
+def not_streaming_marks(settings: Settings) -> dict[str, Any]:
+    """Whose leased requests that do not stream freeze their prices and have
+    their settles marked (docs/design/fast-admission-not-streaming.md section
+    4, step 17). Absent at 0, so the default body stays byte-identical."""
+    if not settings.fastpath_not_streaming_percent:
+        return {}
+    return {"fastpath_not_streaming_percent": settings.fastpath_not_streaming_percent}
+
+
+def edge_settle_not_streaming(settings: Settings, runtime: Runtime | None) -> dict[str, Any]:
+    """Whether the edge also answers marked settles that did not stream
+    (docs/design/fast-admission-not-streaming.md section 4). Published only as
+    true beside fastpath_edge_settles with answer_percent 100, so it is omitted
+    while read_only is on or ticket authority is missing."""
+    if not (
+        settings.fastpath_edge_settle_not_streaming
+        and settings.fastpath_edge_settles
+        and settings.async_settle_admission_enabled
+        and ticket_authority(runtime)
+        and not settings.read_only
+        and settings.fastpath_edge_settle_percent == 100
+    ):
+        return {}
+    return {"fastpath_edge_settle_not_streaming": True}
 
 
 def edge_streams_on(settings: Settings) -> bool:

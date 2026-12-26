@@ -396,7 +396,11 @@ class RunningTotals:
                         for key in [k for k in self._held_back if k.partition("@")[2] in drop]:
                             del self._held_back[key]
             if self.keep is not None and len(self._totals) > self.keep:
-                for old in sorted(self._totals)[: len(self._totals) - self.keep]:
+                # Evict by admission hour first when keys carry " admitted=" so
+                # "step=17 admitted=..." is not dropped ahead of older "step=8 admitted=...".
+                for old in sorted(
+                    self._totals, key=lambda k: (k.partition(" admitted=")[2] or k, k),
+                )[: len(self._totals) - self.keep]:
                     del self._totals[old]
                     self._held_back.pop(old, None)
             return number
