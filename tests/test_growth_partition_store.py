@@ -347,3 +347,56 @@ def test_index_summary_never_masks_updates_tombstones_or_legacy_pages(store):
     tx.dirty_days[day] = pages
     tx.commit({})
     assert Overlay(p.Transaction(store)).get(day, 'dependency', A) == 'new'
+
+
+def test_component_receipt_verifies_hot_workspace_above_per_transaction_ceiling(monkeypatch):
+    from scripts.axiom_growth import gateway_attempts, runtime
+    from scripts.axiom_growth import incremental_projection as inc
+    from scripts.axiom_growth import model as m
+
+    assert shadow.MAX_COMPONENT == runtime.MAX_EVENTS + runtime.MAX_DAILY
+    ws, owner, visitor = m.digest('hot-ws'), m.digest('hot-owner'), m.digest('hot-visitor')
+    signup = m.project_event({
+        'event': 'acquisition.signup_completed', '_time': MARK,
+        'anonymous_fingerprint': visitor, 'account_fingerprint': owner,
+        'workspace_fingerprint': ws, 'utm_source': 'google',
+    }, source='axiom')
+    # Reproduce finding 4: one signup and > 20,000 usage rows in one workspace.
+    n_usage = inc.MAX_COMPONENT + 5
+    daily = [{
+        'event_id': m.digest(f'hot-u:{i}'), 'event': 'growth.daily_usage',
+        '_time': f'2026-11-{(i % 28) + 1:02d}T00:00:00Z',
+        'workspace_fingerprint': ws, 'marketing_workspace_fingerprint': ws,
+        'model': f'm{i}', 'provider': 'p',
+        'successful_calls': 1, 'input_tokens': 10, 'output_tokens': 2,
+    } for i in range(n_usage)]
+    owners = [{'workspace_fingerprint': ws, 'billing_account_fingerprint': owner,
+               'billing_owner_observed_at': MARK}]
+    end = m.date(MARK)
+    journeys = m.build_journeys([signup], daily, end)
+    m.link_billing_accounts(daily, owners, journeys)
+    milestones = {journeys[0]['event_id']: {
+        'account_fingerprint': owner, 'workspace_fingerprint': ws,
+        'first_gateway_attempt_at': MARK,
+    }}
+    gateway_attempts.preserve_milestones({'gateway_milestones': milestones}, journeys)
+    hashes = {r['event_id']: runtime.content_hash(r) for r in [signup, *daily, *journeys]}
+    snapshot = runtime.checkpoint_facts({
+        'watermark': MARK, 'events': [signup], 'daily': daily, 'hashes': hashes,
+        'billing_owner_status': 'current', 'billing_directory_read_at': MARK,
+        'billing_owners': owners, 'gateway_milestones': milestones,
+    })
+    receipt = shadow.component_receipt(snapshot)
+    assert receipt['component_projections_checked'] == n_usage + 2
+    assert receipt['billing_usage_checked'] == n_usage
+    assert receipt['billing_linked_checked'] == n_usage
+
+    # Parity check stays strict on the large component.
+    bad_hashes = {**hashes, daily[-1]['event_id']: m.digest('wrong')}
+    with pytest.raises(ValueError, match='oracle'):
+        shadow.component_receipt({**snapshot, 'hashes': bad_hashes})
+
+    # Exceeding the export-derived ceiling still fails closed.
+    monkeypatch.setattr(shadow, 'MAX_COMPONENT', n_usage)
+    with pytest.raises(ValueError, match='qualification budget'):
+        shadow.component_receipt(snapshot)

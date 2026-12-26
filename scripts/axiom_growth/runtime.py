@@ -25,6 +25,21 @@ from scripts.axiom_growth import source_windows as windows
 # them all and has the runs at them.
 MAX_EVENTS = 500_000
 MAX_DAILY = 150_000
+MAX_BILLING_OWNERS = 50_000
+# clickhouse/tr-clickhouse-workspace-directory.timer runs every 30 minutes with up to
+# 5 minutes of randomized delay and a 5-minute service timeout (40 minutes worst case).
+# One hour leaves 20 minutes of margin for a healthy cycle and marks a missed refresh stale.
+MAX_BILLING_DIRECTORY_AGE = dt.timedelta(hours=1)
+LIMIT_RESOURCES = (
+    'state_bytes',
+    'compressed_bytes',
+    'events',
+    'usage',
+    'hashes',
+    'gateway_milestones',
+    'gateway_audits',
+    'billing_owners',
+)
 LEASE = dt.timedelta(minutes=10)  # Longer than the job's own limit: a run that was stopped holds it to its end.
 MAX_GATEWAY_WINDOWS = 12
 MAX_GATEWAY_PAGES = 20
@@ -164,6 +179,11 @@ def content_hash(row):
     return m.digest(json.dumps(body, sort_keys=True, separators=(',', ':')))
 
 
+def _billing_directory_observed_at(owners):
+    stamps = [m.date(row['billing_owner_observed_at']) for row in owners if row.get('billing_owner_observed_at')]
+    return max(stamps) if stamps else None
+
+
 def collect_gateway(state, io, now, end, journeys, daily, owners):
     """Replay complete windows only, within the original per-run source budget."""
     candidates = {}
@@ -273,10 +293,14 @@ def prepare_cycle(state, io, now):
     if os.environ.get('GROWTH_BILLING_OWNERS_ENABLED') == 'true':
         try:
             owners = io.billing_owners()
+            observed = _billing_directory_observed_at(owners)
             m.link_billing_accounts(daily_rows, owners, journeys)
             state['billing_owners'] = owners
-            state['billing_directory_read_at'] = now.isoformat()
-            billing_status = 'current'
+            if observed is not None and dt.timedelta(minutes=-5) <= now - observed <= MAX_BILLING_DIRECTORY_AGE:
+                state['billing_directory_read_at'] = now.isoformat()
+                billing_status = 'current'
+            else:
+                billing_status = 'stale' if owners else 'unavailable'
         except Exception as exc:  # noqa: BLE001 - a directory outage must not stop conversion export.
             owners = state.get('billing_owners', [])
             m.link_billing_accounts(daily_rows, owners, journeys)
@@ -485,16 +509,16 @@ class Sources:
         raise gateway_attempts.AuditBudgetExceeded('Gateway audit pagination budget exceeded')
 
     def billing_owners(self):
-        sql = """SELECT workspace_fingerprint, billing_account_fingerprint,
+        sql = f"""SELECT workspace_fingerprint, billing_account_fingerprint,
             toString(billing_owner_observed_at, 'UTC') AS billing_owner_observed_at
-            FROM tr.growth_billing_owners LIMIT 50001 FORMAT JSONEachRow"""
+            FROM tr.growth_billing_owners LIMIT {MAX_BILLING_OWNERS + 1} FORMAT JSONEachRow"""  # noqa: S608 - constant cap.
         # readonly=1 locks settings. Keep the role's server-enforced resource
         # caps instead of trying to override them through HTTP query parameters.
         result = self.checked(self.http.post('http://10.128.0.96:8123', content=sql,
             auth=('tr_growth_read', os.environ['GROWTH_CH_PASSWORD']),
             params={'readonly': 1})).text
         rows = [json.loads(line) for line in result.splitlines() if line]
-        if len(rows) > 50_000:
+        if len(rows) > MAX_BILLING_OWNERS:
             raise ValueError('Billing owner row cap exceeded')
         for row in rows:
             row['billing_owner_observed_at'] = row['billing_owner_observed_at'].replace(' ', 'T') + 'Z'
@@ -566,18 +590,48 @@ class Sources:
         version = self.write_wire(name, data, generation)
         if name == 'state.json.gz':
             events, daily = len(value['events']), len(value['daily'])
-            utilization = max(raw_size / MAX_STATE_BYTES, len(data) / MAX_COMPRESSED_BYTES,
-                              events / MAX_EVENTS, daily / MAX_DAILY,
-                              len(value.get('hashes', ())) / checkpoint_index.MAX_HASHES,
-                              len(value.get('gateway_milestones', ())) / gateway_attempts.MAX_MILESTONES)
-            print(json.dumps({'event': 'growth.checkpoint_committed',
-                              'severity': 'WARNING' if utilization >= 0.7 else 'INFO',
-                              'observed_through': value['watermark'], 'state_bytes': raw_size,
-                              'checkpoint_format': 'compact_rows_v3' if self.compact_index else 'inline',
-                              'checkpoint_pack_ms': pack_ms,
-                              'compressed_bytes': len(data), 'event_rows': events,
-                              'usage_rows': daily, 'max_limit_pct': round(100 * utilization, 1)}),
-                  flush=True)
+            # Track every state and collector ceiling; limiting_resource names the nearest one.
+            ratios = {
+                'state_bytes': raw_size / MAX_STATE_BYTES,
+                'compressed_bytes': len(data) / MAX_COMPRESSED_BYTES,
+                'events': events / MAX_EVENTS,
+                'usage': daily / MAX_DAILY,
+                'hashes': len(value.get('hashes', ())) / checkpoint_index.MAX_HASHES,
+                'gateway_milestones': len(value.get('gateway_milestones', ())) / gateway_attempts.MAX_MILESTONES,
+                'gateway_audits': len(value.get('gateway_audits', ())) / gateway_attempts.MAX_AUDITS,
+                'billing_owners': len(value.get('billing_owners', ())) / MAX_BILLING_OWNERS,
+            }
+            limiting, utilization = max(ratios.items(), key=lambda item: item[1])
+            watermark = m.date(value['watermark'])
+            record = {
+                'event': 'growth.checkpoint_committed',
+                'severity': 'WARNING' if utilization >= 0.7 else 'INFO',
+                'observed_through': value['watermark'], 'state_bytes': raw_size,
+                'checkpoint_format': 'compact_rows_v3' if self.compact_index else 'inline',
+                'checkpoint_pack_ms': pack_ms,
+                'compressed_bytes': len(data), 'event_rows': events,
+                'usage_rows': daily, 'max_limit_pct': round(100 * utilization, 1),
+                'limiting_resource': limiting,
+            }
+            if os.environ.get('GROWTH_GATEWAY_ATTEMPTS_ENABLED') == 'true' and value.get('gateway_watermark'):
+                record['gateway_lag_seconds'] = max(
+                    0, round((watermark - m.date(value['gateway_watermark'])).total_seconds()))
+            billing_status = value.get('billing_owner_status')
+            if billing_status:
+                record['billing_owner_status'] = billing_status
+                if billing_status == 'current':
+                    record['billing_directory_stale_seconds'] = 0
+                elif billing_status in {'stale', 'unavailable'}:
+                    if value.get('billing_directory_read_at'):
+                        stale_since = m.date(value['billing_directory_read_at'])
+                    elif (observed := _billing_directory_observed_at(value.get('billing_owners', ()))) is not None:
+                        stale_since = observed + MAX_BILLING_DIRECTORY_AGE
+                    else:
+                        stale_since = None
+                    if stale_since is not None:
+                        record['billing_directory_stale_seconds'] = max(
+                            0, round((watermark - stale_since).total_seconds()))
+            print(json.dumps(record), flush=True)
         return version
 
 

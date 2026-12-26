@@ -1,11 +1,13 @@
 # The growth export (docs/marketing/axiom-growth-refresh.md): the Cloud Run job
 # trusted-router-growth-sync, scheduled every five minutes. Twice it stopped
 # for the better part of a day with nobody told: on December 8 and December 24,
-# 2026 its saved state had reached one of its own size limits. Both policies
-# read the line that a run writes once its state is saved
+# 2026 its saved state had reached one of its own size limits. Every policy
+# here reads the line that a run writes once its state is saved
 # (scripts/axiom_growth/runtime.py, Sources.save):
 #
-#   {"event": "growth.checkpoint_committed", "max_limit_pct": 76.9, ...}
+#   {"event": "growth.checkpoint_committed", "max_limit_pct": 76.9,
+#    "limiting_resource": "state_bytes", "gateway_lag_seconds": 0,
+#    "billing_owner_status": "current", "billing_directory_stale_seconds": 0, ...}
 #
 # STOPPED. No such line for an hour, twelve scheduled runs. The mail comes some
 # minutes later than that: the counter's zeros and the alert's own delay are on
@@ -16,9 +18,19 @@
 # last changed: after an apply that does either, look for a point newer than
 # the apply (infra/README.md, "After an apply").
 #
-# NEAR A LIMIT. The state is at 85% or more of its nearest limit. At
-# December's growth of about 2% a day that is a week before the export stops.
-# One notification a day for as long as it lasts.
+# NEAR A LIMIT. The state or a collector is at 85% or more of its nearest limit
+# (`limiting_resource` names which one). At December's growth of about 2% a day
+# that is a week before the export stops. One notification a day for as long as
+# it lasts.
+#
+# GATEWAY STALLED. Acquisition and usage keep committing while the gateway
+# collector's cursor stands still (or falls behind) for an hour or more. One
+# notification a day while it lasts; one slow cycle does not fire it.
+#
+# DIRECTORY STALE. Acquisition and usage keep committing while the billing-owner
+# directory has been stale or unavailable for an hour or more (for example when
+# clickhouse/refresh_workspace_directory.py stops refreshing or hits its limit).
+# One notification a day while it lasts.
 
 locals {
   growth_export_committed_filter = join(" AND ", [
@@ -104,7 +116,63 @@ resource "google_monitoring_alert_policy" "growth_export_near_limit" {
   }
 
   documentation {
-    content   = "The growth export's saved state is at 85% or more of its nearest limit (`max_limit_pct` of its `growth.checkpoint_committed` line; the line's sizes and row counts say which). A run that would go over a limit fails, and nothing is exported from then on. The limits are in scripts/axiom_growth/runtime.py. What to do before then: \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
+    content   = "The growth export's saved state is at 85% or more of its nearest limit (`max_limit_pct` and `limiting_resource` on its `growth.checkpoint_committed` line). Exceeding `state_bytes`, `compressed_bytes`, `events`, `usage`, or `hashes` stops the whole export; exceeding `gateway_audits` or `gateway_milestones` stops only the gateway collector (`gateway_status=unavailable`); exceeding `billing_owners` stops only the billing-owner directory refresh (`billing_owner_status=stale`). The limits live in scripts/axiom_growth/runtime.py, checkpoint_index.py, and gateway_attempts.py. What to do for each resource: \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = [data.google_monitoring_notification_channel.security_alerts.name]
+}
+
+resource "google_monitoring_alert_policy" "growth_export_gateway_stalled" {
+  project      = local.gcp_project_id
+  display_name = "TR Growth: the gateway collector has stood still for an hour"
+  combiner     = "OR"
+  severity     = "WARNING"
+
+  conditions {
+    display_name = "The gateway cursor is an hour or more behind the export cursor"
+    condition_matched_log {
+      filter = "${local.growth_export_committed_filter} AND jsonPayload.gateway_lag_seconds>=3600"
+    }
+  }
+
+  alert_strategy {
+    notification_rate_limit {
+      period = "86400s"
+    }
+    auto_close = "86400s"
+  }
+
+  documentation {
+    content   = "The growth export's gateway collector cursor has fallen an hour or more behind the committed export cursor (`gateway_lag_seconds` on `growth.checkpoint_committed`). Acquisition and daily usage continue exporting, but gateway attempts are unavailable or lagging and the independent writer trial cannot get reference receipts. Read the job's newest lines: `growth.gateway_collection_failed` names the error class, `growth.gateway_replanned` shows a narrower historical window, and `limiting_resource` on `growth.checkpoint_committed` shows if `gateway_audits` or `gateway_milestones` hit its cap. Recovery steps: \"Gateway Attempt Recovery\" and \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = [data.google_monitoring_notification_channel.security_alerts.name]
+}
+
+resource "google_monitoring_alert_policy" "growth_export_directory_stale" {
+  project      = local.gcp_project_id
+  display_name = "TR Growth: the billing-owner directory has been stale for an hour"
+  combiner     = "OR"
+  severity     = "WARNING"
+
+  conditions {
+    display_name = "The billing-owner directory has not been current for an hour"
+    condition_matched_log {
+      filter = "${local.growth_export_committed_filter} AND (jsonPayload.billing_owner_status=\"stale\" OR jsonPayload.billing_owner_status=\"unavailable\") AND jsonPayload.billing_directory_stale_seconds>=3600"
+    }
+  }
+
+  alert_strategy {
+    notification_rate_limit {
+      period = "86400s"
+    }
+    auto_close = "86400s"
+  }
+
+  documentation {
+    content   = "The growth export's billing-owner directory has been stale or unavailable for an hour or more (`billing_owner_status` and `billing_directory_stale_seconds` on `growth.checkpoint_committed`). Acquisition and daily usage continue exporting, but commercial ownership attribution uses a cached snapshot or is unresolved and writer qualification cannot pass. Check `growth.billing_directory_failed` and `limiting_resource` (`billing_owners`) in the job logs, and check `tr-clickhouse-workspace-directory.service` (`clickhouse/refresh_workspace_directory.py`, capped at 50,000 workspaces) on the ClickHouse host. Recovery steps: \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
     mime_type = "text/markdown"
   }
 

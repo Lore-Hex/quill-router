@@ -3,6 +3,7 @@
 Bootstrap from a *single immutable*, explicitly staged seed. Publish a new
 trial manifest only after all candidate source, state and delivery checks.
 """
+import copy
 import datetime as dt
 import json
 import os
@@ -19,10 +20,38 @@ from scripts.axiom_growth.writer_seed import inventory
 BUCKET = 'quill-cloud-proxy-growth-writer-parity'
 PREFIX = 'trial-v1/'
 SEED_BATCH = 2048
+# Single place for how long one catch-up run may take. Kept under the 300-second
+# schedule interval so runs do not collide on manifest CAS, and under both the
+# 540-second job timeout (ops/growth-source-replay/trial.tf) and the export's
+# 600-second lease (runtime.LEASE), while allowing two 2-minute steps per run.
+RUN_SECONDS = 280
+_GEN = re.compile(r'[1-9][0-9]{9,19}\Z')
+# How long the log view may take to show a reference that was written before
+# another one it shows already.
+LOG_DELAY = dt.timedelta(minutes=15)
 
 
 class NoNextCut(Exception):
     """The primary has not published the next exact generation in the log view yet."""
+
+
+class BrokenGenerationChain(ValueError):
+    """An unreferenced primary commit (such as a capacity replan) moved past this generation."""
+
+    def __init__(self, expected, observed):
+        super().__init__('primary generation chain broken')
+        self.expected = expected
+        self.observed = observed
+
+
+def step_reader(io):
+    """Give each trial step its own gateway deadline and page counter."""
+    if isinstance(io, runtime.Sources):
+        reader = copy.copy(io)
+        reader.__dict__.pop('gateway_deadline', None)
+        reader.__dict__.pop('gateway_pages', None)
+        return reader
+    return io
 
 
 class PrivateData(ShadowObjects):
@@ -105,16 +134,31 @@ class Destination:
 
 
 def next_cut(io, previous, now):
-    if not re.fullmatch('[1-9][0-9]{9,19}', previous):
+    if not _GEN.fullmatch(previous):
         raise ValueError('invalid generation')
     view = 'projects/quill-cloud-proxy/locations/global/buckets/tr-growth-source/views/_AllLogs'
-    query = ('resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-growth-sync" '
-             'AND jsonPayload.event="growth.writer_reference_v1" AND jsonPayload.source_generation="'
-             + previous + '" AND timestamp>="' + (now-dt.timedelta(hours=48)).isoformat() + '"')
+    since = (now - dt.timedelta(hours=48)).isoformat()
+    base = ('resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-growth-sync" '
+            'AND jsonPayload.event="growth.writer_reference_v1" AND timestamp>="' + since + '"')
+    query = base + ' AND jsonPayload.source_generation="' + previous + '"'
     reply = io.google('POST', 'https://logging.googleapis.com/v2/entries:list', json={
         'resourceNames': [view], 'filter': query, 'pageSize': 2, 'orderBy': 'timestamp asc'}).json()
     entries = reply.get('entries', [])
     if not entries and not reply.get('nextPageToken'):
+        # A capacity replan or other unreferenced commit moves the primary to a
+        # higher generation. A reference that starts past `previous`, and has been
+        # in the view long enough for an earlier one to be there too, says that the
+        # expected cut will not come.
+        settled = base + ' AND timestamp<="' + (now - LOG_DELAY).isoformat() + '"'
+        latest = io.google('POST', 'https://logging.googleapis.com/v2/entries:list', json={
+            'resourceNames': [view], 'filter': settled, 'pageSize': 1, 'orderBy': 'timestamp desc'}).json()
+        newer = latest.get('entries', [])
+        if newer:
+            source = str(newer[0].get('jsonPayload', {}).get('source_generation', ''))
+            if not _GEN.fullmatch(source):
+                raise ValueError('invalid generation')
+            if int(source) > int(previous):
+                raise BrokenGenerationChain(previous, source)
         raise NoNextCut
     if len(entries) != 1 or reply.get('nextPageToken'):
         raise ValueError('ambiguous next primary generation')
@@ -126,6 +170,10 @@ def next_step(store, io, seed, now, *, frozen=None):
     if meta:
         if meta['schema'] != 1 or meta['seed'] != seed:
             raise ValueError('trial lineage changed')
+        if meta.get('phase') == 'failed':
+            if meta.get('reason') == 'generation_chain_broken':
+                raise BrokenGenerationChain(meta.get('generation', ''), meta.get('observed_source_generation', ''))
+            raise ValueError('trial already failed')
         if now >= model.date(meta['expires']):
             raise ValueError('private trial horizon exceeded')
     branch = writer_replay.PrivateFork(store, store.get_wire(meta['root']) if meta.get('root') else None)
@@ -165,13 +213,20 @@ def next_step(store, io, seed, now, *, frozen=None):
         store.publish(version, meta)
         return {'event': 'growth.trial_bootstrap', 'phase': meta['phase'], 'seed_rows': last,
                 'total_rows': len(events)+len(usage), 'full_writer_parity': False}
-    ref = next_cut(io, meta['generation'], now)
+    reader = step_reader(io)
+    try:
+        ref = next_cut(reader, meta['generation'], now)
+    except BrokenGenerationChain as exc:
+        meta.update(phase='failed', passed=False, reason='generation_chain_broken',
+                    observed_source_generation=exc.observed)
+        store.publish(version, meta)
+        raise
     if ref['source_generation'] != meta['generation'] or int(ref['committed_generation']) <= int(meta['generation']):
         raise ValueError('non-advancing writer reference')
     control = checkpoint_index.expand(runtime.unpack_checkpoint(store.get_wire(meta['control'])))
     dest = Destination(store)
     cut_at = model.date(ref['cycle_at'])
-    after, hashes, gateway, receipt = writer_replay.run_cut(branch, control, control['hashes'], control, io,
+    after, hashes, gateway, receipt = writer_replay.run_cut(branch, control, control['hashes'], control, reader,
                                                            cut_at, ref, dest.send, dest.read)
     after.update(gateway, hashes=hashes)
     physical = checkpoint_index.compact_rows(runtime.checkpoint_facts(after))
@@ -187,13 +242,13 @@ def next_step(store, io, seed, now, *, frozen=None):
 
 
 def catch_up(store, io, seed, *, emit, clock=time.monotonic, utcnow=lambda: dt.datetime.now(dt.UTC)):
-    # The next scheduled run begins after 300 seconds, and of two at the same cut one
-    # fails: another step begins only if one as long as the longest still ends before.
+    # Go on with another step while the time left in RUN_SECONDS is enough for
+    # one more as long as the longest so far.
     begun = last = clock()
     longest, frozen = 0, {}
     for _ in range(12):
         try:
-            result = next_step(store, io, seed, utcnow(), frozen=frozen)
+            result = next_step(store, step_reader(io), seed, utcnow(), frozen=frozen)
         except NoNextCut:
             emit({'event': 'growth.trial_awaiting_reference', 'full_writer_parity': False})
             break
@@ -202,7 +257,7 @@ def catch_up(store, io, seed, *, emit, clock=time.monotonic, utcnow=lambda: dt.d
             return 2
         now = clock()
         longest, last = max(longest, now - last), now
-        if now - begun + longest > 240 or result.get('full_writer_parity'):
+        if now - begun + longest > RUN_SECONDS or result.get('full_writer_parity'):
             break
     return 0
 
@@ -216,21 +271,26 @@ def main():
         io.http.close()
 
 
+def failure(exc):
+    # Only fixed local reasons leave the private boundary; never log a
+    # generic exception message containing an upstream response or row.
+    stages = {'bootstrap projected bodies differ': 'bootstrap_output',
+              'independent source cut or cursor differs': 'source_or_cursor',
+              'independent full control differs from committed writer': 'control_output',
+              'complete retained projections differ': 'candidate_retained',
+              'complete candidate revisions differ': 'candidate_revisions',
+              'candidate gateway state differs': 'candidate_gateway',
+              'isolated destination readback differs': 'destination_readback',
+              'ambiguous next primary generation': 'ambiguous_reference',
+              'trial manifest generation conflict': 'manifest_cas',
+              'primary generation chain broken': 'generation_chain_broken'}
+    return {'event': 'growth.independent_writer_failed', 'stage': stages.get(str(exc), 'unclassified'),
+            'error_type': type(exc).__name__, 'full_writer_parity': False}
+
+
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
     except Exception as exc:
-        # Only fixed local reasons leave the private boundary; never log a
-        # generic exception message containing an upstream response or row.
-        stages = {'bootstrap projected bodies differ': 'bootstrap_output',
-                  'independent source cut or cursor differs': 'source_or_cursor',
-                  'independent full control differs from committed writer': 'control_output',
-                  'complete retained projections differ': 'candidate_retained',
-                  'complete candidate revisions differ': 'candidate_revisions',
-                  'candidate gateway state differs': 'candidate_gateway',
-                  'isolated destination readback differs': 'destination_readback',
-                  'ambiguous next primary generation': 'ambiguous_reference',
-                  'trial manifest generation conflict': 'manifest_cas'}
-        print(json.dumps({'event': 'growth.independent_writer_failed', 'stage': stages.get(str(exc), 'unclassified'),
-                          'error_type': type(exc).__name__}), flush=True)
+        print(json.dumps(failure(exc)), flush=True)
         raise SystemExit(1) from None

@@ -264,3 +264,36 @@ def test_the_refresh_never_reads_entity_bodies_itself() -> None:
     code = source.split('"""', 2)[2]
     assert "FROM tr_entities" not in code
     assert "kind=@kind" not in code
+
+
+def test_workspace_directory_budget_matches_worker_and_warns_before_refusing(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    from scripts.axiom_growth import runtime
+
+    assert refresh_module.MAX_WORKSPACES == runtime.MAX_BILLING_OWNERS == 50_000
+    monkeypatch.setattr(refresh_module, "MAX_WORKSPACES", 10)
+
+    def body(i: int) -> dict[str, Any]:
+        return {"id": f"ws-{i}", "name": f"W{i}", "created_at": "2026-08-20T12:34:56Z"}
+
+    # Below warning threshold: prints limit_pct, no stderr warning.
+    assert main(["--dry-run"], source=FakeSpannerSource([body(i) for i in range(6)]), writer=FakeWriter()) == 0
+    captured = capsys.readouterr()
+    assert "max_source_rows=10" in captured.out and "limit_pct=60.0" in captured.out
+    assert captured.err == ""
+
+    # At warning threshold: warns on stderr so the limit is not approached in silence.
+    assert main(["--dry-run"], source=FakeSpannerSource([body(i) for i in range(7)]), writer=FakeWriter()) == 0
+    captured = capsys.readouterr()
+    assert "max_source_rows=10" in captured.out and "limit_pct=70.0" in captured.out
+    assert "WARNING:" in captured.err and "limit_pct=70.0" in captured.err
+
+    # Exceeding the limit fails closed in both SpannerWorkspaceSource.fetch and refresh_workspace_directory.
+    too_many = [body(i) for i in range(11)]
+    spanner_source, calls = _view_source([_view_row(b) for b in too_many])
+    with pytest.raises(ValueError, match="row budget exceeded"):
+        spanner_source.fetch()
+    assert "LIMIT 11" in calls[0]["sql"]
+    with pytest.raises(ValueError, match="row budget exceeded"):
+        refresh_workspace_directory(FakeSpannerSource(too_many), FakeWriter(), dry_run=True)

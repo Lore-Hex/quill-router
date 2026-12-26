@@ -69,7 +69,7 @@ historical journey each run. No data goes to Google Ads or another ad platform.
 Run repository Ruff, mypy and the full test suite before releasing. Build only
 the worker directory with `cloudbuild.yaml`; the image contains four runtime
 modules, not operator tools or local caches. Deploy the immutable image digest,
-one task, no automatic retries, 240-second timeout, private VPC egress, and the
+one task, no automatic retries, 540-second timeout, private VPC egress, and the
 dedicated service account. The scheduler calls the authenticated Cloud Run job
 using a job-scoped invoker identity. There is no public HTTP endpoint.
 
@@ -93,11 +93,19 @@ UTC daily usage in Axiom. A successful lease skip is not a completed export.
 
 ### Growth capacity
 
-The committed-checkpoint log includes uncompressed and compressed bytes and the
-fraction of the highest state limit. At 70% it logs a warning, and at 85% an
-alert is mailed; another is mailed when nothing was committed for an hour
+The committed-checkpoint log includes uncompressed and compressed bytes, the
+fraction of the highest limit (`max_limit_pct`), the short name of that nearest
+resource (`limiting_resource`), gateway cursor lag (`gateway_lag_seconds`), and
+billing-owner directory freshness (`billing_owner_status` and
+`billing_directory_stale_seconds`). At 70% it logs a warning, and at 85% an
+alert is mailed; separate alerts are mailed when nothing was committed for an
+hour, when the gateway cursor stands still or lags for an hour, or when the
+billing-owner directory has been stale or unavailable for an hour
 (`infra/growth_export_alerts.tf`). The limits are
-500,000 acquisition events, 150,000 usage rows, 300 MB of JSON and 130 MB of gzip.
+500,000 acquisition events, 150,000 usage rows, 300 MB of JSON, 130 MB of gzip,
+1,200,000 projection hashes, 20,000 retained gateway audits, 50,000 gateway
+milestones, and 50,000 billing owners (matching `MAX_WORKSPACES` in
+`clickhouse/refresh_workspace_directory.py`).
 Memory and time follow them, so they are raised only with runs at the new ones,
 which `scripts.axiom_growth.checkpoint_bench` makes over made-up rows with the
 worker's own code. On December 25 it gave, on a computer about 3.5 times as fast
@@ -126,13 +134,53 @@ These go together, and each has a test:
 - the export job's CPU, memory and time in the `deploy-growth-sync` workflow;
 - the memory of each other job that reads the checkpoint: the partition shadow
   (`ops/growth-partition-shadow/main.tf` and the workflow), the seed inventory and the
-  writer trial (`ops/growth-source-replay`, applied by hand). The trial makes the whole
-  export and compares it, so a step of it takes about twice the export's time. One
-  that takes more than 300 seconds overlaps the next, and one of the two fails: finish
-  the trial well before the limits, or make it faster first.
+  writer trial (`ops/growth-source-replay`, applied by hand). The shadow's
+  component ceiling is `MAX_EVENTS + MAX_DAILY` (650,000) and it projects large
+  components in per-transaction batches so a hot workspace up to 150,000 usage
+  rows verifies cleanly. On a full checkpoint near the limits with all 150,000
+  usage rows in one workspace (293.5 MB JSON, 499,001 events, 150,000 usage),
+  the shadow measured 2.39 GiB peak memory and 20.2 s local CPU (~71 s at 3.5x);
+  with 19,001 events plus 150,000 usage rows in one connected component and
+  50,000 billing owners (283.8 MB JSON), it measured 2.57 GiB peak memory and
+  36.2 s local CPU (~127 s at 3.5x), so 4 GiB and 240 s stay sufficient. The
+  trial makes the whole export and compares it, so a step of it takes about
+  twice the export's time. With one of more than 140 seconds the trial wins
+  back no backlog, since only one fits between two of its runs; one that takes
+  more than 300 seconds overlaps the next, and one of the two fails: finish the
+  trial well before the limits, or make it faster first.
 
-`max_limit_pct` counts the hashes too, and the 50,000 journeys that may keep a gateway
-milestone. A run that would go over any of them fails, and the export stops.
+`max_limit_pct` counts all eight limits, and `limiting_resource` names the
+highest one (`state_bytes`, `compressed_bytes`, `events`, `usage`, `hashes`,
+`gateway_milestones`, `gateway_audits`, or `billing_owners`). What stops, and
+what to do, depends on which resource is near or over its limit:
+
+- **`events`, `usage`, `state_bytes`, `compressed_bytes`, or `hashes`:** a run
+  that would go over any of these fails, and the whole export stops. Cut over to
+  the partitioned writer before hitting them, or only raise limits together with
+  benchmarked memory, CPU, and timeout updates.
+- **`gateway_audits` or `gateway_milestones`:** overflowing either is caught
+  inside `collect_gateway`; acquisition and daily usage keep committing, while
+  the gateway collector stops advancing (`gateway_status=unavailable`) and the
+  writer trial stops receiving reference receipts. When `gateway_lag_seconds`
+  reaches 3600 (one hour; one slow cycle does not fire it),
+  `growth_export_gateway_stalled` fires. Inspect `growth.gateway_collection_failed`,
+  `growth.gateway_replanned`, and `limiting_resource` in the job logs before
+  raising the audit or milestone bound or resolving the source stall.
+- **`billing_owners` (and `clickhouse/refresh_workspace_directory.py`):**
+  exceeding the worker's 50,000-owner cap or failing to read ClickHouse is
+  caught so acquisition and daily usage keep committing with
+  `billing_owner_status=stale` (or `unavailable` with no cache). The worker
+  treats a directory read as `current` only when the newest
+  `billing_owner_observed_at` is at most one hour old
+  (`MAX_BILLING_DIRECTORY_AGE`: the 30-minute timer plus up to 5 minutes of
+  randomized delay and 5 minutes of timeout gives 40 minutes worst case, leaving
+  20 minutes of margin). `clickhouse/refresh_workspace_directory.py` logs
+  `max_source_rows` and `limit_pct` on every run and writes a `WARNING` to
+  stderr at 70%. When `billing_owner_status` stays `stale` or `unavailable` for
+  an hour (`billing_directory_stale_seconds>=3600`),
+  `growth_export_directory_stale` fires. Check `growth.billing_directory_failed`
+  on the worker and `tr-clickhouse-workspace-directory.service` on the
+  ClickHouse host.
 
 The way on is the partitioned writer, whose steps are in
 [axiom-partition-shadow.md](axiom-partition-shadow.md#independent-writer-qualification).
@@ -297,9 +345,13 @@ only a completely read range replaces its old rows. A failed read or CAS does
 not skip a slice. Learned widths are retained. Crossing source retention or
 exhausting the smallest slice requires intervention, never dropping data.
 
-`growth.source_replanned` is not evidence of delivery. On actual delivery
-inspect `source_window_mode`, `observed_through`, `acquisition_repair_next`,
-`usage_repair_next`, and `usage_live_day`. A partly refreshed day is not a
+`growth.source_replanned` is not evidence of delivery. Because it commits a new
+checkpoint generation without a writer reference, it also breaks any active
+independent writer trial's generation chain; start a new trial from a fresh
+verified seed after normal advancing runs resume (see
+[axiom-partition-shadow.md](axiom-partition-shadow.md#independent-writer-qualification)).
+On actual delivery inspect `source_window_mode`, `observed_through`,
+`acquisition_repair_next`, `usage_repair_next`, and `usage_live_day`. A partly refreshed day is not a
 consistent point-in-time usage snapshot. These source controls do not waive
 the separate retained-state limits or the partition shadow promotion gates.
 

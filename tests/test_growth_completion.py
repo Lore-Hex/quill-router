@@ -295,25 +295,141 @@ def test_a_run_holds_the_lease_and_gives_it_back(monkeypatch):
     saved = []
 
     class Bucket:
+        def __init__(self):
+            self.generations = {'lock.json.gz': '1'}
+
         def load(self, name):
             if name != 'lock.json.gz':
                 raise ValueError('the run fails here')
-            return {'until': '2025-01-01T00:00:00Z'}, '1'
+            return {'until': '2025-01-01T00:00:00Z'}, self.generations[name]
 
         def save(self, name, value, generation):
-            saved.append(m.date(value['until']))
-            return '2'
+            expected = self.generations.get(name)
+            if generation != expected:
+                raise ValueError(f'generation precondition failed: expected {expected}, got {generation}')
+            new_gen = str(int(generation) + 1)
+            self.generations[name] = new_gen
+            saved.append((generation, new_gen, m.date(value['until'])))
+            return new_gen
     monkeypatch.setattr(runtime, 'Sources', Bucket)
     with pytest.raises(ValueError, match='fails here'):
         runtime.main()
-    held, given_back = saved
+    (acq_old, acq_new, held), (rel_old, rel_new, given_back) = saved
+    assert (acq_old, acq_new) == ('1', '2')
+    assert (rel_old, rel_new) == ('2', '3')
     assert held - given_back == runtime.LEASE == dt.timedelta(minutes=10)
 
 
-def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
+def _parse_gcloud_flags(args: list[str]) -> dict[str, str | bool]:
+    flags: dict[str, str | bool] = {}
+    i = 0
+    while i < len(args):
+        token = args[i]
+        assert token.startswith('--'), f'unexpected positional argument: {token!r}'
+        if '=' in token:
+            key, val = token.split('=', 1)
+            flags[key] = val
+            i += 1
+        elif i + 1 < len(args) and not args[i + 1].startswith('--'):
+            flags[token] = args[i + 1]
+            i += 2
+        else:
+            flags[token] = True
+            i += 1
+    return flags
+
+
+def _run_workflow_steps(
+    tmp_path, steps, job_env, *, before_job, gateway_input='keep', owners_input='keep', execute_exit=0,
+    run_shadow=True,
+):
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    gcloud_log = tmp_path / 'gcloud.jsonl'
+    uv_log = tmp_path / 'uv.jsonl'
+    before_path = tmp_path / 'before-fixture.json'
+    runner_temp = tmp_path / 'runner-temp'
+    runner_temp.mkdir(parents=True, exist_ok=True)
+    summary = tmp_path / 'summary.md'
+    summary.write_text('')
+    before_path.write_text(json.dumps(before_job))
+    gcloud_log.write_text('')
+    uv_log.write_text('')
+
+    fake_gcloud_py = tmp_path / 'fake_gcloud.py'
+    fake_gcloud_py.write_text(
+        'import json, os, pathlib, sys\n'
+        'args = sys.argv[1:]\n'
+        'with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as fh:\n'
+        '    fh.write(json.dumps(args) + "\\n")\n'
+        'if args[:3] == ["run", "jobs", "describe"]:\n'
+        '    sys.stdout.write(pathlib.Path(os.environ["FAKE_BEFORE_JSON"]).read_text())\n'
+        '    raise SystemExit(0)\n'
+        'if args[:3] == ["run", "jobs", "execute"]:\n'
+        '    raise SystemExit(int(os.environ["FAKE_EXECUTE_EXIT"]))\n'
+        'if args[:3] == ["run", "jobs", "update"]:\n'
+        '    raise SystemExit(0)\n'
+        'raise SystemExit(2)\n'
+    )
+    gcloud_bin = bin_dir / 'gcloud'
+    gcloud_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_gcloud_py}" "$@"\n')
+    gcloud_bin.chmod(0o755)
+
+    fake_uv_py = tmp_path / 'fake_uv.py'
+    fake_uv_py.write_text(
+        'import json, os, sys\n'
+        'with open(os.environ["FAKE_UV_LOG"], "a", encoding="utf-8") as fh:\n'
+        '    fh.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+    )
+    uv_bin = bin_dir / 'uv'
+    uv_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_uv_py}" "$@"\n')
+    uv_bin.chmod(0o755)
+
+    new_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'b' * 64
+    env = {
+        **os.environ,
+        'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+        'PROJECT': job_env['PROJECT'],
+        'REGION': job_env['REGION'],
+        'JOB': job_env['JOB'],
+        'SHADOW_JOB': job_env['SHADOW_JOB'],
+        'GATEWAY_ENABLED': gateway_input,
+        'OWNERS_ENABLED': owners_input,
+        'GROWTH_IMAGE': new_image,
+        'RUNNER_TEMP': str(runner_temp),
+        'GITHUB_STEP_SUMMARY': str(summary),
+        'FAKE_GCLOUD_LOG': str(gcloud_log),
+        'FAKE_UV_LOG': str(uv_log),
+        'FAKE_BEFORE_JSON': str(before_path),
+        'FAKE_EXECUTE_EXIT': str(execute_exit),
+    }
+    bash = shutil.which('bash') or '/bin/bash'
+    preserve = next(s['run'] for s in steps if s.get('name', '').startswith('Preserve the existing'))
+    update = next(s['run'] for s in steps if s.get('name', '').startswith('Update image'))
+    shadow = steps[-1]['run']
+
+    results = []
+    for script in (preserve, update, *([shadow] if run_shadow else [])):
+        proc = subprocess.run([bash, '-c', script], env=env, capture_output=True, text=True, timeout=60)  # noqa: S603
+        results.append(proc)
+        if proc.returncode != 0:
+            break
+    calls = [json.loads(line) for line in gcloud_log.read_text().splitlines() if line]
+    uv_calls = [json.loads(line) for line in uv_log.read_text().splitlines() if line]
+    return results, calls, uv_calls, new_image
+
+
+def test_worker_release_preserves_main_ci_gate_and_existing_configuration(tmp_path):
     from pathlib import Path
 
     import yaml
+
+    from scripts.axiom_growth import writer_trial
 
     workflow = yaml.safe_load(Path('.github/workflows/deploy-growth-sync.yml').read_text())
     job = workflow['jobs']['deploy']
@@ -322,39 +438,118 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
     gate = next(s['run'] for s in steps if s.get('name', '').startswith('Require confirmation'))
     assert '--commit "$GITHUB_SHA"' in gate and '= success' in gate and '= APPLY' in gate
     run = '\n'.join(s.get('run', '') for s in steps)
-    assert '--update-env-vars' in run and '--set-env-vars' not in run
-    assert '--image "$old_image"' in run and '--wait' in run
     assert 'sha256:' in run
-    for forbidden in ('--set-secrets', '--service-account', 'add-iam-policy-binding', '--hotfix'):
+    for forbidden in ('--set-env-vars', '--set-secrets', '--service-account', 'add-iam-policy-binding', '--hotfix'):
         assert forbidden not in run
     # A plain redeploy must not switch a collector off; only an explicit choice changes it.
     for field in ('gateway_attempts', 'billing_owners'):
         spec = workflow[True]['workflow_dispatch']['inputs'][field]
         assert spec['default'] == 'keep' and spec['options'] == ['keep', 'true', 'false']
-    assert 'new_gateway="$old_gateway"' in run and 'new_owners="$old_owners"' in run and 'keep) ;;' in run
-    assert '--update-env-vars "GROWTH_GATEWAY_ATTEMPTS_ENABLED=$new_gateway,GROWTH_BILLING_OWNERS_ENABLED=$new_owners"' in run
-    assert '--cpu 2 --memory 8Gi' in run  # Cloud Run gives more than 4 GiB only with 2 CPUs.
-    assert '--cpu "$old_cpu" --memory "$old_memory"' in run
-    # A run that is stopped must not hold the lease beyond the next one's start, nor two run at once.
-    new, old = re.findall(r'--task-timeout (\S+)', run)
-    assert new == '540s' and int(new[:-1]) + 60 == runtime.LEASE.total_seconds() and old == '"${old_timeout}s"'
-    assert "old_timeout=$(jq -r '.spec.template.spec.template.spec.timeoutSeconds' " in run
-    assert '[[ "$old_timeout" =~ ^[0-9]+$ ]]' in run
-    for limit in ('cpu', 'memory'):
-        assert f'.resources.limits.{limit}' in run
-        assert f'test -n "$old_{limit}"' in run and f'test "$old_{limit}" != null' in run
-    # Last, so a release that rolls back leaves the shadow on the worker's old image.
-    assert steps[-1]['run'].count('gcloud run jobs') == 1 == steps[-1]['run'].count('--image')
-    assert 'gcloud run jobs update "$SHADOW_JOB"' in steps[-1]['run'] and '--image "$GROWTH_IMAGE"' in steps[-1]['run']
-    # It reads the same checkpoint; Terraform has the same number, or its next plan would take it back.
-    assert '--memory 4Gi' in steps[-1]['run']
+
+    old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64
+    # Include a decoy containers[1] so reading container 1 instead of 0 fails rollback checks.
+    before_job = {
+        'spec': {'template': {'spec': {'template': {'spec': {
+            'timeoutSeconds': 240,
+            'containers': [
+                {
+                    'image': old_image,
+                    'resources': {'limits': {'cpu': '1', 'memory': '4Gi'}},
+                    'env': [
+                        {'name': 'GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'value': 'true'},
+                        {'name': 'GROWTH_BILLING_OWNERS_ENABLED', 'value': 'false'},
+                    ],
+                },
+                {
+                    'image': 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/sidecar@sha256:' + '9' * 64,
+                    'resources': {'limits': {'cpu': '9', 'memory': '1Gi'}},
+                    'env': [
+                        {'name': 'GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'value': 'false'},
+                        {'name': 'GROWTH_BILLING_OWNERS_ENABLED', 'value': 'true'},
+                    ],
+                },
+            ],
+        }}}}}
+    }
+
+    # Happy path: updates worker, runs it with --wait, does not roll back, then updates shadow.
+    results, calls, uv_calls, new_image = _run_workflow_steps(
+        tmp_path / 'ok', steps, job['env'], before_job=before_job, execute_exit=0,
+    )
+    assert [r.returncode for r in results] == [0, 0, 0], [r.stderr for r in results]
+    assert len(uv_calls) == 1 and uv_calls[0][-2:] == ['scripts.axiom_growth.provision', 'source-filter']
+    assert len(calls) == 4
+    assert calls[0][:4] == ['run', 'jobs', 'describe', job['env']['JOB']]
+    assert calls[1][:4] == ['run', 'jobs', 'update', job['env']['JOB']]
+    forward_flags = _parse_gcloud_flags(calls[1][4:])
+    assert forward_flags == {
+        '--project': 'quill-cloud-proxy',
+        '--region': 'us-central1',
+        '--image': new_image,
+        '--cpu': '2',
+        '--memory': '8Gi',
+        '--task-timeout': '540s',
+        '--update-env-vars': 'GROWTH_GATEWAY_ATTEMPTS_ENABLED=true,GROWTH_BILLING_OWNERS_ENABLED=false',
+    }
+    timeout_s = int(str(forward_flags['--task-timeout']).removesuffix('s'))
+    assert timeout_s + 60 == runtime.LEASE.total_seconds()
+    assert calls[2][:4] == ['run', 'jobs', 'execute', job['env']['JOB']]
+    assert _parse_gcloud_flags(calls[2][4:]) == {
+        '--project': 'quill-cloud-proxy', '--region': 'us-central1', '--wait': True,
+    }
+    assert calls[3][:4] == ['run', 'jobs', 'update', job['env']['SHADOW_JOB']]
+    assert _parse_gcloud_flags(calls[3][4:]) == {
+        '--project': 'quill-cloud-proxy', '--region': 'us-central1',
+        '--image': new_image, '--memory': '4Gi',
+    }
+
+    # Failed execution path: rolls back worker to containers[0] image, cpu, memory, timeout, flags, and exits 1.
+    results, calls, _, new_image = _run_workflow_steps(
+        tmp_path / 'fail', steps, job['env'], before_job=before_job,
+        gateway_input='false', owners_input='true', execute_exit=1,
+    )
+    assert [r.returncode for r in results] == [0, 1], [r.stderr for r in results]
+    assert len(calls) == 4
+    assert _parse_gcloud_flags(calls[1][4:])['--update-env-vars'] == (
+        'GROWTH_GATEWAY_ATTEMPTS_ENABLED=false,GROWTH_BILLING_OWNERS_ENABLED=true'
+    )
+    assert calls[2][:4] == ['run', 'jobs', 'execute', job['env']['JOB']]
+    assert calls[3][:4] == ['run', 'jobs', 'update', job['env']['JOB']]
+    assert _parse_gcloud_flags(calls[3][4:]) == {
+        '--project': 'quill-cloud-proxy',
+        '--region': 'us-central1',
+        '--image': old_image,
+        '--cpu': '1',
+        '--memory': '4Gi',
+        '--task-timeout': '240s',
+        '--update-env-vars': 'GROWTH_GATEWAY_ATTEMPTS_ENABLED=true,GROWTH_BILLING_OWNERS_ENABLED=false',
+    }
+
+    # Single-container job without containers[1] also works and missing cpu fails before any update.
+    single = copy.deepcopy(before_job)
+    single['spec']['template']['spec']['template']['spec']['containers'].pop(1)
+    results, calls, _, _ = _run_workflow_steps(
+        tmp_path / 'single', steps, job['env'], before_job=single, execute_exit=0,
+    )
+    assert [r.returncode for r in results] == [0, 0, 0] and len(calls) == 4
+    missing_cpu = copy.deepcopy(single)
+    del missing_cpu['spec']['template']['spec']['template']['spec']['containers'][0]['resources']['limits']['cpu']
+    results, calls, _, _ = _run_workflow_steps(
+        tmp_path / 'missing-cpu', steps, job['env'], before_job=missing_cpu, execute_exit=0,
+    )
+    assert [r.returncode for r in results] == [0, 1] and len(calls) == 1
+
+    # Terraform limits stay aligned with the workflow, lease, and trial run budget.
     assert 'limits = { cpu = "1", memory = "4Gi" }' in Path('ops/growth-partition-shadow/main.tf').read_text()
-    # So does the seed's, of the same checkpoint. The trial holds it and the rows that it makes of it.
     replay = Path('ops/growth-source-replay')
     seed = (replay / 'main.tf').read_text().split('"trusted-router-growth-seed-inventory"')[1]
     assert seed.count('limits = {') == 1 and 'limits = { cpu = "1", memory = "4Gi" }' in seed
     trial = (replay / 'trial.tf').read_text()
-    assert 'limits = { cpu = "2", memory = "8Gi" }' in trial and trial.count('timeout         = "540s"') == 1
+    assert 'limits = { cpu = "2", memory = "8Gi" }' in trial
+    trial_timeouts = re.findall(r'timeout\s*=\s*"(\d+)s"', trial)
+    assert trial_timeouts == ['540']
+    trial_timeout = int(trial_timeouts[0])
+    assert 2 * 121 <= writer_trial.RUN_SECONDS < 300 < trial_timeout < runtime.LEASE.total_seconds()
     assert job['env']['SHADOW_JOB'] == 'trusted-router-growth-partition-shadow'
     assert 'continue-on-error' not in steps[-1] and 'if' not in steps[-1]
     assert steps[-1]['run'].startswith('set -euo pipefail\n')  # A failed update fails the run.

@@ -27,6 +27,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import sys
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
@@ -43,6 +44,8 @@ CLICKHOUSE_URL = "http://localhost:8123/"
 DIRECTORY_TABLE = "tr.workspace_directory"
 MAP_TABLE = "tr.tenant_workspace_map"
 SOURCE_VIEW = "tr_workspace_directory_source"
+MAX_WORKSPACES = 50_000
+WARN_LIMIT_PCT = 70.0
 # View column -> workspace body key. Each value is the field's JSON text.
 VIEW_FIELDS = {
     "workspace_id": "id",
@@ -120,14 +123,14 @@ class SpannerWorkspaceSource:
         with self._database.snapshot() as snapshot:
             values = snapshot.execute_sql(
                 "SELECT " + ", ".join(VIEW_FIELDS) + " "
-                f"FROM {SOURCE_VIEW} ORDER BY id LIMIT 50001",
+                f"FROM {SOURCE_VIEW} ORDER BY id LIMIT {MAX_WORKSPACES + 1}",
                 timeout=30,
                 request_options={"priority": "PRIORITY_LOW", "request_tag": "tr_growth_directory"},
             )
             bodies: list[Mapping[str, Any]] = []
             for row in values:
                 bodies.append(_view_body(row))
-                if len(bodies) > 50_000:
+                if len(bodies) > MAX_WORKSPACES:
                     raise ValueError("workspace directory row budget exceeded")
             return bodies
 
@@ -214,6 +217,8 @@ def refresh_workspace_directory(
     """Read, project, and insert one complete workspace directory snapshot."""
     job_start = _utc(started_at or dt.datetime.now(dt.UTC)).replace(microsecond=0)
     bodies = source.fetch()
+    if len(bodies) > MAX_WORKSPACES:
+        raise ValueError("workspace directory row budget exceeded")
     directory_rows = [_project_workspace(body, refreshed_at=job_start) for body in bodies]
     tenant_map_rows = [
         {"tenant_id": row["tenant_id"], "workspace_id": row["workspace_id"]}
@@ -275,10 +280,19 @@ def main(
         dry_run=args.dry_run,
         started_at=dt.datetime.now(dt.UTC),
     )
+    limit_pct = round(100 * result.source_rows / MAX_WORKSPACES, 1)
+    if limit_pct >= WARN_LIMIT_PCT:
+        print(
+            f"WARNING: workspace directory near row budget "
+            f"source_rows={result.source_rows} max_source_rows={MAX_WORKSPACES} limit_pct={limit_pct:.1f}",
+            file=sys.stderr,
+        )
     print(
         f"source_rows={result.source_rows} "
         f"workspace_directory_rows={result.directory_rows} "
         f"tenant_workspace_map_rows={result.tenant_map_rows} "
+        f"max_source_rows={MAX_WORKSPACES} "
+        f"limit_pct={limit_pct:.1f} "
         f"dry_run={str(args.dry_run).lower()}"
     )
     return 0

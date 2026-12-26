@@ -331,3 +331,13 @@ checkpoint CAS. Neither event starts the independent 12-hour clock.
    chain, and the component slots bracketing their full twelve hours.
    Exit 2 means pending; exit 1 means missing or failing evidence. A pass
    never updates, stops, or promotes a production writer.
+5. If a segmented capacity replan (`growth.source_replanned`) or any other
+   unreferenced primary checkpoint commit advances the primary past the
+   generation the trial is waiting for, the trial's generation chain is broken.
+   Once a `growth.writer_reference_v1` from a higher generation is 15 minutes
+   old, the trial marks its manifest `phase=failed` (`passed=false`,
+   `reason=generation_chain_broken`), logs `growth.independent_writer_failed`
+   with `stage=generation_chain_broken`, and exits 1 without accepting any gap
+   or relaxing any parity rule. Pause the trial schedule, wait for normal
+   advancing primary commits, stage a fresh verified seed, and start a new
+   trial.
