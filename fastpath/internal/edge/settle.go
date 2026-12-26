@@ -738,6 +738,11 @@ func (s *settles) answer(ctx context.Context, parsed *asyncsettle.Settle, pol *r
 		}
 	}()
 	ask, reason, failed := s.prepare(ctx, parsed, pol, snap, admitter)
+	if failed == "row_unread" && ctx.Err() != nil {
+		// The caller left while the row was read, which is no fault of the
+		// read. A compared settle whose caller leaves ends so too.
+		return nil, "unanswered"
+	}
 	if failed != "" {
 		return nil, "failed." + failed
 	}

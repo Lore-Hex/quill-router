@@ -3997,6 +3997,49 @@ func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
 		})
 	})
 
+	t.Run("caller leaves while the row is read ends unanswered", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, answerAll, nil)
+			reading := make(chan struct{})
+			read := make(chan error, 1)
+			h.rows.hook = func(ctx context.Context, _ string) (store.SettleRow, bool, error) {
+				close(reading)
+				<-ctx.Done()
+				read <- ctx.Err()
+				return store.SettleRow{}, false, ctx.Err()
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, h.server.URL+settlePath, strings.NewReader(base.Body))
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				resp, _ := h.client.Do(req)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			<-reading
+			cancel()
+			// Canceled, and not the read's own deadline.
+			if err := <-read; !errors.Is(err, context.Canceled) {
+				t.Fatalf("the read's context: %v", err)
+			}
+			<-done
+			h.waitInflight()
+			if settles, _ := h.admitter.counts(); settles != 0 {
+				t.Fatalf("the owner was asked %d times", settles)
+			}
+			ended := h.assertPairs(t)
+			if len(ended) != 1 || ended[0]["end"] != "unanswered" ||
+				ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+				t.Fatalf("ended=%+v", ended)
+			}
+		})
+	})
+
 	t.Run("non-answering workspace is still compared when another workspace answers", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			otherOnly := func(p *routingsnapshot.EdgePolicy) {
