@@ -461,12 +461,11 @@ counted in the same line under names of its own, `step=17 admitted=2026-12-28T14
 the rows of requests that do not stream, which had their prices frozen and would
 have been marked but for their id.
 
-A process keeps the last 48 names, by the hour that they say, and drops the ones
-before: 48 hours of step 8's alone, and 24 or more of each step's when both are
-counted. The line stays under its limit however long the process lives. A size of a
-day or more can have hours that old, whose counts are then not read, so it counts too
-few and never too many. A row that says no time of admission is counted
-under no hour.
+A process keeps its last 72 names, by the hour that they say, and drops the ones
+before: the line stays under its limit however long the process lives. They are 72
+hours of one step's, and 36 or more of each step's when two are counted. A size that
+lasts longer than that counts too few of its first hours, and never too many. A row
+that says no time of admission is counted under no hour.
 
 A row admitted before its workspace was marked, and settled after, is counted
 too: Python wrote it the same. One counted as `settle_already_decided` is not

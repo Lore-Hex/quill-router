@@ -1345,6 +1345,40 @@ func TestEveryRowColumnIsCompared(t *testing.T) {
 			t.Errorf("%s: %s %v, want %s %v", v.name, outcome, fields, v.outcome, v.want)
 		}
 	}
+	// Nor has one that does not stream its prices frozen but by a lease (step 17);
+	// a stream's are frozen either way.
+	for _, v := range []struct {
+		golden, name string
+		lease        spanner.NullString
+		frozen       bool
+		outcome      string
+		want         []string
+	}{
+		{"answer:mark:ns:percent:100:0", "settled first", set("lease"), true, "moved_on", nil},
+		{"answer:mark:ns:percent:100:0", "settled first, no prices", set("lease"), false, "moved_on_differ", []string{"row.pricing_snapshot"}},
+		{"answer:mark:ns:percent:100:0", "settled first, admitted by no lease", none, false, "moved_on", nil},
+		{"answer:mark:ns:percent:100:0", "admitted by no lease, prices", none, true, "moved_on_differ", []string{"row.pricing_snapshot"}},
+		{"answer:mark:named:0", "a stream, settled first, admitted by no lease", none, true, "moved_on", nil},
+		{"answer:mark:named:0", "a stream, admitted by no lease, no prices", none, false, "moved_on_differ", []string{"row.pricing_snapshot"}},
+	} {
+		c := authorizeCaseNamed(t, v.golden)
+		in, _ := caseInputs(t, f, c)
+		d := Decide(in)
+		rows := storedRows(t, c)
+		if d.ForShadow() == nil || !rows.Authorization.PricingSnapshot.Valid {
+			t.Fatalf("%s: not a decision with prices: %q", v.golden, d.Pass)
+		}
+		rows.Authorization.LeaseID, rows.Authorization.Settled = v.lease, true
+		if !v.lease.Valid {
+			rows.Authorization.LeaseMark = none
+		}
+		if !v.frozen {
+			rows.Authorization.PricingSnapshot = none
+		}
+		if outcome, fields := compareRows(d.ForShadow(), rows, nil, time.Second); outcome != v.outcome || !slices.Equal(fields, v.want) {
+			t.Errorf("%s: %s %v, want %s %v", v.name, outcome, fields, v.outcome, v.want)
+		}
+	}
 	// One that no lease admitted has no mark while it is open either.
 	for _, v := range []struct {
 		mark    spanner.NullString

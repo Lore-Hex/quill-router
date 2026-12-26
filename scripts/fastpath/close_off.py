@@ -199,8 +199,8 @@ HELD_BACK_LINE = re.compile(
 HELD_BACK_NAME = re.compile(r"(step=(?:8|17)) admitted=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})")
 HELD_BACK_STEP = "step=8"
 HELD_BACK_NOT_STREAMING_STEP = "step=17"
-# src/trusted_router/services/shape_counts.py, HELD_BACK (keep=HELD_BACK_HOURS).
-HELD_BACK_KEEP = 48
+# src/trusted_router/services/shape_counts.py, HELD_BACK (keep=HELD_BACK_NAMES).
+HELD_BACK_KEEP = 72
 # How far a router's clock may be from the store's, and more.
 CLOCK_SECONDS = 600
 # Section 8.1: what a gate's day compared, and what a size's hundredth did.

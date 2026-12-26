@@ -881,7 +881,7 @@ def test_with_both_steps_a_process_drops_the_oldest_hours_name_whichever_steps_i
     monkeypatch.setattr(shape_counts.time, "time_ns", lambda: 1_788_307_200_123_456_789)
     held = shape_counts.HELD_BACK
     held.on = True
-    for hour in range(30):
+    for hour in range(close_off.HELD_BACK_KEEP // 2 + 6):
         for step in (8, 17):
             held.add(_hour(hour, step))
             held.flush()
@@ -889,9 +889,10 @@ def test_with_both_steps_a_process_drops_the_oldest_hours_name_whichever_steps_i
     (_, lines), = close_off.read_held_back(written[::-1]).items()
     assert [totals for _, totals in lines] == [json.loads(line.split("totals=")[1]) for line in written]
     # One that goes though an older one stays was not the router's to drop.
-    both = {hour: 1 for hour in range(24)}
+    hours = close_off.HELD_BACK_KEEP // 2
+    both = {hour: 1 for hour in range(hours)}
     whole = [_of_both_steps(5, both, both)]
-    without_a_later_one = _of_both_steps(6, {**both, 24: 1}, {hour: 1 for hour in range(24) if hour != 1})
+    without_a_later_one = _of_both_steps(6, {**both, hours: 1}, {hour: 1 for hour in range(hours) if hour != 1})
     with pytest.raises(close_off.Refused, match="fall"):
         close_off.read_held_back([*whole, without_a_later_one])
 
@@ -935,7 +936,7 @@ def test_totals_that_fall_refuse_the_read_and_an_hour_long_ago_may_go() -> None:
         close_off.read_held_back([_totals(A, 5, {1: 3}), _totals(A, 6)])
     with pytest.raises(close_off.Refused, match="fall"):
         close_off.read_held_back([_totals(A, 5, {1: 3, 2: 1}), _totals(A, 5, {1: 2, 2: 2})])
-    # An hour cannot be dropped before the full retention limit of 48 later hours is reached.
+    # An hour cannot be dropped before the full retention limit of 72 later names is reached.
     with pytest.raises(close_off.Refused, match="fall"):
         close_off.read_held_back([_totals(A, 5, {1: 3, 2: 1, 3: 1}), _totals(A, 6, {2: 1, 3: 2, 4: 1})])
     # Losing an hour and restoring it with a smaller count is refused.
@@ -945,21 +946,21 @@ def test_totals_that_fall_refuse_the_read_and_an_hour_long_ago_may_go() -> None:
             _totals(A, 210, {4: 1}),
             _totals(A, 260, {3: 1, 4: 9}),
         ])
-    # At the full retention limit of 48 hours, the oldest hour may be evicted, and no later one.
-    full_before = {hour: 1 for hour in range(-45, 3)}
-    full_before[-45] = 5
-    full_after = {hour: 1 for hour in range(-44, 4)}
+    # At the full retention limit of 72 names, the oldest hour may be evicted, and no later one.
+    full_before = {hour: 1 for hour in range(-69, 3)}
+    full_before[-69] = 5
+    full_after = {hour: 1 for hour in range(-68, 4)}
     full_after[2] = 2
     assert len(full_before) == len(full_after) == close_off.HELD_BACK_KEEP
     assert _held([_totals(A, 5, full_before), _totals(A, 6, full_after)])["held_back_at_least"] == 4
-    # Dropping a non-oldest hour at 48 still refuses.
-    dropped_middle = {**{hour: 1 for hour in range(-45, 4)}}
-    del dropped_middle[-44]
+    # Dropping a non-oldest hour at 72 still refuses.
+    dropped_middle = {**{hour: 1 for hour in range(-69, 4)}}
+    del dropped_middle[-68]
     with pytest.raises(close_off.Refused, match="fall"):
         close_off.read_held_back([_totals(A, 5, full_before), _totals(A, 6, dropped_middle)])
-    # Once evicted at 48, an older hour cannot reappear later.
-    reappeared = {hour: 1 for hour in range(-43, 4)}
-    reappeared[-45] = 1
+    # Once evicted at 72, an older hour cannot reappear later.
+    reappeared = {hour: 1 for hour in range(-67, 4)}
+    reappeared[-69] = 1
     with pytest.raises(close_off.Refused, match="fall"):
         close_off.read_held_back([
             _totals(A, 5, full_before),
@@ -973,9 +974,9 @@ def test_totals_that_fall_refuse_the_read_and_an_hour_long_ago_may_go() -> None:
 def test_equal_millisecond_evictions_are_ordered_by_valid_transition() -> None:
     """A delayed admission can evict the oldest hour while lowering the sum and
     keeping the newest hour unchanged, all within one millisecond."""
-    snap1 = {0: 100, **{hour: 1 for hour in range(1, 47)}, 48: 1}
-    snap2 = {hour: 1 for hour in range(1, 49)}
-    snap3 = {**snap2, 48: 2}
+    snap1 = {0: 100, **{hour: 1 for hour in range(1, 71)}, 72: 1}
+    snap2 = {hour: 1 for hour in range(1, 73)}
+    snap3 = {**snap2, 72: 2}
     line1 = _totals(A, 5, snap1)
     line2 = _totals(A, 5, snap2)
     line3 = _totals(A, 5, snap3)
@@ -987,8 +988,8 @@ def test_equal_millisecond_evictions_are_ordered_by_valid_transition() -> None:
             for snap in ([snap1, snap2] if len(order) == 2 else [snap1, snap2, snap3])
         ]
     # Two lines at one millisecond with no valid transition in either order are refused.
-    bad_snap2 = {**snap2, 48: 1}
-    bad_snap1 = {**snap1, 48: 2}
+    bad_snap2 = {**snap2, 72: 1}
+    bad_snap1 = {**snap1, 72: 2}
     with pytest.raises(close_off.Refused, match="fall"):
         close_off.read_held_back([_totals(A, 5, bad_snap1), _totals(A, 5, bad_snap2)])
     with pytest.raises(close_off.Refused, match="fall"):
@@ -1007,8 +1008,8 @@ def test_process_history_after_last_line_is_refused() -> None:
     with pytest.raises(close_off.Refused, match="after last=1"):
         close_off.read_held_back([_totals(A, 10, {1: 9}, last=True), _totals(A, 11, {1: 10}, last=True)])
     # Evicting an hour after last=1 is refused too.
-    full_before = {hour: 1 for hour in range(-45, 3)}
-    full_after = {hour: 1 for hour in range(-44, 4)}
+    full_before = {hour: 1 for hour in range(-69, 3)}
+    full_after = {hour: 1 for hour in range(-68, 4)}
     with pytest.raises(close_off.Refused, match="after last=1"):
         close_off.read_held_back([_totals(A, 10, full_before, last=True), _totals(A, 11, full_after, last=True)])
     # Same-millisecond contradictions with last=1.
@@ -1031,8 +1032,9 @@ def test_process_history_after_last_line_is_refused() -> None:
 
 def test_a_process_keeps_the_hours_that_a_size_reads_and_its_line_stays_small(monkeypatch: pytest.MonkeyPatch) -> None:
     """The totals are by the hour, so a process that lives long would write a
-    line that grows. It keeps its last two days of hours, which is more than a
-    size lasts, and the line stays under the limit of one write."""
+    line that grows. It keeps the last 72 names, which are a day and a half of
+    hours when two steps are counted, more than a size lasts, and the line stays
+    under the limit of one write."""
     written: list[str] = []
     monkeypatch.setattr(shape_counts, "emit", lambda text: written.append(text) or len(text))
     # The line's time is one that the test gives, as the reader's test above gives it.
@@ -1042,13 +1044,13 @@ def test_a_process_keeps_the_hours_that_a_size_reads_and_its_line_stays_small(mo
     assert call
     kept = int(call.group(1)) if call.group(1).isdigit() else getattr(shape_counts, call.group(1))
     held = shape_counts.HELD_BACK
-    assert close_off.HELD_BACK_KEEP == kept == held.keep == shape_counts.HELD_BACK_HOURS == 48
+    assert close_off.HELD_BACK_KEEP == kept == held.keep == shape_counts.HELD_BACK_NAMES == 72
     for hours in range(100):
         for _ in range(3):
             held.add(_hour(hours))
     # One of long ago, written late, is not kept in place of a later one.
     held.add(_hour(-500))
-    assert sorted(held.totals()) == [_hour(hours) for hours in range(52, 100)]
+    assert sorted(held.totals()) == [_hour(hours) for hours in range(28, 100)]
     assert set(held.totals().values()) == {3}
     for name in held.totals():
         held._totals[name] = 999_999_999
