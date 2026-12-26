@@ -255,8 +255,9 @@ def test_a_provider_with_two_price_lists_is_as_old_as_the_older_one(price_lists)
     from trusted_router import catalog_ingest
 
     price_lists("scaledown", SALE_END)
-    price_lists("scaledown_toolcall", "not json")
-    assert catalog_ingest.provider_manifest_refreshed_at("scaledown") == SALE_END
+    for without_a_time in ("not json", "{}"):
+        price_lists("scaledown_toolcall", without_a_time)
+        assert catalog_ingest.provider_manifest_refreshed_at("scaledown") == SALE_END
     price_lists("scaledown_toolcall", SALE_END - HOUR)
     assert catalog_ingest.provider_manifest_refreshed_at("scaledown") == SALE_END - HOUR
     price_lists("onton", SALE_END)
@@ -267,16 +268,19 @@ def test_stuck_price_lists_are_named_once_a_day_oldest_first(alerts):
     lists = {
         "fresh": DIGEST_HOUR - 24 * HOUR, "newer": DIGEST_HOUR - 24 * HOUR - SECOND,
         "older": DIGEST_HOUR - 130 * HOUR, "fish-audio speech": DIGEST_HOUR - 36 * HOUR,
+        "also": DIGEST_HOUR - 36 * HOUR,
     }
     for hour in range(24):
         now = DIGEST_HOUR.replace(hour=hour)
         if hour != route_health.DEGRADATION_DIGEST_HOUR_UTC:
             assert route_health.report_stuck_price_lists(lists=lists, now=now) == []
     assert alerts == []
-    assert route_health.report_stuck_price_lists(lists=lists, now=DIGEST_HOUR) == ["older", "fish-audio speech", "newer"]
+    assert route_health.report_stuck_price_lists(lists=lists, now=DIGEST_HOUR) == [
+        "older", "also", "fish-audio speech", "newer",
+    ]
     ((message, kw),) = alerts
-    assert "3 of 4 price lists" in message
-    assert ": older (5.4 days), fish-audio speech (1.5 days), newer (1.0 days)." in message
+    assert "4 of 5 price lists" in message
+    assert ": older (5.4 days), also (1.5 days), fish-audio speech (1.5 days), newer (1.0 days)." in message
     assert kw["fingerprint"] == ["price-lists-stuck", "2026-11-18"]
 
 
@@ -324,10 +328,24 @@ def test_a_price_file_without_a_usable_time_does_not_stop_the_sweep(price_lists,
     assert route_health.report_stuck_price_lists(now=DIGEST_HOUR) == ["xai transcription"]
 
 
-@pytest.mark.live_catalog
-def test_the_packaged_price_lists_can_be_read():
+def test_the_lists_of_the_frozen_catalog_are_found_by_their_providers():
     lists = route_health._price_lists_on_sale()
     assert {"openai", "anthropic", "alibaba", "scaledown", "stealth"} <= lists.keys()
+
+
+@pytest.mark.live_catalog
+def test_each_packaged_price_list_on_sale_can_be_read():
+    """Names no provider: any of them can leave sale with the next refresh."""
+    from trusted_router import catalog, catalog_ingest
+
+    on_sale = {route.provider for route in catalog.MODEL_ENDPOINTS.values()}
+    with_a_list = {
+        provider for provider in on_sale
+        if any((catalog_ingest._PROVIDER_MODELS_DIR / f"{name}.json").exists()
+               for name in catalog_ingest._PRICE_LIST_FILES.get(provider, (provider,)))
+    }
+    assert with_a_list
+    assert with_a_list <= route_health._price_lists_on_sale().keys()
 
 
 @pytest.mark.parametrize("kind", ["availability", "degradation"])
