@@ -18,9 +18,9 @@
 # first attestation. This file asks for 1,200 a minute for both quotas in
 # each gateway region.
 #
-# OFF UNTIL AN OWNER TURNS IT ON
+# ON SINCE 2026-12, AFTER AN OWNER'S THREE STEPS
 #
-# local.gateway_attestation_quotas_enabled below is false. While it is, this
+# While local.gateway_attestation_quotas_enabled below is false, this
 # file declares nothing live: no preference, no secret read, and a plan of
 # this root is unchanged by it. An apply with it on needs three things the
 # applying identity (tr-deploy) cannot do for itself, so an owner does them
@@ -40,8 +40,9 @@
 # The commands are in infra/README.md ("Gateway attestation quotas"): the
 # Spanner schema review (tests/conformance/spanner_schema_source.py) reads
 # this file and would take two of them for SQL.
-# Then a pull request sets the switch to true (and the test that pins it).
-# Its post-merge apply files the eight requests. Turned on without the three
+# Then a pull request set the switch to true (and the test that pins it).
+# Its post-merge apply files the eight requests, less one that was filed by
+# hand and that imports.tf adopts. Turned on without the three
 # steps, the apply fails, and so does every later infra apply until it is
 # turned off again or the steps are done.
 #
@@ -142,9 +143,9 @@
 # more than its percentage limit.
 
 locals {
-  # The switch. False: nothing here is live. See OFF UNTIL AN OWNER TURNS IT
-  # ON above before setting it true.
-  gateway_attestation_quotas_enabled = false
+  # The switch. False: nothing here is live. See TAKING ONE AWAY above before
+  # setting it false.
+  gateway_attestation_quotas_enabled = true
 
   gateway_attestation_regions = ["europe-west4", "us-central1", "us-east4", "us-west1"]
 

@@ -618,7 +618,8 @@ lease's expiry minus a skew allowance.
    most `HOLD_OUTPUT_TOKENS`, 16,384, output tokens). They are what Python
    computes today, so a hold is the same amount on both paths (§4.13).
 3. At the owner, check the workspace's state from a cache with a short maximum
-   age (pause, trust, debt, revocation). Then hold r against the lease; e
+   age (pause, trust, revocation), and that the lease still admits, which debt
+   ends (§4.7). Then hold r against the lease; e
    is the ceiling the rows carry and Python's Stage D heartbeat cuts a
    stream at. The owner's heartbeat bounds a running charge by the lease's
    hold, r, so a stream admitted under a lease would be cut at r: both
@@ -1042,13 +1043,19 @@ headroom is unchanged.
 
 **Pause, revoke, trust downgrade, debt, or a switch out of fast mode:**
 
-- Spanner refuses new grants for the workspace.
-- Owners learn of it from the state cache or a pushed control message, within
-  the cache's maximum age. They then stop admitting and close the
-  workspace's leases (§4.2).
-- A workspace marked in debt (above) is in that list: the state cache
-  carries the mark, so every owner stops admitting for it within the cache's
-  maximum age, as for a pause.
+- Spanner refuses new grants for the workspace. After a trust downgrade it does
+  so where the new tier or its allowance no longer lets a grant through.
+- Owners learn from the state cache or a pushed control message that a
+  workspace was turned off, within the cache's maximum age. They then stop
+  admitting and close its leases (§4.2). A pause, a revocation or a trust
+  downgrade reaches an owner that way, once the enabler turns the workspace off
+  for it (`fast-admission-widening.md`).
+- The debt mark (above) has a way of its own: each owner asks Spanner
+  for the marks of the workspaces whose leases it has open, beside its renewals
+  and as often, every five seconds by default, and closes the leases of those
+  that are marked. A question that fails, or that has no answer by the next one,
+  closes nothing. While none is answered, a lease goes on to the end of its
+  maximum life. The Go edge learns the mark from its state cache.
   - The mark is set on headroom, which leaves leased money out. So a
     workspace whose balance is mostly in leases can be marked by a small
     overrun while it is solvent. It heals: owners stop, the leases return
@@ -1159,6 +1166,21 @@ synchronous holds, through `settle_atomic`.
   - The 7 days outlast the enclave's queue, which holds a settle for at most
     about 52 hours: 1,024 jobs on one worker, each with at most six attempts
     of up to 28 seconds (§4.5).
+- The auditors divide the pending work by lease, in the order in which the ring
+  scores them for the lease's ID. Each still reads the list of all packs whose
+  work is not done, and remembers when it first saw each. The first auditor of
+  a lease works its packs at once. The next takes over once a pack has waited
+  two minutes, the one after that at four. So a node that is alive and stuck
+  holds its leases' work up for two minutes, and one that is gone only until
+  the others' view of the members says so. An auditor whose own view is over a
+  minute old, or over three readings when that is longer, works every lease, as
+  does a process that only audits. Two that work one lease at once do no harm,
+  as before. Without this division each node did the whole fleet's pending work.
+  Ticks, marks of expired leases and the retirement of closed ones are not
+  divided: they go by lease, not by request, and each is cheap.
+- How many leases' pending work an auditor does at once (`-pending-workers`, 2)
+  and how many messages each of its subscriptions has out
+  (`-max-outstanding`, 1,000) are flags of the node.
 
 **It audits the owners.**
 
@@ -1366,6 +1388,21 @@ A new owner never reuses a dead owner's lease. It is granted a new one.
   - The first kind has no alert of its own. The lag alerts are meant to come
     long before. When a record may have expired unread, an operator looks at the
     region's open and draining leases before an auditor runs there again.
+
+    So that this need not be remembered, a lease without a stored S is stopped
+    once it was granted 25 days ago or more by Spanner's clock, or when it has
+    no `granted_at`: before a record of it can expire unread, at 31 days. An
+    ordinary commit of it is refused. The auditor then stores a gap at the
+    number after the last one applied, raises the gap alert, and only after that
+    acknowledges its deliveries. The gap says nothing of what the auditors held,
+    and need not: a refill goes by the archive, once that has all that was
+    published before the fence tick. `Renew` refuses it too, and its owner drops it. A lease
+    with S stored goes on as before. So does a refill's commit. The six days
+    are there only when the stop is found soon after day 25, since a lease that
+    nobody looked at until day 31 has lost its records in the subscription, and
+    the archive, which keeps them 35 days, is then the only source. A lease
+    that is served lives hours, so this meets only one that no auditor finished
+    for weeks.
   - The second kind is why a new field takes two releases
     (`docs/runbooks/fastpath-deploy.md`).
 
@@ -1962,10 +1999,10 @@ which §4.11 now lists.
     the balance only when the outbox finalizes it (§4.2).
   - **If it takes the workspace into debt,** the write that reserves it sets
     the mark (§4.7). Python refuses at once, as it will on today's path.
-    Other owners stop within the state cache's maximum age.
+    Other owners stop once their next question about it is answered (§4.7).
   - **So the fast path adds two windows to an overrun:** the one write, or
-    the auditor's lag when that write is lost; and then the cache's age for
-    other owners.
+    the auditor's lag when that write is lost; and then, for other owners, the
+    time to that answer.
   - **In that window** the workspace's other leases go on admitting. The
     holds open under its leases never exceed the trust allowance, since a
     lease's remaining allocation is never less than its open holds (§4.2).
@@ -2043,8 +2080,10 @@ Each has a production check.
    reserved money.
 8. **Key caps.** Capped keys are served synchronously. A new cap takes effect
    only after every fast hold of the key is booked.
-9. **Pauses** stop admission within the state cache's maximum age. So do the
-   debt mark, a trust downgrade and a switch out of fast mode. The holds
+9. **A workspace turned off** is admitted no more within the state cache's
+   maximum age, whether for a pause, a trust downgrade or a switch out of fast
+   mode. One marked in debt is admitted no more once an owner's question about
+   the mark is answered (§4.7). The holds
    open under a workspace's leases stay within its trust allowance.
    Spanner's headroom counts an overrun a lease had no room for once the
    write that reserves it has landed: its owner's, the auditor's booking
@@ -2057,15 +2096,20 @@ Each has a production check.
     unrevoked lease, as its original did, and changes nothing else.
 11. **Debt marks every shard.** No credit shard is negative unless every
     shard row of the workspace is marked in debt. A marked row refuses
-    reservations and grants at once, and open leases stop admitting within
-    the state cache's maximum age.
+    reservations and grants at once, and open leases stop admitting once
+    their owner's next question about it is answered.
 12. **Latency** is stated as percentiles. Excursions take the documented
     fallback or a 503.
 
 **The windows Target 4 allows:**
 
-- the state cache's maximum age, for pauses, revocation, the debt mark, a
-  trust downgrade and a switch out of fast mode;
+- the time to an owner's next answer about debt (§4.7);
+- the state cache's maximum age, for a workspace turned off. Before that, a
+  pause, a revocation or a trust downgrade has the time until the enabler turns
+  the workspace off: mostly its next run, which its schedule has every quarter of
+  an hour. Where one run would turn off too many workspaces for facts like the
+  trust downgrade, its guard turns off none of those and waits for an operator
+  (`fast-admission-widening.md`);
 - a clock wrong, or stepped, by more than the skew allowance, which could let
   an owner admit or decide after its lease drains;
 - overruns: a settle above its hold, by whatever its provider bills (§4.13).
@@ -2074,8 +2118,8 @@ Each has a production check.
   owner deciding it, or two behind a write already in flight, or when the
   auditor books it, if the owner's write was lost with its owner or to an
   outage. It sees a front door's with the append that records it, after
-  that record's publish. Other owners stop, when it means debt, within the
-  state cache's maximum age;
+  that record's publish. Other owners stop, when it means debt, at their next
+  answer about it;
 - requests whose gateway could not reach the log within its retry budget
   (§4.8);
 - an owner record received after a tick that reaped its hold, which only
@@ -2220,8 +2264,9 @@ What the table's short names hide:
     enough, so neither looks needed until both are removed. That pair is
     one of nine in its guard table.
 - In `LeaseLifecycle` a pause stands for every stop that reaches owners
-  through the state cache: the debt mark, a trust downgrade and a switch out
-  of fast mode travel the same way. Its mutants are an owner that admits on
+  through the state cache: a trust downgrade and a switch out of fast mode
+  travel the same way. The debt mark does not (§4.7), and the spec has no
+  bound for it. Its mutants are an owner that admits on
   a view older than the cache's maximum age, and one that ignores what the
   view says.
 - `TerminalOrder` does not need the lease to be marked draining after the

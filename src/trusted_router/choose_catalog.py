@@ -17,7 +17,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-from trusted_router import model_ranking
+from trusted_router import model_ranking, refreshed_data
 from trusted_router.catalog import (
     ADVANCED_MODEL_ID,
     ADVISOR_MODEL_ID,
@@ -97,7 +97,7 @@ _ROUTE_DESCRIPTIONS = {
         "Chooses from the lowest-cost paid candidates. No upstream privacy floor is implied."
     ),
     FRONTIER_MODEL_ID: (
-        "Fixed frontier model pool with ordered fallback. No upstream privacy floor is implied."
+        "Fixed SOTA model pool with ordered fallback. No upstream privacy floor is implied."
     ),
     ADVANCED_MODEL_ID: (
         "Fixed advanced model pool with ordered fallback. No upstream privacy floor is implied."
@@ -239,7 +239,7 @@ def _fresh_evidence(now: datetime) -> list[dict[str, Any]]:
 def _picker_benchmarks() -> tuple[dict[str, float], dict[str, date]]:
     # Only the attributed Epoch subset belongs in the public picker.
     root = Path(__file__).parent / "data"
-    snapshot = json.loads((root / "openrouter_snapshot.json").read_text(encoding="utf-8"))
+    snapshot = json.loads((refreshed_data.DIRECTORY / "openrouter_snapshot.json").read_text(encoding="utf-8"))
     releases = {
         row["id"]: datetime.fromtimestamp(row["created"], tz=UTC).date()
         for row in snapshot["models"]

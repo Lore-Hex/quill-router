@@ -9,19 +9,19 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, PriceTier, fetch_html
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "meta"
 BASE_URL = "https://api.meta.ai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://dev.meta.ai/docs/pricing-rate-limits"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/meta.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "meta.json"
 MANIFEST_STALE_FALLBACK = True
 MODEL_ID = "meta/muse-spark-1.1"
 EXPLICIT_MODEL_MAP = {f"muse-spark-{version}": f"meta/muse-spark-{version}" for version in ("1.1", "1.2", "1.3")}

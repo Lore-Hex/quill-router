@@ -56,7 +56,7 @@ PROBES: list[tuple[str, str]] = [
     ("tinfoil", "moonshotai/kimi-k2.6"),
     ("venice", "z-ai/glm-4.6"),
     ("baseten", "z-ai/glm-5.2"),
-    ("telnyx", "moonshotai/kimi-k3"),
+    ("telnyx", "moonshotai/kimi-k3.1-pro"),
     ("wafer", "z-ai/glm-5.2"),
     ("crusoe", "deepseek/deepseek-v4-flash"),
     ("azure", "x-ai/grok-4.1-fast-non-reasoning"),

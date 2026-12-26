@@ -1,5 +1,9 @@
 # Async settle shadow evidence policy v2: certifiable on a real fleet
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 Status: **design amendment, 2026-10-11; not implemented or enabled by this document**.
 Joseph selected revised A: amend the evidence gate, preserve correctness, and
 measure a new window. PR names below are work packages, not existing PR numbers.

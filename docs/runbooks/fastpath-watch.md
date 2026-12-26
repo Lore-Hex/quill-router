@@ -135,8 +135,10 @@ by. It stops nothing, and needs logging read access only:
 fastpathwatch edge -project quill-cloud-proxy -since 2026-10-24T00:00:00Z
 ```
 
-`-since` is the start of the sample the gates read, in RFC 3339, and
-`-until` is now when not given. The counts from before a node re-pin or a
+It sums the lines of us-central1's nodes, told by their zones. `-region` names
+another region, whose nodes have a front door and traffic of their own. `-since`
+is the start of the sample the gates read, in RFC 3339, and `-until` is now when
+not given. The counts from before a node re-pin or a
 route weight change are kept apart and do not count (§11), and `-since`
 selects lines by their timestamp while each line carries the period (a
 minute) before it, so the period that crosses a change is not the
@@ -310,7 +312,7 @@ above 0): a pair whose lines carried none is no evidence, and a line of a minute
 counted apart, over the report's exact window:
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge decide shadow: snapshot=" AND timestamp>="2026-10-24T00:00:00Z" AND timestamp<"2026-10-26T00:00:00Z"' \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-central1-" AND jsonPayload.MESSAGE:"fastpath edge decide shadow: snapshot=" AND timestamp>="2026-10-24T00:00:00Z" AND timestamp<"2026-10-26T00:00:00Z"' \
   --project=quill-cloud-proxy --format='value(jsonPayload.MESSAGE)' \
   | awk '{ split("", f); for (i = 1; i <= NF; i++) { n = index($i, "="); if (n) f[substr($i, 1, n - 1)] = substr($i, n + 1) }
            if (f["agree_full"] + f["differ"] > 0) { s[f["snapshot"]] += f["agree_full"] + f["differ"]; p[f["policy"]] += f["agree_full"] + f["differ"] } }

@@ -412,6 +412,7 @@ class Store(Protocol):
         spawn_cloud: str | None = ...,
         client_app_id: str = ...,
         scopes: list[str] | None = ...,
+        raw_code: str | None = ...,
     ) -> tuple[str, OAuthAuthorizationCode]: ...
     def consume_oauth_authorization_code(self, raw_code: str) -> OAuthAuthorizationCode | None: ...
     def create_consent_request(self, consent: ConsentRequest) -> ConsentRequest: ...
@@ -1612,6 +1613,7 @@ class TypedBillingStore(Protocol):
         pricing_snapshot: str | None = ...,
         stage_d_reason: str | None = ...,
         stage_d_prompt_tokens: int | None = ...,
+        peanut_open_ms: int | None = ...,
         stage_d_max_output_tokens: int | None = ...,
         stage_d_boot_kid: str | None = ...,
         invocation_nonce: str | None = ...,

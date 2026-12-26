@@ -22,6 +22,7 @@
 //	fastpathctl -database projects/P/instances/I/databases/D holds
 //	fastpathctl -database projects/P/instances/I/databases/D lease-id-backfill -checked-at TS (-key FILE | -key-secret V [-accept-key-secrets V,...]) [-yes]
 //	fastpathctl -database projects/P/instances/I/databases/D lease-census -t TS [-yes]
+//	fastpathctl -database projects/P/instances/I/databases/D refill WORKSPACE LEASE
 //
 // disable revokes the workspace's open leases with the switch, and
 // disable-all turns every workspace off and revokes every open lease, the one
@@ -256,6 +257,23 @@
 // a read or write error (sanitized to omit workspace ids, keys and raw row
 // keys).
 //
+// refill replays a draining lease stopped at a gap from the settle log's Cloud
+// Storage archive (docs/design/fast-admission-and-batched-settlement.md,
+// section 4.8). The archive's bucket (tr-fastpath-archive-settle-log-P for the
+// first region) and subscription (settle-log-archive) follow from the project P
+// in -database and the lease's region (settlelog.Archive); the prefix is
+// settle-log/. It reads the lease's granted_at,
+// samples the subscription's oldest_unacked_message_age before listing and
+// reading the archive over the lease's window, and runs auditor.Refill with a
+// tick later than any node's skew allowance asks for (store.MaxSkew). Before anything is
+// written, it prints the read counts, timestamps and the design's two trust
+// questions to standard error and reads one line from standard input; only a
+// whole line that is yes proceeds, and -yes is refused. It prints one JSON
+// object to standard output and exits 0 when done, 3 when a
+// completeness check or the operator declines, 2 on invalid arguments, and 1 on
+// any other error. -timeout covers the whole command, waiting for the
+// operator's answer included; its 30s default is short for refill.
+//
 // Flags go before the command, except that decide and ready also accept their
 // flags after the workspace, decide-restore, lease-id-backfill and lease-census
 // accept their flags after the command, and release-stamped accepts -yes after
@@ -290,6 +308,7 @@ import (
 	"cloud.google.com/go/spanner"
 	"google.golang.org/api/option"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/archive"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -401,6 +420,10 @@ func decideStatus(all []store.DecideRow, read time.Time, workspace, cloud, regio
 type runEnv struct {
 	now              func() time.Time
 	getenv           func(string) string
+	in               io.Reader
+	errOut           io.Writer
+	openBucket       func(ctx context.Context, name string) (archive.Bucket, error)
+	sampleMetric     func(ctx context.Context, project, subscription string, now time.Time) (time.Time, time.Duration, error)
 	secretOpts       []option.ClientOption
 	backfillPageSize int
 	censusPageSize   int
@@ -421,9 +444,21 @@ func (e runEnv) run(ctx context.Context, args []string, out io.Writer,
 	if e.getenv == nil {
 		e.getenv = os.Getenv
 	}
+	if e.in == nil {
+		e.in = os.Stdin
+	}
+	if e.errOut == nil {
+		e.errOut = os.Stderr
+	}
+	if e.openBucket == nil {
+		e.openBucket = openArchiveBucket
+	}
+	if e.sampleMetric == nil {
+		e.sampleMetric = sampleArchiveMetric
+	}
 	fs := flag.NewFlagSet("fastpathctl", flag.ContinueOnError)
 	database := fs.String("database", "", "the database: projects/P/instances/I/databases/D")
-	timeout := fs.Duration("timeout", 30*time.Second, "how long the command may take")
+	timeout := fs.Duration("timeout", 30*time.Second, "how long the command may take (its default is short for refill, which reads the archive and waits for the operator)")
 	funded := fs.Int64("funded", -1, "audit: the micro-credits that funded the workspace, which its credit rows must sum to")
 	cloud := fs.String("cloud", "gcp", "decide: the edge plane's cloud")
 	region := fs.String("region", "us-central1", "decide: the region of the authorizations")
@@ -456,6 +491,7 @@ func (e runEnv) run(ctx context.Context, args []string, out io.Writer,
 		fs.PrintDefaults()
 		fmt.Fprintln(w, "lease-id-backfill limit: walks open rows of tr_reservation (settled = false) without scanning tr_gateway_authorization. An open leased authorization whose reservation is settled, or whose open reservation instead points to another authorization pointing back to that reservation, is not visited. Starting from a hand-made payload_only inconsistency, the Python refund path can settle one authorization together with another's reservation; that state is likewise outside the walk. Those states are reachable only by a hand-made inconsistency, not enumerable without a full table scan, and invisible to every existing reservation-driven reaper too.")
 		fmt.Fprintln(w, "lease-id-backfill live-lease check: an open authorization whose lease_id is already set (or filled concurrently) and matches its envelope is read against tr_lease by primary key (workspace_id, lease_id). If the lease row is missing it is listed in missing_lease_ids, and if retire_at is set it is listed in retired_lease_ids (left untouched, not counted in already_set or changed_before_write), both contributing to needs_review and exiting 3 when no late row exists.")
+		fmt.Fprintln(w, "refill note: -timeout covers the whole command, the operator's answer included; its 30s default is short for refill.")
 	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -469,7 +505,8 @@ func (e runEnv) run(ctx context.Context, args []string, out io.Writer,
 		"ready WORKSPACE [-required-tier N] [-floor F] [-allowance-tier2 A2] [-allowance-tier1 A1], " +
 		"release WORKSPACE, enabler pause|resume|arm, " +
 		"release-stamped TS [-yes], lease-id-backfill -checked-at TS (-key FILE | -key-secret V [-accept-key-secrets V,...]) [-yes], " +
-		"lease-census -t TS [-yes], disable-all, release-all, hold-backfill, holds, decide-off-all or decide-restore -at TS")
+		"lease-census -t TS [-yes], refill WORKSPACE LEASE, disable-all, release-all, hold-backfill, holds, decide-off-all or decide-restore -at TS " +
+		"(note: -timeout covers the whole command, including refill's operator confirmation, and its 30s default is short for refill)")
 	if *database == "" || fs.NArg() < 1 {
 		return 2, usage
 	}
@@ -600,11 +637,28 @@ func (e runEnv) run(ctx context.Context, args []string, out io.Writer,
 	if (command == "lease-id-backfill" || command == "lease-census") && *timeout > maxLeaseCommandTimeout {
 		return 2, fmt.Errorf("%s: -timeout %v exceeds maximum %v", command, *timeout, maxLeaseCommandTimeout)
 	}
+	var refillProject, refillLease string
 	switch {
 	case command == "disable-all" || command == "decide-off-all" || command == "release-all" ||
 		command == "hold-backfill" || command == "holds":
 		if fs.NArg() != 1 {
 			return 2, usage
+		}
+	case command == "refill":
+		if fs.NArg() != 3 {
+			return 2, usage
+		}
+		refillLease = fs.Arg(2)
+		if !workspaceForm.MatchString(workspace) {
+			return 2, fmt.Errorf("%q is not a workspace's id: %w", workspace, usage)
+		}
+		if !isLeaseID(refillLease) {
+			return 2, fmt.Errorf("%q is not a lease's id: %w", refillLease, usage)
+		}
+		var err error
+		refillProject, err = databaseProject(*database)
+		if err != nil {
+			return 2, fmt.Errorf("refill: %w: %w", err, usage)
 		}
 	case command == "enabler":
 		if fs.NArg() != 2 || fs.Arg(1) != "pause" && fs.Arg(1) != "resume" && fs.Arg(1) != "arm" {
@@ -640,7 +694,7 @@ func (e runEnv) run(ctx context.Context, args []string, out io.Writer,
 	case command != "enable" && command != "disable" && command != "status" && command != "node" && command != "leave" &&
 		command != "closed" && command != "audit" && command != "release":
 		return 2, fmt.Errorf("%q is not enable, disable, release, status, audit, node, leave, closed, decide, ready, "+
-			"enabler, release-stamped, lease-id-backfill, lease-census, disable-all, release-all, hold-backfill, holds, decide-off-all or decide-restore",
+			"enabler, release-stamped, lease-id-backfill, lease-census, refill, disable-all, release-all, hold-backfill, holds, decide-off-all or decide-restore",
 			command)
 	case fs.NArg() != 2 || workspace == "":
 		return 2, usage
@@ -709,6 +763,9 @@ func (e runEnv) run(ctx context.Context, args []string, out io.Writer,
 		return leaseIDBackfillCommand(ctx, s, checkedAt, envelopeKeys, *yes, e.backfillPageSize, e.txnTimeout, out)
 	case "lease-census":
 		return leaseCensusCommand(ctx, s, censusT, censusNow, *yes, e.censusPageSize, e.txnTimeout, out)
+	case "refill":
+		return refillCommand(ctx, s, store.LeaseRef{Workspace: workspace, LeaseID: refillLease},
+			refillProject, e, out)
 	case "decide-off-all":
 		off, at, err := s.DecideOffAll(ctx)
 		if err != nil {

@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import importlib.util
+import io
+import itertools
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -118,15 +122,24 @@ def _served(
     return [*lines, _line(END + MINUTE, process, of=of, instance=instance, held_back=held_back, same=had + got, **more)]
 
 
-def _served_for(lines: Sequence[str], of: str = "heartbeat") -> dict[str, list[int]]:
-    """Build platform serving records matching the valid in-day totals lines."""
+def _served_for(lines: Sequence[str], of: str = "heartbeat", end: int = END) -> dict[str, list[int]]:
+    """Build platform serving records matching the valid totals lines before the end."""
     parsed = comparison_day.read(lines, of)
     records: dict[str, list[int]] = defaultdict(list)
     for said in parsed.totals.values():
         for line in said:
-            if START <= line.at < END:
+            if START <= line.at < end:
                 records[line.instance].append(line.at)
     return dict(records)
+
+
+def _passes_for(lines: Sequence[str], of: str) -> dict[str, Any]:
+    """What each process of the lines wrote of its passes: a line with each of its totals."""
+    return {
+        process: comparison_day.Passes(
+            said[0].at, [line.at for line in said], next((line.at for line in said if line.last), None))
+        for process, said in comparison_day.read(lines, of).totals.items()
+    }
 
 
 def _iso(at: int) -> str:
@@ -139,6 +152,23 @@ def _write_served(path: Path, records: Mapping[str, Sequence[int]]) -> Path:
     return path
 
 
+def _gone_on(lines: Sequence[str], of: str, end: int) -> list[str]:
+    """The lines, and past the ten minutes after the end one more of each process that was
+    there after it and had not ended: it goes on with the totals it had."""
+    latest: dict[str, tuple[int, str]] = {}
+    for line in lines:
+        said = re.search(rf"metric={METRIC[of]} process=(\w+) last=([01]) at_ms=(\d+)", line)
+        if said and (said[1] not in latest or int(said[3]) >= latest[said[1]][0]):
+            latest[said[1]] = (int(said[3]), line)
+    return [*lines, *(
+        line.replace(f"at_ms={at}", f"at_ms={end + 10 * MINUTE}") for at, line in latest.values()
+        if end <= at < end + 10 * MINUTE and "last=0" in line)]
+
+
+def _judge(lines: Sequence[str], of: str, start: int, end: int, *rest: Any, **more: Any) -> tuple[dict[str, Any], list[str]]:
+    return comparison_day.day(_gone_on(lines, of, end), of, start, end, *rest, **more)
+
+
 def _day(
     lines: list[str],
     of: str = "heartbeat",
@@ -148,7 +178,7 @@ def _day(
     earlier: Sequence[int] = (),
 ) -> dict[str, Any]:
     records = _served_for(lines, of) if served is None else served
-    return comparison_day.day(lines, of, START, END, records, explained, earlier)[0]
+    return _judge(lines, of, START, END, records, explained, earlier)[0]
 
 
 @pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
@@ -166,7 +196,7 @@ def test_a_whole_day(of: str) -> None:
         # may have been of other days.
         "of": of, "start": comparison_day._iso_ms(START), "end": comparison_day._iso_ms(END),
         "processes": 2, "arrived": 1209, "compared": 1198 + 4, "least": 1000, "ends": {"same": 1209},
-        "faults": 0, "first_of_them": [], "ended_by_force": {}, "unexplained": [], "wrong": {}, "apart": 0,
+        "faults": 0, "first_of_them": [], "ended_by_force": {}, "unexplained": [], "wrong": {}, "between_snapshots": 0, "apart": 0,
         "apart_sha256": hashlib.sha256(b"").hexdigest(),
         "whole": True, "counts": True,
     }
@@ -193,7 +223,7 @@ def test_one_that_arrived_and_never_ended_is_found_and_one_in_flight_is_not() ->
     assert _day(lines)["whole"]
     # At the end the next line is waited for, by which it had ended.
     late = [*lines[:-1], _line(END + MINUTE, same=1200, open_=1), _line(END + 2 * MINUTE, same=1201, open_=1)]
-    assert _day(late)["first_of_them"] == [f"process a1 has 1 at {END + 2 * MINUTE} that arrived and did not end"]
+    assert _day(late)["first_of_them"] == [f"process a1 has 1 at {END + 10 * MINUTE} that arrived and did not end"]
     found = _day([*late, _line(END + 3 * MINUTE, same=1204)])
     assert found["whole"] and found["counts"]
 
@@ -282,6 +312,91 @@ def test_a_settle_that_failed_by_a_reason_is_wrong_and_told_of() -> None:
     assert found["whole"] and found["wrong"] == {"failed.busy": 1} and not found["counts"]
 
 
+NO_SNAPSHOT = "failed.no_snapshot"
+
+
+def _snapshot_ended(at: int, instance: str = "inst-a1") -> str:
+    """A node's line of the end of its routing snapshot, which has whole seconds."""
+    assert at % 1000 == 0
+    return (f"{instance} {_iso(at + 2)} 2026/12/23 04:30:00 fastpath edge snapshot: expired "
+            f"sha256={'5e' * 32} not_after={at // 1000}\n")
+
+
+def _without_snapshot(number: int, at: int, process: str = "a1", instance: str = "inst-a1") -> str:
+    """The line of a settle that found its node without a routing snapshot, as the node's journal has it."""
+    said = _apart(number, NO_SNAPSHOT, f"gwa-{process}-{number}", process, "settle", instance="")
+    return f"{instance} {_iso(at)} 2026/12/23 04:30:00 {said}"
+
+
+@pytest.mark.parametrize(("after", "right"), [(-1, False), (0, True), (13_300, True), (60_000, True), (60_001, False)])
+def test_a_settle_just_after_its_nodes_snapshot_ended_is_right(after: int, right: bool) -> None:
+    """The edge has none until the router has compiled the next, and passes the settle on."""
+    ended = START + 3 * HOUR
+    lines = [*_served(of="settle", **{NO_SNAPSHOT: 2}), _snapshot_ended(ended),
+             _without_snapshot(1, ended + 500), _without_snapshot(2, ended + after)]
+    found = _day(lines, "settle")
+    assert found["whole"] and found["counts"] is right, found
+    assert found["wrong"] == ({} if right else {NO_SNAPSHOT: 1})
+    assert found["between_snapshots"] == (2 if right else 1)
+    assert found["ends"][NO_SNAPSHOT] == found["apart"] == 2
+
+
+@pytest.mark.parametrize("ended", ["nowhere", "on another node", "before the last end", "without a time"])
+def test_a_settle_without_a_snapshot_is_wrong_when_its_node_told_of_no_end(ended: str) -> None:
+    at = START + 3 * HOUR
+    told = {
+        "nowhere": [],
+        "on another node": [_snapshot_ended(at - 1000, "inst-b2")],
+        # A node that got no other snapshot after that one.
+        "before the last end": [_snapshot_ended(at - HOUR)],
+        "without a time": [_snapshot_ended(at - 1000)],
+    }[ended]
+    apart = _without_snapshot(1, at)
+    if ended == "without a time":
+        apart = _apart(1, NO_SNAPSHOT, "gwa-1", of="settle")
+    found = _day([*_served(of="settle", **{NO_SNAPSHOT: 1}), *told, apart], "settle")
+    assert found["whole"] and not found["counts"], found
+    assert found["wrong"] == {NO_SNAPSHOT: 1} and found["between_snapshots"] == 0
+
+
+def test_a_settle_without_a_snapshot_that_a_process_did_not_count_is_judged_alike() -> None:
+    """One that was ended by force has not said all in its totals; its lines have the rest."""
+    lines = [*_served(of="settle", **{NO_SNAPSHOT: 1}), _snapshot_ended(END - HOUR), _without_snapshot(1, END - HOUR + 900)]
+    assert _day([*lines, _without_snapshot(2, END - HOUR + 950)], "settle")["wrong"] == {}
+    found = _day([*lines, _without_snapshot(2, END - 30 * MINUTE)], "settle")
+    assert found["wrong"] == {NO_SNAPSHOT: 1} and found["between_snapshots"] == 1 and not found["counts"]
+
+
+def test_one_without_a_snapshot_whose_line_is_lost_is_a_fault() -> None:
+    lost = _day([*_served(of="settle", **{NO_SNAPSHOT: 1}), _snapshot_ended(START + HOUR)], "settle")
+    assert not lost["whole"] and not lost["counts"] and lost["wrong"] == {NO_SNAPSHOT: 1}
+
+
+def test_no_other_failure_is_let_through_just_after_a_snapshots_end() -> None:
+    at = START + HOUR
+    other = _apart(1, "failed.no_admitter", "gwa-1", of="settle", instance="")
+    lines = [*_served(of="settle", **{NO_SNAPSHOT: 1, "failed.no_admitter": 1}), _snapshot_ended(at),
+             _without_snapshot(1, at + 10), f"inst-a1 {_iso(at + 20)} {other}"]
+    found = _day(lines, "settle")
+    assert found["whole"] and not found["counts"] and found["wrong"] == {"failed.no_admitter": 1}
+
+
+def test_another_failure_just_after_a_snapshots_end_does_not_speak_for_one_without_a_snapshot() -> None:
+    """Each kind of failure has a first of its own."""
+    at = START + HOUR
+    other = _apart(1, "failed.busy", "gwa-1", of="settle", instance="")
+    lines = [*_served(of="settle", **{NO_SNAPSHOT: 1, "failed.busy": 1}), _snapshot_ended(at),
+             f"inst-a1 {_iso(at + 20)} {other}", _without_snapshot(1, at + HOUR)]
+    found = _day(lines, "settle")
+    assert found["whole"] and found["wrong"] == {"failed.busy": 1, NO_SNAPSHOT: 1} and found["between_snapshots"] == 0
+
+
+def test_a_heartbeat_that_failed_without_a_snapshot_is_wrong() -> None:
+    """The edge says "passed" of those, so the word itself is a fault there, whatever ended."""
+    found = _day([*_served(of="edge_heartbeat", **{NO_SNAPSHOT: 1}), _snapshot_ended(START + HOUR)], "edge_heartbeat")
+    assert not found["counts"] and found["wrong"] == {NO_SNAPSHOT: 1}
+
+
 def test_an_empty_day_does_not_count() -> None:
     assert not _day([], served={})["counts"]
 
@@ -296,7 +411,7 @@ def test_the_streams_counted_apart_are_named_each_by_its_line(tmp_path: Path, ca
     lines = [_bumped(line) for line in lines]
     _write_served(served_file, _served_for(lines))
     lines += [_apart(1, "no_verdict", "gwa-x"), _apart(2, "no_verdict", "gwa-y"), _apart(2, "decided", "gwa-x")]
-    log.write_text("".join(lines), encoding="utf-8")
+    log.write_text("".join(_gone_on(lines, "heartbeat", END)), encoding="utf-8")
     args = [
         "--of", "heartbeat", "--start", "2026-12-23T04:26:40Z",
         "--served", str(served_file), "--apart", str(apart), str(log),
@@ -305,7 +420,7 @@ def test_the_streams_counted_apart_are_named_each_by_its_line(tmp_path: Path, ca
     assert comparison_day.main(args) == 0
     assert json.loads(capsys.readouterr().out)["apart"] == 2
     assert apart.read_text(encoding="utf-8").split() == ["gwa-x", "gwa-y"]
-    log.write_text("".join(lines[:-1]), encoding="utf-8")
+    log.write_text("".join(_gone_on(lines[:-1], "heartbeat", END)), encoding="utf-8")
     assert comparison_day.main(args) == 1
     assert json.loads(capsys.readouterr().out)["first_of_them"] == ["process a1 has no line of its decided number 2"]
 
@@ -598,7 +713,7 @@ def test_apart_line_past_last_totals_counts_even_when_explained() -> None:
         _apart(1, "failed.busy", "-", process="cc", of="settle"),
     ]
     served = {**_served_for(base, "settle"), "inst-cc": [START + 30_000, START + 90_000]}
-    found, apart_ids = comparison_day.day(lines, "settle", START, END, served, explained=("cc",))
+    found, apart_ids = _judge(lines, "settle", START, END, served, explained=("cc",))
     assert found["whole"] and not found["counts"]
     assert found["wrong"] == {"failed.busy": 1}
     assert found["ends"]["failed.busy"] == 1
@@ -613,7 +728,7 @@ def test_apart_line_past_last_totals_counts_even_when_explained() -> None:
         _apart(1, "no_verdict", "gwa-late", process="cc", of="heartbeat"),
     ]
     hb_served = {**_served_for(hb_base, "heartbeat"), "inst-cc": [START + 30_000]}
-    hb_found, hb_apart = comparison_day.day(hb_lines, "heartbeat", START, END, hb_served, explained=("cc",))
+    hb_found, hb_apart = _judge(hb_lines, "heartbeat", START, END, hb_served, explained=("cc",))
     assert hb_found["counts"] and hb_found["ends"]["no_verdict"] == 1 and hb_apart == ["gwa-late"]
 
     # Missing numbers before a past apart line are still faulted.
@@ -622,7 +737,7 @@ def test_apart_line_past_last_totals_counts_even_when_explained() -> None:
         _line(START + MINUTE, "cc", of="heartbeat", same=10),
         _apart(2, "no_verdict", "gwa-two", process="cc", of="heartbeat"),
     ]
-    gap_found, gap_apart = comparison_day.day(gap_lines, "heartbeat", START, END, hb_served, explained=("cc",))
+    gap_found, gap_apart = _judge(gap_lines, "heartbeat", START, END, hb_served, explained=("cc",))
     assert not gap_found["whole"] and not gap_found["counts"]
     assert gap_found["first_of_them"] == ["process cc has no line of its no_verdict number 1"]
     assert gap_found["ends"]["no_verdict"] == 2 and gap_apart == ["gwa-two"]
@@ -633,7 +748,7 @@ def test_apart_line_past_last_totals_counts_even_when_explained() -> None:
         _line(END + 5 * MINUTE, "a1", of="settle", same=1002, failed_busy=1).replace('"failed_busy"', '"failed.busy"'),
         _apart(1, "failed.busy", "gwa-tomorrow", process="a1", of="settle"),
     ]
-    post_found, post_apart = comparison_day.day(post_lines, "settle", START, END, _served_for(base, "settle"))
+    post_found, post_apart = _judge(post_lines, "settle", START, END, _served_for(base, "settle"))
     assert post_found["counts"] and post_found["wrong"] == {} and post_apart == []
 
 
@@ -659,6 +774,7 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     # One more than ten minutes after the day counts for nothing.
     post = [
         *base,
+        _line(END + 10 * MINUTE, "a1", of=of, same=1002),
         _line(END + 12 * MINUTE, "a1", of=of, same=1002, differs=1),
         _diff("gwa-post", of, instance="inst-a1", at=END + 11 * MINUTE),
     ]
@@ -667,7 +783,8 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     # Finding 4 / C2: process A writes an in-day differs after its last totals
     # and stops for an explained reason; process B on the SAME instance reports
     # a clean closing line, then increments differs 5 minutes after the day with
-    # B's individual differs line lost. B's post-day increment must NOT absorb A's.
+    # B's individual differs line lost. A's line may stand for B's there, and the
+    # day does not count either way.
     shared_b = _served("b2", of, got=1200, instance="inst-shared")
     finding4 = [
         *shared_b,
@@ -685,11 +802,12 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     assert found4["wrong"] == {"differs": 1}
 
     # Finding 11 / C2: a differs more than ten minutes before the day, already
-    # counted in the last totals before it, must NOT spoil the day.
+    # counted in the last totals from before those ten, must NOT spoil the day.
     pre_day_totals = _served("a1", of, got=1200, differs=1)
     pre_day_totals[0] = _line(START - MINUTE, "a1", of=of, same=0, differs=1)
     pre_day_totals[1] = _line(START + MINUTE, "a1", of=of, same=1, differs=1)
     finding11 = [
+        _line(START - 10 * MINUTE - 1, "a1", of=of, same=0, differs=1),
         *pre_day_totals,
         _diff("gwa-before-midnight", of, instance="inst-a1", at=START - 11 * MINUTE),
     ]
@@ -783,27 +901,27 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
     assert comparison_day.milliseconds(end_plus_500us) == END
     diff_name = comparison_day.DIFF_LINE[of]
     diff_after_midnight = f"inst-a1 {end_plus_500us} {diff_name} authorization_id=gwa-500us\n"
-    d1, _ = comparison_day.day([*day1_lines, diff_after_midnight], of, START, END, _served_for(day1_lines, of))
+    d1, _ = _judge([*day1_lines, diff_after_midnight], of, START, END, _served_for(day1_lines, of))
     assert d1["whole"] and not d1["counts"] and d1["wrong"] == {"differs": 1}
     d2_served = {"inst-a1": [next_start + 5 * MINUTE]}
-    d2, _ = comparison_day.day([*day2_lines, diff_after_midnight], of, next_start, next_end, d2_served)
+    d2, _ = _judge([*day2_lines, diff_after_midnight], of, next_start, next_end, d2_served)
     assert d2["whole"] and not d2["counts"] and d2["wrong"] == {"differs": 1}
 
     # So does one 1 ms before midnight, and without one both days count.
     diff_before_midnight = _diff("gwa-end-minus-1", of, instance="inst-a1", at=END - 1)
-    d1_hit, _ = comparison_day.day([*day1_lines, diff_before_midnight], of, START, END, _served_for(day1_lines, of))
+    d1_hit, _ = _judge([*day1_lines, diff_before_midnight], of, START, END, _served_for(day1_lines, of))
     assert d1_hit["whole"] and not d1_hit["counts"] and d1_hit["wrong"] == {"differs": 1}
-    d2_hit, _ = comparison_day.day([*day2_lines, diff_before_midnight], of, next_start, next_end, d2_served)
+    d2_hit, _ = _judge([*day2_lines, diff_before_midnight], of, next_start, next_end, d2_served)
     assert d2_hit["whole"] and not d2_hit["counts"] and d2_hit["wrong"] == {"differs": 1}
-    assert comparison_day.day(day1_lines, of, START, END, _served_for(day1_lines, of))[0]["counts"]
-    assert comparison_day.day(day2_lines, of, next_start, next_end, d2_served)[0]["counts"]
+    assert _judge(day1_lines, of, START, END, _served_for(day1_lines, of))[0]["counts"]
+    assert _judge(day2_lines, of, next_start, next_end, d2_served)[0]["counts"]
 
     # Served time at END (or END + 500 us) is outside Day 1 and inside Day 2.
-    d1_served_end, _ = comparison_day.day(
+    d1_served_end, _ = _judge(
         day1_lines, of, START, END, {**_served_for(day1_lines, of), "inst-next": [END]},
     )
     assert d1_served_end["whole"] and d1_served_end["counts"]
-    d2_served_start, _ = comparison_day.day(
+    d2_served_start, _ = _judge(
         day2_lines, of, next_start, next_end, {**d2_served, "inst-next": [next_start]},
     )
     assert not d2_served_start["whole"] and not d2_served_start["counts"]
@@ -818,7 +936,7 @@ def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> 
         *(_line(at, "a1", of=of, same=1000) for at in range(START + 5 * MINUTE, END, 5 * MINUTE)),
         _line(END, "a1", of=of, same=1001, differs=1),
     ]
-    d1_at_end, _ = comparison_day.day(at_end_totals, of, START, END, _served_for(at_end_totals, of))
+    d1_at_end, _ = _judge(at_end_totals, of, START, END, _served_for(at_end_totals, of))
     assert d1_at_end["compared"] == 999 and not d1_at_end["whole"] and not d1_at_end["counts"]
     assert d1_at_end["wrong"] == {"differs": 1}
 
@@ -916,6 +1034,15 @@ def test_totals_line_after_last_is_a_fault() -> None:
     assert not found_pre["whole"] and not found_pre["counts"]
     assert any("process b2 has a totals line" in fault and "after its last=1 line" in fault for fault in found_pre["first_of_them"])
 
+    # And at a size of step 11, whether the later line is a last one or not.
+    for last in (0, 1):
+        after = [*_settle_size(), _line(START + 5 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=5),
+                 _line(START + 6 * MINUTE, "b2", last=last, of="settle", held_back={}, answered=5)]
+        passes = {"a1": A1_PASSES, "b2": _passes(START + 4 * MINUTE, START + 4 * MINUTE, START + 6 * MINUTE)}
+        found_size = _read_settle_size(after, passes=passes)
+        assert not found_size["whole"] and not found_size["counts"]
+        assert any("process b2 has a totals line" in fault for fault in found_size["first_of_them"]), found_size
+
     # Finding 6 / C9: on an unsampled instance, a pre-day last=1 line with one
     # open request followed by a pre-day last=0 line closing it must still fault
     # (never skipped by early return).
@@ -939,8 +1066,8 @@ def test_totals_line_after_last_is_a_fault() -> None:
     assert any("process f2 has a totals line" in fault and "after its last=1 line" in fault for fault in found_post["first_of_them"])
 
 
-def test_hours_option_is_removed_and_day_is_always_24_hours(tmp_path: Path) -> None:
-    """Finding 9 / C5: --hours is removed; a day is always 24 consecutive hours."""
+def test_hours_option_is_removed_and_no_read_is_shorter_than_a_gates_window(tmp_path: Path) -> None:
+    """Finding 9 / C5: --hours is removed. Without --end a day is 24 consecutive hours."""
     log, served_file = tmp_path / "log", tmp_path / "served"
     lines = _served(got=1200)
     log.write_text("".join(lines), encoding="utf-8")
@@ -953,8 +1080,8 @@ def test_hours_option_is_removed_and_day_is_always_24_hours(tmp_path: Path) -> N
         ])
     assert bad_cli.value.code == 2
 
-    with pytest.raises(ValueError, match="24 hours"):
-        comparison_day.day(lines, "heartbeat", START, START + HOUR, _served_for(lines))
+    with pytest.raises(ValueError, match="four hours or more"):
+        _judge(lines, "heartbeat", START, START + HOUR, _served_for(lines))
 
 
 def test_impossible_totals_line_is_a_fault_and_counts_for_nothing() -> None:
@@ -1071,7 +1198,7 @@ def test_earlier_days_raise_the_least(tmp_path: Path, capsys: pytest.CaptureFixt
     # CLI wiring for repeatable --earlier and the seven-day cap.
     log, served_file = tmp_path / "log", tmp_path / "served"
     ok_lines = _served(got=2002)
-    log.write_text("".join(ok_lines), encoding="utf-8")
+    log.write_text("".join(_gone_on(ok_lines, "heartbeat", END)), encoding="utf-8")
     _write_served(served_file, _served_for(ok_lines))
     base_args = ["--of", "heartbeat", "--start", "2026-12-23T04:26:40Z", "--served", str(served_file)]
     assert comparison_day.main([*base_args, "--earlier", "3000", "--earlier", "5000", str(log)]) == 0
@@ -1111,29 +1238,53 @@ def test_edge_totals_with_held_back_is_read_and_ignored() -> None:
 RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md"
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
   AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs ")
-  AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \\
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs " OR jsonPayload.MESSAGE:"fastpath edge snapshot: expired ")
+  AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \\
   --project=quill-cloud-proxy --limit=1000000 \\
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
 """
-SERVED_LINES = """(set -o pipefail; gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \\
-  --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt) || exit 1
-(set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
+PASSED_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
+  AND labels."unit"="fastpath.service"
+  AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
+  AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \\
+  --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
+"""
+SERVED_LINES = """(set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
   AND resource.labels.backend_service_name="tr-fastpath-edge-backend"
   AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
   AND httpRequest.serverIp:*
   AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \\
   --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' > served_raw.txt) || exit 1
-(set -o pipefail; awk -F'\\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
+(set -o pipefail; for ip in $(cut -f1 served_raw.txt | sort -u); do for order in asc desc; do
+    gcloud logging read 'logName="projects/quill-cloud-proxy/logs/compute.googleapis.com%2Fvpc_flows"
+      AND jsonPayload.connection.dest_ip="'"$ip"'" AND jsonPayload.dest_instance.vm_name:*
+      AND timestamp>="2026-12-22T23:00:00Z" AND timestamp<"2026-12-24T01:00:00Z"' \\
+      --project=quill-cloud-proxy --order="$order" --limit=1 \\
+      --format='value(jsonPayload.connection.dest_ip,jsonPayload.dest_instance.vm_name,jsonPayload.start_time,jsonPayload.end_time)' || exit 1
+  done; done > nodes.txt) || exit 1
+(set -o pipefail; awk -F'\\t' '
+    function time(t) { sub(/Z$/, "", t); return substr((t ~ /[.]/ ? t : t ".") "000000000", 1, 29) }
+    FILENAME == ARGV[1] {
+      if (($1 in node) && node[$1] != $2) { print $1 " was of " node[$1] " and of " $2 > "/dev/stderr"; bad = 1 }
+      if ($3 == "" || $4 == "") { print "a flow to " $1 " has no start or no end" > "/dev/stderr"; bad = 1 }
+      node[$1] = $2; known++
+      if (!($1 in from) || time($3) < from[$1]) from[$1] = time($3)
+      if (time($4) > to[$1]) to[$1] = time($4)
+      next }
     !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
+    { at = time($2) }
+    at < from[$1] || at > to[$1] { print "the flow log has " $1 " from " from[$1] " to " to[$1] ", and it served at " at > "/dev/stderr"; bad = 1; next }
     { print node[$1], $2 }
     END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
 """
-WHOLE_LINES = """test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
+WHOLE_LINES = """log=$(wc -l < settles.log) && passed=$(wc -l < passes.log) && sample=$(wc -l < served.txt) \\
+  && test "$log" -lt 1000000 && test "$passed" -lt 1000000 && test "$sample" -lt 1000000 && echo whole
 """
 DAY_LINES = """python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \\
-  --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
+  --served served.txt --passes passes.log --apart apart.txt --earlier 2000 --earlier 2400 settles.log
 """
 
 
@@ -1196,7 +1347,7 @@ def test_step_11_waits_for_a_whole_read_of_the_quarantine() -> None:
     """A settle that the books kept out is in no comparison, so the day alone does not show it."""
     text = " ".join(RUNBOOK.read_text(encoding="utf-8").split())
     only_once = text[text.index("Go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES`") : text.index("### 6. The way back")]
-    assert "only once: - it has exited 0 for the day." in only_once
+    assert "only once: - it has exited 0 for the window, or for a day." in only_once
     assert (
         '`tr_lease_quarantine`, read whole as step 7 of "Stopping, and going back" reads it, '
         "has no entry but those whose cause is mended and written down."
@@ -1205,6 +1356,11 @@ def test_step_11_waits_for_a_whole_read_of_the_quarantine() -> None:
     read = "SELECT authorization_id, reason, quarantined_at FROM tr_lease_quarantine WHERE authorization_id > '$AFTER' ORDER BY authorization_id LIMIT 100"
     assert re.search(r" 7\. .*?read `tr_lease_quarantine` whole, a page at a time by its key", stopping)
     assert read in stopping
+
+
+def _flows(ip: str, node: str, first: int, last: int) -> str:
+    """An address's first flow and its last, as the runbook's second command writes them."""
+    return "".join(f"{ip}\t{node}\t{_iso(a)}\t{_iso(b)}\n" for a, b in ((first, first + MINUTE), (last - MINUTE, last)))
 
 
 def _served_awk(nodes: Path, answer: str) -> subprocess.CompletedProcess[str]:
@@ -1224,7 +1380,7 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     """What a filter leaves out cannot be seen in what it returns, so each command of the
     counted day is held as it is, and what it names is what the tool and the balancer have."""
     blocks = _counted_day_blocks()
-    assert blocks == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
+    assert blocks == [NODES_LINES, PASSED_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
     assert f'jsonPayload.MESSAGE:"metric={comparison_day.METRIC["settle"]}"' in NODES_LINES
     apart_line = comparison_day.APART_LINE["settle"].replace(".", "[.]")
     # The node's logger puts the time before an apart line, and nothing before a difference.
@@ -1237,18 +1393,50 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     differs = re.escape(comparison_day.DIFF_LINE["settle"]).replace("\\.", "[.]")
     assert f'jsonPayload.MESSAGE=~"^{differs} "' in NODES_LINES
     assert re.search(r'^\s*name\s*= "tr-fastpath-edge-backend"$', EDGE_BACKEND.read_text(encoding="utf-8"), flags=re.M)
-    # The nodes' lines from ten minutes before the day to ten minutes after it; the
+    # The nodes' lines from twelve minutes before the day to twelve after it; the
     # balancer's of the day itself; and the day is the one the tool is given.
     start = dt.datetime(2026, 12, 23, tzinfo=dt.UTC)
     stamp = "%Y-%m-%dT%H:%M:%SZ"
-    ten, day = dt.timedelta(minutes=10), dt.timedelta(hours=24)
-    assert ten == dt.timedelta(milliseconds=comparison_day.SILENT)  # the first and the last that the tool counts
-    assert f'timestamp>="{(start - ten).strftime(stamp)}" AND timestamp<"{(start + day + ten).strftime(stamp)}"' in NODES_LINES
-    assert f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"' in SERVED_LINES
+    twelve, day = dt.timedelta(minutes=12), dt.timedelta(hours=24)
+    # Two of its lines at least from outside the ten minutes that the tool looks at.
+    assert twelve == dt.timedelta(milliseconds=comparison_day.SILENT + 2 * MINUTE)
+    for lines in (NODES_LINES, PASSED_LINES):
+        assert f'timestamp>="{(start - twelve).strftime(stamp)}" AND timestamp<"{(start + day + twelve).strftime(stamp)}"' in lines
+        assert lines.count("--limit=1000000") == 1
+    assert f'jsonPayload.MESSAGE:"{_pass_line().split("process=")[0][20:]}"' in PASSED_LINES
+    assert SERVED_LINES.count(f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"') == 1
+    # The flow log's have an hour more on either side, so that a node there all day is in it before and after.
+    hour = dt.timedelta(hours=1)
+    assert SERVED_LINES.count(f'timestamp>="{(start - hour).strftime(stamp)}" AND timestamp<"{(start + day + hour).strftime(stamp)}"') == 1
+    ended = _snapshot_ended(START)
+    assert 'OR jsonPayload.MESSAGE:"fastpath edge snapshot: expired ")' in NODES_LINES
+    assert "fastpath edge snapshot: expired " in ended and comparison_day.SNAPSHOT_ENDED.search(ended)
+    # As the edge writes it.
+    logged = (RUNBOOK.parents[2] / "fastpath/internal/edge/snapshot.go").read_text(encoding="utf-8")
+    assert 'p.logf("fastpath edge snapshot: expired sha256=%s not_after=%d", h.claims.SHA256, h.claims.NotAfter)' in logged
     assert f"--start {start.strftime(stamp)} " in DAY_LINES
     assert "--earlier " in DAY_LINES
     assert NODES_LINES.count("--limit=1000000") == SERVED_LINES.count("--limit=1000000") == 1
-    assert WHOLE_LINES.count("-lt 1000000") == 2
+    assert WHOLE_LINES.count("-lt 1000000") == 3
+
+
+@pytest.mark.parametrize(
+    ("log", "passed", "sample", "fails", "whole"),
+    [(2, 2, 2, "", True), (3, 2, 2, "", False), (2, 3, 2, "", False), (2, 2, 3, "", False),
+     (2, 2, 2, "settles.log", False), (2, 2, 2, "passes.log", False), (2, 2, 2, "served.txt", False)],
+)
+def test_the_runbooks_counted_day_is_whole_only_by_counts_that_ended_well(
+    tmp_path: Path, log: int, passed: int, sample: int, fails: str, whole: bool
+) -> None:
+    """A count that failed on the way has what it had counted."""
+    for name, lines in (("settles.log", log), ("passes.log", passed), ("served.txt", sample)):
+        (tmp_path / name).write_text("one\n" * lines, encoding="utf-8")
+    text = WHOLE_LINES.replace("1000000", "3")
+    if fails:
+        text = text.replace(f"$(wc -l < {fails})", f"$(wc -l < {fails}; exit 1)")
+        assert "; exit 1)" in text
+    done = subprocess.run(["bash", "-c", text], cwd=tmp_path, capture_output=True, text=True, check=False)  # noqa: S603, S607
+    assert (done.stdout == "whole\n") is whole and (done.returncode == 0) is whole, done
 
 
 def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
@@ -1264,7 +1452,9 @@ def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
         # in its middle, and the rest the same by its last.
         said = [(start - MINUTE, 1, 0, 0), (start + MINUTE, 2, 0, 0)]
         said += [(at, 600, 1, 0) for at in range(start + 5 * MINUTE, end, 5 * MINUTE)]
-        said.append((end + MINUTE, 601, 1, 1))
+        said.append((end + MINUTE, 601, 1, 0))
+        # And from outside the ten minutes at either end, as the read's times have them.
+        said = [(start - 11 * MINUTE, 1, 0, 0), *said, (end + 11 * MINUTE, 601, 1, 0)]
         return [
             f"{node}\t{_iso(at)}\tfastpath edge settles total: metric=edge_settles process={process} last={last} "
             f'at_ms={at} totals={{"arrived":{same + apart},"same":{same},"undecided":{apart}}} held_back={{}}\n'
@@ -1275,7 +1465,7 @@ def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
         ]
 
     nodes = tmp_path / "nodes.txt"
-    nodes.write_text("10.0.0.19\ttr-fastpath-19\n10.0.0.20\ttr-fastpath-20\n", encoding="utf-8")
+    nodes.write_text("".join(_flows(f"10.0.0.{n}", f"tr-fastpath-{n}", start - HOUR, end + HOUR) for n in (19, 20)), encoding="utf-8")
     answer = "".join(
         f"10.0.0.{node}\t{_iso(at)}\n" for node in (19, 20) for at in range(start + 2 * MINUTE, end - MINUTE, 7 * MINUTE)
     )
@@ -1291,6 +1481,9 @@ def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
     (tmp_path / "settles.log").write_text(
         "".join(node_lines("tr-fastpath-19", "a1") + node_lines("tr-fastpath-20", "b2")), encoding="utf-8"
     )
+    passes = [_pass_line(process, start - HOUR, at) for process in ("a1", "b2")
+              for at in range(start - 12 * MINUTE, end + 12 * MINUTE, MINUTE)]
+    (tmp_path / "passes.log").write_text("".join(passes), encoding="utf-8")
     assert comparison_day.main(words[2:]) == 0
     found = json.loads(capsys.readouterr().out)
     assert found["counts"] and found["whole"] and found["least"] == 1100 and found["ends"] == {"same": 1200, "undecided": 2}
@@ -1305,17 +1498,97 @@ def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
 
 def test_the_served_file_is_not_made_from_an_address_that_no_node_has(tmp_path: Path) -> None:
     nodes = tmp_path / "nodes.txt"
-    nodes.write_text("10.0.0.19\ttr-fastpath-19\n", encoding="utf-8")
-    made = _served_awk(nodes, "10.0.0.19\t2026-12-23T00:00:01Z\n10.0.0.77\t2026-12-23T00:00:02Z\n")
+    day = START, START + DAY
+    nodes.write_text(_flows("10.0.0.19", "tr-fastpath-19", *day), encoding="utf-8")
+    at = _iso(START + MINUTE)
+    made = _served_awk(nodes, f"10.0.0.19\t{at}\n10.0.0.77\t{at}\n")
     assert made.returncode == 1
-    assert made.stdout == "tr-fastpath-19 2026-12-23T00:00:01Z\n"
-    assert made.stderr == "no node has 10.0.0.77, which served at 2026-12-23T00:00:02Z\n"
+    assert made.stdout == f"tr-fastpath-19 {at}\n"
+    assert made.stderr == f"no node has 10.0.0.77, which served at {at}\n"
+
+    # Nor from an address that two nodes had: whose request it was is not known.
+    nodes.write_text(_flows("10.0.0.19", "tr-fastpath-19", *day) + _flows("10.0.0.19", "tr-fastpath-21", *day), encoding="utf-8")
+    made = _served_awk(nodes, f"10.0.0.19\t{at}\n")
+    assert (made.returncode, made.stderr) == (1, "10.0.0.19 was of tr-fastpath-19 and of tr-fastpath-21\n")
 
     # A list with no node in it makes no file either, whatever was served.
     nodes.write_text("", encoding="utf-8")
-    made = _served_awk(nodes, "10.0.0.19\t2026-12-23T00:00:01Z\n")
+    made = _served_awk(nodes, f"10.0.0.19\t{at}\n")
     assert made.returncode == 1 and made.stdout == ""
     assert made.stderr.endswith("no node was read\n")
+
+
+@pytest.mark.parametrize(("at", "said"), [(-1000, False), (0, True), (HOUR, True), (HOUR + 1, False), (-1, False)])
+def test_a_request_from_outside_an_addresss_flows_is_of_no_known_node(tmp_path: Path, at: int, said: bool) -> None:
+    """Another node may have had the address then: before the first flow, or after the last that is written yet."""
+    first = START // 1000 * 1000
+    nodes = tmp_path / "nodes.txt"
+    # The first flow and the last, in either order: each has the times of its own first and last packet.
+    for lines in ([(first, first + MINUTE), (first + 50 * MINUTE, first + HOUR)], [(first + 50 * MINUTE, first + HOUR), (first, first + MINUTE)]):
+        nodes.write_text("".join(f"10.0.0.19\ttr-fastpath-19\t{_iso(a)}\t{_iso(b)}\n" for a, b in lines), encoding="utf-8")
+        made = _served_awk(nodes, f"10.0.0.19\t{_iso(first + at)}\n")
+        assert made.returncode == (0 if said else 1)
+        assert made.stdout == (f"tr-fastpath-19 {_iso(first + at)}\n" if said else "")
+        assert ("the flow log has 10.0.0.19 from " in made.stderr) is not said
+
+
+@pytest.mark.parametrize(("start", "end", "at", "said"), [
+    ("2026-12-23T05:00:00Z", "2026-12-23T06:00:00.5Z", "2026-12-23T06:00:00.500000Z", True),
+    ("2026-12-23T05:00:00Z", "2026-12-23T06:00:00.5Z", "2026-12-23T06:00:00.500000001Z", False),
+    ("2026-12-23T05:00:00.000000001Z", "2026-12-23T06:00:00Z", "2026-12-23T05:00:00Z", False),
+    ("2026-12-23T05:00:00.000000001Z", "2026-12-23T06:00:00Z", "2026-12-23T06:00:00Z", True),
+    ("", "2026-12-23T06:00:00Z", "2026-12-23T05:30:00Z", False),
+    ("2026-12-23T05:00:00Z", "", "2026-12-23T05:30:00Z", False),
+])
+def test_a_flows_times_are_read_to_the_last_digit_and_both_are_wanted(
+    tmp_path: Path, start: str, end: str, at: str, said: bool
+) -> None:
+    """The log writes as many digits of a second as it has."""
+    nodes = tmp_path / "nodes.txt"
+    nodes.write_text(f"10.0.0.19\ttr-fastpath-19\t{start}\t{end}\n", encoding="utf-8")
+    made = _served_awk(nodes, f"10.0.0.19\t{at}\n")
+    assert (made.returncode == 0) is said, made
+    assert (" has no start or no end" in made.stderr) is (not start or not end)
+
+
+@pytest.mark.parametrize(
+    ("fails", "code", "named"),
+    [
+        ("", 0, "10.0.0.19\ttr-fastpath-19\tasc\n10.0.0.19\ttr-fastpath-21\tdesc\n"
+                "10.0.0.20\ttr-fastpath-20\tasc\n10.0.0.20\ttr-fastpath-20\tdesc\n"),
+        # A read that fails is no address without a node, whichever of them it is.
+        ("10.0.0.19 asc", 1, None), ("10.0.0.19 desc", 1, None), ("10.0.0.20 desc", 1, None),
+    ],
+)
+def test_the_served_addresses_get_the_first_name_and_the_last_that_each_had(
+    tmp_path: Path, fails: str, code: int, named: str | None
+) -> None:
+    """The runbook's own command, over a flow log that gives one line of one address in one order."""
+    names = SERVED_LINES[SERVED_LINES.index("(set -o pipefail; for ip in ") : SERVED_LINES.index("(set -o pipefail; awk ")]
+    (tmp_path / "gcloud").write_text(
+        """#!/bin/bash
+ip=$(sed -n 's/.*dest_ip="\\([^"]*\\)".*/\\1/p' <<< "$3"); order=
+for word in "$@"; do case "$word" in --order=*) order=${word#--order=} ;; --limit=1) one=yes ;; esac; done
+echo "$ip $order $one" >> asked.txt
+[ "$ip $order" = "$FAILS" ] && exit 1
+case "$ip $order" in
+  "10.0.0.19 asc") printf '%s\\t%s\\t%s\\n' "$ip" tr-fastpath-19 "$order" ;;
+  "10.0.0.19 desc") printf '%s\\t%s\\t%s\\n' "$ip" tr-fastpath-21 "$order" ;;
+  "10.0.0.20 "*) printf '%s\\t%s\\t%s\\n' "$ip" tr-fastpath-20 "$order" ;;
+esac
+""", encoding="utf-8")
+    (tmp_path / "gcloud").chmod(0o755)
+    (tmp_path / "served_raw.txt").write_text(
+        "10.0.0.20\tone\n10.0.0.19\ttwo\n10.0.0.20\tthree\n", encoding="utf-8")
+    done = subprocess.run(  # noqa: S603
+        ["bash", "-c", names], cwd=tmp_path, capture_output=True, text=True, check=False,  # noqa: S607
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "FAILS": fails},
+    )
+    assert (done.returncode, done.stderr) == (code, ""), done
+    if named is not None:
+        assert (tmp_path / "nodes.txt").read_text(encoding="utf-8") == named
+        asked = (tmp_path / "asked.txt").read_text(encoding="utf-8").splitlines()
+        assert asked == [f"10.0.0.{node} {order} yes" for node in (19, 20) for order in ("asc", "desc")]
 
 
 def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -> None:
@@ -1323,7 +1596,6 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     split-window recombination, weight-zero latency gate, no per-IP fallback,
     pipefail and file-checked reads on every block, paginated Monitoring reads,
     and valid rollback references."""
-    import os
     import shutil
     import textwrap
 
@@ -1915,20 +2187,25 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         gcloud_body='#!/usr/bin/env bash\nprintf "tr-fastpath-19\\t2026-12-23T00:01:00Z\\tfastpath edge settles total: metric=edge_settles process=a1 last=0 at_ms=1 totals={}\\n"\nexit 1\n',
     )
     _run_failing_read(
-        "served_instances_list",
+        "passes_log",
         counted_blocks[1],
+        gcloud_body=f"#!/usr/bin/env bash\ncat <<'EOF'\n{_pass_line()}EOF\nexit 1\n",
+    )
+    _run_failing_read(
+        "served_flow_log",
+        counted_blocks[2],
         gcloud_body=(
             "#!/usr/bin/env bash\n"
-            'if [ "$1" = "compute" ]; then printf "addr-19\\ttr-fastpath-19\\n"; exit 1; fi\n'
+            'if grep -q vpc_flows <<< "$3"; then printf "addr-19\\ttr-fastpath-19\\n"; exit 1; fi\n'
             'printf "addr-19\\t2026-12-23T00:00:01Z\\n"; exit 0\n'
         ),
     )
     _run_failing_read(
         "served_logging_read",
-        counted_blocks[1],
+        counted_blocks[2],
         gcloud_body=(
             "#!/usr/bin/env bash\n"
-            'if [ "$1" = "compute" ]; then printf "addr-19\\ttr-fastpath-19\\n"; exit 0; fi\n'
+            'if grep -q vpc_flows <<< "$3"; then printf "addr-19\\ttr-fastpath-19\\n"; exit 0; fi\n'
             'printf "addr-19\\t2026-12-23T00:00:01Z\\n"; exit 1\n'
         ),
     )
@@ -2236,6 +2513,1094 @@ def _hb_size_lines(
     return lines
 
 
+SETTLE_SIZE_END = START + 6 * HOUR
+
+
+def _settle_size(
+    answered: int = 1000,
+    held: int = 10,
+    *,
+    others: int = 200,
+    first_open: int = 0,
+    end: int = SETTLE_SIZE_END,
+    end_held: Mapping[str, int] | None = None,
+    of: str = "settle",
+    **more: int,
+) -> list[str]:
+    """An edge that answered 50 settles before a size and `answered` in it, and
+    compared 23 before it, 3 of them of the hundredth, and in it `held` of the
+    hundredth and `others` of workspaces that it does not answer yet. Its lines
+    go on from before the ten minutes before the size to after those after it.
+    Of heartbeats, with `of`, those that it answered had their owner's accept."""
+    def line(at: int, open_: int, held_back: Mapping[str, int], **ends: int) -> str:
+        return _line(at, of=of, open_=open_, held_back=dict(held_back), **ends)
+
+    did = {"settle": "answered", "edge_heartbeat": "answered.accepted"}[of]
+    had = {"same": 3}
+    got = {"same": 3 + held}
+    before = {did: 50, "same": 23}
+    after = {did: 50 + answered, "same": 23 + held + others, **more}
+    return [
+        line(START - 11 * MINUTE, 0, had, **before),
+        line(START - MINUTE, 0, had, **before),
+        line(START + MINUTE, first_open, had, **before),
+        *(line(at, 0, got, **after) for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
+        line(end + MINUTE, 0, end_held if end_held is not None else got, **after),
+        line(end + 10 * MINUTE, 0, end_held if end_held is not None else got, **after),
+    ]
+
+
+@pytest.mark.parametrize("held", [0, 2])
+@pytest.mark.parametrize(("late", "right"), [(0, True), (1, False)])
+def test_a_settle_just_after_its_nodes_snapshot_ended_is_right_at_a_size(held: int, late: int, right: bool) -> None:
+    """Of the hundredth as of the others, and one that came a minute later is of neither."""
+    ended = START + 2 * HOUR
+    lines = _settle_size(end_held={"same": 13, NO_SNAPSHOT: held}, **{NO_SNAPSHOT: 3})
+    lines = [line.replace('held_back={"same":13}', f'held_back={{"same":13,"{NO_SNAPSHOT}":{held}}}') for line in lines]
+    found = _read_settle_size([
+        *lines, _snapshot_ended(ended), *(_without_snapshot(n, ended + n * 1000 + late * MINUTE * (n == 3)) for n in (1, 2, 3))])
+    assert found["whole"] and found["counts"] is right, found
+    assert found["wrong"] == ({} if right else {NO_SNAPSHOT: 1}) and found["held_back_ends"].get(NO_SNAPSHOT, 0) == held
+
+
+GATE_END = START + 4 * HOUR
+
+
+def _gate(of: str, more: Mapping[str, int] | None = None, end: int = GATE_END, near: int = 0) -> list[str]:
+    """A process from an hour before a gate's window to an hour after it, with 1,000 the same in
+    it and `more` in its middle. `near` are that many the same just outside either end."""
+    more = more or {}
+    def at(when: int, same: int) -> str:
+        return _line(when, of=of, same=same, **(more if when > START + HOUR else {}))
+    return [
+        at(START - HOUR, 40), at(START - MINUTE, 50 + near),
+        *(at(when, 50 + near if when == START + MINUTE else 1050 + near)
+          for when in range(START + MINUTE, end + MINUTE, 5 * MINUTE)),
+        *(at(when, 1050 + 2 * near) for when in range(end + 2 * MINUTE, end + HOUR, 5 * MINUTE)),
+    ]
+
+
+def _read_gate(
+    lines: Sequence[str], of: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], *words: str, end: int = GATE_END
+) -> tuple[int, dict[str, Any]]:
+    """What the command makes of a gate's window."""
+    log, served, passes = tmp_path / "log", tmp_path / "served", tmp_path / "passes"
+    log.write_text("".join(lines), encoding="utf-8")
+    _write_served(served, _served_for(lines, of))
+    if of in comparison_day.PASSES:
+        passes.write_text("".join(
+            _pass_line(process, one.began, at, last=int(at == one.ended), of=of)
+            for process, one in _passes_for(lines, of).items() for at in one.at), encoding="utf-8")
+        words = ("--passes", str(passes), *words)
+    code = comparison_day.main([
+        "--of", of, "--start", _iso(START), "--end", _iso(end), "--served", str(served), *words, str(log)])
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
+def test_a_gate_is_read_over_four_hours_or_more(
+    of: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, found = _read_gate(_gate(of), of, tmp_path, capsys)
+    assert code == 0 and found["counts"] and found["whole"] and found["least"] == 1000, found
+    assert (found["start"], found["end"]) == (comparison_day._iso_ms(START), comparison_day._iso_ms(GATE_END))
+    assert found["compared"] == 1000
+    assert comparison_day.WINDOW_MS == GATE_END - START
+    # What the lines outside it hold is not of it, however much that is.
+    code, found = _read_gate(_gate(of, near=5000), of, tmp_path, capsys)
+    assert code == 0 and found["compared"] == 1000, found
+    # A longer one too, and none that is shorter.
+    longer = START + 9 * HOUR
+    code, found = _read_gate(_gate(of, end=longer), of, tmp_path, capsys, end=longer)
+    assert code == 0 and (found["end"], found["compared"]) == (comparison_day._iso_ms(longer), 1000)
+    served = _served_for(_gate(of), of)
+    with pytest.raises(ValueError, match="four hours or more"):
+        _judge(_gate(of), of, START, GATE_END - 1, served)
+    with pytest.raises(SystemExit):
+        _read_gate(_gate(of), of, tmp_path, capsys, end=GATE_END - 1)
+    assert "four hours or more" in capsys.readouterr().err
+
+
+def test_the_runbook_reads_step_11s_gate_over_the_window_that_the_tool_takes() -> None:
+    text = " ".join(_settle_weight_section().split())
+    [said] = re.findall(r"From step 11's gate on, a window .*? begin it again[.]", text)
+    assert "four hours in a row or more at weight `100`" in said and "`--end` and no `--earlier`" in said
+
+
+def test_a_gates_window_takes_no_share_of_an_earlier_day(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    served = _served_for(_gate("settle"), "settle")
+    with pytest.raises(ValueError, match="for a day of 24 hours"):
+        _judge(_gate("settle"), "settle", START, GATE_END, served, earlier=(2000,))
+    with pytest.raises(SystemExit):
+        _read_gate(_gate("settle"), "settle", tmp_path, capsys, "--earlier", "2000")
+    assert "--earlier is for a day" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("word", "right"), [("differs", False), ("answered", False), ("asked.refused", False),
+                                             ("failed.busy", False), ("passed.no_rules", False), ("passed.not_marked", True)])
+def test_a_gates_window_is_held_to_what_a_day_is(
+    word: str, right: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lines = _gate("settle", {word: 1})
+    if word == "differs":
+        lines.append(_diff("gwa-1", at=START + HOUR + 2 * MINUTE))
+    if word == "failed.busy":
+        lines.append(_apart(1, word, "gwa-1", of="settle"))
+    code, found = _read_gate(lines, "settle", tmp_path, capsys)
+    assert found["whole"] and found["counts"] is right and code == (0 if right else 1), found
+    assert found["wrong"] == ({} if right else {word: 1})
+
+
+@pytest.mark.parametrize(("after", "right"), [(1000, True), (61_000, False)])
+def test_a_gates_window_has_the_settles_between_two_snapshots(
+    after: int, right: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ended = START + HOUR
+    lines = [*_gate("settle", {NO_SNAPSHOT: 1}), _snapshot_ended(ended), _without_snapshot(1, ended + after)]
+    code, found = _read_gate(lines, "settle", tmp_path, capsys)
+    assert found["whole"] and found["counts"] is right and code == (0 if right else 1), found
+    assert (found["wrong"], found["between_snapshots"]) == (({}, 1) if right else ({NO_SNAPSHOT: 1}, 0))
+
+
+@pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
+@pytest.mark.parametrize(("after", "counts"), [(7, False), (12, True)])
+def test_a_difference_that_only_later_totals_tell_of_is_of_a_gates_window(
+    after: int, counts: bool, of: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The window's own closing line is clean, and the difference's line is lost. What it had
+    more than ten minutes before the window counts for nothing."""
+    lines = _gate(of)
+    assert f"at_ms={GATE_END + 2 * MINUTE} " in "".join(lines) and f"at_ms={GATE_END + after * MINUTE} " in "".join(lines)
+    said = sorted([GATE_END + 10 * MINUTE, *(int(line.split("at_ms=")[1].split()[0]) for line in lines)])
+    lines = [_line(at, of=of, same=50 if at < START + 5 * MINUTE else 1050, differs=4 + (at >= GATE_END + after * MINUTE)) for at in said]
+    code, found = _read_gate(lines, of, tmp_path, capsys)
+    assert found["counts"] is counts and code == (0 if counts else 1), found
+    assert found["wrong"] == ({} if counts else {"differs": 1}) and found["whole"] is counts
+    # With its line there, nothing is lost, and it is one difference and not two.
+    code, found = _read_gate([*lines, _diff("gwa-1", of, at=GATE_END + (after - 1) * MINUTE)], of, tmp_path, capsys)
+    assert found["whole"] and found["counts"] is counts and found["wrong"] == ({} if counts else {"differs": 1})
+
+
+@pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
+@pytest.mark.parametrize(("before", "counts"), [(1, False), (9, False), (11, True)])
+def test_a_difference_that_only_earlier_totals_tell_of_is_of_a_gates_window(
+    before: int, counts: bool, of: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each totals line within the window has it, and its own line is lost."""
+    said = [START - 12 * MINUTE, *range(START - 11 * MINUTE, GATE_END + 12 * MINUTE, MINUTE)]
+    lines = [_line(at, of=of, same=50 if at < START + 5 * MINUTE else 1050, differs=int(at >= START - before * MINUTE)) for at in said]
+    code, found = _read_gate(lines, of, tmp_path, capsys)
+    assert found["counts"] is counts and code == (0 if counts else 1), found
+    assert found["wrong"] == ({} if counts else {"differs": 1}) and found["whole"] is counts
+
+
+@pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
+@pytest.mark.parametrize(("until", "differs", "counts"), [(12, 0, True), (12, 1, False), (10, 1, False), (10, 0, False)])
+def test_a_gate_wants_a_processes_totals_from_past_the_ten_minutes_after_it(
+    until: int, differs: int, counts: bool, of: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A difference of 9:45 after the end, its own line lost, is first in the totals of 10:30."""
+    said = range(START - 12 * MINUTE + MINUTE // 2, GATE_END + until * MINUTE, MINUTE)
+    lines = [_line(at, of=of, same=50 if at < START + 5 * MINUTE else 1050, differs=differs * (at > GATE_END + 10 * MINUTE)) for at in said]
+    code, found = _read_gate(lines, of, tmp_path, capsys)
+    assert found["counts"] is counts and code == (0 if counts else 1), found
+    assert found["wrong"] == ({"differs": 1} if until == 12 and differs else {})
+    assert found["ended_by_force"] == ({} if until == 12 else {"a1": GATE_END + 9 * MINUTE + MINUTE // 2})
+
+
+def _gate_day(
+    lines: Sequence[str], of: str, passes: Mapping[str, Any] | None = None, served: Mapping[str, Sequence[int]] | None = None
+) -> dict[str, Any]:
+    """A gate's window as `_read_gate` has it, with more `passes` than the lines have totals for."""
+    said = {**_passes_for(lines, of), **(passes or {})} if of in comparison_day.PASSES else None
+    return comparison_day.day(
+        lines, of, START, GATE_END, _served_for(lines, of) if served is None else served, passes=said)[0]
+
+
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+def test_a_gate_names_a_process_that_never_wrote_its_totals(of: str) -> None:
+    """The node's next process has totals for each of its requests, and the first could be lost behind it."""
+    assert _gate_day(_gate(of), of)["counts"]
+    began = START + HOUR
+    found = _gate_day(_gate(of), of, {"b2": _passes(began, began, began + 5 * MINUTE)})
+    assert not found["whole"] and not found["counts"]
+    assert found["first_of_them"] == [f"process b2 has no totals within ten minutes of {began}"]
+
+
+@pytest.mark.parametrize("of", ["heartbeat", "settle", "edge_heartbeat"])
+def test_a_gate_does_not_go_by_totals_that_went_down_just_before_it(of: str) -> None:
+    """The process had ended by the start, or said no more, and its differences near it are the window's."""
+    for less, last in itertools.product((0, 1), (1, 0) if of == "heartbeat" else (1,)):
+        lines = [*_gate(of), *(_line(START - at * MINUTE, "b2", last=last * (at == 1), of=of, same=5 - less * (at == 1)) for at in (3, 2, 1))]
+        found = _gate_day(lines, of)
+        assert found["whole"] is found["counts"] is not less, found
+        assert any(f"process b2 counts less at {START - MINUTE} than" in fault for fault in found["first_of_them"]) is bool(less)
+
+
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+@pytest.mark.parametrize(("after", "counts"), [(0, False), (10 * MINUTE - 1, False), (10 * MINUTE, True)])
+def test_a_process_that_began_well_after_the_window_has_no_part_in_it(of: str, after: int, counts: bool) -> None:
+    """Its first totals come a minute after its start, and are within the read's twelve."""
+    began = GATE_END + after
+    lines = [*_gate(of), _line(began + MINUTE, "b2", of=of, same=9, differs=1)]
+    found = _gate_day(lines, of, {"b2": _passes(began, began, began + 2 * MINUTE)})
+    assert found["counts"] is counts and found["wrong"] == ({} if counts else {"differs": 1}), found
+
+
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+@pytest.mark.parametrize(("after", "counts"), [(0, False), (10 * MINUTE - 1, False), (10 * MINUTE, True)])
+def test_a_gate_does_not_go_by_totals_that_went_down_just_after_it(of: str, after: int, counts: bool) -> None:
+    """A difference of the ten minutes after the window could be hidden by them."""
+    began = GATE_END + after
+    lines = [*_gate(of), *(_line(began + at * MINUTE, "b2", of=of, same=10 - at) for at in (1, 2))]
+    found = _gate_day(lines, of, {"b2": _passes(began, began, began + 3 * MINUTE)})
+    assert found["counts"] is counts, found
+    assert found["first_of_them"] == ([] if counts else [f"process b2 counts less at {began + 2 * MINUTE} than at {began + MINUTE}"])
+
+
+@pytest.mark.parametrize(("after", "counts"), [(-1, False), (10 * MINUTE - 1, False), (10 * MINUTE + 1, True)])
+def test_a_difference_within_ten_minutes_after_a_gates_window_is_of_it(
+    after: int, counts: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its totals come later still: the line alone says so."""
+    lines = [*_gate("settle"), _diff("gwa-1", at=GATE_END + after)]
+    code, found = _read_gate(lines, "settle", tmp_path, capsys)
+    assert found["counts"] is counts and code == (0 if counts else 1), found
+
+
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+@pytest.mark.parametrize(("began", "until", "last", "stopped"), [
+    # Its difference of 9:45, whose own line is lost, is first in its totals of 10:30.
+    (8 * MINUTE + MINUTE // 2, 9 * MINUTE + MINUTE // 2, 0, 9 * MINUTE + MINUTE // 2),
+    (8 * MINUTE + MINUTE // 2, 10 * MINUTE + MINUTE // 2, 0, None),
+    (8 * MINUTE + MINUTE // 2, 9 * MINUTE + MINUTE // 2, 1, None),
+    (0, 10 * MINUTE - 1, 0, 10 * MINUTE - 1),
+    (0, 10 * MINUTE, 0, None),
+    # It ended before its first totals.
+    (0, None, 0, 0), (10 * MINUTE - 1, None, 0, 10 * MINUTE - 1), (10 * MINUTE, None, 0, None),
+])
+def test_a_process_that_began_just_after_the_window_has_totals_past_the_ten_minutes_too(
+    of: str, began: int, until: int | None, last: int, stopped: int | None
+) -> None:
+    lines = [*_gate(of), *([] if until is None else [_line(GATE_END + until, "b2", last=last, of=of, same=9)])]
+    passes = {**_passes_for(_gate(of), of), "b2": _passes(GATE_END + began, GATE_END + began, GATE_END + 12 * MINUTE)}
+    for explained in ((), ("b2",)):
+        found, _ = comparison_day.day(
+            lines, of, START, GATE_END, _served_for(_gate(of), of), explained=explained, passes=passes)
+        assert found["counts"] is (stopped is None or bool(explained)), found
+        assert found["ended_by_force"] == ({} if stopped is None else {"b2": GATE_END + stopped})
+
+
+def _passes(began: int, first: int, until: int, ended: int | None = None) -> Any:
+    """A process's lines of its passes, one each minute, and its last."""
+    return comparison_day.Passes(began, list(range(first, until, MINUTE)) + ([] if ended is None else [ended]), ended)
+
+
+A1_PASSES = _passes(START - HOUR, START - 10 * MINUTE, SETTLE_SIZE_END)
+
+
+def _read_settle_size(
+    lines: Sequence[str], explained: Sequence[str] = (), passes: Mapping[str, Any] | None = None, of: str = "settle"
+) -> dict[str, Any]:
+    served = _served_for(lines, of)
+    found, _ = comparison_day.day(
+        lines, of, START, SETTLE_SIZE_END, served, explained, size=True,
+        passes=_passes_for(lines, of) if passes is None else passes)
+    return dict(found)
+
+
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+def test_a_size_of_step_11_or_14_counts_what_the_edge_answered_and_what_it_held_back(of: str) -> None:
+    found = _read_settle_size(_settle_size(of=of), of=of)
+    assert found["whole"] and found["counts"] and found["wrong"] == {}, found
+    assert (found["served"], found["held_back_compared"]) == (1000, 10)
+
+
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+@pytest.mark.parametrize(("answered", "held", "first_open"), [(999, 10, 0), (1000, 9, 0), (1000, 10, 1)])
+def test_a_size_of_step_11_or_14_needs_a_thousand_answers_and_ten_compared(
+    of: str, answered: int, held: int, first_open: int
+) -> None:
+    """One that was open at the first line within the size may have come before it."""
+    found = _read_settle_size(_settle_size(answered, held, first_open=first_open, of=of), of=of)
+    assert found["whole"] and found["wrong"] == {} and not found["counts"], found
+    assert (found["served"], found["held_back_compared"]) == (answered - first_open, held - first_open)
+
+
+@pytest.mark.parametrize(
+    ("word", "right"),
+    [
+        ("asked.refused", True), ("asked.unclear", True), ("passed.not_marked", True),
+        ("failed.busy", False), ("passed.no_rules", False), ("differs", False),
+    ],
+)
+def test_only_an_answer_and_a_question_are_right_at_a_size_and_wrong_on_a_day(word: str, right: bool) -> None:
+    lines = _settle_size(**{word: 1})
+    if word == "differs":
+        lines.append(_diff("gwa-1", at=START + 3 * MINUTE))
+    if word == "failed.busy":
+        lines.append(_apart(1, word, "gwa-1", of="settle"))
+    found = _read_settle_size(lines)
+    assert found["whole"] and found["counts"] is right, found
+    assert found["wrong"] == ({} if right else {word: 1})
+    # On step 10's day the edge answers nothing, so there both are wrong.
+    day = _day(_served("a1", "settle", **{word: 1}), "settle")
+    assert (word in day["wrong"]) is (not right or word.startswith("asked."))
+    assert _day(_served("a1", "settle", answered=1), "settle")["wrong"] == {"answered": 1}
+
+
+@pytest.mark.parametrize(
+    ("word", "right"),
+    [
+        ("answered.accepted", True), ("answered.owner_stale_seq", True), ("answered.usage_exceeds_cap", True),
+        ("answered.heartbeats_disabled", True), ("unwritten", True), ("same.would_pass", True),
+        ("asked.retry", True), ("asked.decided", True), ("asked.deadline_passed", True),
+        ("passed.cached_refusal", True), ("passed.not_marked", True), ("passed.no_snapshot", True), ("retry", True),
+        ("asked.accepted", False), ("asked.stale", False), ("asked.rejected", False), ("asked.invalid", False),
+        ("differs", False), ("passed.no_rules", False), ("gap.body", False), ("failed.busy", False),
+        ("failed.panic", False),
+    ],
+)
+def test_what_is_right_of_a_heartbeat_at_a_size(word: str, right: bool) -> None:
+    """The edge writes a line of a difference with each answer of an owner that is not as the rules have it, and
+    counts it by what it asked alone: where that line is lost, this word is all that is left of it."""
+    lines = _settle_size(of="edge_heartbeat", **({} if word == "answered.accepted" else {word: 1}))
+    if word == "differs":
+        lines.append(_diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE))
+    found = _read_settle_size(lines, of="edge_heartbeat")
+    assert found["whole"] and found["counts"] is right, found
+    assert found["wrong"] == ({} if right else {word: 1})
+
+
+@pytest.mark.parametrize("word", ["asked.accepted", "asked.retry"])
+def test_an_owners_answer_that_is_not_as_the_rules_have_it_is_wrong_by_its_line_too(word: str) -> None:
+    """Here its count is lost, as with a process that was ended by force."""
+    lines = _settle_size(of="edge_heartbeat")
+    found = _read_settle_size([*lines, _diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE)], of="edge_heartbeat")
+    assert found["whole"] and found["wrong"] == {"differs": 1} and not found["counts"], found
+    lines = _settle_size(of="edge_heartbeat", **{word: 1})
+    found = _read_settle_size([*lines, _diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE)], of="edge_heartbeat")
+    assert found["wrong"] == {**({word: 1} if word == "asked.accepted" else {}), "differs": 1}, found
+
+
+@pytest.mark.parametrize("word", ["answered.usage_exceeds_cap", "answered.heartbeats_disabled", "asked.retry", "unwritten"])
+def test_a_size_of_step_14_counts_the_owners_verdicts_and_not_what_the_edge_refused_by_itself(word: str) -> None:
+    """A thousand refusals would tell nothing of how it asks a lease's owner."""
+    found = _read_settle_size(_settle_size(0, of="edge_heartbeat", **{word: 1000}), of="edge_heartbeat")
+    assert found["whole"] and found["wrong"] == {} and found["served"] == 0 and not found["counts"], found
+
+
+@pytest.mark.parametrize("rule", ["stale_seq", "endpoint_mismatch", "usage_regression"])
+def test_an_owners_refusal_that_the_edge_gave_is_an_answer_of_a_size(rule: str) -> None:
+    found = _read_settle_size(_settle_size(999, of="edge_heartbeat", **{f"answered.owner_{rule}": 1}), of="edge_heartbeat")
+    assert found["counts"] and found["served"] == 1000, found
+
+
+@pytest.mark.parametrize(
+    ("end_held", "said"),
+    [
+        ({"same": 234}, "impossible held_back"),
+        ({"same": 14}, "exceeds totals increment"),
+        ({"same": 12}, "counts less held_back"),
+        ({}, "counts less held_back"),
+    ],
+)
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+def test_a_held_back_that_cannot_be_leaves_its_size_unread(of: str, end_held: dict[str, int], said: str) -> None:
+    """The hundredth is a part of the totals and only grows."""
+    found = _read_settle_size(_settle_size(end_held=end_held, of=of), of=of)
+    assert not found["whole"] and not found["counts"]
+    assert any(said in fault for fault in found["first_of_them"]), found["first_of_them"]
+
+
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+def test_a_hundredth_that_no_comparison_was_made_of_counts_for_nothing(of: str) -> None:
+    """Ten more of it with no more compared, all told, are not ten compared."""
+    lines = _settle_size(others=-10, of=of)
+    found = _read_settle_size(lines, of=of)
+    assert not found["whole"] and not found["counts"]
+    assert any("exceeds totals increment" in fault for fault in found["first_of_them"])
+
+
+@pytest.mark.parametrize("of", ["settle", "edge_heartbeat"])
+def test_a_line_of_a_size_without_its_held_back_is_no_line_with_none(of: str) -> None:
+    """The edge writes the member on every line, empty or not. Taken for none, a
+    line cut off before it would make what was held back before the size new."""
+    lines = _settle_size(held=0, others=10, of=of)
+    whole = _read_settle_size(lines, of=of)
+    assert whole["whole"] and whole["held_back_compared"] == 0
+    lines[1] = lines[1].split(" held_back=")[0] + "\n"
+    found = _read_settle_size(lines, of=of)
+    assert not found["whole"] and not found["counts"]
+    assert any("has no held_back" in fault for fault in found["first_of_them"])
+
+
+@pytest.mark.parametrize(
+    ("at", "last", "missed"),
+    [(START - MINUTE // 2, 0, True), (START - 10 * MINUTE, 0, True), (START - 10 * MINUTE - 1, 0, False),
+     (START - MINUTE // 2, 1, False)],
+)
+def test_a_process_that_stopped_unsaid_by_a_sizes_start_is_to_explain(at: int, last: int, missed: bool) -> None:
+    """What it answered after its last line is in no line, and the balancer's
+    sample may have none of it: here its node has no request in served.txt."""
+    lines = [*_settle_size(), _line(at, "b2", last=last, of="settle", held_back={}, answered=5)]
+    found = _read_settle_size(lines)
+    assert found["whole"] is not missed and found["counts"] is not missed, found
+    if missed:
+        assert list(found["ended_by_force"]) == ["b2"]
+        assert _read_settle_size(lines, explained=("b2",))["counts"]
+    # At a gate too, whose totals are the edge's own; Python's heartbeats have no passes to ask.
+    for of in ("settle", "edge_heartbeat", "heartbeat"):
+        lines = [*_gate(of), _line(at, "b2", last=last, of=of, same=5)]
+        found = _gate_day(lines, of, served={"inst-a1": [START]})
+        assert found["whole"] is not (missed and of != "heartbeat"), (of, found)
+
+
+@pytest.mark.parametrize(("of", "word"), [
+    *(("settle", word) for word in (
+        "differs@2026-12-23T05", "same@2026-12-23T05", "Same", "asked.", "asked", "failed", "heartbeat_marked",
+        "differs.record", "same.record", "answered.late", "decided", "passed.no_rule", "gap.not_marked")),
+    *(("edge_heartbeat", word) for word in (
+        "differs@2026-12-23T05", "same@2026-12-23T05", "Same", "asked.", "asked", "failed", "heartbeat_marked",
+        "answered.", "answered.owner_", "answered.owner_other", "same.record", "decided", "failed.no_snapshot",
+        "passed.no_rule", "gap.not_marked")),
+])
+def test_a_word_that_the_edge_never_writes_leaves_a_size_unread(of: str, word: str) -> None:
+    """The words of Python's heartbeats have an hour: one here would be compared and never wrong."""
+    lines = _settle_size(end_held={"same": 13, word: 10}, of=of, **{word: 10})
+    found = _read_settle_size(lines, of=of)
+    assert not found["whole"] and not found["counts"]
+    assert any(f"invalid {of} word {word!r} in totals" in fault for fault in found["first_of_them"])
+
+
+@pytest.mark.parametrize(("of", "word"), [
+    *(("settle", word) for word in (
+        "answered", "asked.refused", "arrived", "passed.ticket_expired", "gap.body", "passed.no_rules", "failed.busy")),
+    *(("edge_heartbeat", word) for word in (
+        "answered.accepted", "asked.retry", "arrived", "unwritten", "gap.body", "passed.body", "passed.not_marked",
+        "passed.row_unread", "passed.cached_refusal", "failed.busy")),
+])
+def test_one_that_the_edge_held_back_it_had_read_and_neither_asked_about_nor_answered(of: str, word: str) -> None:
+    more = {} if word in ("answered", "answered.accepted", "arrived") else {word: 1}
+    lines = _settle_size(end_held={"same": 13, word: 1}, of=of, **more)
+    found = _read_settle_size(lines, of=of)
+    assert not found["whole"] and not found["counts"]
+    assert any(f"invalid {of} word {word!r} in held_back" in fault for fault in found["first_of_them"])
+
+
+def test_a_size_reads_every_end_that_the_edge_writes_of_a_settle_and_no_other() -> None:
+    """By the Go code: what ends a settle, and the reasons of each."""
+    internal = Path(__file__).resolve().parents[1] / "fastpath" / "internal"
+    edge = "".join((internal / "edge" / name).read_text(encoding="utf-8") for name in ("settle.go", "settle_compare.go"))
+
+    def body(name: str) -> str:
+        return edge.split(f"\nfunc (s *settles) {name}(", 1)[1].split("\n}\n", 1)[0]
+
+    said = dict(re.findall(
+        r'^\t(Reason\w+)\s+Reason = "(\w+)"', (internal / "asyncsettle" / "reason.go").read_text(encoding="utf-8"), re.M))
+    why = {
+        name: {said[reason] for reason in re.findall(
+            r"return (?:nil, |openRow\{\}, )?(Reason\w+)$",
+            (internal / "asyncsettle" / name).read_text(encoding="utf-8"), re.M) if reason in said}
+        for name in ("price.go", "record.go")
+    }
+    assert why["price.go"] | why["record.go"] == set(said.values()) and "ticket_expired" in why["price.go"]
+    prepare = body("prepare")
+    passed = set(re.findall(r'return nil, "(\w+)", ""', prepare))
+    failed = set(re.findall(r'return nil, "", "(\w+)"', prepare))
+    assert passed and failed
+    assert why["price.go"] == comparison_day.SETTLE_READ_REASONS
+    assert why["record.go"] | passed == comparison_day.SETTLE_COMPOSE_REASONS
+
+    ended = re.findall(r'\.finish\((?:"-"|[\w.]+), "([a-z_.]+)"( ?\+)?', edge)
+    ended += re.findall(r'return (?:nil|ask\.Won), "([a-z_.]+)"( ?\+)?', body("answer"))
+    heads = {word for word, more in ended if more}
+    assert heads == {"passed.", "gap.", "failed.", "asked."}
+    reasons = comparison_day.SETTLE_READ_REASONS | comparison_day.SETTLE_COMPOSE_REASONS
+    words = {word for word, more in ended if not more} | {"arrived"}
+    words |= {f"failed.{one}" for one in failed} | {f"{end}.{one}" for end in ("passed", "gap") for one in reasons}
+    # compare ends one that is not marked before it looks for Python's answer.
+    assert comparison_day.SETTLE_WORDS == words - {"gap.not_marked"}
+    # What ends a settle with no id ("-"), or an answer, is of none held back.
+    unread = {word for word, _ in re.findall(r'\.finish\("-", "([a-z_.]+)"()', edge)} - {"unanswered", "failed.panic"}
+    of_read = {f"{end}.{one}" for end in ("passed", "gap") for one in comparison_day.SETTLE_READ_REASONS}
+    assert comparison_day.SETTLE_HELD_BACK_WORDS == comparison_day.SETTLE_WORDS - unread - of_read - {"arrived", "answered"}
+
+
+def test_a_size_reads_every_end_that_the_edge_writes_of_a_heartbeat_and_no_other() -> None:
+    """By the Go code: what ends a heartbeat, which of them the hundredth can end in, and which has a line."""
+    internal = Path(__file__).resolve().parents[1] / "fastpath" / "internal"
+    said = {name: (internal / name).read_text(encoding="utf-8") for name in (
+        "edge/heartbeat.go", "edge/heartbeat_compare.go", "edgeheartbeat/verdict.go", "frontdoor/answers.go")}
+    edge = said["edge/heartbeat.go"] + said["edge/heartbeat_compare.go"]
+
+    def body(name: str) -> str:
+        return edge.split(f"\nfunc (h *heartbeats) {name}(", 1)[1].split("\n}\n", 1)[0]
+
+    refused = set(re.findall(r'^\tReason\w+\s+= "(\w+)"', said["edgeheartbeat/verdict.go"], re.M))
+    pre_owner = set(re.findall(r'^\tPass\w+\s+PassCause = "(\w+)"', said["edgeheartbeat/verdict.go"], re.M))
+    rules = set(re.findall(r'^\townerRule\w+\s+= "(\w+)"', edge, re.M))
+    assert len(refused) == 9 and len(pre_owner) == 3 and len(rules) == 3
+    answer = body("answer")
+    # The words that are whole, and what the ones put together begin with.
+    ended = re.findall(r'\.finish(?:WithReason)?\([^\n]*?, "([a-z_]+(?:\.[a-z_]+)?)", ', edge)
+    ended += re.findall(r'\.passObservedHeartbeat\([^\n]*, "([^"]*)"\)', edge)
+    ended += re.findall(r'seenVerdict, "([a-z_]+\.[a-z_]+)"$', answer, re.M)
+    begun = re.findall(r'seenVerdict, "([a-z_]+\.(?:owner_)?)" ?\+', answer)
+    begun += re.findall(r'\.finish\([^\n]*?, "([a-z_]+\.)" ?\+', edge)
+    assert set(begun) == {"passed.", "answered.", "answered.owner_", "asked."}
+    not_the_rules = {word for word in ended if word.startswith("asked.")}
+    words = {word for word in ended if not word.startswith("asked.")} | {"arrived"}
+    words |= {f"passed.{one}" for one in pre_owner} | {f"answered.{one}" for one in refused}
+    words |= {f"answered.owner_{one}" for one in rules}
+    assert comparison_day.EDGE_HEARTBEAT_WORDS == words
+    assert set(comparison_day.SERVED["edge_heartbeat"]) == {"answered.accepted"} | {f"answered.owner_{one}" for one in rules}
+    # Each of these comes just after its line of a difference, and none other does.
+    lined = re.findall(r'h\.logOwnerDiff\([^\n]*\)\n\s*return [^\n]*seenVerdict, "([^"]*)"', answer)
+    assert len(lined) == answer.count("h.logOwnerDiff(") == edge.count("h.logOwnerDiff(") == 4
+    assert set(lined) == not_the_rules == comparison_day.EDGE_HEARTBEAT_NOT_THE_RULES
+    # Every status that the lease's owner can give is a word of its own.
+    statuses = set(re.findall(r'^\t\w+\s+Status = "([^"]*)"', said["frontdoor/answers.go"], re.M))
+    assert {"accepted", "retry", "stale", "rejected", "decided", "deadline_passed", "invalid"} <= statuses
+    assert all(comparison_day.EDGE_HEARTBEAT_ASKED.fullmatch(f"asked.{one}") for one in statuses | {"unknown"})
+
+    # The hundredth has an open and marked row that was read, and goes to compare alone.
+    at = said["edge/heartbeat.go"].index("req.heldBack = true")
+    assert edge.count(".heldBack = true") == 1
+    assert "eligible := readErr == nil && found && rowStatus == edgeheartbeat.RowOK && " in said["edge/heartbeat.go"][:at]
+    assert said["edge/heartbeat.go"][at:].split("\n}\n", 1)[0].count("e.compareBufferedHeartbeat(") == 1
+    compared = {word for word in re.findall(
+        r'\.finish(?:WithReason)?\([^\n]*?, "([a-z_]+(?:\.[a-z_]+)?)", ', body("compare") + body("compareVerdict"))}
+    without_it = {"gap.body", "passed.body", "passed.row_canceled", "passed.row_unread", "passed.not_marked", "passed.row_unreadable"}
+    assert without_it < compared
+    assert comparison_day.EDGE_HEARTBEAT_HELD_BACK_WORDS == compared - without_it | {f"passed.{one}" for one in pre_owner}
+
+
+@pytest.mark.parametrize(
+    ("began", "first", "whole"),
+    [
+        # It passed settles for the fifteen minutes before its first totals, or for ten.
+        (START + MINUTE, START + 16 * MINUTE, False),
+        (START + MINUTE, START + 11 * MINUTE, True),
+        (START + MINUTE, START + 11 * MINUTE + 1, False),
+        # One from long before has totals by the size's start.
+        (START - HOUR, START, True),
+        (START - HOUR, START + 1, False),
+        (START + MINUTE, None, False),
+    ],
+)
+def test_a_process_that_passed_settles_has_totals_within_ten_minutes(
+    began: int, first: int | None, whole: bool
+) -> None:
+    """Of what it did before them, the balancer's sample may have nothing."""
+    lines = _settle_size()
+    last = began + MINUTE if first is None else first + 2 * MINUTE
+    if first is not None:
+        lines += [_line(first, "b2", of="settle", held_back={}, answered=5),
+                  _line(last, "b2", last=1, of="settle", held_back={}, answered=9)]
+    passes = {"a1": A1_PASSES, "b2": _passes(began, max(began, START - 10 * MINUTE), last)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    if not whole:
+        assert any("process b2 has no totals within ten minutes" in fault for fault in found["first_of_them"])
+    assert _read_settle_size(lines)["whole"]
+
+
+@pytest.mark.parametrize(("began", "first", "whole"), [
+    (SETTLE_SIZE_END - 5 * MINUTE, 10, True), (SETTLE_SIZE_END - 5 * MINUTE, 11, False),
+    (SETTLE_SIZE_END - 1, 11, False), (SETTLE_SIZE_END, 11, True)])
+def test_a_process_that_started_at_a_sizes_end_has_totals_within_ten_minutes_too(
+    began: int, first: int, whole: bool
+) -> None:
+    """Its first ten minutes go on after the size. One that started at the end or later is not of it."""
+    lines = [*_settle_size(), *(_line(began + at * MINUTE, "b2", of="settle", held_back={}, answered=5)
+                                for at in range(first, 18))]
+    passes = {"a1": A1_PASSES, "b2": _passes(began, began, began + 18 * MINUTE)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    assert any("process b2 has no totals within ten minutes" in fault for fault in found["first_of_them"]) is not whole
+
+
+@pytest.mark.parametrize(("first", "whole"), [(START, True), (START + 1, False), (START + 11 * MINUTE, False)])
+def test_a_process_from_before_a_size_has_written_by_its_start(first: int, whole: bool) -> None:
+    """Both files begin ten minutes before the size: without their beginning,
+    neither tells of the other's."""
+    lines = [*_settle_size(), _line(first, "b2", of="settle", held_back={}, answered=5),
+             _line(first + 2 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=9)]
+    passes = {"a1": A1_PASSES, "b2": _passes(START - HOUR, first, first + 2 * MINUTE)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    said = {fault for fault in found["first_of_them"] if fault.startswith("process b2 has no ")}
+    assert said == (set() if whole else {
+        f"process b2 has no {what} within ten minutes of {START - 10 * MINUTE}" for what in ("passes", "totals")})
+
+
+@pytest.mark.parametrize(("silent", "whole"), [(10, True), (11, False), (20, False)])
+@pytest.mark.parametrize("of", ["passes", "totals"])
+def test_neither_report_of_a_process_stops_for_more_than_ten_minutes(of: str, silent: int, whole: bool) -> None:
+    """The other goes on each minute meanwhile, and has one of it near on either side."""
+    quiet = range(START + 21 * MINUTE, START + (20 + silent) * MINUTE)
+    lines = [*_settle_size(), *(
+        _line(at, "b2", of="settle", held_back={}, answered=5)
+        for at in range(START - 10 * MINUTE, SETTLE_SIZE_END + 11 * MINUTE, MINUTE) if of == "passes" or at not in quiet)]
+    said = _passes(START - HOUR, START - 10 * MINUTE, SETTLE_SIZE_END + 2 * MINUTE)
+    if of == "passes":
+        said = said._replace(at=[at for at in said.at if at not in quiet])
+    found = _read_settle_size(lines, passes={"a1": A1_PASSES, "b2": said})
+    assert found["whole"] is whole and found["counts"] is whole, found
+    fault = f"process b2 has no {of} within ten minutes of {START + 20 * MINUTE}"
+    assert (fault in found["first_of_them"]) is not whole
+
+
+@pytest.mark.parametrize(
+    ("last", "ended", "whole"),
+    [
+        (START + 3 * MINUTE, START + 3 * MINUTE, True),
+        # It passes no more, and has not said its last totals. They may have more.
+        (START + 3 * MINUTE, START + 3 * MINUTE - 1, False),
+        (None, START + 3 * MINUTE, False),
+        # Ended by force between its last totals and its last passes.
+        (START + 3 * MINUTE, None, True),
+    ],
+)
+def test_a_process_says_its_last_totals_and_then_its_last_passes(
+    last: int | None, ended: int | None, whole: bool
+) -> None:
+    lines = [*_settle_size(), _line(START + 2 * MINUTE, "b2", of="settle", held_back={}, answered=5)]
+    if last is not None:
+        lines.append(_line(last, "b2", last=1, of="settle", held_back={}, answered=9))
+    passes = {"a1": A1_PASSES, "b2": _passes(START + MINUTE, START + MINUTE, START + 2 * MINUTE, ended)}
+    found = _read_settle_size(lines, explained=("b2",), passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    assert (f"process b2 wrote its last passes at {ended} and no last totals by then" in found["first_of_them"]) is not whole
+
+
+@pytest.mark.parametrize(("passed_until", "seen"), [(9, True), (0, False)])
+def test_a_process_that_went_on_passing_before_a_size_has_its_stop_explained(passed_until: int, seen: bool) -> None:
+    """Its last totals are from just before the ten minutes, and the balancer's
+    sample has none of its node."""
+    at = START - 10 * MINUTE - 1
+    lines = [*_settle_size(), _line(at, "b2", of="settle", held_back={}, answered=5)]
+    passes = {"a1": A1_PASSES, "b2": _passes(START - HOUR, at, at + passed_until * MINUTE + 1)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["whole"] is found["counts"] is not seen, found
+    assert ("b2" in found["ended_by_force"]) is seen
+    assert _read_settle_size(lines, explained=("b2",) * seen, passes=passes)["whole"]
+
+
+def test_the_first_passes_of_a_process_are_due_by_themselves() -> None:
+    """Its totals began in time, and its passes nine minutes after them."""
+    lines = [*_settle_size(), _line(START + 10 * MINUTE, "b2", of="settle", held_back={}, answered=5),
+             _line(START + 20 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=9)]
+    passes = {"a1": A1_PASSES, "b2": _passes(START + MINUTE, START + 19 * MINUTE, START + 21 * MINUTE)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["first_of_them"] == [f"process b2 has no passes within ten minutes of {START + MINUTE}"]
+    assert not found["whole"] and not found["counts"]
+
+
+@pytest.mark.parametrize(("first", "whole"), [(9, True), (8, False)])
+def test_a_process_has_no_totals_from_before_it_started(first: int, whole: bool) -> None:
+    lines = [*_settle_size(), _line(START + first * MINUTE, "b2", of="settle", held_back={}, answered=5),
+             _line(START + 12 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=9)]
+    passes = {"a1": A1_PASSES, "b2": _passes(START + 9 * MINUTE, START + 9 * MINUTE, START + 12 * MINUTE)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    assert any("before it started" in fault for fault in found["first_of_them"]) is not whole
+
+
+@pytest.mark.parametrize("word", ["gap.not_marked", "gap.other", "failed.other", "failed.pamic", "same"])
+def test_a_size_takes_no_numbered_line_of_an_end_that_the_edge_has_not(word: str) -> None:
+    """One past the last totals is of a process that was ended by force, and
+    would say so of itself alone."""
+    found = _read_settle_size([*_settle_size(), _apart(1, word, "gwa-x", of="settle")])
+    assert not found["whole"] and not found["counts"]
+    assert any(f"unknown settle apart end {word!r}" in fault for fault in found["first_of_them"]), found
+
+
+def test_what_a_process_writes_after_a_size_is_not_of_it() -> None:
+    passes = _passes(START - HOUR, START - 10 * MINUTE, SETTLE_SIZE_END + 30 * MINUTE)
+    found = _read_settle_size(_settle_size(), passes={"a1": passes})
+    assert found["whole"] and found["counts"], found
+
+
+@pytest.mark.parametrize(
+    "passes",
+    [_passes(SETTLE_SIZE_END + 10 * MINUTE, SETTLE_SIZE_END + 10 * MINUTE, SETTLE_SIZE_END + 12 * MINUTE),
+     _passes(START - HOUR, START - 11 * MINUTE, START - 11 * MINUTE + 1, START - 10 * MINUTE - 1)],
+    ids=["after it", "before it"],
+)
+def test_a_process_that_was_not_there_in_a_size_is_not_of_it(passes: Any) -> None:
+    """The files have the beginning of the one and the end of the other."""
+    found = _read_settle_size(_settle_size(), passes={"a1": A1_PASSES, "b2": passes})
+    assert found["whole"] and found["counts"], found
+
+
+@pytest.mark.parametrize("last", [0, 1])
+@pytest.mark.parametrize(("began", "right"), [(-1, False), (0, True)])
+def test_what_a_process_that_started_after_a_size_did_is_not_of_it(began: int, right: bool, last: int) -> None:
+    """It passed one for want of rules, failed one that its totals do not have yet, and stopped, by itself or not.
+    Of one that started before the end, all that is of the size. How it stopped has to be explained of either."""
+    at = SETTLE_SIZE_END + 2 * MINUTE
+    lines = [*_settle_size(), _line(at, "b2", last=last, of="settle", held_back={}, answered=7, **{"passed.no_rules": 1}),
+             _apart(1, "failed.busy", "gwa-1", "b2", "settle")]
+    start = SETTLE_SIZE_END + began
+    passes = {"a1": A1_PASSES, "b2": _passes(start, start, at + 1, at + 1 if last else None)}
+    found = _read_settle_size(lines, passes=passes)
+    assert found["counts"] is (right and bool(last)) and (found["whole"] or not found["counts"]), found
+    assert found["wrong"] == ({} if right else {"failed.busy": 1, "passed.no_rules": 1})
+    assert found["ended_by_force"] == ({} if last else {"b2": at}) and found["ends"]["answered"] == (1000 if right else 1007)
+
+
+@pytest.mark.parametrize(("passed_until", "whole"), [(6, True), (16, True), (17, False), (60, False)])
+def test_a_process_that_goes_on_passing_settles_goes_on_with_its_totals(passed_until: int, whole: bool) -> None:
+    """Its totals stop five minutes into the size. How it ended is explained,
+    and not what it answered until then."""
+    lines = [*_settle_size(), _line(START + 5 * MINUTE, "b2", of="settle", held_back={}, answered=5)]
+    passes = {"a1": A1_PASSES, "b2": _passes(START + 4 * MINUTE, START + 4 * MINUTE, START + passed_until * MINUTE)}
+    found = _read_settle_size(lines, explained=("b2",), passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    assert any("process b2 has no totals within ten minutes" in f for f in found["first_of_them"]) is not whole
+
+
+@pytest.mark.parametrize(
+    ("passes", "said"),
+    [
+        ({"a1": A1_PASSES}, "process b2 has no passes within ten minutes"),
+        # All but its first twenty minutes, which its start tells of.
+        ({"a1": A1_PASSES, "b2": _passes(START + MINUTE, START + 20 * MINUTE, START + 30 * MINUTE)},
+         "process b2 has no totals within ten minutes"),
+        ({"a1": _passes(START - HOUR, START - 10 * MINUTE, START + HOUR)}, "process a1 has no passes within ten minutes"),
+    ],
+    ids=["none of a process", "none of its start", "none after an hour"],
+)
+def test_an_export_of_passes_that_lacks_some_leaves_a_size_unread(
+    passes: dict[str, Any], said: str
+) -> None:
+    lines = [*_settle_size(),
+             _line(START + 20 * MINUTE, "b2", of="settle", held_back={}, answered=5),
+             _line(START + 30 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=9)]
+    found = _read_settle_size(lines, passes=passes)
+    assert not found["whole"] and not found["counts"]
+    assert any(said in fault for fault in found["first_of_them"]), found["first_of_them"]
+
+
+@pytest.mark.parametrize(("began", "whole"), [(-5, True), (-4, True), (1, False)])
+def test_a_process_says_nothing_of_what_was_served_before_it_started(began: int, whole: bool) -> None:
+    """Node b served four minutes before the size's end, and its next totals are
+    from two minutes after it. A process that started in between is not the one
+    that served, which nothing else in the files shows."""
+    lines = [*_settle_size(), *(_line(SETTLE_SIZE_END + at * MINUTE, "b2", of="settle", held_back={}, answered=3) for at in (2, 11))]
+    served = {**_served_for(_settle_size(), "settle"), "inst-b2": [SETTLE_SIZE_END - 4 * MINUTE]}
+    passes = {"a1": A1_PASSES,
+              "b2": _passes(SETTLE_SIZE_END + began * MINUTE, SETTLE_SIZE_END + began * MINUTE, SETTLE_SIZE_END + 3 * MINUTE)}
+    found, _ = comparison_day.day(lines, "settle", START, SETTLE_SIZE_END, served, size=True, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    said = f"instance inst-b2 served at {SETTLE_SIZE_END - 4 * MINUTE} with no totals line"
+    assert (said in found["first_of_them"]) is not whole
+
+
+S, E, SECOND = START, SETTLE_SIZE_END, 1000
+
+
+@pytest.mark.parametrize(
+    ("began", "totals", "ended", "differs"),
+    [
+        (S - HOUR, [(S - 11 * MINUTE, 2), (E + 11 * MINUTE, 2)], False, 0),
+        (S - HOUR, [(S - 11 * MINUTE, 2), (E, 2), (E + 2 * MINUTE, 3), (E + 11 * MINUTE, 3)], False, 1),
+        # Within the ten minutes on either side, and first in totals from outside them or near.
+        (S - HOUR, [(S - 10 * MINUTE - 15 * SECOND, 0), (S - 9 * MINUTE - 15 * SECOND, 1), (E + 11 * MINUTE, 1)], False, 1),
+        (S - HOUR, [(S - 11 * MINUTE, 0), (E + 9 * MINUTE + 30 * SECOND, 0), (E + 10 * MINUTE + 30 * SECOND, 1)], False, 1),
+        # What came later is of no size that ended here.
+        (S - HOUR, [(S - 11 * MINUTE, 0), (E + 10 * MINUTE, 0), (E + 11 * MINUTE, 1)], False, 0),
+        # Of a process that was gone before the size, by itself or by force.
+        (S - 9 * MINUTE, [(S - 8 * MINUTE, 0), (S - 3 * MINUTE, 1)], True, 1),
+        (S - 9 * MINUTE, [(S - 8 * MINUTE, 0), (S - 3 * MINUTE, 1)], False, 1),
+        (S - HOUR, [(S - 12 * MINUTE, 0), (S - 11 * MINUTE, 1)], True, 0),
+        # Without totals from before, it has all that they show.
+        (S - HOUR, [(S - 9 * MINUTE, 1), (E + 11 * MINUTE, 1)], False, 1),
+    ],
+    ids=["none", "after the end", "before the start", "first seen after ten minutes", "later", "ended before",
+         "stopped before", "before both", "none from before"],
+)
+def test_a_difference_that_only_the_totals_show_near_a_size_is_of_it(
+    began: int, totals: list[tuple[int, int]], ended: bool, differs: int
+) -> None:
+    """Its own line was lost."""
+    said = dict(totals)
+    first, last = totals[0][0], totals[-1][0]
+    for at in range(first + 5 * MINUTE, min(last, E), 5 * MINUTE):
+        said.setdefault(at, max((one for one in totals if one[0] <= at), key=lambda one: one[0])[1])
+    lines = [*_settle_size(), *(
+        _line(at, "b2", last=int(ended and at == last), of="settle", held_back={}, answered=1, **{"differs": n} if n else {})
+        for at, n in sorted(said.items()))]
+    passes = {"a1": A1_PASSES, "b2": _passes(began, first, last, ended=last + 1 if ended else None)}
+    served = _served_for(_settle_size(), "settle")
+    explained = [] if ended or last > E else ["b2"]
+    found, _ = comparison_day.day(lines, "settle", S, E, served, explained, size=True, passes=passes)
+    assert found["wrong"] == ({"differs": differs} if differs else {}), found
+    assert found["counts"] is (not differs), found
+
+
+@pytest.mark.parametrize(
+    ("until", "ended", "explained", "whole"),
+    [(10, False, (), True), (9, False, (), False), (9, True, (), True), (9, False, ("b2",), True)],
+)
+def test_the_totals_of_a_size_go_on_for_ten_minutes_after_it(
+    until: int, ended: bool, explained: tuple[str, ...], whole: bool
+) -> None:
+    """A difference of a settle of its last minute may take as long."""
+    lines = [*_settle_size(), _line(E - 5 * MINUTE, "b2", of="settle", held_back={}, answered=1),
+             _line(E + until * MINUTE, "b2", last=int(ended), of="settle", held_back={}, answered=1)]
+    passes = {"a1": A1_PASSES, "b2": _passes(E - 5 * MINUTE, E - 5 * MINUTE, E)}
+    served = _served_for(_settle_size(), "settle")
+    found, _ = comparison_day.day(lines, "settle", S, E, served, explained, size=True, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    assert found["unexplained"] == ([] if whole else ["b2"])
+    assert found["ended_by_force"] == ({} if ended or until == 10 else {"b2": E + until * MINUTE})
+    # A gate's too.
+    for of in ("settle", "edge_heartbeat"):
+        lines = [*_gate(of), _line(GATE_END - 5 * MINUTE, "b2", of=of, same=1), _line(GATE_END + until * MINUTE, "b2", last=int(ended), of=of, same=1)]
+        served = _served_for(_gate(of), of)
+        found, _ = comparison_day.day(lines, of, START, GATE_END, served, explained, passes=_passes_for(lines, of))
+        assert found["whole"] is whole and found["unexplained"] == ([] if whole else ["b2"]), (of, found)
+
+
+@pytest.mark.parametrize(("differs", "ended", "at"), [(1, True, 11), (1, False, 11), (0, True, 11), (1, True, 10)])
+def test_a_settle_that_ends_long_after_a_size_is_still_of_it(differs: int, ended: bool, at: int) -> None:
+    """It arrived in the size's last minute, and is open ten minutes after it.
+    Its end is on a later line, which can have the same time."""
+    def line(at: int, open_: int, last: int = 0, **ends: int) -> str:
+        return _line(E + at * MINUTE, "b2", last=last, of="settle", open_=open_, held_back={}, **ends)
+
+    lines = [*_settle_size(), line(-5, 0, answered=1), line(-1, 1, answered=1), line(10, 1, answered=1),
+             line(at, 0, int(ended), answered=1, **({"differs": 1} if differs else {"same": 1}))]
+    passes = {"a1": A1_PASSES, "b2": _passes(E - 5 * MINUTE, E - 5 * MINUTE, E)}
+    served = _served_for(_settle_size(), "settle")
+    found, _ = comparison_day.day(lines, "settle", S, E, served, size=True, passes=passes)
+    assert found["wrong"] == ({"differs": 1} if differs else {}), found
+    assert found["counts"] is (not differs), found
+
+
+def test_counts_that_fall_before_a_size_leave_it_unread() -> None:
+    """A process that ended before the size, whose last totals have less than
+    those before them: which of the two is right is not known."""
+    lines = [*_settle_size(), _line(S - 3 * MINUTE, "b2", of="settle", held_back={}, differs=1),
+             _line(S - 2 * MINUTE, "b2", last=1, of="settle", held_back={}, answered=1)]
+    passes = {"a1": A1_PASSES, "b2": _passes(S - 9 * MINUTE, S - 9 * MINUTE, S - 2 * MINUTE)}
+    found, _ = comparison_day.day(lines, "settle", S, E, _served_for(_settle_size(), "settle"), size=True, passes=passes)
+    assert not found["counts"]
+    assert any("process b2 counts less" in fault for fault in found["first_of_them"]), found
+
+
+@pytest.mark.parametrize(("stops", "whole"), [(5, True), (6, False)])
+def test_no_more_than_five_stops_are_explained_the_ones_just_after_a_size_as_well(stops: int, whole: bool) -> None:
+    names = [f"b{n}" for n in range(stops)]
+    lines, passes = _settle_size(), {"a1": A1_PASSES}
+    for name in names:
+        lines += [_line(E + at * MINUTE, name, of="settle", held_back={}, answered=1) for at in (-5, 1)]
+        passes[name] = _passes(E - 5 * MINUTE, E - 5 * MINUTE, E)
+    served = _served_for(_settle_size(), "settle")
+    found, _ = comparison_day.day(lines, "settle", S, E, served, names, size=True, passes=passes)
+    assert found["whole"] is whole and len(found["ended_by_force"]) == stops, found
+
+
+@pytest.mark.parametrize(("next_began", "whole"), [(None, True), (-4, True), (-6, False)])
+def test_an_explained_stop_excuses_nothing_after_the_next_process_started(next_began: int | None, whole: bool) -> None:
+    """Node b's process last reported nine minutes before the size's end, and
+    was explained. A request five minutes before the end is its own unless
+    another process, which was gone before it could report the request, had
+    taken its place by then."""
+    end = SETTLE_SIZE_END
+    lines = [*_settle_size(), _line(end - 14 * MINUTE, "b2", of="settle", held_back={}, answered=1),
+             _line(end - 9 * MINUTE, "b2", of="settle", held_back={}, answered=2)]
+    passes = {"a1": A1_PASSES, "b2": _passes(end - 14 * MINUTE, end - 14 * MINUTE, end - 9 * MINUTE)}
+    if next_began is not None:
+        since = end + next_began * MINUTE
+        # It ended cleanly, before the request where it came before it.
+        last = since + 30_000
+        lines.append(_line(last, "c3", last=1, instance="inst-b2", of="settle", held_back={}))
+        passes["c3"] = _passes(since, since, last, ended=last + 1)
+    served = {**_served_for(_settle_size(), "settle"), "inst-b2": [end - 5 * MINUTE]}
+    found, _ = comparison_day.day(lines, "settle", START, end, served, explained=["b2"], size=True, passes=passes)
+    said = f"instance inst-b2 served at {end - 5 * MINUTE} with no totals line"
+    assert (said in found["first_of_them"]) is not whole, found
+
+
+@pytest.mark.parametrize(("of", "word"), [
+    ("settle", "passed.other"), ("settle", "failed.other"), ("settle", "gap.other"),
+    ("edge_heartbeat", "passed.other"), ("edge_heartbeat", "answered.other"), ("edge_heartbeat", "asked.other"),
+])
+def test_a_word_for_what_a_node_did_not_tell_apart_fails_a_size(of: str, word: str) -> None:
+    """A node counts 64 words, and may have put a wrong end under this one."""
+    lines = [*_settle_size(of=of), _line(START + HOUR, "b2", last=1, of=of, held_back={}, **{word: 1})]
+    found = _read_settle_size(lines, of=of)
+    assert not found["counts"]
+    assert any(f"more {of} words than it counts, {word!r}" in fault for fault in found["first_of_them"]), found
+
+
+def _size(of: str, length: int, served: int = 1000, held: int = 10, **more: Any) -> dict[str, Any]:
+    """A size of that length, as the function reads it."""
+    end = START + length
+    lines = _size_lines(of, end, served, held)
+    passes = {"passes": _passes_for(lines, of)} if of in comparison_day.PASSES else {}
+    found, _ = _judge(lines, of, START, end, _served_for(lines, of, end), size=True, **passes, **more)
+    return found
+
+
+def _size_lines(of: str, end: int, served: int, held: int) -> list[str]:
+    return (_settle_size(answered=served, held=held, end=end, of=of) if of in comparison_day.PASSES
+            else _hb_size_lines(end=end, served_delta=served, held_same_delta=held))
+
+
+def _window(of: str, length: int, *words: str) -> str | None:
+    """Why the command refuses a window, or none. It reads no file before that."""
+    said = io.StringIO()
+    argv = ["--of", of, "--size", *words, "--start", _iso(START), "--end", _iso(START + length), "--served", "no.txt"]
+    with contextlib.redirect_stderr(said), pytest.raises(SystemExit) as refused:
+        comparison_day.main([*argv, "--passes", "no.log"] if of in comparison_day.PASSES else argv)
+    assert refused.value.code == 2
+    told = said.getvalue().rsplit("error: ", 1)[1].strip()
+    return None if "no.txt" in told else told
+
+
+SHORT, LONG, EARLY = (
+    "a size's window is four hours or more", "a size of heartbeats is a day at most", "a tenth with too few has run a day or more")
+
+
+@pytest.mark.parametrize(("of", "length", "tenth", "fault"), [
+    ("settle", 4 * HOUR - 1, False, SHORT), ("heartbeat", 4 * HOUR - 1, False, SHORT),
+    ("settle", 4 * HOUR, False, None), ("heartbeat", 4 * HOUR, False, None),
+    ("settle", 2 * DAY, False, None), ("heartbeat", DAY, False, None), ("heartbeat", DAY + 1, False, LONG),
+    ("settle", DAY - 1, True, EARLY), ("heartbeat", DAY - 1, True, EARLY),
+    ("settle", DAY, True, None), ("heartbeat", DAY, True, None),
+    ("settle", 2 * DAY, True, None), ("heartbeat", DAY + 1, True, LONG),
+    ("edge_heartbeat", 4 * HOUR - 1, False, SHORT), ("edge_heartbeat", 4 * HOUR, False, None),
+    ("edge_heartbeat", 2 * DAY, False, None), ("edge_heartbeat", DAY - 1, True, EARLY),
+    ("edge_heartbeat", 2 * DAY, True, None),
+])
+def test_a_sizes_window(of: str, length: int, tenth: bool, fault: str | None) -> None:
+    """Four hours or more; for step 12's heartbeats a day at most, since a process keeps its
+    held-back ones for 28 hours of admission and a longer size would lose the first
+    of them, while the edge counts its own without their hour; and for a tenth
+    with too few a day or more. The function and the command say the same."""
+    assert _window(of, length, *(["--tenth"] if tenth else [])) == fault
+    if fault is None:
+        found = _size(of, length, tenth=tenth)
+        assert found["whole"] and found["counts"] and found["tenth"] is tenth, found
+        assert (found["served"], found["held_back_compared"]) == (1000, 10)
+    else:
+        with pytest.raises(ValueError, match=re.escape(fault)):
+            _size(of, length, tenth=tenth)
+
+
+@pytest.mark.parametrize("of", ["settle", "heartbeat", "edge_heartbeat"])
+def test_a_tenth_with_too_few_counts_with_a_hundred(of: str) -> None:
+    found = _size(of, DAY, served=100, held=0, tenth=True)
+    assert found["whole"] and found["counts"], found
+    assert (found["served"], found["served_least"]) == (100, 100)
+    assert (found["held_back_compared"], found["held_back_least"]) == (0, 0)
+    assert not _size(of, DAY, served=99, held=0, tenth=True)["counts"]
+    # As any other size it needs the thousand, and the ten of its hundredth.
+    assert not _size(of, DAY, served=100, held=10)["counts"] and not _size(of, DAY, held=0)["counts"]
+
+
+def test_a_wrong_end_fails_a_tenth() -> None:
+    end = START + DAY
+    lines = [*_settle_size(answered=100, held=0, end=end, **{"failed.busy": 1}), _apart(1, "failed.busy", "-", of="settle")]
+    found, _ = _judge(lines, "settle", START, end, _served_for(lines, "settle"), size=True, tenth=True,
+                      passes=_passes_for(lines, "settle"))
+    assert found["whole"] and found["wrong"] == {"failed.busy": 1} and not found["counts"], found
+
+
+def test_only_a_size_is_a_tenth(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(ValueError, match="--tenth is for a size"):
+        comparison_day.day([], "heartbeat", START, START + DAY, {}, tenth=True)
+    with pytest.raises(SystemExit) as refused:
+        comparison_day.main(["--of", "heartbeat", "--tenth", "--start", _iso(START), "--served", "no.txt"])
+    assert refused.value.code == 2 and "--tenth is for a size" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("of", ["settle", "heartbeat", "edge_heartbeat"])
+def test_the_command_reads_a_tenth(of: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    end = START + DAY
+    lines = _size_lines(of, end, 100, 0)
+    log = tmp_path / "totals.log"
+    log.write_text("".join(_gone_on(lines, of, end)), encoding="utf-8")
+    argv = ["--of", of, "--size", "--start", _iso(START), "--end", _iso(end),
+            "--served", str(_write_served(tmp_path / "served.txt", _served_for(lines, of)))]
+    if of in comparison_day.PASSES:
+        passes = tmp_path / "passes.log"
+        passes.write_text("".join(_pass_line(said, seen.began, at, of=of) for said, seen in _passes_for(lines, of).items()
+                                  for at in seen.at), encoding="utf-8")
+        argv += ["--passes", str(passes)]
+    assert comparison_day.main([*argv, "--tenth", str(log)]) == 0
+    assert json.loads(capsys.readouterr().out)["tenth"] is True
+    assert comparison_day.main([*argv, str(log)]) == 1
+    assert json.loads(capsys.readouterr().out)["tenth"] is False
+
+
+@pytest.mark.parametrize(("until", "whole"), [(-5, True), (-11, False)])
+def test_totals_that_go_on_past_a_size_are_not_of_it(until: int, whole: bool) -> None:
+    """What a process leaves unsaid after a size's end is no fault of it, in its
+    totals as in its passes; ten minutes within it are."""
+    lines = [*_settle_size(), _line(SETTLE_SIZE_END + (until - 1) * MINUTE, "b2", of="settle", held_back={}, answered=1),
+             _line(SETTLE_SIZE_END + until * MINUTE, "b2", of="settle", held_back={}, answered=2),
+             _line(SETTLE_SIZE_END + 11 * MINUTE, "b2", of="settle", held_back={}, answered=2)]
+    passes = {"a1": A1_PASSES,
+              "b2": _passes(SETTLE_SIZE_END + (until - 1) * MINUTE, SETTLE_SIZE_END + (until - 1) * MINUTE, SETTLE_SIZE_END + 7 * MINUTE)}
+    served = _served_for(_settle_size(), "settle")
+    found, _ = comparison_day.day(lines, "settle", START, SETTLE_SIZE_END, served, size=True, passes=passes)
+    assert found["whole"] is whole and found["counts"] is whole, found
+    assert any("process b2 has no totals within ten minutes" in fault for fault in found["first_of_them"]) is not whole
+
+
+def _pass_line(
+    process: str = "a1", began: int = 17, at: int = 18, totals: str = '{"passes":3,"added":{"1":3}}', last: int = 0,
+    of: str = "settle",
+) -> str:
+    what = "settle" if of == "settle" else "heartbeat"
+    return (f"2026/12/26 14:00:00 fastpath edge {what} pass total: "
+            f"process={process} started_ms={began} last={last} at_ms={at} totals={totals}\n")
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "\n", "fastpath edge settle pass total: pro\n", _pass_line(began=16), _pass_line("c3", 19), _pass_line(at=22, last=1), _pass_line(totals=""),
+     _pass_line(totals='{"passes":3,"added":{"1":3}'), _pass_line().split("totals=")[0],
+     _pass_line().replace(" settle ", " heartbeat ")],
+    ids=["nothing", "no line", "a name", "another start", "before its start", "another last", "no totals", "cut totals", "cut before totals", "heartbeats"],
+)
+def test_passes_that_are_not_whole_are_no_evidence(text: str) -> None:
+    """A line that was cut off may be the only one of its process."""
+    good = [_pass_line(at=20, last=1), _pass_line(), "\n", _pass_line(at=19), _pass_line("b2", 20, 21)]
+    assert comparison_day.read_passes(good) == {"a1": (17, [20, 18, 19], 20), "b2": (20, [21], None)}
+    with pytest.raises(ValueError, match="passes"):
+        comparison_day.read_passes([text] if not text.strip() else [*good, text])
+
+
+def test_a_size_of_step_11_is_read_from_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lines = _settle_size()
+    log = tmp_path / "settles.log"
+    log.write_text("".join(lines), encoding="utf-8")
+    served = _write_served(tmp_path / "served.txt", _served_for(lines, "settle"))
+    passes = tmp_path / "passes.log"
+    passes.write_text("".join(_pass_line("a1", START - HOUR, at) for at in A1_PASSES.at), encoding="utf-8")
+    words = ["--of", "settle", "--size", "--start", _iso(START), "--end", _iso(SETTLE_SIZE_END),
+             "--served", str(served)]
+    assert comparison_day.main([*words, "--passes", str(passes), str(log)]) == 0
+    found = json.loads(capsys.readouterr().out)
+    assert found["size"] and (found["served"], found["held_back_compared"]) == (1000, 10)
+    passes.write_text(passes.read_text(encoding="utf-8").replace("=a1 ", "=b2 "), encoding="utf-8")
+    assert comparison_day.main([*words, "--passes", str(passes), str(log)]) == 1
+    capsys.readouterr()
+    for wrong in ([*words, str(log)], ["--of", "heartbeat", *words[2:], "--passes", str(passes), str(log)],
+                  ["--of", "settle", "--start", _iso(START), "--served", str(served), str(log)],
+                  ["--of", "edge_heartbeat", "--start", _iso(START), "--served", str(served), str(log)]):
+        with pytest.raises(SystemExit):
+            comparison_day.main(wrong)
+        assert "--passes" in capsys.readouterr().err
+
+
 def test_heartbeat_held_back_is_validated_strictly() -> None:
     """For --of heartbeat, held_back must be valid JSON with whole non-negative
     counts, no duplicate keys, keys of the form <same|differs>@YYYY-MM-DDTHH
@@ -2286,13 +3651,13 @@ def test_heartbeat_held_back_is_validated_strictly() -> None:
     assert any("admission hours" in f for f in found_many["first_of_them"])
 
     # Decreasing held_back between lines is a fault even when totals stay monotonic.
-    end = START + 2 * HOUR
+    end = START + 4 * HOUR
     hour = _hour_at_or_after(START)
     lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10)
     assert f'held_back={{"same@{hour}":10}}' in lines[-2]
     lines[-2] = lines[-2].replace(f'held_back={{"same@{hour}":10}}', f'held_back={{"same@{hour}":9}}')
     parsed_served = _served_for(lines, "heartbeat")
-    dec, _ = comparison_day.day(lines, "heartbeat", START, end, parsed_served, size=True)
+    dec, _ = _judge(lines, "heartbeat", START, end, parsed_served, size=True)
     assert not dec["whole"] and not dec["counts"]
     assert any("counts less held_back" in f for f in dec["first_of_them"])
 
@@ -2301,7 +3666,7 @@ def test_held_back_increment_must_be_bounded_by_totals_increment() -> None:
     """Start with 20 same and no held_back; finish with 20 same, 1,000 more
     heartbeat_marked, and 10 held_back same. Even though cumulative 10 <= 20,
     the held_back increment (10) exceeds the totals increment (0) and must fail."""
-    end = START + 2 * HOUR
+    end = START + 4 * HOUR
     hour = _hour_at_or_after(START)
     hour_ms = comparison_day.milliseconds(hour + ":00:00Z")
     t0 = {"arrived": 20, "same": 20}
@@ -2324,7 +3689,7 @@ def test_held_back_increment_must_be_bounded_by_totals_increment() -> None:
         ),
         raw(end + MINUTE, t1, {f"same@{hour}": 10}),
     ]
-    found, _ = comparison_day.day(lines, "heartbeat", START, end, _served_for(lines, "heartbeat"), size=True)
+    found, _ = _judge(lines, "heartbeat", START, end, _served_for(lines, "heartbeat"), size=True)
     assert not found["whole"] and not found["counts"]
     assert any("exceeds totals increment" in f for f in found["first_of_them"])
 
@@ -2337,7 +3702,7 @@ def test_pre_start_and_post_end_held_back_admission_hours_do_not_count_for_size(
     # START is 2026-12-23T04:26:40Z, so 2026-12-23T04 began before START.
     pre_hour = dt.datetime.fromtimestamp(START // 1000, tz=dt.UTC).strftime("%Y-%m-%dT%H")
     pre_lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10, held_hour=pre_hour)
-    pre_found, _ = comparison_day.day(pre_lines, "heartbeat", START, end, _served_for(pre_lines, "heartbeat"), size=True)
+    pre_found, _ = _judge(pre_lines, "heartbeat", START, end, _served_for(pre_lines, "heartbeat"), size=True)
     assert pre_found["whole"] and not pre_found["counts"]
     assert pre_found["served"] == 1000 and pre_found["held_back_compared"] == 0
 
@@ -2363,7 +3728,7 @@ def test_pre_start_and_post_end_held_back_admission_hours_do_not_count_for_size(
         raw(aligned_end - 30_000, t1, {f"same@{post_hour}": 10}),
         raw(aligned_end + MINUTE, t1, {f"same@{post_hour}": 10}),
     ]
-    post_found, _ = comparison_day.day(
+    post_found, _ = _judge(
         post_lines, "heartbeat", START, aligned_end, _served_for(post_lines, "heartbeat"), size=True,
     )
     assert post_found["whole"] and not post_found["counts"]
@@ -2386,7 +3751,7 @@ def test_boundary_differs_with_lost_log_line_fails_day_and_size() -> None:
     last_line = size_lines[-1]
     assert '"arrived":1063' in last_line
     size_lines[-1] = last_line.replace('"arrived":1063', '"arrived":1064,"differs":1')
-    found_size, _ = comparison_day.day(
+    found_size, _ = _judge(
         size_lines, "heartbeat", START, end, _served_for(size_lines, "heartbeat"), size=True,
     )
     assert not found_size["whole"] and not found_size["counts"]
@@ -2454,13 +3819,13 @@ def test_heartbeat_vocabulary_and_usable_served_evidence_are_required(
 def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """--of heartbeat --size accepts any positive [start, end), requires whole +
-    zero wrong + served >= 1000 + held_back_compared >= 10 after subtracting
-    first.open, and rejects misuse on --of settle or with --earlier/--end."""
+    """--of heartbeat --size accepts [start, end) of four hours to a day, requires
+    whole + zero wrong + served >= 1000 + held_back_compared >= 10 after
+    subtracting first.open, and rejects --earlier and an end before the start."""
     end = START + 6 * HOUR
     lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10)
     served = _served_for(lines, "heartbeat")
-    found, apart = comparison_day.day(lines, "heartbeat", START, end, served, size=True)
+    found, apart = _judge(lines, "heartbeat", START, end, served, size=True)
     assert apart == []
     assert found["size"] is True and found["whole"] is True and found["counts"] is True
     assert found["served"] == 1000 and found["served_least"] == 1000
@@ -2470,38 +3835,36 @@ def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
 
     # One short of served threshold fails.
     short_served = _hb_size_lines(start=START, end=end, served_delta=999, held_same_delta=10)
-    f_short_served, _ = comparison_day.day(short_served, "heartbeat", START, end, _served_for(short_served), size=True)
+    f_short_served, _ = _judge(short_served, "heartbeat", START, end, _served_for(short_served), size=True)
     assert f_short_served["whole"] and not f_short_served["counts"] and f_short_served["served"] == 999
 
     # One short of held_back_compared threshold fails.
     short_held = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=9)
-    f_short_held, _ = comparison_day.day(short_held, "heartbeat", START, end, _served_for(short_held), size=True)
+    f_short_held, _ = _judge(short_held, "heartbeat", START, end, _served_for(short_held), size=True)
     assert f_short_held["whole"] and not f_short_held["counts"] and f_short_held["held_back_compared"] == 9
 
     # Requests in flight at the first in-window line are subtracted from both served and held_back_compared.
     with_open = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10, first_open=1)
-    f_open, _ = comparison_day.day(with_open, "heartbeat", START, end, _served_for(with_open), size=True)
+    f_open, _ = _judge(with_open, "heartbeat", START, end, _served_for(with_open), size=True)
     assert f_open["whole"] and not f_open["counts"]
     assert f_open["served"] == 999 and f_open["held_back_compared"] == 9
 
     # Any wrong word (failed) fails the size even when thresholds are met.
     with_failed = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10, extra_totals={"failed": 1})
-    f_failed, _ = comparison_day.day(with_failed, "heartbeat", START, end, _served_for(with_failed), size=True)
+    f_failed, _ = _judge(with_failed, "heartbeat", START, end, _served_for(with_failed), size=True)
     assert f_failed["whole"] and not f_failed["counts"] and f_failed["wrong"] == {"failed": 1}
 
     # Direct API rejections.
-    with pytest.raises(ValueError, match="--size is only for --of heartbeat"):
-        comparison_day.day(lines, "settle", START, end, served, size=True)
     with pytest.raises(ValueError, match="after its start"):
-        comparison_day.day(lines, "heartbeat", START, START, served, size=True)
+        _judge(lines, "heartbeat", START, START, served, size=True)
     with pytest.raises(ValueError, match="--earlier"):
-        comparison_day.day(lines, "heartbeat", START, end, served, earlier=(1000,), size=True)
+        _judge(lines, "heartbeat", START, end, served, earlier=(1000,), size=True)
 
     # CLI wiring for --size --end and invalid argument combinations.
     log_path = tmp_path / "hb_rules.txt"
     served_path = _write_served(tmp_path / "hb_served.txt", served)
     apart_path = tmp_path / "apart.txt"
-    log_path.write_text("".join(lines), encoding="utf-8")
+    log_path.write_text("".join(_gone_on(lines, "heartbeat", end)), encoding="utf-8")
     start_iso = _iso(START)
     end_iso = _iso(end)
     assert comparison_day.main([
@@ -2513,8 +3876,7 @@ def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
     assert apart_path.read_text(encoding="utf-8") == ""
 
     for bad_argv in (
-        ["--of", "settle", "--size", "--start", start_iso, "--served", str(served_path), str(log_path)],
-        ["--of", "heartbeat", "--start", start_iso, "--end", end_iso, "--served", str(served_path), str(log_path)],
+        ["--of", "heartbeat", "--start", start_iso, "--end", _iso(START + 4 * HOUR - 1), "--served", str(served_path), str(log_path)],
         ["--of", "heartbeat", "--size", "--start", start_iso, "--earlier", "1000", "--served", str(served_path), str(log_path)],
         ["--of", "heartbeat", "--size", "--start", end_iso, "--end", start_iso, "--served", str(served_path), str(log_path)],
     ):
@@ -2562,7 +3924,7 @@ def test_sub_millisecond_failure_at_start_is_not_swallowed_by_baseline(
         *(_line(at, pid, of="heartbeat", same=1200, failed=1) for at in range(s_ms + 5 * MINUTE, day_end, 5 * MINUTE)),
         _line(day_end + MINUTE, pid, of="heartbeat", same=1200, failed=1),
     ]
-    found_day, _ = comparison_day.day(day_lines, "heartbeat", s_ms, day_end, served)
+    found_day, _ = _judge(day_lines, "heartbeat", s_ms, day_end, served)
     assert found_day["whole"] and not found_day["counts"], found_day
     assert found_day["wrong"] == {"failed": 1}
 
@@ -2598,13 +3960,13 @@ def test_sub_millisecond_failure_at_start_is_not_swallowed_by_baseline(
             f'held_back={{"same@{size_hour}":10}}\n'
         ),
     ]
-    found_size, _ = comparison_day.day(size_lines, "heartbeat", s_ms, size_end, served, size=True)
+    found_size, _ = _judge(size_lines, "heartbeat", s_ms, size_end, served, size=True)
     assert found_size["whole"] and not found_size["counts"], found_size
     assert found_size["wrong"] == {"failed": 1}
 
     # 3. Also when no line exists before S, a failure flushed at at_ms=S is not dropped.
     no_pre_lines = day_lines[1:]
-    found_no_pre, _ = comparison_day.day(no_pre_lines, "heartbeat", s_ms, day_end, served)
+    found_no_pre, _ = _judge(no_pre_lines, "heartbeat", s_ms, day_end, served)
     assert found_no_pre["whole"] and not found_no_pre["counts"], found_no_pre
     assert found_no_pre["wrong"] == {"failed": 1}
 
@@ -2616,7 +3978,7 @@ def test_sub_millisecond_failure_at_start_is_not_swallowed_by_baseline(
         *(_line(at, pid, of="heartbeat", same=1200, failed=1) for at in range(s_ms + 5 * MINUTE, day_end, 5 * MINUTE)),
         _line(day_end + MINUTE, pid, of="heartbeat", same=1200, failed=1),
     ]
-    found_pre, _ = comparison_day.day(pre_only_lines, "heartbeat", s_ms, day_end, served)
+    found_pre, _ = _judge(pre_only_lines, "heartbeat", s_ms, day_end, served)
     assert found_pre["whole"] and found_pre["counts"] and found_pre["wrong"] == {}, found_pre
 
 
@@ -2647,7 +4009,7 @@ def test_future_held_back_admission_hour_beyond_clock_skew_is_rejected() -> None
         *(raw(at, t1, {f"same@{hour}": 10}) for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
         raw(end + MINUTE, t1, {f"same@{hour}": 10}),
     ]
-    found_future, _ = comparison_day.day(
+    found_future, _ = _judge(
         future_lines, "heartbeat", START, end, _served_for(future_lines, "heartbeat"), size=True,
     )
     assert not found_future["whole"] and not found_future["counts"]
@@ -2666,7 +4028,7 @@ def test_future_held_back_admission_hour_beyond_clock_skew_is_rejected() -> None
             *(raw(at, t1, {f"same@{hour}": 10}) for at in range(hour_ms + 5 * MINUTE, end, 5 * MINUTE)),
             raw(end + MINUTE, t1, {f"same@{hour}": 10}),
         ]
-        found_b, _ = comparison_day.day(
+        found_b, _ = _judge(
             boundary_lines, "heartbeat", START, end, _served_for(boundary_lines, "heartbeat"), size=True,
         )
         assert found_b["whole"] is expect_whole, offset
@@ -2704,7 +4066,7 @@ def test_comparison_summary_binds_window_and_sorted_apart_sha256(
     log_path = tmp_path / "hb.txt"
     served_path = _write_served(tmp_path / "served.txt", served)
     apart_path = tmp_path / "apart.txt"
-    log_path.write_text("".join(with_apart), encoding="utf-8")
+    log_path.write_text("".join(_gone_on(with_apart, "heartbeat", END)), encoding="utf-8")
 
     code = comparison_day.main([
         "--of", "heartbeat", "--start", _iso(START), "--served", str(served_path),
@@ -2732,7 +4094,7 @@ def test_size_guards_held_back_admission_cutoff_by_clock_skew() -> None:
     # With S at 11:00 UTC, 10 heartbeats from the 11:00 bucket (which can hold
     # a stream admitted at 10:59:45 on a clock 30 seconds fast) earn 0 credit.
     lines_11 = _hb_size_lines(start=s_11, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_11)
-    found_11, _ = comparison_day.day(
+    found_11, _ = _judge(
         lines_11, "heartbeat", s_11, e_17, {"inst-a1": [s_11 + 5 * MINUTE]}, size=True,
     )
     assert found_11["whole"] is True and found_11["counts"] is False
@@ -2752,7 +4114,7 @@ def test_size_guards_held_back_admission_cutoff_by_clock_skew() -> None:
     # 1 ms short of HELD_BACK_CLOCK_SKEW_MS before 11:00 UTC still excludes 11:00.
     s_short = s_11 - comparison_day.HELD_BACK_CLOCK_SKEW_MS + 1
     lines_short = _hb_size_lines(start=s_short, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_11)
-    found_short, _ = comparison_day.day(
+    found_short, _ = _judge(
         lines_short, "heartbeat", s_short, e_17, {"inst-a1": [s_short + 5 * MINUTE]}, size=True,
     )
     assert found_short["whole"] is True and found_short["counts"] is False
@@ -2762,7 +4124,7 @@ def test_size_guards_held_back_admission_cutoff_by_clock_skew() -> None:
     # Exact boundary: S = 11:00 UTC minus HELD_BACK_CLOCK_SKEW_MS includes 11:00.
     s_exact = s_11 - comparison_day.HELD_BACK_CLOCK_SKEW_MS
     lines_exact = _hb_size_lines(start=s_exact, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_11)
-    found_exact, _ = comparison_day.day(
+    found_exact, _ = _judge(
         lines_exact, "heartbeat", s_exact, e_17, {"inst-a1": [s_exact + 5 * MINUTE]}, size=True,
     )
     assert found_exact["whole"] is True and found_exact["counts"] is True
@@ -2771,7 +4133,7 @@ def test_size_guards_held_back_admission_cutoff_by_clock_skew() -> None:
 
     # With S at 11:00 UTC, the 12:00 bucket begins well past the skew guard and counts.
     lines_12 = _hb_size_lines(start=s_11, end=e_17, served_delta=1000, held_same_delta=10, held_hour=hour_12)
-    found_12, _ = comparison_day.day(
+    found_12, _ = _judge(
         lines_12, "heartbeat", s_11, e_17, {"inst-a1": [s_11 + 5 * MINUTE]}, size=True,
     )
     assert found_12["whole"] is True and found_12["counts"] is True
@@ -2848,7 +4210,7 @@ def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
     # CLI exits 1 for the pre-step-12 day.
     log_path = tmp_path / "hb_pre.log"
     served_path = _write_served(tmp_path / "hb_pre.served", _served_for(pre_step12, "heartbeat"))
-    log_path.write_text("".join(pre_step12), encoding="utf-8")
+    log_path.write_text("".join(_gone_on(pre_step12, "heartbeat", END)), encoding="utf-8")
     assert comparison_day.main([
         "--of", "heartbeat", "--start", _iso(START), "--served", str(served_path), str(log_path),
     ]) == 1
@@ -2879,7 +4241,7 @@ def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
         extra_totals={"same": 1000},
     )
     size_served = _served_for(size_lines, "heartbeat")
-    found_size, _ = comparison_day.day(size_lines, "heartbeat", START, END, size_served, size=True)
+    found_size, _ = _judge(size_lines, "heartbeat", START, END, size_served, size=True)
     assert found_size["whole"] is True
     assert found_size["wrong"] == {}
     assert found_size["served"] == 1000
@@ -2888,7 +4250,7 @@ def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
 
     size_log = tmp_path / "hb_size.log"
     size_served_path = _write_served(tmp_path / "hb_size.served", size_served)
-    size_log.write_text("".join(size_lines), encoding="utf-8")
+    size_log.write_text("".join(_gone_on(size_lines, "heartbeat", END)), encoding="utf-8")
     assert comparison_day.main([
         "--of", "heartbeat", "--size", "--start", _iso(START), "--end", _iso(END),
         "--served", str(size_served_path), str(size_log),
@@ -2903,7 +4265,7 @@ def test_heartbeat_marked_is_wrong_before_step_12_and_allowed_in_size_reading(
         had_marked=0, had_held=0, held_hour=hour,
         extra_totals={"same": 1000},
     )
-    found_one_size, _ = comparison_day.day(
+    found_one_size, _ = _judge(
         one_marked_size, "heartbeat", START, END, _served_for(one_marked_size, "heartbeat"), size=True,
     )
     assert found_one_size["whole"] is True

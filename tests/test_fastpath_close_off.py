@@ -1225,6 +1225,31 @@ def test_the_auditor_has_taken_what_there_was_at_the_end() -> None:
     assert late["faults"] == ["no sample after the end is less than the time since it"] and "at" not in late
 
 
+def test_each_regions_auditor_is_read_by_itself() -> None:
+    """A region's settle log is taken by its own auditor alone, so the age of
+    another's says nothing of it, whichever the two are."""
+    def of(subscription: str) -> dict[str, Any]:
+        labels = {"project_id": close_off.AGE_PROJECT, "subscription_id": subscription}
+        return _ages((2, 119), resource={"type": "pubsub_subscription", "labels": labels})
+
+    assert close_off.close_age(of("auditor-us-east4"), end=E, region="us-east4") == close_off.close_age(
+        of("auditor"), end=E, region="us-central1") == close_off.close_age(of("auditor"), end=E)
+    for region, others in (
+        ("us-central1", ("auditor-us-east4", "auditor-us-central1", "stager")),
+        ("us-east4", ("auditor", "auditor-europe-west4", "stager-us-east4")),
+    ):
+        for other in others:
+            with pytest.raises(close_off.Refused, match="not of the auditor's subscription"):
+                close_off.close_age(of(other), end=E, region=region)
+    for wrong in ("", "us-east4 ", "US-EAST4", "us-east4\n", "us", "auditor", "us-east4-b"):
+        with pytest.raises(close_off.Refused, match="not a region"):
+            close_off.close_age(of(f"auditor-{wrong}"), end=E, region=wrong)
+    # The names are the ones that the nodes open.
+    names = (ROOT / "fastpath" / "internal" / "settlelog" / "settlelog.go").read_text(encoding="utf-8")
+    assert f'const FirstRegion = "{close_off.AGE_REGION}"\n' in names
+    assert '[]string{"auditor" + end, "stager" + end}\n' in names and '\treturn "-" + region\n' in names
+
+
 def test_an_age_is_read_only_of_an_answer_that_says_seconds() -> None:
     """Cloud Monitoring says what the values of an answer are. A sample of 2 a
     minute after the end passes as two seconds. Of an answer in minutes it is
@@ -1583,6 +1608,8 @@ def test_the_command_says_what_it_read_and_how_it_ended(
     assert json.loads(capsys.readouterr().out)["at"] == "2026-12-19T22:32:00Z"
     assert close_off.main(["age", "--end", _z(E), "--project", "stage", str(age)]) == 2
     assert "stage" in capsys.readouterr().err
+    assert close_off.main(["age", "--end", _z(E), "--region", "us-east4", str(age)]) == 2
+    assert "auditor-us-east4" in capsys.readouterr().err
     stage_age = tmp_path / "stage-age.json"
     stage_age.write_text(json.dumps(_ages((2, 30), project="stage")), encoding="utf-8")
     assert close_off.main(["age", "--end", _z(E), str(stage_age)]) == 2
@@ -1636,6 +1663,7 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
     assert written == {
         "held.txt", "age.json", "closeoff-1.json", "windows.txt",
         "hb-comparison.json", "apart-auths-1.json", "apart-winners-1.json",
+        "instances.json",  # which instances_left.py reads
     }, written
     apart_written = set(re.findall(rf"--apart ({A_FILE})", runbook))
     assert apart_written == {"apart.txt"}, apart_written
@@ -1853,8 +1881,8 @@ STORE_READS = {
         'commit_version FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} WHERE work_done_at IS '
         'NULL'
         '" \\',
-        "> closeoff-1.json",
-        "python3 scripts/fastpath/close_off.py waiting closeoff-1.json closeoff-1.json",
+        "> closeoff-1.json \\",
+        "&& python3 scripts/fastpath/close_off.py waiting closeoff-1.json closeoff-1.json",
     ],
 }
 
@@ -1875,7 +1903,7 @@ READ_WHOLE = {
         "AND timestamp>=\"2026-12-20T12:00:00Z\"' \\",
         "--project=quill-cloud-proxy --limit=5000 \\",
         "--format='value(timestamp,jsonPayload.MESSAGE)' > windows.txt \\",
-        '&& test "$(wc -l < windows.txt)" -lt 5000 \\',
+        '&& lines=$(wc -l < windows.txt) && test "$lines" -lt 5000 \\',
         "&& python3 scripts/fastpath/close_off.py windows --from 2026-12-20T12:00:00Z \\",
         "--through 2026-12-21T12:31:00Z --day-end 2026-12-21T12:00:00Z windows.txt",
     ]),
@@ -1884,7 +1912,7 @@ READ_WHOLE = {
         'AND textPayload:"metric=settle_held_back"',
         'AND timestamp>="2026-12-21T00:10:00Z" AND timestamp<="2026-12-21T12:00:00Z"\' \\',
         "--project=quill-cloud-proxy --limit=200000 --format='value(textPayload)' > held.txt \\",
-        '&& test "$(wc -l < held.txt)" -lt 200000 \\',
+        '&& lines=$(wc -l < held.txt) && test "$lines" -lt 200000 \\',
         "&& python3 scripts/fastpath/close_off.py held-back --from 2026-12-21T00:10:00Z \\",
         "--to 2026-12-21T12:00:00Z --short 0 held.txt",
     ]),
@@ -1912,27 +1940,33 @@ def test_lines_are_read_whole_or_their_reader_does_not_run(tmp_path: Path, reade
     block = textwrap.dedent(blocks[0])
     assert as_the_shell_reads(blocks[0]) == reviewed
     limits = re.findall(r"--limit=(\d+)", block)
-    held = re.findall(rf'&& test "\$\(wc -l < {re.escape(file)}\)" -lt (\d+) \\\n', block)
+    held = re.findall(rf'&& lines=\$\(wc -l < {re.escape(file)}\) && test "\$lines" -lt (\d+) \\\n', block)
     assert len(limits) == 1 and held == limits, (limits, held)
     limit = int(limits[0])
     # The read, then the count of its lines, then the reader: each only after the one before.
     order = [block.index(part) for part in (
-        "gcloud logging read ", f"> {file} \\\n", f'&& test "$(wc -l < {file})"',
+        "gcloud logging read ", f"> {file} \\\n", f"&& lines=$(wc -l < {file})",
         f"&& python3 scripts/fastpath/close_off.py {reader} ")]
     assert order == sorted(order) and ";" not in block and "||" not in block
     stubs = tmp_path / "bin"
     stubs.mkdir()
     (stubs / "gcloud").write_text('#!/bin/sh\nyes line | head -n "$LINES_OUT"\nexit "$READ_EXIT"\n', encoding="utf-8")
     (stubs / "python3").write_text('#!/bin/sh\necho "$@" > "$RAN"\n', encoding="utf-8")
+    # A count that failed on the way has what it had counted.
+    (stubs / "wc").write_text('#!/bin/sh\nPATH=/usr/bin:/bin wc "$@"\nexit "$COUNT_EXIT"\n', encoding="utf-8")
     for stub in stubs.iterdir():
         stub.chmod(0o755)
-    for lines, code, runs in ((limit - 1, 0, True), (0, 0, True), (limit, 0, False), (limit - 1, 1, False), (0, 1, False)):
-        work = tmp_path / f"{lines}-{code}"
+    for lines, code, count, runs in (
+        (limit - 1, 0, 0, True), (0, 0, 0, True), (limit, 0, 0, False), (limit - 1, 1, 0, False), (0, 1, 0, False),
+        (limit - 1, 0, 1, False),
+    ):
+        work = tmp_path / f"{lines}-{code}-{count}"
         work.mkdir()
         ran = work / "ran"
         done = subprocess.run(  # noqa: S603 - the runbook's own command, with stand-ins on its PATH
             ["bash", "-c", block], cwd=work, capture_output=True, text=True, check=False,  # noqa: S607
             env={"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "LINES_OUT": str(lines), "READ_EXIT": str(code),
+                 "COUNT_EXIT": str(count),
                  "RAN": str(ran)})
         assert ran.exists() is runs, (lines, code, done.stderr)
         assert (done.returncode == 0) is runs, (lines, code, done.returncode)
@@ -2561,16 +2595,19 @@ def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
     # The query is held whole: what an answer left out before it summed or chose is not in the answer.
     assert as_the_shell_reads(ages[0]) == [
         "E=2026-12-21T12:00:00Z",
-        'curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \\',
+        # A login or a clock that fails inside curl's own words would not stop it.
+        "token=$(gcloud auth print-access-token) \\",
+        "&& now=$(python3 -c 'import datetime as d; "
+        "print(d.datetime.now(d.timezone.utc).strftime(\"%Y-%m-%dT%H:%M:%SZ\"))') \\",
+        '&& curl -fsS -G -H "Authorization: Bearer $token" \\',
         f"https://monitoring.googleapis.com/v3/projects/{close_off.AGE_PROJECT}/timeSeries \\",
         "--data-urlencode 'filter=resource.type = \"pubsub_subscription\" AND "
         f'metric.type = "{close_off.AGE_METRIC}" AND resource.labels.project_id = "{close_off.AGE_PROJECT}" AND '
         "resource.labels.subscription_id = \"auditor\"' \\",
         '--data-urlencode "interval.startTime=$E" \\',
-        "--data-urlencode \"interval.endTime=$(python3 -c 'import datetime as d; "
-        "print(d.datetime.now(d.timezone.utc).strftime(\"%Y-%m-%dT%H:%M:%SZ\"))')\" \\",
-        "> age.json",
-        'python3 scripts/fastpath/close_off.py age --end "$E" age.json',
+        '--data-urlencode "interval.endTime=$now" \\',
+        "> age.json \\",
+        '&& python3 scripts/fastpath/close_off.py age --end "$E" age.json',
     ]
     # The routers' totals are read by times of their own, not by how fresh a line is.
     held = [block for block in blocks if "close_off.py held-back" in block]
@@ -3978,9 +4015,10 @@ def test_comparison_day_to_heartbeat_apart_round_trip_blocks_swapped_apart_files
                     f"inst-1 {comparison_day._iso_ms(at)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={at} totals={t1} "
                     f'held_back={{"same@{hour}":10}}\n'
                 )
-        lines.append(
-            f"inst-1 {comparison_day._iso_ms(end_ms + 60_000)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={end_ms + 60_000} totals={t1} "
+        lines.extend(
+            f"inst-1 {comparison_day._iso_ms(after)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={after} totals={t1} "
             f'held_back={{"same@{hour}":10}}\n'
+            for after in (end_ms + 60_000, end_ms + 11 * 60_000)
         )
         lines.append(f"inst-1 fastpath.heartbeat_rules_apart process=a1 end=decided number=1 authorization_id={auth_id} seq=2\n")
         log_f = tmp_path / f"{name}.log"
@@ -6944,9 +6982,10 @@ def test_heartbeat_apart_and_comparison_day_agree_on_fractional_window_boundarie
                 f"inst-1 {comparison_day._iso_ms(at)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={at} totals={t1} "
                 f'held_back={{"same@{hour}":10}}\n'
             )
-    lines.append(
-        f"inst-1 {comparison_day._iso_ms(end_ms + 60_000)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={end_ms + 60_000} totals={t1} "
+    lines.extend(
+        f"inst-1 {comparison_day._iso_ms(after)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={after} totals={t1} "
         f'held_back={{"same@{hour}":10}}\n'
+        for after in (end_ms + 60_000, end_ms + 11 * 60_000)
     )
     log_f = tmp_path / "size.log"
     served_f = tmp_path / "size.served"

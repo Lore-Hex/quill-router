@@ -288,10 +288,10 @@ func TestTheDrainingWritesStoreTheFence(t *testing.T) {
 	}
 }
 
-// scanFor runs ScanExpired at now and returns what it found of ref.
+// scanFor runs ScanExpired for ref's region at now and returns what it found of ref.
 func scanFor(t *testing.T, s *Store, ref LeaseRef, now time.Time) *Expired {
 	t.Helper()
-	found, _, err := s.ScanExpired(context.Background(), now, 100000)
+	found, _, err := s.ScanExpired(context.Background(), readLease(t, s, ref).Region, now, 100000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,9 +407,13 @@ func TestTheFenceIsKeptToTheMicrosecond(t *testing.T) {
 	}
 	// The largest settings §4.5's ratios allow under a week's grace.
 	cfg = testConfig()
-	cfg.Grace, cfg.Skew, cfg.PublishDeadline = MaxSetting, MaxSetting/8, MaxSetting/2
+	cfg.Grace, cfg.Skew, cfg.PublishDeadline = MaxSetting, MaxSkew, MaxSetting-3*MaxSkew
 	if _, err := New(shared, cfg); err != nil {
 		t.Fatalf("settings near a week are refused: %v", err)
+	}
+	cfg.Skew = MaxSkew + time.Microsecond
+	if _, err := New(shared, cfg); err == nil {
+		t.Fatal("a skew that a refill does not wait for is taken")
 	}
 }
 
@@ -631,6 +635,44 @@ func TestFoundLeasesKeepTheMostRecentlyUsed(t *testing.T) {
 	}
 }
 
+// TestScanExpiredFindsARegionsLeasesAlone: another region's expired leases
+// are its own auditors' to fence, and take no place of a page.
+func TestScanExpiredFindsARegionsLeasesAlone(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	here, there := storetest.UniqueID("region"), storetest.UniqueID("region")
+	grant := func(region string) LeaseRef {
+		t.Helper()
+		req := grantOf(seedWorkspace(t, 100), 10)
+		req.Region = region
+		if got, err := s.Grant(ctx, req); err != nil || got.Refused != "" {
+			t.Fatalf("the grant: %+v %v", got, err)
+		}
+		return LeaseRef{req.Workspace, req.LeaseID}
+	}
+	earlier := []LeaseRef{grant(there), grant(there)}
+	own := grant(here)
+	now := readLease(t, s, own).Expiry.Add(testConfig().Skew)
+	scan := func(region string) []LeaseRef {
+		t.Helper()
+		found, _, err := s.ScanExpired(ctx, region, now, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var refs []LeaseRef
+		for _, e := range found {
+			refs = append(refs, e.Ref)
+		}
+		return refs
+	}
+	if got := scan(here); !slices.Equal(got, []LeaseRef{own}) {
+		t.Fatalf("the region's scan: %v, want %v", got, own)
+	}
+	if got := scan(there); !slices.Equal(got, earlier) {
+		t.Fatalf("the other region's scan: %v, want %v", got, earlier)
+	}
+}
+
 // TestScanDrainingPagesARegionsDrainingLeases: in key order, a page at a
 // time, only the region's, and only draining ones.
 func TestScanDrainingPagesARegionsDrainingLeases(t *testing.T) {
@@ -682,5 +724,105 @@ func TestScanDrainingPagesARegionsDrainingLeases(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("the scan: %v, want %v", got, want)
+	}
+}
+
+// setGrantedAt sets tr_lease.granted_at directly with DML so tests can place a
+// lease at any age without waiting or resetting defaulted columns on the
+// emulator.
+func setGrantedAt(t *testing.T, ref LeaseRef, grantedAt spanner.NullTime) {
+	t.Helper()
+	_, err := shared.ReadWriteTransaction(context.Background(), func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		params := ref.params()
+		params["g"] = grantedAt
+		n, err := txn.Update(ctx, spanner.Statement{
+			SQL:    `UPDATE tr_lease SET granted_at = @g WHERE workspace_id = @w AND lease_id = @l`,
+			Params: params,
+		})
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("setGrantedAt matched %d rows for %v", n, ref)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRenewRefusesTooOldLease(t *testing.T) {
+	if MaxLeaseAge != 25*24*time.Hour {
+		t.Fatalf("MaxLeaseAge = %v, want 25 days", MaxLeaseAge)
+	}
+	s := spikeStore(t)
+	ctx := context.Background()
+
+	// Exact microsecond boundary with a fixed transaction clock.
+	fixedNow := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	s.ageNow = func() time.Time { return fixedNow }
+
+	under := grantLease(t, s, 10, 100)
+	setGrantedAt(t, under, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge + time.Microsecond), Valid: true})
+	if got := renewOne(t, s, owner, under); !got.Renewed {
+		t.Fatalf("one microsecond under MaxLeaseAge did not renew: %+v", got)
+	}
+
+	atAge := grantLease(t, s, 10, 100)
+	setGrantedAt(t, atAge, spanner.NullTime{Time: fixedNow.Add(-MaxLeaseAge), Valid: true})
+	beforeAtAge, err := everyRow(atAge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := renewOne(t, s, owner, atAge); got.Renewed || !got.Expiry.IsZero() {
+		t.Fatalf("at MaxLeaseAge renewed: %+v", got)
+	}
+	if after, err := everyRow(atAge); err != nil || after != beforeAtAge {
+		t.Fatalf("refused renewal at MaxLeaseAge changed rows: %v", err)
+	}
+
+	nullGranted := grantLease(t, s, 10, 100)
+	setGrantedAt(t, nullGranted, spanner.NullTime{})
+	beforeNull, err := everyRow(nullGranted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := renewOne(t, s, owner, nullGranted); got.Renewed || !got.Expiry.IsZero() {
+		t.Fatalf("NULL granted_at renewed: %+v", got)
+	}
+	if after, err := everyRow(nullGranted); err != nil || after != beforeNull {
+		t.Fatalf("refused renewal for NULL granted_at changed rows: %v", err)
+	}
+
+	// A batch renews the young lease while refusing the too old and NULL ones.
+	gotBatch, _, err := s.Renew(ctx, owner, []LeaseRef{under, atAge, nullGranted})
+	if err != nil || len(gotBatch) != 3 {
+		t.Fatalf("batch renew: %+v %v", gotBatch, err)
+	}
+	if !gotBatch[0].Renewed || gotBatch[1].Renewed || gotBatch[2].Renewed {
+		t.Fatalf("batch renew outcomes = [%v %v %v], want [true false false]",
+			gotBatch[0].Renewed, gotBatch[1].Renewed, gotBatch[2].Renewed)
+	}
+
+	// Real Spanner CURRENT_TIMESTAMP() without the test clock hook.
+	s.ageNow = nil
+	now := spannerNow(t)
+	young := grantLease(t, s, 10, 100)
+	setGrantedAt(t, young, spanner.NullTime{Time: now.Add(-MaxLeaseAge + time.Hour), Valid: true})
+	if got := renewOne(t, s, owner, young); !got.Renewed {
+		t.Fatalf("24-day-old lease did not renew on Spanner clock: %+v", got)
+	}
+	old := grantLease(t, s, 10, 100)
+	setGrantedAt(t, old, spanner.NullTime{Time: now.Add(-MaxLeaseAge - time.Hour), Valid: true})
+	beforeOld := readLease(t, s, old)
+	if got := renewOne(t, s, owner, old); got.Renewed || readLease(t, s, old) != beforeOld {
+		t.Fatalf("26-day-old lease renewed on Spanner clock: %+v", got)
+	}
+	nullReal := grantLease(t, s, 10, 100)
+	setGrantedAt(t, nullReal, spanner.NullTime{})
+	beforeNullReal := readLease(t, s, nullReal)
+	if got := renewOne(t, s, owner, nullReal); got.Renewed || readLease(t, s, nullReal) != beforeNullReal {
+		t.Fatalf("NULL granted_at lease renewed on Spanner clock: %+v", got)
 	}
 }

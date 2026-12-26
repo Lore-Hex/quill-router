@@ -9,11 +9,11 @@ from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 from functools import lru_cache
-from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import quote
 
+from trusted_router import refreshed_data
 from trusted_router.catalog import FEATHERLESS_QUOTE, MODEL_ENDPOINTS, MODELS, effective_endpoint
 from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.featherless_listing import listing_rates, valid_native
@@ -31,14 +31,14 @@ _DISCOVERY = BoundedSemaphore(2)
 @lru_cache(maxsize=1)
 def directory() -> tuple[str, dict[str, str]]:
     """Exact names from the weekly account inventory, indexed for display and eligibility."""
-    path = Path(__file__).parent / "data/featherless_directory.json"
+    path = refreshed_data.DIRECTORY / "featherless_directory.json"
     snapshot = json.loads(path.read_text(encoding="utf-8"))
     return snapshot["as_of"], {name: name.casefold() for name in snapshot["names"]}
 
 
 @lru_cache(maxsize=1)
 def _regular() -> dict[str, str]:
-    path = Path(__file__).parent / "data/provider_models/featherless.json"
+    path = refreshed_data.PROVIDER_MODELS / "featherless.json"
     return {row["upstream_id"]: row["id"] for row in json.loads(path.read_text())["models"]
             if row.get("upstream_id")}
 

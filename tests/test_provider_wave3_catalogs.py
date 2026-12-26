@@ -35,8 +35,12 @@ from scripts.pricing.providers._direct_openai import (
 )
 from scripts.pricing.refresh import _PRICING_RESULT_PROVIDER_ALIASES, PROVIDER_SLUGS
 from tests import catalog_vehicles
-from tests.provider_holds import provider_fully_on_reviewed_hold, row_taken_down_by_refresh
-from trusted_router import catalog_data, catalog_ingest
+from tests.provider_holds import (
+    assert_still_served,
+    provider_fully_on_reviewed_hold,
+    row_taken_down_by_refresh,
+)
+from trusted_router import catalog_data, catalog_ingest, refreshed_data
 from trusted_router.catalog import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
     MODEL_ENDPOINTS,
@@ -135,6 +139,7 @@ def test_wave3_ready_and_pending_providers_are_fail_closed() -> None:
         assert PROVIDERS[slug].supports_byok is False
 
 
+@pytest.mark.live_catalog
 def test_wave3_manifests_publish_only_canaried_priced_chat_routes() -> None:
     endpoint_providers = {
         endpoint.provider for endpoint in catalog_vehicles.registry_endpoints().values()
@@ -245,6 +250,7 @@ def test_a_route_held_by_a_failed_live_canary_stays_dark(
     assert ("sambanova", "minimax/minimax-m3") in routes()
 
 
+@pytest.mark.live_catalog
 def test_akash_missing_deepseek_route_stays_dark_without_disabling_other_routes() -> None:
     # Direct /models plus an SSE model_not_found response confirmed the removal
     # on September 8. Do not confuse HTTP 200 transport with a working model.
@@ -655,6 +661,7 @@ def test_direct_provider_operator_hold_survives_canary_and_relist(
     assert probed == ["vendor/live"] * 4
 
 
+@pytest.mark.live_catalog
 def test_arcee_operator_holds_match_manifest_and_leave_other_routes_available() -> None:
     holds = arcee.CATALOG.spec.operator_hold_reasons
     assert holds == {
@@ -1306,8 +1313,9 @@ def test_malformed_snapshot_tiers_create_no_catalog_route(
     assert not any(endpoint.model_id == "google/test-tier-model" for endpoint in endpoints.values())
 
 
+@pytest.mark.live_catalog
 def test_every_committed_provider_price_tier_is_structurally_safe() -> None:
-    manifests = Path(__file__).parents[1] / "src/trusted_router/data/provider_models"
+    manifests = refreshed_data.PROVIDER_MODELS
     for path in manifests.glob("*.json"):
         raw = json.loads(path.read_text(encoding="utf-8"))
         for row in raw.get("models", []):
@@ -1324,9 +1332,7 @@ def test_media_fallback_manifests_receive_provider_scoped_expiry() -> None:
     for provider_slug in ("bfl", "decart", "recraft"):
         raw = json.loads(
             (
-                Path(__file__).parents[1]
-                / "src/trusted_router/data/provider_models"
-                / f"{provider_slug}.json"
+                refreshed_data.PROVIDER_MODELS / f"{provider_slug}.json"
             ).read_text(encoding="utf-8")
         )
         deadline = _provider_manifest_valid_until(provider_slug, raw)
@@ -1346,10 +1352,7 @@ def test_media_fallback_manifests_receive_provider_scoped_expiry() -> None:
 def test_decart_serves_lucy_2_5() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert any(
-        endpoint.provider == "decart" and endpoint.model_id == "decart/lucy-2.5"
-        for endpoint in MODEL_ENDPOINTS.values()
-    )
+    assert_still_served("decart/lucy-2.5@decart/prepaid")
 
 
 def test_malformed_media_price_expires_entire_provider_manifest() -> None:

@@ -13,7 +13,6 @@ import os
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -35,6 +34,7 @@ from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from scripts.pricing.model_ids import remember_upstream_id
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 from trusted_router.image_generation import ALIBABA_IMAGES
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 from trusted_router.provider_lifecycle import (
@@ -52,14 +52,10 @@ CACHE_URL = "https://www.alibabacloud.com/help/en/model-studio/context-cache.md"
 FLASH_NATIVE = DEEPSEEK_FLASH_1214.removeprefix("deepseek/")
 FRANKFURT = "https://ws-el6e4bpnggpx7g88.eu-central-1.maas.aliyuncs.com/compatible-mode/v1"
 URL = (os.environ.get("ALIBABA_BASE_URL") or FRANKFURT) + "/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "alibaba.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "alibaba.json"
+# Several older families have hand-verified prices by prompt length in the
+# manifest, while _price() has only the first of them.
+TIERS_KEPT_BY_HAND = True
 
 EXPECTED_MODELS = [
     "z-ai/glm-5.2",
@@ -484,9 +480,7 @@ def _apply_price(row: dict[str, Any], price: ModelPrice) -> None:
         row.pop("cached_input_token_price_per_m", None)
 
     if len(price.tiers) == 1:
-        # Several older Alibaba families have hand-verified context tiers in
-        # the committed manifest while the public source parser currently
-        # exposes only the headline rate. Do not erase those safer tiers.
+        row.pop("price_tiers", None)
         return
     row["price_tiers"] = [
         {

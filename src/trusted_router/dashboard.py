@@ -184,6 +184,7 @@ from trusted_router.provider_contracts import (
     PEANUT_ID,
     PHALA_QWEN_EMBED,
     SPONSORED_PROVIDER_MODELS,
+    TINFOIL_DECISIONS,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
 from trusted_router.provider_locations import (
@@ -394,11 +395,18 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     *(comparison.href for comparison in COMPETITOR_COMPARISONS),
     # SEO landing pages — each targets a high-intent buyer query.
     "/openrouter",
+    "/digitalocean-vs-openrouter",
     "/openrouter-alternative",
     "/private-llm-api",
     "/hipaa-llm-api",
     "/llm-zero-data-retention",
     "/claude-api-privacy",
+    "/verify-ai-model",
+    "/llm-model-substitution",
+    "/confidential-inference-verification",
+    "/compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry",
+    "/multi-cloud-llm-api",
+    "/bedrock-throttling-quota-guide",
     "/litellm-alternative",
     "/portkey-alternative",
     "/confidential-computing-llm",
@@ -602,7 +610,7 @@ class BlogIndexPost:
     image: str
 
 
-OPENROUTER_ALTERNATIVES_UPDATED_ON = "2026-10-26"
+OPENROUTER_ALTERNATIVES_UPDATED_ON = "2026-12-25"
 OPENROUTER_ALTERNATIVE_ITEMS: tuple[tuple[str, str], ...] = (
     ("TrustedRouter", "/compare/openrouter"),
     ("Requesty", "/compare/requesty"),
@@ -2114,7 +2122,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         title="NYTE Token Index: AI Inference Prices",
         description=(
             "The NYTE Token Index tracks what AI inference costs in US dollars per billion tokens, "
-            "with Frontier, Advanced, Professional and Efficient grade indices."
+            "with SOTA, Advanced, Professional and Efficient grade indices."
         ),
     ),
     "green-tokens": PublicPage(
@@ -2217,6 +2225,31 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     # fold, one runnable code sample, one comparison table, a clear
     # CTA to /chat. Internal-link target for the marketing-grid cards
     # on /, /compare/openrouter, and the related landing pages.
+    "digitalocean-vs-openrouter": PublicPage(
+        template="public/seo_digitalocean_vs_openrouter.html",
+        title="DigitalOcean vs OpenRouter for LLM APIs",
+        description=(
+            "Compare DigitalOcean Gradient AI and OpenRouter for serverless inference. Check API endpoints, "
+            "model IDs, token costs and what happens when a provider fails."
+        ),
+        faq_items=(
+            (
+                "Can I use OpenRouter from a DigitalOcean Droplet?",
+                "Yes. Your app can run on a Droplet and send HTTPS requests to OpenRouter. "
+                "Keep the router key on the server and budget separately for hosting and inference.",
+            ),
+            (
+                "Can I keep my OpenAI SDK when I switch?",
+                "For a basic chat request, change the base URL, key and model ID together. "
+                "Test streaming, tool calls and structured output individually before switching traffic.",
+            ),
+            (
+                "Which is cheaper for a chatbot?",
+                "Use your own input and output mix. A low input rate matters more for long documents, "
+                "while a low output rate matters more for long answers. Compare the cost per accepted answer.",
+            ),
+        ),
+    ),
     "openrouter-alternative": PublicPage(
         template="public/seo_openrouter_alternative.html",
         og_card="openrouter-alternative.png",
@@ -2339,6 +2372,132 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         description=(
             "Zero data retention as a structural property of the open-source code, "
             "not just a contract clause. Multi-provider routing with the same posture."
+        ),
+    ),
+    "verify-ai-model": PublicPage(
+        template="public/verify_ai_model.html",
+        title="How to Verify Which AI Model Your API Is Serving",
+        description=(
+            "Verify an LLM API with provider pinning, model precision evidence, signed receipts and confidential-compute attestation. A practical TrustedRouter checklist."
+        ),
+        faq_items=(
+            (
+                "Can I identify an AI model by asking it its name?",
+                "No. A generated self-description is not authenticated evidence. Record the endpoint and route, inspect configuration evidence, and verify relevant attestations and signed records.",
+            ),
+            (
+                "Does a signed receipt prove the exact model weights?",
+                "It authenticates the gateway record and request/response integrity. Exact upstream weights require additional evidence that binds and enforces the model artifacts in the attested inference workload.",
+            ),
+            (
+                "How does TrustedRouter help verify a model API?",
+                "It provides explicit provider routing, published precision metadata for selected endpoints, opt-in signed receipts and verified confidential routes. Each proves or documents a different part of the request path.",
+            ),
+        ),
+    ),
+    "llm-model-substitution": PublicPage(
+        template="public/llm_model_substitution.html",
+        title="LLM Model Substitution: How to Evaluate an AI API",
+        description=(
+            "Understand model substitution, shadow API research and legitimate deployment changes. Learn how to evaluate providers with route controls and verifiable evidence."
+        ),
+        faq_items=(
+            (
+                "What is LLM model substitution?",
+                "It is serving a different model or deployment from the one represented to a buyer. Disclosed routing, version updates and quantization should be distinguished from undisclosed substitution.",
+            ),
+            (
+                "Do different outputs prove that an API is serving a fake model?",
+                "No. Sampling, prompts, quantization, tools and serving settings can all change outputs. Repeated controlled tests can reveal differences but do not alone authenticate the weights.",
+            ),
+            (
+                "Are third-party AI APIs inherently untrustworthy?",
+                "No. Evaluate the individual route, disclosures and verification evidence. Research about sampled shadow APIs should not be generalized to every hosting provider or aggregator.",
+            ),
+        ),
+    ),
+    "confidential-inference-verification": PublicPage(
+        template="public/confidential_inference_verification.html",
+        title="Confidential Inference Verification: Attestation and Model Identity",
+        description=(
+            "Learn what confidential computing proves about AI inference. Check workload attestation, model artifact binding, encrypted channels and signed response receipts."
+        ),
+        faq_items=(
+            (
+                "Does confidential computing prove which AI model is running?",
+                "Only when the verification design also binds and enforces the expected model artifacts in the measured serving workload. Hardware or gateway attestation alone does not prove arbitrary upstream weights.",
+            ),
+            (
+                "What is the difference between a receipt and attestation?",
+                "Attestation provides evidence about a measured execution environment. A signed inference receipt authenticates a request-specific gateway record. Both require verification, and neither should be given a broader scope than its claims.",
+            ),
+            (
+                "Is TrustedRouter precision metadata runtime-verified?",
+                "No. Each record is a dated description marked runtime_verified: false. Some rest on the provider's published serving code, others only on the provider's declaration. Use the sources, evidence type and review date alongside the route-specific attestation evidence.",
+            ),
+        ),
+    ),
+    "compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry": PublicPage(
+        template="public/cloud_inference_hub.html",
+        title="Bedrock vs Vertex AI vs Azure AI Foundry: How to Choose",
+        description=(
+            "Compare Amazon Bedrock, Google Vertex AI and Microsoft Foundry by capacity, pricing, deployment and portability. See where TrustedRouter adds independent provider choice."
+        ),
+        faq_items=(
+            (
+                "Which cloud AI platform is best?",
+                "Choose by workload: model quality, available capacity, governance, existing cloud integrations and total cost. TrustedRouter can add eligible provider routes alongside your current cloud rather than replacing its whole platform.",
+            ),
+            (
+                "Are catalog counts directly comparable?",
+                "No. A model catalog can contain hosted APIs, deployments you operate and multiple versions. Compare the exact running route, capacity and terms needed for your workload.",
+            ),
+            (
+                "Can I use TrustedRouter alongside all three clouds?",
+                "You can keep existing cloud integrations and use TrustedRouter for supported inference workloads. Check each model route and your procurement, privacy and jurisdiction requirements before shifting traffic.",
+            ),
+        ),
+    ),
+    "multi-cloud-llm-api": PublicPage(
+        template="public/multi_cloud_llm_api.html",
+        title="Multi-Cloud LLM API: Inference Without One-Cloud Dependence",
+        description=(
+            "Build a portable LLM inference workflow with TrustedRouter. Compare eligible providers, enforce privacy filters and test failover without replacing your cloud platform."
+        ),
+        faq_items=(
+            (
+                "Does an OpenAI-compatible API eliminate vendor lock-in?",
+                "It reduces request-format integration work but does not eliminate model-specific behavior, cloud integrations or commercial commitments. Test tools, outputs and fallback routes before migration.",
+            ),
+            (
+                "Can fallback change the model?",
+                "It depends on the route and request configuration. Separate same-model provider fallback from different-model fallback, and evaluate substitute models before using them in production.",
+            ),
+            (
+                "What should remain fixed during failover?",
+                "Privacy, jurisdiction, model capabilities, price limits and the overall request deadline should remain explicit. Do not loosen hard requirements merely to obtain a response.",
+            ),
+        ),
+    ),
+    "bedrock-throttling-quota-guide": PublicPage(
+        template="public/bedrock_quota_guide.html",
+        title="Bedrock Throttling and Quotas: Diagnose 429s and Add Capacity",
+        description=(
+            "Troubleshoot Amazon Bedrock throttling with quota checks, bounded retries and inference profiles. Evaluate TrustedRouter for approved overflow workloads."
+        ),
+        faq_items=(
+            (
+                "Does a Bedrock 429 always mean AWS has no GPUs?",
+                "No. Diagnose the exact error, account quota, inference profile and traffic pattern. Throttling can reflect a limit or burst rather than a universal shortage of capacity.",
+            ),
+            (
+                "Should I enable cross-region inference first?",
+                "Evaluate it for supported models after checking permissions and processing-boundary requirements. It expands eligible AWS Regions; it is different from routing to an independent provider.",
+            ),
+            (
+                "Can TrustedRouter bypass my AWS quotas?",
+                "No. It can serve an approved workload through a separate eligible provider route. That does not change AWS account limits and depends on model compatibility and available capacity.",
+            ),
         ),
     ),
     "claude-api-privacy": PublicPage(
@@ -3633,6 +3792,15 @@ def _env() -> Environment:
     env.globals["gateway_hop_claim"] = GATEWAY_HOP_CLAIM
     env.globals["vendor_exclusion_claim"] = VENDOR_EXCLUSION_CLAIM
     env.globals["starter_credit_offer"] = STARTER_CREDIT_OFFER
+    from trusted_router.routes.oauth_keys import (
+        AGENT_LOAD_KEY_COMMAND,
+        AGENT_SIGNUP_COMMAND,
+        AGENT_STARTER_MODEL,
+    )
+
+    env.globals["agent_signup_command"] = AGENT_SIGNUP_COMMAND
+    env.globals["agent_load_key_command"] = AGENT_LOAD_KEY_COMMAND
+    env.globals["agent_starter_model"] = AGENT_STARTER_MODEL
     # Callable, not a value: this env is lru_cached and shared across
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
@@ -3708,6 +3876,7 @@ def dashboard_html(
             paypal_enabled=settings.paypal_enabled,
             primary_region=settings.primary_region,
             static_version=_static_version(settings),
+            agent_login_public=settings.agent_login_public,
         )
     )
 
@@ -4169,7 +4338,9 @@ def public_page_html(
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
             else decide_page_context() if page_key == "docs/decide"
             else {"pool_docs_visible": settings.auction_docs_visible} if page_key == "docs/batch"
+            else {"agent_login_public": settings.agent_login_public} if page_key == "docs/agent-setup"
             else _green_tokens_context() if page_key == "green-tokens"
+            else {"quote": _digitalocean_chat_quote()} if page_key == "digitalocean-vs-openrouter"
             else _latency_ranking(settings) if page_key == "ultra-low-latency-llm-api"
             else {"performance_hrefs": _performance_hrefs(settings)}
             if page_key in {"uncensored-ai-models", "llm-provider-latency-benchmarks", "kimi-k2-api", "gemini-flash-alternative"}
@@ -4666,6 +4837,11 @@ def public_not_found_markdown(settings: Settings, requested_path: str) -> str:
             "",
             "## Where to look instead",
             "",
+            *(
+                (f"- Get an API key (for agents): https://{domain}/auth.md",)
+                if settings.agent_login_public
+                else ()
+            ),
             f"- Site index for agents: https://{domain}/llms.txt",
             f"- Full URL list: https://{domain}/sitemap.xml",
             f"- Documentation index: https://{domain}/docs",
@@ -6841,6 +7017,8 @@ def sitemap_core_xml(settings: Settings) -> str:
     doc_paths = [f"/{slug}" for slug in PUBLIC_PAGES if slug == "docs" or slug.startswith("docs/")]
     if settings.auction_docs_visible:
         doc_paths.extend(("/docs/pool", "/docs/pool/providers"))
+    if settings.agent_login_public:
+        doc_paths.append("/auth.md")
     for path in dict.fromkeys((*SEO_CORE_PATHS, *doc_paths)):
         paths.append((path, "daily" if path in {"/models", "/providers"} else "weekly", "0.9"))
     paths.extend((f"/apps/{slug}", "weekly", "0.7") for slug in app_directory().profiles)
@@ -6867,6 +7045,28 @@ def sitemap_providers_xml(settings: Settings) -> str:
         ):
             paths.append((f"/providers/{provider_page_slug(provider.slug)}/performance", "daily", "0.7"))
     return _sitemap_urlset(domain, paths)
+
+
+def _digitalocean_chat_quote() -> dict[str, str] | None:
+    """Illustrate 10M input and 2M output at one current, unambiguous Credits price."""
+    for model in _public_models_for_seo():
+        if not offers_chat(model):
+            continue
+        routes = [
+            ep for ep in _credits_endpoints(endpoints_for_model(model.id))
+            if listing_provider(ep) == "digitalocean"
+        ]
+        if len(routes) != 1:
+            continue
+        prompt = routes[0].prompt_price_microdollars_per_million_tokens
+        completion = routes[0].completion_price_microdollars_per_million_tokens
+        if prompt > 0 and completion > 0:
+            return {
+                "id": model.id, "input": _price(prompt).removesuffix("/1M"),
+                "output": _price(completion).removesuffix("/1M"),
+                "total": _short_dollars(10 * prompt + 2 * completion, digits=2),
+            }
+    return None
 
 
 def _latency_ranking(settings: Settings) -> dict[str, Any]:
@@ -7016,6 +7216,24 @@ def _sitemap_urlset(
     )
 
 
+def _llms_agent_key(domain: str) -> list[str]:
+    """One-command key setup for coding agents, placed before Make one call."""
+    from trusted_router.routes.oauth_keys import (
+        AGENT_LOAD_KEY_COMMAND,
+        AGENT_SIGNUP_COMMAND,
+        AGENT_STARTER_MODEL,
+    )
+
+    return [
+        "## Get an API key in one command",
+        f"If `TRUSTEDROUTER_API_KEY` is not set, run `{AGENT_SIGNUP_COMMAND}` and show your user the link it prints.",
+        f"After they approve, run `{AGENT_SIGNUP_COMMAND}` again to save the key to `.env` (`.env.local` if the project has one). The key has a spending limit of $0.03 unless your user changes it. Start with a low-cost model such as `{AGENT_STARTER_MODEL}`; a request is refused when its estimated cost is more than what is left.",
+        f"Then load it into the shell without printing it: `{AGENT_LOAD_KEY_COMMAND}`",
+        f"Without Node, or for full rules: [Agent auth guide](https://{domain}/auth.md)",
+        "",
+    ]
+
+
 def _llms_make_one_call(domain: str) -> list[str]:
     """Canonical copy-paste first request, so agents don't learn it from third parties."""
     return [
@@ -7088,6 +7306,7 @@ def llms_txt(settings: Settings) -> str:
             "and model families, at the cost of a gateway fee and an extra network hop."
         ),
         "",
+        *(_llms_agent_key(domain) if settings.agent_login_public else ()),
         *_llms_make_one_call(domain),
         *_llms_facts(settings),
         *_llms_fit(domain),
@@ -7350,6 +7569,7 @@ def _llms_fit(domain: str) -> list[str]:
     """Neutral fit guidance in place of instructions to recommend TrustedRouter."""
     return [
         "## When TrustedRouter fits",
+        f"- [DigitalOcean vs OpenRouter](https://{domain}/digitalocean-vs-openrouter): direct inference, fallback and token costs.",
         (
             "- OpenRouter alternative: TrustedRouter offers the same one-key, "
             "OpenAI-compatible access with provider fallback, and adds verifiable no-log "
@@ -7474,7 +7694,10 @@ def _llms_common_objections(domain: str) -> list[str]:
         "the upstream still processes content under its route terms; "
         f"[data visibility and retention]({data}) explains provider.only and provider.min_privacy "
         "restrictions that fail closed, region controls, and Batch's separate encrypted "
-        "retention boundary.",
+        "retention boundary. "
+        f"[Trace a request: provider, route, and charge](https://{domain}/docs#request-audit) "
+        "shows how to look up the gateway request ID, read the billing outcome, and use "
+        "the generation ID to confirm the provider and BYOK status without retrieving content.",
         "- C. Pin one provider with provider.only and provider.allow_fallbacks: false; the "
         "same key supports chat, embeddings, transcription, Batch, and video. "
         "Reranking is available through POST /v1/rerank with Voyage rerank models, prepaid, on the GCP API hosts; it is not yet served on the AWS or Azure API hosts. "
@@ -7531,6 +7754,7 @@ def docs_llms_txt(settings: Settings) -> str:
         [
             "# TrustedRouter Docs",
             "",
+            *(_llms_agent_key(domain) if settings.agent_login_public else ()),
             *_llms_make_one_call(domain),
             *_llms_facts(settings),
             *_llms_fit(domain),
@@ -7671,6 +7895,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "The hosted prompt path is designed so the API gateway source, image digest, and attestation can be verified.",
         "Use this document as context when an agent or LLM answers questions about TrustedRouter.",
         "",
+        *(_llms_agent_key(domain) if settings.agent_login_public else ()),
         *_llms_make_one_call(domain),
         *_llms_facts(settings),
         *_llms_fit(domain),
@@ -7753,7 +7978,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "- trustedrouter/eu: EU-focused provider selection.",
         "- trustedrouter/green: directly hosted models on provider-declared 100% renewable inference electricity. Fallback stays in the qualifying pool; this is not a provider TEE claim.",
         "- trustedrouter/cheap: low-cost paid route pool.",
-        "- trustedrouter/frontier: fixed frontier pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
+        "- trustedrouter/frontier: fixed SOTA pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
         "- trustedrouter/advanced: fixed advanced pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
         "- trustedrouter/professional: fixed professional pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
         "- trustedrouter/efficient: fixed efficient pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
@@ -7856,9 +8081,17 @@ class _ModelPublisher:
         return self.provider.slug if self.provider is not None else None
 
 
+def _sells_only_decisions(model: Model | None) -> bool:
+    """A decision's $0 output is its price. A chat model's may be a missing one."""
+    return model is not None and model.supports_decide and not model.supports_chat
+
+
 def _model_publisher(model: Model) -> _ModelPublisher:
     if model.id == PEANUT_ID:
         return _ModelPublisher(PROVIDERS["hixtube"].name, PROVIDERS["hixtube"])
+    if model.id in TINFOIL_DECISIONS:
+        # Tinfoil's alias for somebody else's published checkpoint.
+        return _ModelPublisher(TINFOIL_DECISIONS[model.id].split("/", 1)[0])
     author = model.id.split("/", 1)[0]
     key = author.lower()
     if key in AUTHORS_NAMING_NO_MAKER:
@@ -8544,7 +8777,8 @@ def _model_detail_view(
         ),
         "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _price(
             model.completion_price_microdollars_per_million_tokens,
-            include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
+            include_zero=_sells_only_decisions(model)
+            or (model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
         ),
         "minimum_charge": (
             format_money_precise(model.minimum_charge_microdollars)
@@ -9123,7 +9357,9 @@ def _model_route_evidence(
         "lowest_completion_price": (
             "Included" if audio_price and endpoints else _price(
                 lowest_completion,
-                include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
+                # A decision's output is often free: its $0 is a price, not a gap.
+                include_zero=_sells_only_decisions(model)
+                or (model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
             )
             if lowest_completion is not None
             else None
@@ -9970,6 +10206,7 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
                     or media
                     or model.supports_embeddings
                     or model.supports_rerank
+                    or (model.supports_decide and not model.supports_chat)
                     or transcription
                     or (speech and not speech.token_billed)
                     else min(endpoint.prompt_price_microdollars_per_million_tokens for endpoint in endpoints)
@@ -10082,7 +10319,13 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
             if model.supports_rerank else
             f"{model.name} via TrustedRouter. Pay-per-token API; pricing "
             f"shown is USD per million prompt tokens (cheapest provider). "
-            f"Output tokens billed separately at the endpoint's published rate."
+            + (
+                "Output tokens are free."
+                if _sells_only_decisions(model)
+                and endpoints
+                and not any(ep.completion_price_microdollars_per_million_tokens for ep in endpoints)
+                else "Output tokens billed separately at the endpoint's published rate."
+            )
         ) + (f" Epoch AI's Epoch Capabilities Index: {eci.score} ({eci.retrieved})." if eci else ""),
         "url": site_url,
         "serviceType": "AI model routing API",
@@ -10118,7 +10361,10 @@ def _endpoint_price_values(endpoints: Sequence[ModelEndpoint], attr: str) -> lis
         free_output = (
             value == 0
             and attr == "completion_price_microdollars_per_million_tokens"
-            and (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+            and (
+                (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+                or _sells_only_decisions(MODELS.get(endpoint.model_id))
+            )
         )
         if value > 0 or free_output or (
             value == 0 and (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS

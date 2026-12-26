@@ -5,6 +5,7 @@ never writes a list of its own."""
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import runpy
@@ -15,6 +16,7 @@ from typing import Any
 import pytest
 
 from trusted_router.config import Settings
+from trusted_router.services import edge_policy_publisher
 
 ROOT = Path(__file__).resolve().parents[1]
 LISTS = ROOT / "scripts" / "deploy" / "fastpath_lists.sh"
@@ -91,15 +93,18 @@ def test_all_mode_empties_the_pilot_set_and_the_include_list_keeps_its_own() -> 
     assert 'TR_FASTPATH_PILOT_WORKSPACES=""' in LISTS.read_text().splitlines()
     include = values["TR_FASTPATH_ENABLER_INCLUDE"].split(",")
     exclude = values["TR_FASTPATH_PILOT_EXCLUDE"].split(",")
-    assert len(include) == len(set(include)) == 3 and all(include)
+    assert len(include) == len(set(include)) == 4 and all(include)
     assert len(exclude) == len(set(exclude)) and all(exclude)
     # Each probe's workspace by name: one dropped is one all mode covers. A
     # superset passes, so stopping a workspace here needs no edit to this test.
     assert set(exclude) >= {
         "91d7810e-93b2-4c37-b1bd-ba9227585416",  # the Stage D probe's
         "d385c399-b245-4147-a528-0a4f6f170c71",  # the synthetic monitor's
-        "162e441a-5d13-414f-92bd-7c6cd805faa3",  # the async settle pilot probe's
     }
+    # The async settle pilot's probe stopped; its workspace is a test workspace
+    # whose batches the fast path takes, by the include list (its tier rests on
+    # an identity bypass, which only that list lets through).
+    assert "162e441a-5d13-414f-92bd-7c6cd805faa3" in include
     assert not set(include) & set(exclude)
     # A literal of its own: no reference left to a list WS2 emptied.
     assert not any(REFERENCE.fullmatch(line) for line in LISTS.read_text().splitlines())
@@ -140,6 +145,15 @@ def _every_region() -> dict[str, str]:
     return deployed
 
 
+def _every_region_with_the_plan_on() -> dict[str, str]:
+    """As once steps 9 to 14 have all, whichever of the switches is off now: a
+    way back starts from there."""
+    return _every_region() | {f"TR_FASTPATH_{name}": "true" for name in (
+        "FULL_RECORD", "HEARTBEAT_FIELDS", "HEARTBEAT_RULES", "MARKED_SETTLES", "SETTLE_FOLLOWUPS",
+        "MARKED_HEARTBEATS", "EDGE_SETTLES", "EDGE_HEARTBEATS",
+    )} | {f"TR_FASTPATH_EDGE_{of}_PERCENT": "100" for of in ("SETTLE", "HEARTBEAT")}
+
+
 def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest.MonkeyPatch) -> None:
     """The switches that a mark needs are on in every region, literals, whoever is
     marked, and together with the lists they are settings that a router starts with:
@@ -167,15 +181,15 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
         "TR_FASTPATH_MARKED_HEARTBEATS",
     ):
         assert deployed[name] == "true", name
-    # Step 10: the edge prices marked settles beside Python, and answers none
-    # until step 11 names whose.
+    # Step 11: the edge prices marked settles beside Python, and answers those of
+    # a tenth of the workspaces, none of them by name.
     assert deployed["TR_FASTPATH_EDGE_SETTLES"] == "true"
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "10"
     assert "TR_FASTPATH_EDGE_SETTLE_WORKSPACES" not in deployed
-    assert "TR_FASTPATH_EDGE_SETTLE_PERCENT" not in deployed
     # Nor anywhere else in the script, in any quoting or case.
     uncommented = "\n".join(
         line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
-    assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_(?:WORKSPACES|PERCENT)", uncommented, re.I)
+    assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_WORKSPACES", uncommented, re.I)
     # Step 13: the same of second-marked heartbeats, whose answers wait for step 14.
     assert deployed["TR_FASTPATH_EDGE_HEARTBEATS"] == "true"
     assert not re.findall(r"TR_FASTPATH_EDGE_HEARTBEAT_(?:WORKSPACES|PERCENT)", uncommented, re.I)
@@ -210,7 +224,7 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert settings.fastpath_marked_settles and settings.fastpath_settle_followups
     assert settings.fastpath_heartbeat_rules and settings.fastpath_marked_heartbeats
     assert settings.fastpath_edge_settles and settings.async_settle_admission_enabled
-    assert not settings.fastpath_edge_settle_workspace_ids and settings.fastpath_edge_settle_percent == 0
+    assert not settings.fastpath_edge_settle_workspace_ids and settings.fastpath_edge_settle_percent == 10
     assert settings.fastpath_edge_heartbeats
     assert not settings.fastpath_edge_heartbeat_workspace_ids and settings.fastpath_edge_heartbeat_percent == 0
     assert str(settings.fastpath_settle_mark_percent) == lists["TR_FASTPATH_SETTLE_MARK_PERCENT"]
@@ -225,6 +239,48 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
         assert settings.fastpath_covers(workspace)
     for workspace in settings.fastpath_heartbeat_mark_workspace_ids:
         assert settings.fastpath_covers(workspace) and settings.fastpath_marks_settles_of(workspace)
+    # Step 11's sizes are a change of one line, and a router with it starts
+    # (docs/runbooks/fastpath-deploy.md, "Answering settles").
+    for percent in (10, 50, 100):
+        monkeypatch.setenv("TR_FASTPATH_EDGE_SETTLE_PERCENT", str(percent))
+        sized = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+        assert sized.fastpath_edge_settle_percent == percent and not sized.fastpath_edge_settle_workspace_ids
+
+
+@pytest.mark.parametrize("percent", [10, 50, 100])
+def test_a_size_of_step_14_is_published_with_the_settings_that_a_deploy_gives(
+    monkeypatch: pytest.MonkeyPatch, percent: int,
+) -> None:
+    """The publisher withholds the heartbeats' answers under some settings. Each
+    that it looks at is taken as rollout.sh gives it to every region, or else is
+    the default, and none of them is one that withholds: a size would then answer
+    nothing, with nothing to show for it."""
+    for name in list(os.environ):
+        if name.upper().startswith("TR_"):
+            monkeypatch.delenv(name)
+    looked_at = {f"TR_{field.upper()}" for field in re.findall(
+        r"settings\.(\w+)", inspect.getsource(edge_policy_publisher.edge_heartbeats))}
+    assert {"TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS"} < looked_at
+    script = "\n".join(
+        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
+    given = re.findall(r'"(TR_[A-Z0-9_]+)=([^"$`]*)"', script)
+    for name in looked_at:
+        # A literal, given once, or the default.
+        assert len(re.findall(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", script)) == len(
+            [value for key, value in given if key == name]) <= 1, name
+    for name, value in _every_region_with_the_plan_on().items():
+        monkeypatch.setenv(name, value)
+    for name, value in given:
+        if name in looked_at:
+            monkeypatch.setenv(name, value)
+    for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
+        monkeypatch.setenv(name, "true")
+    for of in ("SETTLE", "HEARTBEAT"):
+        monkeypatch.setenv(f"TR_FASTPATH_{of}_MARK_PERCENT", "100")
+    monkeypatch.setenv("TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", str(percent))
+    settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+    assert edge_policy_publisher.edge_heartbeats(settings) == {
+        "fastpath_edge_heartbeats": {"answer_percent": percent}}
 
 
 @pytest.mark.parametrize(
@@ -248,8 +304,14 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
     for name in list(os.environ):
         if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
             monkeypatch.delenv(name)
-    for name, value in _every_region().items():
-        monkeypatch.setenv(name, "false" if name in off else value)
+    # Steps 11 and 14 have stops of their own, which are no "false".
+    stopped = {f"TR_FASTPATH_EDGE_{of}_{what}": value for of in ("SETTLE", "HEARTBEAT")
+               for what, value in (("PERCENT", "0"), ("WORKSPACES", ""))}
+    for of in ("SETTLE", "HEARTBEAT"):
+        its = {name for name in stopped if of in name}
+        assert its < off or off.isdisjoint(its)
+    for name, value in _every_region_with_the_plan_on().items():
+        monkeypatch.setenv(name, stopped.get(name, "false") if name in off else value)
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
         monkeypatch.setenv(name, "true")
     for mark in marks:
@@ -265,6 +327,37 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
         with pytest.raises(ValueError, match="require fastpath_"):
             start()
         monkeypatch.setenv(name, "false")
+
+
+def test_stopping_the_settle_marks_stops_the_heartbeats_with_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whatever is marked when it is done in a hurry, a router starts with what
+    the runbook says to set."""
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    [text] = re.findall(r"^To stop, set (`TR_FASTPATH_SETTLE_MARK_WORKSPACES`.*?), in `scripts/deploy/fastpath_lists\.sh`",
+                        runbook, re.M | re.S)
+    stopped = {name: value for names, value in re.findall(r'(.*?)\sto\s`"(\d*)"`', text, re.S)
+               for name in re.findall(r"`(TR_\w+)`", names)}
+    assert stopped == {f"TR_FASTPATH_{of}_MARK_{what}": value for of in ("SETTLE", "HEARTBEAT")
+                       for what, value in (("WORKSPACES", ""), ("PERCENT", "0"))}
+    for name in list(os.environ):
+        if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
+            monkeypatch.delenv(name)
+    for name, value in _every_region_with_the_plan_on().items():
+        monkeypatch.setenv(name, value)
+    for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
+        monkeypatch.setenv(name, "true")
+    marked = {"TR_FASTPATH_SETTLE_MARK_WORKSPACES": "", "TR_FASTPATH_SETTLE_MARK_PERCENT": "100",
+              "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "", "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100"}
+
+    def start(values: dict[str, str]) -> None:
+        for name, value in values.items():
+            monkeypatch.setenv(name, value)
+        Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+
+    start(marked)
+    start(stopped)
+    with pytest.raises(ValueError, match="requires fastpath_settle_mark_percent of 100"):
+        start({**stopped, "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100"})
 
 
 def test_the_deployed_marks_are_in_the_one_spelling_that_the_worker_copies() -> None:

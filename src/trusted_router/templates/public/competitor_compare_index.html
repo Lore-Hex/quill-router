@@ -11,6 +11,7 @@
   </div>
   <div class="panel-body">
     <p class="lead">A hosted marketplace, a self-hosted proxy, a cloud model platform, and an intelligent selector solve different problems. These comparisons use official product sources and separate documented facts from TrustedRouter's own architecture.</p>
+    <p>Choosing a hosted API? <a href="/openrouter-alternative">Compare OpenRouter alternatives by price and privacy</a> or see <a href="/digitalocean-vs-openrouter">DigitalOcean vs OpenRouter</a> for direct inference and provider fallback.</p>
     <div class="public-proof-strip">
       <div><strong>{{ comparison_count }}</strong><span>gateway comparisons</span></div>
       <div><strong>{{ category_count }}</strong><span>architecture categories</span></div>
@@ -19,6 +20,8 @@
     </div>
   </div>
 </section>
+
+{% include "public/_cloud_comparison_links.html" %}
 
 {% for category, comparisons in comparisons_by_category %}
 <section class="panel" aria-labelledby="comparison-category-{{ loop.index }}">

@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "abliteration"
 BASE_URL = "https://api.abliteration.ai/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/abliteration.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "abliteration.json"
 MANIFEST_STALE_FALLBACK = True
 
 

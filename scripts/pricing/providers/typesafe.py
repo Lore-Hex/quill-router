@@ -41,11 +41,11 @@ import json
 import re
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 
 import httpx
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
+from trusted_router import refreshed_data
 
 SLUG = "typesafe"
 URL = "https://docs.typesafe.ai/models.md"
@@ -53,9 +53,7 @@ EXPECTED_MODELS = ["typesafe-ai/jev"]
 # The upstream id the catalog sends to TypeSafe for this model. The price that
 # matters is the price of whatever THIS names, so the page must say what it is.
 UPSTREAM_ALIAS = "jev-latest"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/typesafe.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "typesafe.json"
 # Fixed-shape input-only rows are not comparable with chat token prices.
 INCLUDE_IN_PRICE_INDEX = False
 

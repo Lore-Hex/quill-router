@@ -7,6 +7,7 @@ from datetime import date
 import pytest
 
 from tests.fixture_routes import bypass_catalog_caches
+from tests.provider_holds import assert_provider_still_serves
 from trusted_router import provider_precision
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, model_to_openrouter_shape
 from trusted_router.catalog_data import Model, ModelEndpoint
@@ -55,14 +56,18 @@ def _serve_reviewed_routes(monkeypatch, model_id: str) -> None:
     bypass_catalog_caches(monkeypatch)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("record", _records(), ids=lambda r: f"{r.provider}/{r.model_id}")
-def test_reviewed_precision_exactly_matches_catalog_and_has_pinned_sources(record) -> None:
-    # A reviewed route the catalog serves carries exactly the reviewed upstream
-    # ID; one its provider no longer lists is simply not in the catalog.
+def test_a_reviewed_route_on_sale_carries_the_reviewed_upstream_id(record) -> None:
+    # One its provider no longer lists is simply not in the catalog.
     endpoint = _endpoint(record.provider, record.model_id)
     if endpoint is not None:
         assert endpoint.upstream_id == record.upstream_id
         assert endpoint_precision(endpoint) == record
+
+
+@pytest.mark.parametrize("record", _records(), ids=lambda r: f"{r.provider}/{r.model_id}")
+def test_reviewed_precision_is_exact_and_has_pinned_sources(record) -> None:
     assert endpoint_precision(_reviewed_endpoint(record.provider, record.model_id)) == record
     assert record.reviewed_on >= date(2026, 9, 27)
     assert record.runtime_verified is False
@@ -86,8 +91,10 @@ def test_reviewed_route_is_still_served(record) -> None:
         pytest.skip(f"{record.provider}/{record.model_id} is on a reviewed hold")
     # A route past its scheduled retirement (Tinfoil's kimi-k3 on 2026-11-12)
     # must be gone; the reviewed record stays as the history of what it served.
-    retired = provider_model_retired(record.provider, record.model_id, record.upstream_id)
-    assert (_endpoint(record.provider, record.model_id) is not None) is not retired
+    if provider_model_retired(record.provider, record.model_id, record.upstream_id):
+        assert _endpoint(record.provider, record.model_id) is None
+    else:
+        assert_provider_still_serves(record.model_id, record.provider)
 
 
 def test_provider_and_weight_precision_are_not_inferred_from_model_name_or_tee() -> None:

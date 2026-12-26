@@ -1027,6 +1027,7 @@ def test_revenue_loop_docs_define_google_sheet_and_interview_rules() -> None:
     assert "opt_out" in sheet_csv
 
 
+@pytest.mark.live_catalog
 def test_media_catalog_prices_match_provider_and_model_pages(client: TestClient) -> None:
     from trusted_router.catalog import MODELS
     from trusted_router.model_kinds import media_price

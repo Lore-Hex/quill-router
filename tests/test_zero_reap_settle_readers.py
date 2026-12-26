@@ -32,6 +32,7 @@ from tests.fakes.spanner import (
     _ParamTypes,
     make_fake_store,
 )
+from tests.patience import HANG, HOLD
 from tests.test_async_settle_handler import NOW as ASYNC_NOW
 from tests.test_async_settle_handler import _drain_async, call, prepare, row_for
 from tests.test_async_settle_memory import Clock, ParkedThread, writer_clock
@@ -3782,56 +3783,6 @@ def test_marked_older_wire_settle_records_exactly_one_shape_count(
     assert fresh_settles.pending() == {expected_sig: 3}
 
 
-def test_marked_older_wire_settle_guards_booking_capture_and_price_diagnostics(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A marked older-wire zero-reap settle must skip booking-side capture and
-    price diagnostics before _settled_replay_response runs its single replay
-    capture."""
-    from trusted_router.services import async_settle_shadow
-
-    env = _setup_env(monkeypatch)
-    env.cfg._async_settle_shadow_workspace_ids = frozenset({env.auth.workspace_id})
-    env.mark_settled(mark=True, terminal_at=None)
-
-    v2_replays: list[bool] = []
-    price_booking_flags: list[bool] = []
-
-    def spy_v2_capture(
-        settings: Any,
-        authorization: Any,
-        body: Any,
-        endpoint: Any,
-        snapshot: Any,
-        *,
-        replay: bool,
-    ) -> None:
-        v2_replays.append(replay)
-
-    def spy_capture_prices(
-        authorization: Any,
-        endpoint: Any,
-        snapshot: Any,
-        endpoints: Any,
-        *,
-        prices_match_booking: bool = True,
-    ) -> None:
-        price_booking_flags.append(prices_match_booking)
-
-    monkeypatch.setattr(gateway, "_v2_capture_hook", spy_v2_capture)
-    monkeypatch.setattr(async_settle_shadow, "capture_prices", spy_capture_prices)
-
-    res = env.run_path("older")
-    assert res["finalization_outcome"] == "refunded" and res["cost_microdollars"] == 0
-    assert v2_replays == [True]
-    assert price_booking_flags == [False]
-
-    replay_res = env.run_path("older")
-    assert replay_res["finalization_outcome"] == "refunded" and replay_res["cost_microdollars"] == 0
-    assert v2_replays == [True, True]
-    assert price_booking_flags == [False, False]
-
-
 def test_resolve_duplicate_reads_authorization_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4203,7 +4154,7 @@ def test_expired_drain_worker_does_not_record_abandoned_async_intent(
     def pause_before_record(self: Any, authorization_id: str, *args: Any, **kwargs: Any) -> Any:
         if authorization_id == env.auth.id and not paused_before_record.is_set():
             paused_before_record.set()
-            assert resume_worker_a.wait(timeout=15)
+            assert resume_worker_a.wait(timeout=HOLD)
         return orig_record(self, authorization_id, *args, **kwargs)
 
     def run_worker_a() -> tuple[int, str, int]:
@@ -4229,7 +4180,7 @@ def test_expired_drain_worker_does_not_record_abandoned_async_intent(
         patch.setattr(storage_gcp.SpannerStore, "typed_record_zero_reap_settle", pause_before_record)
         future_a = pool.submit(run_worker_a)
         try:
-            assert paused_before_record.wait(timeout=15)
+            assert paused_before_record.wait(timeout=HANG)
             # 4. Worker A's lease expires; Worker B claims the row and marks it dead.
             env.db.settle_outbox[(env.auth.id, "settle")].update(
                 leased_until="2020-01-01T00:00:00Z",
@@ -4259,7 +4210,7 @@ def test_expired_drain_worker_does_not_record_abandoned_async_intent(
         finally:
             # 6. Worker A resumes.
             resume_worker_a.set()
-        claimed_count, outcome, recovered = future_a.result(timeout=15)
+        claimed_count, outcome, recovered = future_a.result(timeout=HANG)
 
     assert claimed_count == 1
     assert outcome == ApplyOutcome.ERROR
@@ -4394,7 +4345,7 @@ def test_zero_reap_concurrent_older_wire_refresh_records_corrected_tokens(
                 else:
                     is_initial = False
             if is_initial:
-                assert mark_committed.wait(timeout=15)
+                assert mark_committed.wait(timeout=HOLD)
         return auth
 
     def coordinated_enqueue(
@@ -4408,14 +4359,14 @@ def test_zero_reap_concurrent_older_wire_refresh_records_corrected_tokens(
             outcome = orig_enqueue(self, row, *args, **kwargs)
             assert outcome == storage_gcp_settle_outbox.ENQ_INSERTED
             a_enqueued.set()
-            assert resume_a.wait(timeout=15)
+            assert resume_a.wait(timeout=HOLD)
             return outcome
         if row.authorization_id == env.auth.id and tokens == 40:
-            assert a_enqueued.wait(timeout=15)
+            assert a_enqueued.wait(timeout=HANG)
             outcome = orig_enqueue(self, row, *args, **kwargs)
             assert outcome == storage_gcp_settle_outbox.ENQ_REFRESHED
             b_refreshed.set()
-            assert resume_b.wait(timeout=15)
+            assert resume_b.wait(timeout=HOLD)
             return outcome
         return orig_enqueue(self, row, *args, **kwargs)
 
@@ -4432,18 +4383,18 @@ def test_zero_reap_concurrent_older_wire_refresh_records_corrected_tokens(
             gateway._settle_gateway_with_admission_sync, body_forty, settings=env.cfg,
         )
         try:
-            assert both_read_open.wait(timeout=15)
+            assert both_read_open.wait(timeout=HANG)
             env.mark_settled(mark=True, terminal_at=None)
             mark_committed.set()
-            assert b_refreshed.wait(timeout=15)
+            assert b_refreshed.wait(timeout=HANG)
             # Durable intent holds 40 tokens immediately before A records.
             durable = outbox.get(env.auth.id, "settle")
             assert durable is not None and durable.status == "pending"
             assert json.loads(durable.settle_body or "{}")["actual_output_tokens"] == 40
             resume_a.set()
-            data_a = fut_a.result(timeout=15)["data"]
+            data_a = fut_a.result(timeout=HANG)["data"]
             resume_b.set()
-            data_b = fut_b.result(timeout=15)["data"]
+            data_b = fut_b.result(timeout=HANG)["data"]
         finally:
             mark_committed.set()
             a_enqueued.set()
@@ -7877,8 +7828,8 @@ def test_aged_leased_settle_genuinely_unresolved_preserves_three_hour_policy(
     answer: str,
 ) -> None:
     """Must-fix 1 control: an 11,000 s leased settle with no zero-reap mark
-    still exhausts its eighth attempt to dead (with exhausted-retries alert)
-    and reports finish_unconfirmed on sync completion."""
+    keeps its seven attempts under the over-three-hours note, and a synchronous
+    completion answers finish_unconfirmed."""
     import logging
 
     env = _setup_env(monkeypatch)
@@ -7905,10 +7856,11 @@ def test_aged_leased_settle_genuinely_unresolved_preserves_three_hour_policy(
 
     stored = SpannerSettleOutbox(env.db, _ParamTypes, async_fence=True).get(env.auth.id, "settle")
     assert stored is not None
-    assert stored.status == "dead"
-    assert stored.attempts == 8
-    assert len(alerts) == 1
-    assert alerts[0][1]["fingerprint"] == ["settle-outbox", "exhausted-retries"]
+    assert stored.status == "pending"
+    assert stored.attempts == 7
+    assert stored.lease_owner is None
+    assert stored.last_error == "fast path undecided for over three hours"
+    assert alerts == []
 
 
 @pytest.mark.parametrize("answer", ["recorded", "failed"])

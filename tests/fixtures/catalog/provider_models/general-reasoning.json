@@ -1,0 +1,35 @@
+{
+  "provider": "general-reasoning",
+  "models": [
+    {
+      "display_name": "Relic Y2K 20B Chat",
+      "title": "relic-y2k-20b-chat",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "general-reasoning/relic-y2k-20b-chat",
+      "upstream_id": "relic-y2k-20b-chat",
+      "supported_features": [
+        "chat",
+        "completion"
+      ],
+      "context_length": 131072,
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 300000
+    }
+  ],
+  "source": "https://api.gr.inc/v1/models",
+  "pricing_source": "https://www.gr.inc/releases/relic",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 1
+}

@@ -23,6 +23,7 @@ from trustedrouter import AsyncTrustedRouter
 
 from tests.fixture_routes import serve_on_fixture_route
 from tests.loop_clock import skip_waits
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import (
     CHEAP_MODEL_ID,
     E2E_MODEL_ID,
@@ -3641,6 +3642,7 @@ async def test_image_generation_job_confirms_a_text_only_response(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.live_catalog
 @pytest.mark.catalog_as_built
 def test_rotation_candidates_cover_credits_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
     from trusted_router.catalog import _PROVIDER_DEPRECATED_UPSTREAM_MODELS
@@ -3689,17 +3691,19 @@ def test_rotation_candidates_cover_the_routes_we_probe() -> None:
     # Both a snapshot provider and a supplemental-manifest provider are reachable.
     assert "openai" in pool
     assert "novita" in pool
-    assert "moonshotai/kimi-k2.7-code" in pool.get("kimi", [])
-    assert "moonshotai/kimi-k2.7-code-highspeed" in pool.get("kimi", [])
-    assert "z-ai/glm-5.3" in pool.get("tinfoil", [])
-    assert "z-ai/glm-5.3-flash" in pool.get("fireworks", [])
-    assert "z-ai/glm-5.3-fast" in pool.get("fireworks", [])
+    probed = [
+        ("moonshotai/kimi-k2.7-code", "kimi"), ("moonshotai/kimi-k2.7-code-highspeed", "kimi"),
+        ("z-ai/glm-5.3", "tinfoil"), ("google/gemma-4-31b-it", "tinfoil"),
+        ("z-ai/glm-5.3-flash", "fireworks"), ("z-ai/glm-5.3-fast", "fireworks"),
+    ]
     # A provider on a reviewed hold is not probed at all.
     if "wandb" in PREPAID_PROVIDER_HOLD_REASONS:
         assert "wandb" not in pool
     else:
-        assert "z-ai/glm-5.3-flash" in pool.get("wandb", [])
-    assert "google/gemma-4-31b-it" in pool.get("tinfoil", [])
+        probed.append(("z-ai/glm-5.3-flash", "wandb"))
+    for model_id, provider in probed:
+        if assert_still_served(f"{model_id}@{provider}/prepaid"):
+            assert model_id in pool.get(provider, []), (model_id, provider)
 
 
 def test_choose_rotation_target_two_stage_pick() -> None:
@@ -6847,3 +6851,11 @@ async def test_scheduled_worker_accepts_the_mode_off_answer(
     # token is a failed run.
     assert wrong_token is False
     assert "remediator check failed:" in output.err
+
+
+def test_daily_history_is_the_status_pages_daily_list_for_the_router_core(monkeypatch) -> None:
+    from trusted_router.synthetic import status
+
+    days = [{"date": "2026-12-24", "uptime_percent": 99.9}]
+    monkeypatch.setattr(status, "status_snapshot", lambda samples, *, rollups: {"daily": days, "monthly": []})
+    assert history_payload([], "daily") == {"window": "daily", "scope": status.ROUTER_CORE_SLO_ID, "data": days}

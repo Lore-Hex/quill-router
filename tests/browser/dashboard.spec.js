@@ -175,7 +175,11 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
     window.ethereum = {
       request: async ({ method }) => {
         if (method === "eth_requestAccounts") return [walletAddress];
-        if (method === "personal_sign") return "0xsigned";
+        if (method === "personal_sign") {
+          // When, on the page's own clock. It outlives the page, which leaves for /signed-in.
+          sessionStorage.setItem("signature asked at", new Date().toISOString());
+          return "0xsigned";
+        }
         throw new Error(`unexpected ethereum method ${method}`);
       },
     };
@@ -228,8 +232,6 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
 // have run for a minute. Clicking MetaMask is the one thing that loads it, which
 // also proves the counter below would have seen a load.
 test("only choosing MetaMask contacts Cloudflare, even with the wallet check on", async ({ page }) => {
-  // Many pages and a minute of timers per step: give it room on a busy machine.
-  test.setTimeout(90_000);
   const address = "0x7777777777777777777777777777777777777777";
   const fakeTurnstile = `
     window.turnstile = {
@@ -288,9 +290,9 @@ test("only choosing MetaMask contacts Cloudflare, even with the wallet check on"
 
   await page.goto("/?reason=signin");
   await metamask.click();
-  await expect.poll(() => seen.scriptLoads.length, { timeout: 15_000 }).toBe(1);
+  await expect.poll(() => seen.scriptLoads.length).toBe(1);
   await page.clock.runFor(1_000);
-  await expect(page).toHaveURL(/\/signed-in$/, { timeout: 15_000 });
+  await expect(page).toHaveURL(/\/signed-in$/);
   expect(seen.scriptLoads).toEqual(["https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"]);
   expect(seen.challengeBodies).toEqual([{ address }]);
 });
@@ -348,16 +350,20 @@ test("a failed Turnstile check sends no token", async ({ page }) => {
 });
 
 test("a stalled Turnstile script holds a sign-in for at most ten seconds", async ({ page }) => {
-  test.setTimeout(30_000);
   const address = "0x6666666666666666666666666666666666666666";
+  await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
   const seen = await walletWithHumanCheck(page, address, "stall");
-  const started = Date.now();
-  await page.getByRole("button", { name: /MetaMask/ }).click();
+  const metamask = page.getByRole("button", { name: /MetaMask/ });
+  await expect(metamask).toBeVisible();
+  await page.clock.pauseAt(new Date("2026-01-01T01:00:00Z"));
+  await metamask.click();
+  // Its wait starts with the script's request; from here only this test moves the clock.
+  await expect.poll(() => seen.scriptLoads.length).toBe(1);
+  // Ten seconds, and no more after them: what is left of the sign-in waits for nothing.
+  await page.clock.runFor(10_000);
 
-  await expect(page).toHaveURL(/\/signed-in$/, { timeout: 20_000 });
-  const waited = Date.now() - started;
-  expect(waited).toBeGreaterThanOrEqual(9_000);
-  expect(waited).toBeLessThan(20_000);
+  await expect(page).toHaveURL(/\/signed-in$/);
+  expect(await page.evaluate(() => sessionStorage.getItem("signature asked at"))).toBe("2026-01-01T01:00:10.000Z");
   expect(seen.verifyBodies).toEqual([{ address, signature: "0xsigned", nonce: "wallet-nonce" }]);
 });
 
@@ -743,7 +749,7 @@ test("model picker leaves ungraded models out without inventing tiers", async ({
   await expect(rows).toHaveCount(0);
   await page.getByRole("button", { name: /First token/ }).click();
   await expect(page.locator("#triangle [data-model-id]")).toHaveCount(0);
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(page.locator(".model-card")).toHaveCount(0);
   await expect(page.locator("#routeComparison")).toBeHidden();
   await expect(page.locator("#compareLink")).toBeHidden();
@@ -858,7 +864,7 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
   await page.locator("#qualitySegments").getByRole("button", { name: /Advanced/ }).click();
   await expect(rows).toHaveCount(3);
   await expect(rows.filter({ hasText: "A: Advanced" })).toHaveCount(2);
-  await expect(rows.filter({ hasText: "AAA: Frontier" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "AAA: SOTA" })).toHaveCount(1);
   await expect(page.locator('#triangle [data-class="estimated"]')).toHaveCount(0);
   await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(0);
 });
@@ -1085,7 +1091,7 @@ test("model picker keeps latest Fusion task samples separate from chat and filte
   await expect(markers).toHaveCount(0);
   await page.getByRole("button", { name: /Full answer/ }).click();
   await expect(markers).toHaveCount(3);
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(markers).toHaveCount(0);
 });
 
@@ -1103,7 +1109,7 @@ test("model picker marks the highest displayed Decision Index, not the fastest c
   await expect(rows.getByRole("button", { name: /^decisionmodelsio\/s1-fast(?!-2)/ })).toHaveCount(0);
   await rows.getByRole("button", { name: /cloudflare\/clef-2/ }).press("Enter");
   await expect(page.locator("#tooltip")).toContainText("Decision Index 61.73");
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(page.locator("#triangle [data-decision-id]")).toHaveCount(1);
   await page.locator("#privacy").selectOption("2");
   await expect(leader).toHaveCount(0);
@@ -1150,7 +1156,7 @@ test("model picker keeps decisions separate from chat, privacy and tier claims",
   await expect(decision).toHaveCount(0);
   await page.getByRole("button", { name: /Full answer/ }).click();
   await expect(decision).toHaveCount(1);
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(decision).toHaveCount(0);
 });
 

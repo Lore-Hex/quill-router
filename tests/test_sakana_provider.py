@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 from scripts.pricing.base import ModelPrice, PriceTier
 from scripts.pricing.providers import sakana
 from tests.pinned_manifests import SAKANA_FUGU_ULTRA_V1_1, serve_manifest_rows
+from tests.provider_holds import assert_still_served
 from trusted_router import catalog_ingest, provider_lifecycle
 from trusted_router.catalog import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
@@ -282,6 +283,7 @@ def test_sakana_routes_are_code_held_even_if_a_manifest_route_is_enabled(
     ) == {}
 
 
+@pytest.mark.live_catalog
 def test_sakana_manifest_keeps_region_restricted_namazu_visible_but_dark() -> None:
     manifest = json.loads(sakana.MANIFEST_PATH.read_text(encoding="utf-8"))
     namazu = next(
@@ -330,11 +332,8 @@ def test_sakana_manifest_publishes_direct_fugu_with_exact_tiered_pricing() -> No
 def test_sakana_serves_direct_fugu() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    manifest = json.loads(sakana.MANIFEST_PATH.read_text(encoding="utf-8"))
-    fugu = next(row for row in manifest["models"] if row["id"] == sakana.SAKANA_FUGU_MODEL_ID)
-    assert fugu["routable"] is True
-    assert "routable_reason" not in fugu
-    assert any(
-        endpoint.provider == "sakana"
-        for endpoint in endpoints_for_model(sakana.SAKANA_FUGU_MODEL_ID)
-    )
+    if assert_still_served(f"{sakana.SAKANA_FUGU_MODEL_ID}@sakana/prepaid"):
+        manifest = json.loads(sakana.MANIFEST_PATH.read_text(encoding="utf-8"))
+        fugu = next(row for row in manifest["models"] if row["id"] == sakana.SAKANA_FUGU_MODEL_ID)
+        assert fugu["routable"] is True
+        assert "routable_reason" not in fugu

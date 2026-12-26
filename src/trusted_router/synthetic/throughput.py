@@ -9,11 +9,11 @@ from collections import defaultdict
 from collections.abc import Callable
 from functools import lru_cache
 from itertools import zip_longest
-from pathlib import Path
 from typing import Any
 
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MODEL_ID
-from trusted_router.synthetic import fast_routes
+from trusted_router.synthetic import fast_routes, peanut
 from trusted_router.synthetic.probes import rotation_candidates
 
 _RECENT_MODEL_COUNT = 24
@@ -430,12 +430,13 @@ def _model_importance(routes: list[tuple[str, str]]) -> dict[str, int]:
 
 def credits_endpoint_prices(provider: str, model: str) -> tuple[int, int] | None:
     from trusted_router.catalog import MODEL_ENDPOINTS, effective_endpoint
+    from trusted_router.gateway_confidential_routes import local_peanut_endpoint
 
     endpoints = [
         effective_endpoint(endpoint)
         for endpoint in MODEL_ENDPOINTS.values()
         if endpoint.catalog_is_current()
-        and endpoint.provider == provider
+        and (local_peanut_endpoint(endpoint) if (provider, model) == peanut.ROUTE else endpoint.provider == provider)
         and endpoint.model_id == model
         and endpoint.usage_type == "Credits"
     ]
@@ -458,10 +459,9 @@ def credits_endpoint_prices(provider: str, model: str) -> tuple[int, int] | None
 @lru_cache(maxsize=1)
 def _model_release_epochs() -> dict[str, int]:
     """Read optional release timestamps from catalog snapshot/manifests."""
-    data_root = Path(__file__).resolve().parents[1] / "data"
     paths = [
-        data_root / "openrouter_snapshot.json",
-        *sorted((data_root / "provider_models").glob("*.json")),
+        refreshed_data.DIRECTORY / "openrouter_snapshot.json",
+        *sorted(refreshed_data.PROVIDER_MODELS.glob("*.json")),
     ]
     releases: dict[str, int] = {}
     for path in paths:

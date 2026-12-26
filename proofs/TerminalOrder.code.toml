@@ -471,8 +471,8 @@ emulator = true
 action = "MarkDraining"
 text = '''/\ lease = "open"'''
 file = "fastpath/internal/store/lease.go"
-old = '''		       WHERE state = 'open' AND expiry <= @cutoff ORDER BY expiry LIMIT @limit'''
-new = '''		       WHERE expiry <= @cutoff ORDER BY expiry LIMIT @limit'''
+old = '''		       WHERE state = 'open' AND region = @region AND expiry <= @cutoff ORDER BY expiry LIMIT @limit'''
+new = '''		       WHERE region = @region AND expiry <= @cutoff ORDER BY expiry LIMIT @limit'''
 test = "fastpath/internal/store TestTheDrainingWritesStoreTheFence"
 emulator = true
 
@@ -491,8 +491,8 @@ action = "AuditorApplyOwner"
 text = '''/\ S = NoS'''
 file = "fastpath/internal/store/commit.go"
 old = [
-'''			case l.BoundarySeq.Valid && l.BoundarySeq.Int64 != r.AppliedSeq:
-				out[i].Refused = RefusedBoundary''',
+'''				case l.BoundarySeq.Valid && l.BoundarySeq.Int64 != r.AppliedSeq:
+					out[i].Refused = RefusedBoundary''',
 '''		         AND gap_seq IS NULL AND (boundary_seq IS NULL OR boundary_seq = @applied)''',
 ]
 new = [
@@ -606,16 +606,22 @@ action = "RebuildStoreS"
 text = '''/\ S = NoS'''
 file = "fastpath/internal/store/commit.go"
 old = [
-'''			case l.BoundarySeq.Valid && l.BoundarySeq.Int64 != r.AppliedSeq:
-				out[i].Refused = RefusedBoundary''',
+'''				case l.BoundarySeq.Valid && l.BoundarySeq.Int64 != r.AppliedSeq:
+					out[i].Refused = RefusedBoundary''',
 '''		             boundary_seq = COALESCE(boundary_seq, @s),
-		             boundary_publish_time = COALESCE(boundary_publish_time, @t),''',
+		             boundary_publish_time = COALESCE(boundary_publish_time, @t),
+		             holds_listed_seq = COALESCE(@listed, holds_listed_seq),
+		             audit_fault_seq = COALESCE(audit_fault_seq, @fault_seq)` + revoke + `
+		       WHERE workspace_id''',
 '''		         AND gap_seq IS NULL AND (boundary_seq IS NULL OR boundary_seq = @applied)''',
 ]
 new = [
 '''''',
 '''		             boundary_seq = COALESCE(@s, boundary_seq),
-		             boundary_publish_time = COALESCE(@t, boundary_publish_time),''',
+		             boundary_publish_time = COALESCE(@t, boundary_publish_time),
+		             holds_listed_seq = COALESCE(@listed, holds_listed_seq),
+		             audit_fault_seq = COALESCE(audit_fault_seq, @fault_seq)` + revoke + `
+		       WHERE workspace_id''',
 '''		         AND gap_seq IS NULL''',
 ]
 test = "fastpath/internal/store TestSIsStoredOnceWithItsProgress"
@@ -665,13 +671,14 @@ action = "Listed"
 text = '''/\ lease # "closed"'''
 file = "fastpath/internal/store/commit.go"
 old = [
-'''			case l.State == "closed":
-				out[i].Refused = RefusedClosed''',
+'''				case l.State == "closed":
+					out[i].Refused = RefusedClosed
+				case l.GapSeq.Valid:''',
 '''		       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read AND state != 'closed'
 		         AND gap_seq IS NULL''',
 ]
 new = [
-'''''',
+'''				case l.GapSeq.Valid:''',
 '''		       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read
 		         AND gap_seq IS NULL''',
 ]

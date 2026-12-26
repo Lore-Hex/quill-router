@@ -154,6 +154,7 @@ def test_catalog_has_no_unauthorized_closed_weight_route() -> None:
     assert offenders == []
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("endpoint_id", [
     "google/gemini-4-argon@gmi/byok",
     "google/gemini-3.8-flash@atlas-cloud/prepaid",
@@ -180,6 +181,16 @@ def test_catalog_has_no_unauthorized_closed_weight_route() -> None:
 ])
 def test_known_reseller_routes_are_absent(endpoint_id: str) -> None:
     assert endpoint_id not in MODEL_ENDPOINTS
+
+
+def test_only_foundry_claude_56_is_admitted_on_azure() -> None:
+    from trusted_router.closed_weight_routes import authorized_closed_weight_providers
+
+    for family in ("opus", "sonnet"):
+        model = f"anthropic/claude-{family}-5.6"
+        assert authorized_closed_weight_providers(model) == frozenset(AUTHORIZED["anthropic"]) | {"azure"}
+        for suffix in ("-fast", "0", "-future"):
+            assert authorized_closed_weight_providers(model + suffix) == frozenset(AUTHORIZED["anthropic"])
 
 
 @pytest.mark.parametrize("endpoint_id", [
@@ -222,6 +233,7 @@ def test_direct_and_open_weight_routes_remain(endpoint_id: str) -> None:
         assert endpoint_id in MODEL_ENDPOINTS or committed_route_taken_down(endpoint_id)
 
 
+@pytest.mark.live_catalog
 def test_open_weight_badge_and_route_policy_agree() -> None:
     from trusted_router.closed_weight_routes import closed_weight_family
 

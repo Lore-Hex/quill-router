@@ -22,7 +22,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/pubsub/v2"
@@ -37,6 +39,38 @@ import (
 // lease's records, its owner's and the auditor's ticks, uses the lease's
 // region's.
 func Endpoint(region string) string { return region + "-pubsub.googleapis.com:443" }
+
+// FirstRegion is the first cell's, whose topics and subscriptions keep the
+// names that they were made with (docs/design/fast-admission-regions.md,
+// section 5).
+const FirstRegion = "us-central1"
+
+// Names are a region's own: the settle log's topic and the record topic,
+// and the auditor's subscription to each, in that order. Those of any region
+// but the first end in the region's name, so that no node of one publishes
+// to the other's log by a setting left out.
+func Names(region string) (topics, subscriptions []string) {
+	end := nameEnd(region)
+	return []string{"settle-log" + end, "records" + end}, []string{"auditor" + end, "stager" + end}
+}
+
+// Archive is a region's own archive of its settle log: the subscription that
+// writes it, and its bucket in project. The bucket of any region but the first
+// has a shorter name, since one with the region in it would be longer than the
+// 63 characters that Cloud Storage takes.
+func Archive(region, project string) (subscription, bucket string) {
+	if region == FirstRegion {
+		return "settle-log-archive", "tr-fastpath-archive-settle-log-" + project
+	}
+	return "settle-log-archive" + nameEnd(region), "tr-fp-settle-log" + nameEnd(region) + "-" + project
+}
+
+func nameEnd(region string) string {
+	if region == FirstRegion {
+		return ""
+	}
+	return "-" + region
+}
 
 // Errors a publish can end with besides Pub/Sub's own.
 var (
@@ -184,6 +218,7 @@ type Log struct {
 	senders sync.WaitGroup
 
 	calls hedgeBudget
+	reach atomic.Pointer[reach] // while someone watches (Watch)
 }
 
 // Calls are a Log's Publish calls over a period: the batches sent (each
@@ -347,7 +382,12 @@ func (l *Log) send(lease string, k *key) {
 		}
 		batch := takeBatch(&k.queue)
 		l.mu.Unlock()
+		reach := l.reach.Load()
+		began := reach.begin()
 		ids, err := l.sendBatch(batch)
+		if !errors.Is(err, ErrDeadline) { // which made no call
+			reach.ended(lease, began, err)
+		}
 		if err == nil {
 			for i, p := range batch {
 				p.finish(ids[i], nil)
@@ -506,6 +546,7 @@ type Records struct {
 	mu      sync.Mutex
 	stopped bool
 	calls   sync.WaitGroup
+	reach   atomic.Pointer[reach] // while someone watches (Watch)
 }
 
 // OpenRecords opens the record topic for publishing.
@@ -561,10 +602,13 @@ func (r *Records) PublishWithOrigin(authorization, kind, origin string, data []b
 		defer r.calls.Done()
 		ctx, cancel := context.WithDeadline(context.Background(), p.deadline)
 		defer cancel()
+		reach := r.reach.Load()
+		began := reach.begin()
 		resp, err := r.publish(ctx, &pubsubpb.PublishRequest{Topic: r.topic, Messages: []*pubsubpb.PubsubMessage{p.msg}})
 		if err == nil && len(resp.GetMessageIds()) != 1 {
 			err = fmt.Errorf("settlelog: %d message IDs for one record", len(resp.GetMessageIds()))
 		}
+		reach.ended(authorization, began, err)
 		if err != nil {
 			p.finish("", err)
 			return
@@ -631,6 +675,27 @@ type Subscription struct {
 	mu          sync.Mutex
 	active      map[string]bool
 	outstanding map[*pubsub.Message]bool
+	// left are the outstanding records that were left to the log, each until it
+	// comes again or by, when the client library has let go of it.
+	left []leftRecord
+}
+
+type leftRecord struct {
+	msg *pubsub.Message
+	by  time.Time
+}
+
+// Reads returns an error unless subscription reads topic, both by their full
+// names. A subscription keeps the topic it was made on for good.
+func Reads(ctx context.Context, client *pubsub.Client, subscription, topic string) error {
+	got, err := client.SubscriptionAdminClient.GetSubscription(ctx, &pubsubpb.GetSubscriptionRequest{Subscription: subscription})
+	if err != nil {
+		return fmt.Errorf("settlelog: what %s reads: %w", subscription, err)
+	}
+	if got.GetTopic() != topic {
+		return fmt.Errorf("settlelog: %s reads %s, not %s", subscription, got.GetTopic(), topic)
+	}
+	return nil
 }
 
 // Subscribe opens it. maxOutstanding sets the client library's
@@ -676,6 +741,35 @@ func (d *Delivery) Ack() { d.sub.settle(d.msg, true) }
 // Nack asks for the record again now.
 func (d *Delivery) Nack() { d.sub.settle(d.msg, false) }
 
+// Leave leaves the record to the log, neither acknowledged nor asked for: it
+// is delivered again, to any member, once the client library has let go of it
+// (maxExtension) or Receive has stopped. It is outstanding until then, so that
+// a stop gives it back at once. A record left each time that it comes is kept
+// once, and not once for each time.
+func (d *Delivery) Leave() {
+	s := d.sub
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.outstanding[d.msg] {
+		s.left = append(s.left, leftRecord{msg: d.msg, by: time.Now().Add(maxExtension)})
+	}
+}
+
+// dropLapsed forgets the records left to the log that the client library has
+// let go of: the one that comes again now, which the log sends only once it is
+// let go, and any whose time is over, which another member may have. s.mu is
+// held.
+func (s *Subscription) dropLapsed(again string) {
+	now := time.Now()
+	s.left = slices.DeleteFunc(s.left, func(r leftRecord) bool {
+		lapsed := r.msg.ID == again || !now.Before(r.by)
+		if lapsed {
+			delete(s.outstanding, r.msg)
+		}
+		return lapsed
+	})
+}
+
 // settle acknowledges a delivered record, or asks for it again, once. A
 // record its member's stop has asked for again already stays so: its
 // handler's acknowledgement after the stop does nothing, and the record
@@ -719,7 +813,7 @@ func (s *Subscription) Receive(ctx context.Context, handle func(context.Context,
 		s.mu.Lock()
 		done = true
 		left := s.outstanding
-		s.outstanding = map[*pubsub.Message]bool{}
+		s.outstanding, s.left = map[*pubsub.Message]bool{}, nil
 		s.mu.Unlock()
 		for m := range left {
 			m.Nack()
@@ -731,6 +825,10 @@ func (s *Subscription) Receive(ctx context.Context, handle func(context.Context,
 		if beforeKeeping != nil {
 			beforeKeeping()
 		}
+		if m.Attributes[ProbeAttr] != "" {
+			m.Ack()
+			return
+		}
 		lease := m.OrderingKey
 		s.mu.Lock()
 		if done || ctx.Err() != nil || cctx.Err() != nil || s.active[lease] {
@@ -738,6 +836,7 @@ func (s *Subscription) Receive(ctx context.Context, handle func(context.Context,
 			m.Nack()
 			return
 		}
+		s.dropLapsed(m.ID)
 		s.active[lease] = true
 		s.outstanding[m] = true
 		s.mu.Unlock()
@@ -844,6 +943,10 @@ func (s *RecordSubscription) Receive(ctx context.Context, handle func(context.Co
 	err := s.sub.Receive(ctx, func(cctx context.Context, m *pubsub.Message) {
 		if beforeKeeping != nil {
 			beforeKeeping()
+		}
+		if m.Attributes[ProbeAttr] != "" {
+			m.Ack()
+			return
 		}
 		s.mu.Lock()
 		if done || ctx.Err() != nil || cctx.Err() != nil {

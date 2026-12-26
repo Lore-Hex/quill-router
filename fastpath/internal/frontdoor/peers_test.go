@@ -3,6 +3,7 @@ package frontdoor
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -544,6 +545,75 @@ func TestARequestThisNodeOwnsGoesThroughNoPeer(t *testing.T) {
 	}
 }
 
+// TestAnOwnerInAnotherRegionIsAskedOnceAndIsNoEvidence: one that answers is as
+// any owner. One that does not leaves a heartbeat to its retry and a terminal to
+// the drain log, and nothing else comes of it, however often and long it is.
+func TestAnOwnerInAnotherRegionIsAskedOnceAndIsNoEvidence(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := budgeted(t)
+		f.door.cfg.Elsewhere = func(owner string) bool { return owner != "node-d" }
+		f.peers.heartbeat = HeartbeatAnswer{Status: Accepted, Deadline: start.Add(time.Minute)}
+		f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+		f.owners.heartbeat, f.owners.terminal = f.peers.heartbeat, OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 54}
+		beat := func(owner string) HeartbeatAnswer {
+			return f.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealedAt(t, owner, "l-"+owner, "gwa-"+owner), GatewaySeq: 1})
+		}
+		end := func(owner string) TerminalAnswer {
+			return f.door.Settle(ctx, settle(sealedAt(t, owner, "l-"+owner, "gwa-"+owner)))
+		}
+		if got, won := beat("node-b"), end("node-b"); got.Status != Accepted || won.Status != Won || won.Charge != 54 {
+			t.Fatalf("an owner of another region that answers: %+v, %+v", got, won)
+		}
+		// node-b answers nothing, which one call waits out, and node-c refuses.
+		f.owners.holding["node-b"], f.owners.unreachable["node-c"], f.owners.unreachable["node-d"] = true, true, true
+		for range 3 {
+			for owner, wait := range map[string]time.Duration{"node-b": f.door.cfg.OwnerWait, "node-c": 0} {
+				began := time.Now()
+				if got := beat(owner); got.Status != Retry || time.Since(began) != wait {
+					t.Fatalf("a heartbeat for %s: %+v after %v", owner, got, time.Since(began))
+				}
+				began, f.store.appended = time.Now(), nil
+				if got := end(owner); got.Status != Recorded || time.Since(began) != wait {
+					t.Fatalf("a settle for %s: %+v after %v", owner, got, time.Since(began))
+				}
+				if rows := f.store.appended; len(rows) != 1 || rows[0].Ref.LeaseID != "l-"+owner ||
+					rows[0].AuthorizationID != "gwa-"+owner || rows[0].Cause != "unreachable" {
+					t.Fatalf("the drain log for %s: %+v, want its settle once", owner, rows)
+				}
+				if _, err := f.door.RelayHeartbeat(ctx, owner, OwnerHeartbeat{}); err == nil {
+					t.Fatalf("a peer's heartbeat for %s was answered", owner)
+				}
+				f.door.write(ctx)
+			}
+			f.advance(10 * time.Second)
+		}
+		for _, e := range f.ev.all() {
+			if strings.HasPrefix(e, "peer ") || strings.HasPrefix(e, "revoke ") {
+				t.Errorf("an owner of another region: %q", e)
+			}
+		}
+		if here, failing := f.evidence(); f.door.Withdrawn() || len(here) != 0 || failing != 0 {
+			t.Errorf("held against owners of another region: %q, %d leases, withdrawn %v", here, failing, f.door.Withdrawn())
+		}
+		// One of this region goes through its peer as ever, and is evidence, a
+		// peer's call to it too.
+		_, _ = f.door.RelayHeartbeat(ctx, "node-d", OwnerHeartbeat{})
+		if here, _ := f.evidence(); !slices.Equal(here, []string{"node-d"}) {
+			t.Errorf("held against %q after a relay, want this region's", here)
+		}
+		f.door.mu.Lock()
+		clear(f.door.here)
+		f.door.mu.Unlock()
+		if got, won := beat("node-d"), end("node-d"); got.Status != Accepted || won.Status != Won || won.Charge != 55 {
+			t.Fatalf("an owner of this region through a peer: %+v, %+v", got, won)
+		}
+		if here, _ := f.evidence(); !slices.Equal(here, []string{"node-d"}) {
+			t.Errorf("held against %q, want this region's", here)
+		}
+	})
+}
+
 // TestAFrontDoorCutOffFromTwoOwnersWithdraws: calls to two owners that fail
 // here while a peer reaches them, within the window, withdraw the front
 // door: its row says so, and it takes no new request. It serves again once
@@ -597,6 +667,250 @@ func TestAFrontDoorCutOffFromTwoOwnersWithdraws(t *testing.T) {
 	f.owners.admitted[pick("r", 1)] = OwnerAdmitted{Status: Admitted, Envelope: sealed}
 	if got := f.door.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 1, Boot: []byte("b")}); got.Status != Admitted {
 		t.Fatalf("an authorize after serving again: %+v", got)
+	}
+}
+
+// lostTopic is a topic that takes the node's records or not, as set last. A
+// probe tells began, if there is one, and then waits for its answer; one whose
+// context ended ends with stopping.
+type lostTopic struct {
+	mu      sync.Mutex
+	lost    error
+	changed func()
+	probes  int
+	began   chan struct{}
+	answer  chan error
+
+	stopping chan struct{}
+}
+
+var errTopic = errors.New("no answer")
+
+func (l *lostTopic) Watch(changed func()) { l.changed = changed }
+
+func (l *lostTopic) Lost() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lost
+}
+
+// set has the topic take records or not, as its publisher learns it.
+func (l *lostTopic) set(lost error) {
+	l.mu.Lock()
+	l.lost = lost
+	l.mu.Unlock()
+	l.changed()
+}
+
+func (l *lostTopic) Probe(ctx context.Context) error {
+	l.mu.Lock()
+	l.probes++
+	l.mu.Unlock()
+	if l.began == nil {
+		return errTopic
+	}
+	l.began <- struct{}{}
+	select {
+	case err := <-l.answer:
+		if err == nil {
+			l.set(nil)
+		}
+		return err
+	case <-ctx.Done():
+		<-l.stopping
+		return ctx.Err()
+	}
+}
+
+func (l *lostTopic) probed() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.probes
+}
+
+// withTopics gives f's front door two topics, as New does.
+func (f *peersFixture) withTopics(t *testing.T) (settle, records *lostTopic) {
+	t.Helper()
+	settle, records = &lostTopic{}, &lostTopic{}
+	cfg := f.door.cfg
+	cfg.Topics = []Topic{settle, records}
+	door, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.door = door
+	return settle, records
+}
+
+// TestAFrontDoorWithdrawsWhileATopicIsLost: either of its topics, or its owners
+// too. Its row says so and it takes no new request, until it has all of them.
+func TestAFrontDoorWithdrawsWhileATopicIsLost(t *testing.T) {
+	ctx := context.Background()
+	f := newPeers(t)
+	settle, records := f.withTopics(t)
+	_, sealed := envelope(t)
+	f.owners.admitted[pick("r", 1)] = OwnerAdmitted{Status: Admitted, Envelope: sealed}
+	var row []string
+	check := func(when string, withdrawn bool) {
+		t.Helper()
+		f.door.write(ctx)
+		status, state := Admitted, store.Serving
+		if withdrawn {
+			status, state = Busy, store.Withdrawn
+		}
+		if n := len(row); n == 0 && withdrawn || n > 0 && row[n-1] != state {
+			row = append(row, state)
+		}
+		got := f.door.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 1, Boot: []byte("b")})
+		if f.door.Withdrawn() != withdrawn || got.Status != status || !slices.Equal(f.node.written(), row) {
+			t.Errorf("%s: withdrawn %v, an authorize %s, the row %q; want %v, %s, %q", when, f.door.Withdrawn(), got.Status,
+				f.node.written(), withdrawn, status, row)
+		}
+	}
+	check("both topics take records", false)
+	settle.set(errTopic)
+	check("the settle log lost", true)
+	records.set(errTopic)
+	check("both lost", true)
+	settle.set(nil)
+	check("the records lost", true)
+	records.set(nil)
+	check("both back", false)
+	// Two owners that only a peer reaches, and a topic: it serves with neither.
+	f.door.unreachedHere("node-b")
+	f.door.unreachedHere("node-c")
+	settle.set(errTopic)
+	check("owners and a topic lost", true)
+	settle.set(nil)
+	check("the topic back, the owners not", true)
+	settle.set(errTopic)
+	f.door.probe(ctx)
+	check("the owners back, the topic not", true)
+	settle.set(nil)
+	check("both back", false)
+}
+
+// TestRunFollowsATopicAtOnce: the row says that the node withdrew, and that it
+// serves again, the moment that a topic turns, though a probe is out. Each
+// ProbeEvery the topic is probed while it is lost, and only then; and Run ends
+// once its probes have.
+func TestRunFollowsATopicAtOnce(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f := newPeers(t)
+		settle, records := f.withTopics(t)
+		for _, topic := range []*lostTopic{settle, records} {
+			topic.began, topic.answer, topic.stopping = make(chan struct{}), make(chan error), make(chan struct{})
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		ran := make(chan struct{})
+		go func() {
+			defer close(ran)
+			_ = f.door.Run(ctx)
+		}()
+		time.Sleep(3 * f.door.cfg.ProbeEvery)
+		synctest.Wait()
+		if settle.probed()+records.probed() != 0 || len(f.node.written()) != 0 {
+			t.Errorf("both topics take records: %d and %d probes, the row %q", settle.probed(), records.probed(), f.node.written())
+		}
+		want := []string{}
+		row := func(when, state string) {
+			t.Helper()
+			now := time.Now()
+			synctest.Wait()
+			if want = append(want, state); !slices.Equal(f.node.written(), want) || !time.Now().Equal(now) {
+				t.Errorf("%s: the row %q, want %q", when, f.node.written(), want)
+			}
+		}
+		// Its first probe is not answered, and its second is.
+		settle.set(errTopic)
+		row("the settle log lost", store.Withdrawn)
+		lost := time.Now()
+		<-settle.began
+		if at := time.Since(lost); at != f.door.cfg.ProbeEvery {
+			t.Errorf("probed after %v", at)
+		}
+		settle.answer <- errTopic
+		synctest.Wait()
+		if !f.door.Withdrawn() || len(f.node.written()) != len(want) {
+			t.Errorf("a probe that was not answered: withdrawn %v, the row %q", f.door.Withdrawn(), f.node.written())
+		}
+		<-settle.began
+		settle.answer <- nil
+		row("its probe answered", store.Serving)
+		// A record is answered while a probe is out, and the other topic is lost
+		// meanwhile.
+		settle.set(errTopic)
+		row("the settle log lost again", store.Withdrawn)
+		<-settle.began
+		settle.set(nil)
+		row("back by itself, its probe out", store.Serving)
+		records.set(errTopic)
+		row("the records lost, the settle log's probe out", store.Withdrawn)
+		<-records.began
+		// A tick waits for each as Run ends, and has it probe no more.
+		time.Sleep(f.door.cfg.ProbeEvery)
+		cancel()
+		for _, topic := range []*lostTopic{settle, records} {
+			synctest.Wait()
+			select {
+			case <-ran:
+				t.Error("Run ended with a probe out")
+			default:
+			}
+			close(topic.stopping)
+		}
+		<-ran
+		if settle.probed() != 3 || records.probed() != 1 {
+			t.Errorf("%d and %d probes, want 3 and 1", settle.probed(), records.probed())
+		}
+	})
+}
+
+// TestAnOwnerThatCannotPublishAdmitsNothingForAPeer: it is Busy, so the front
+// door that asked goes on. One that only cannot reach the owners admits.
+func TestAnOwnerThatCannotPublishAdmitsNothingForAPeer(t *testing.T) {
+	bubble.Test(t, testAnOwnerThatCannotPublishAdmitsNothingForAPeer)
+}
+
+func testAnOwnerThatCannotPublishAdmitsNothingForAPeer(t *testing.T) {
+	f := newPeers(t)
+	settle, records := f.withTopics(t)
+	lf := newLocal(t)
+	lf.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 1, Boot: []byte("b")}) // its lease is there
+	handler := Handler(f.door, lf.local)
+	ask := func(when string, want Status) {
+		t.Helper()
+		var got OwnerAdmitted
+		held := lf.held(t)
+		body := posted(t, handler, "/owner/authorize", `{"Workspace":"ws-1","Shard":0,"Estimate":1,"Boot":"Yg=="}`)
+		if err := json.Unmarshal([]byte(body), &got); err != nil || got.Status != want || (lf.held(t) != held) != (want == Admitted) {
+			t.Errorf("%s: %q (%v), held %d after %d; want %s", when, body, err, lf.held(t), held, want)
+		}
+	}
+	ask("both topics take records", Admitted)
+	for _, topic := range []*lostTopic{settle, records} {
+		topic.set(errTopic)
+		ask("a topic lost", Busy)
+		topic.set(nil)
+		ask("and back", Admitted)
+	}
+	f.door.unreachedHere("node-b")
+	f.door.unreachedHere("node-c")
+	if ask("two owners out of its reach", Admitted); !f.door.Withdrawn() {
+		t.Error("the front door is not withdrawn")
+	}
+}
+
+// TestTopicsNeedARow: without one the node could not say that it withdrew.
+func TestTopicsNeedARow(t *testing.T) {
+	cfg := newPeers(t).door.cfg
+	cfg.Topics = []Topic{&lostTopic{}}
+	if _, err := New(cfg); err != nil {
+		t.Error(err)
+	}
+	cfg.Node = nil
+	if _, err := New(cfg); err == nil {
+		t.Error("a front door with topics and no row was made")
 	}
 }
 
@@ -687,6 +1001,22 @@ func TestALeaseWhoseOwnerNoOneReachesIsRevoked(t *testing.T) {
 	fail("l4")
 	if got := revoked(); len(got) != 0 {
 		t.Fatalf("a withdrawn front door revoked %v", got)
+	}
+
+	f = newPeers(t)
+	settle, _ := f.withTopics(t)
+	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
+	settle.set(errTopic)
+	fail("l6")
+	f.advance(10 * time.Second)
+	fail("l6")
+	if got := revoked(); len(got) != 0 {
+		t.Fatalf("a front door withdrawn for a topic revoked %v", got)
+	}
+	settle.set(nil)
+	fail("l6")
+	if got := revoked(); !slices.Equal(got, []string{"l6"}) {
+		t.Fatalf("back, it revoked %v", got)
 	}
 }
 
@@ -865,8 +1195,8 @@ func (f *peersFixture) withdrawn(t *testing.T) {
 }
 
 // TestTheRowGetsTheStatesInTheOrderWanted: the row is written the latest
-// state wanted when Run writes, and a state wanted while a write is under
-// way is written after it, so the row ends at the latest.
+// state wanted when Run writes, unless it says so already, and a state wanted
+// while a write is under way is written after it, so the row ends at the latest.
 func TestTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
 	endsWithinAMinute(t)
 	ctx := context.Background()
@@ -876,8 +1206,8 @@ func TestTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
 	f.owners.unreachable["node-b"], f.owners.unreachable["node-c"] = false, false
 	f.door.probe(ctx)
 	f.door.write(ctx)
-	if got := f.node.written(); !slices.Equal(got, []string{store.Serving}) {
-		t.Fatalf("withdrawn and serving again before Run wrote: %v", got)
+	if got := f.node.written(); len(got) != 0 {
+		t.Fatalf("withdrawn and serving again before Run wrote, with a row that says serving: %v", got)
 	}
 
 	f = newPeers(t)

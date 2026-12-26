@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -27,6 +26,7 @@ from scripts.pricing.openai_catalog import (
     discover_available_priced_chat_catalog,
     probe_openai_chat,
 )
+from trusted_router import refreshed_data
 from trusted_router.image_generation import OPENAI_IMAGE_MODEL_IDS
 from trusted_router.provider_lifecycle import provider_model_retired
 
@@ -34,14 +34,7 @@ SLUG = "openai"
 URL = "https://developers.openai.com/api/docs/pricing.md"
 BASE_URL = "https://api.openai.com/v1"
 MODELS_URL = f"{BASE_URL}/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "openai.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "openai.json"
 
 EXPECTED_MODELS = [
     "openai/gpt-6-astra",
@@ -302,4 +295,5 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=MODELS_URL,
+        # Read off a page: long-context prices that a parser misses are not gone.
     )

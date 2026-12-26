@@ -20,15 +20,18 @@ TR_FASTPATH_PILOT_WORKSPACES=""
 # pilot leaves out while TR_FASTPATH_PILOT_ALL is true, published in the edge
 # policy and left out by the enabler. It names every async pilot workspace
 # outside the overlap list (the settings refuse to start otherwise) and the
-# probes' workspaces (section 4(c)): the Stage D probe's, the synthetic
-# monitor's, and the async settle pilot's own probe workspace, in that order.
+# probes' workspaces (section 4(c)): the Stage D probe's and the synthetic
+# monitor's, in that order. The async settle pilot's probe workspace was the
+# third until 2026-12-25: its probe stopped on 2026-11-30, and it is a test
+# workspace now, on the include list below. That probe's code was removed the
+# same day.
 # A probe's key moves to another workspace only after that one is named here too,
 # on every serving revision of every router, and two minutes after the last of
 # them: an edge keeps the policy it has until it expires by the edge's own clock,
 # 60 s after it was issued by the router's.
 # Adding a workspace here stops the pilot for it at the next deploy, whatever
 # its switch row says. Workspace ids only; never a key.
-TR_FASTPATH_PILOT_EXCLUDE="91d7810e-93b2-4c37-b1bd-ba9227585416,d385c399-b245-4147-a528-0a4f6f170c71,162e441a-5d13-414f-92bd-7c6cd805faa3"
+TR_FASTPATH_PILOT_EXCLUDE="91d7810e-93b2-4c37-b1bd-ba9227585416,d385c399-b245-4147-a528-0a4f6f170c71"
 
 # TR_FASTPATH_ENABLER_INCLUDE: the enabler's include list (Settings
 # .fastpath_enabler_include, at most 32): workspaces exempt from its rank and
@@ -36,12 +39,15 @@ TR_FASTPATH_PILOT_EXCLUDE="91d7810e-93b2-4c37-b1bd-ba9227585416,d385c399-b245-41
 # explicit set as it stood when WS2 emptied it, now this list's own literal:
 # Joseph's workspace and, on his word (2026-10-16), one customer's; from
 # 2026-11-03 also P1's synthetic workspace, his own and outside async settle
-# admission, so the edge answers its load tests. Since 2026-11-10 async
+# admission, so the edge answers its load tests; and from 2026-12-25 the test
+# workspace that sealed batches run in, whose trust tier rests on an identity
+# bypass, for the same reason: outside the fast path a batch of its items
+# writes one credit row, and the waits on it paged. Since 2026-11-10 async
 # admission covers every workspace but rollout.sh's reserved list, which is
 # this list less the operator workspace; tests/test_edge_policy_publish.py
 # holds the two in step, so a workspace added here goes there too (or on the
 # overlap list, to take async settle instead).
-TR_FASTPATH_ENABLER_INCLUDE="45819281-0ce9-4811-a0cd-c660ab3a116d,84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8"
+TR_FASTPATH_ENABLER_INCLUDE="45819281-0ce9-4811-a0cd-c660ab3a116d,84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8,162e441a-5d13-414f-92bd-7c6cd805faa3"
 
 # TR_FASTPATH_SETTLE_MARK_WORKSPACES and TR_FASTPATH_SETTLE_MARK_PERCENT: whose
 # settles the lease's auditor records in place of Python (step 8 of

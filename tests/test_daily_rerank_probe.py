@@ -1,7 +1,7 @@
 import json
 import socket
 import threading
-import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from scripts import prod_rerank_probe as probe
+from tests.patience import HANG
 
 KEY = "private-key-value"
 
@@ -190,7 +191,7 @@ class _Origin:
     def __exit__(self, *exc):
         self.server.shutdown()
         self.server.server_close()
-        self.thread.join(timeout=5)
+        self.thread.join(timeout=HANG)
 
 
 def _json(body, status=200):
@@ -268,14 +269,22 @@ def test_unreachable_origin_exits_one_without_details(monkeypatch, capsys):
 def test_silent_origin_times_out(monkeypatch, capsys):
     monkeypatch.setenv("TR_MONITOR_API_KEY", KEY)
     monkeypatch.setattr(probe, "TIMEOUT_SECONDS", 0.3)
+    limits = []
+    real_open = urllib.request.OpenerDirector.open
+
+    def recording(self, request, data=None, timeout=None):
+        limits.append(timeout)
+        return real_open(self, request, data, timeout)
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", recording)
     listener = socket.socket()
     try:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         monkeypatch.setattr(probe, "API_BASE", f"http://127.0.0.1:{listener.getsockname()[1]}/v1")
-        started = time.monotonic()
+        # The origin never answers, so only the probe's own timeout ends this.
         assert probe.main() == 1
-        assert time.monotonic() - started < 10
+        assert limits == [0.3]
     finally:
         listener.close()
     assert capsys.readouterr().out == "Rerank FAIL: request failed\n"

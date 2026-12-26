@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 from tests.lifecycle_clock import catalog_predates
-from trusted_router import provider_lifecycle
+from trusted_router import provider_lifecycle, refreshed_data
 from trusted_router.catalog_registry import MODEL_ENDPOINTS
 
 # Decart's December 2026 changelog retires Lucy Image 2 (lucy-image-2 and its
@@ -26,8 +25,7 @@ _VIDEO_ROUTES = (
 def _committed_image_row_routable() -> bool:
     manifest = json.loads(
         (
-            Path(__file__).resolve().parents[1]
-            / "src/trusted_router/data/provider_models/decart.json"
+            refreshed_data.PROVIDER_MODELS / "decart.json"
         ).read_text(encoding="utf-8")
     )
     row = next((row for row in manifest["models"] if row.get("id") == _MODEL), None)

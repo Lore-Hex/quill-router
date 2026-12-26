@@ -54,6 +54,7 @@ from tests.gateway_origin_contract import CREDENTIAL_REGIONS, MODEL_REGIONS, PRO
 from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
+from trusted_router import config
 from trusted_router.catalog import META_MODEL_IDS, MODELS, NAMED_DECISION_MODEL_PROVIDERS
 from trusted_router.catalog_data import PRIVATE_PROXY_MODEL_TARGETS
 from trusted_router.config import Settings
@@ -92,7 +93,12 @@ def _load_frozen() -> types.ModuleType:
     module = types.ModuleType(FROZEN_NAME)
     module.__file__ = str(FROZEN)
     sys.modules[FROZEN_NAME] = module
-    exec(compile(source, str(FROZEN), "exec"), module.__dict__)  # noqa: S102 - pinned copy of main
+    # The frozen route imports the membership test of the settlement shadow,
+    # removed on 2026-12-25, and calls it for every request. No workspace is a
+    # member of an empty list, which is what the matrix's settings hold.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(config, "in_v2_cohort", lambda *args, **kwargs: False, raising=False)
+        exec(compile(source, str(FROZEN), "exec"), module.__dict__)  # noqa: S102 - pinned copy of main
     return module
 
 
@@ -127,6 +133,12 @@ assert hashlib.sha256(_PHALA_REGISTRATION).hexdigest() == "dd08b893f5ab3472eb67c
     _PHALA_REGISTRATION.decode(),
 )
 _PRIVATE_IDENTITIES.add((*_phala_identity, "Credits"))
+
+# QCP #1221 keeps the attested decision identities out of its chat auction registry.
+_DECISION_TABLE = (FROZEN.parent / "tinfoil_decisions_e33d8f76.go.txt").read_bytes()
+assert hashlib.sha256(_DECISION_TABLE).hexdigest() == "e33d8f76836cd226cdd5f9f9549db9c79038e5ad5897175532e7f7c21945790d"
+for _model, _upstream in re.findall(r'^\s*"(tinfoil/decision-[a-z]+)":\s+"(decision-[a-z]+)",', _DECISION_TABLE.decode(), re.M):
+    _PRIVATE_IDENTITIES.add(("tinfoil", _model, _upstream, "Credits"))
 
 
 def test_router_admission_table_matches_the_pinned_gateway() -> None:

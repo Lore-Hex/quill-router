@@ -82,10 +82,10 @@
   },
   "azure": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 15,
     "name": "Microsoft Azure AI Foundry",
     "privacy": "TR-funded ZDR",
-    "route_count": 22,
+    "route_count": 26,
     "route_mode": "Prepaid + BYOK",
     "slug": "azure"
   },
@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 17,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 28,
+    "route_count": 34,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -172,11 +172,11 @@
   },
   "confidential-ai": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 0,
     "name": "Confidential AI",
     "privacy": "Zero retention",
-    "route_count": 1,
-    "route_mode": "Prepaid",
+    "route_count": 0,
+    "route_mode": "Catalog profile",
     "slug": "confidential-ai"
   },
   "coralbricks": {
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 123,
+    "model_count": 124,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 227,
+    "route_count": 229,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -361,10 +361,10 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 45,
+    "model_count": 44,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 53,
+    "route_count": 52,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
@@ -397,10 +397,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 9,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 7,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
@@ -523,10 +523,10 @@
   },
   "liquid": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 3,
     "name": "Liquid AI",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "liquid"
   },
@@ -550,10 +550,10 @@
   },
   "lyber": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Lyber",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "lyber"
   },
@@ -568,10 +568,10 @@
   },
   "makora": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "Makora",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 7,
     "route_mode": "Prepaid + BYOK",
     "slug": "makora"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 6,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -802,10 +802,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 3,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 7,
+    "route_count": 5,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
@@ -872,6 +872,15 @@
     "route_mode": "Prepaid",
     "slug": "relace"
   },
+  "river": {
+    "card_version": 2,
+    "model_count": 10,
+    "name": "River AI",
+    "privacy": "Policy documented",
+    "route_count": 10,
+    "route_mode": "Prepaid",
+    "slug": "river"
+  },
   "riverflow": {
     "card_version": 2,
     "model_count": 0,
@@ -919,10 +928,10 @@
   },
   "scaledown": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 3,
     "name": "ScaleDown",
     "privacy": "Zero retention",
-    "route_count": 4,
+    "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "scaledown"
   },
@@ -971,6 +980,15 @@
     "route_mode": "Prepaid",
     "slug": "streamlake"
   },
+  "subquadratic": {
+    "card_version": 2,
+    "model_count": 3,
+    "name": "Subquadratic",
+    "privacy": "Policy documented",
+    "route_count": 3,
+    "route_mode": "Prepaid",
+    "slug": "subquadratic"
+  },
   "telluvian": {
     "card_version": 2,
     "model_count": 0,
@@ -1009,10 +1027,10 @@
   },
   "tinfoil": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 17,
     "name": "Tinfoil",
     "privacy": "Verified",
-    "route_count": 24,
+    "route_count": 27,
     "route_mode": "Prepaid + BYOK",
     "slug": "tinfoil"
   },
@@ -1054,10 +1072,10 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 56,
+    "model_count": 57,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 105,
+    "route_count": 107,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },

@@ -188,7 +188,7 @@ if [ "${command}" = workflow ] && [ "${subcommand}" = run ]; then
         touch_path=$(jq -r '.path // empty' <<<"${advance}")
         "${REAL_GIT}" -C "${peer}" pull -q --ff-only origin main
         if [ -n "${touch_path}" ]; then
-          printf 'concurrent %s\n' "${dispatch}" >> "${peer}/${touch_path}"
+          printf '%s %s\n' "$(jq -r '.text // "concurrent"' <<<"${advance}")" "${dispatch}" >> "${peer}/${touch_path}"
           "${REAL_GIT}" -C "${peer}" add -- "${touch_path}"
           "${REAL_GIT}" -C "${peer}" commit -qm "Concurrent main update ${dispatch}"
         else
@@ -216,12 +216,7 @@ elif [ "${command}" = run ] && [ "${subcommand}" = list ] && [ -n "${commit_arg}
     echo 'simulated run listing failure' >&2
     exit 1
   fi
-  if [ "$(jq -r '.main_ci_fault // empty' "${scenario}")" = pending_once ] && [ ! -e "${TMPDIR}/parent-polled" ]; then
-    : > "${TMPDIR}/parent-polled"
-    answer=$(jq -nr '[{"status":"in_progress","event":"push"}] | '"${filter}")
-  else
-    answer=$(jq -r "(.main_ci // [{\"status\": \"completed\", \"conclusion\": \"success\", \"event\": \"push\"}]) | ${filter}" "${scenario}")
-  fi
+  answer=$(jq -r "(.main_ci // [{\"status\": \"completed\", \"conclusion\": \"success\", \"event\": \"push\"}]) | ${filter}" "${scenario}")
   record_event main-ci "${commit_arg}" "${answer}"
   printf '%s\n' "${answer}"
 elif [ "${command}" = run ] && [ "${subcommand}" = list ]; then

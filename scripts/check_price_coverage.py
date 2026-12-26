@@ -96,6 +96,7 @@ from scripts.pricing.providers import (
     regolo,
     reka,
     relace,
+    river,
     sail_research,
     sakana,
     sambanova,
@@ -104,6 +105,7 @@ from scripts.pricing.providers import (
     siliconflow,
     stepfun,
     streamlake,
+    subquadratic,
     system1models,
     system1models_eu,
     tencent,
@@ -116,17 +118,19 @@ from scripts.pricing.video_sources import (
     VIDEO_PRICE_PROVIDER_SLUGS,
     audit_video_price_sources,
 )
+from trusted_router import refreshed_data
 from trusted_router.model_aliases import canonical_router_model_id
 from trusted_router.provider_manifest_policy import (
     EXPIRED_PROVIDER_MANIFEST,
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
     provider_manifest_canary_quarantine_valid_until,
+    provider_manifest_row_pricing_deadlines,
     provider_manifest_valid_until,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
 PROVIDERS_DIR = ROOT / "scripts" / "pricing" / "providers"
-MANIFEST_DIR = ROOT / "src" / "trusted_router" / "data" / "provider_models"
+MANIFEST_DIR = refreshed_data.PROVIDER_MODELS
 DEFAULT_MAX_AGE_DAYS = 14
 ZAI_MODEL_DISCOVERY_URL = "https://docs.z.ai/devpack/latest-model.md"
 _ZAI_MODEL_RE = re.compile(r"\bglm-\d+(?:\.\d+)?(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?(?:\[1m\])?\b", re.I)
@@ -569,6 +573,8 @@ _CI_DIRECT_OPENAI_DISCOVERY_MODULES = (
     doubleword,
     hetzner,
     lithosai,
+    river,
+    subquadratic,
     lyber,
     liquid,
     particle,
@@ -1247,6 +1253,18 @@ def _audit_fallback_manifest(
             f"{slug}: {source_label} fresh; all priced routes remain safely "
             "quarantined after provider canaries ✓",
         )
+    row_deadlines = provider_manifest_row_pricing_deadlines(slug, raw)
+    if row_deadlines:
+        routable_ids = [
+            row["id"]
+            for row in raw.get("models") or ()
+            if isinstance(row, dict)
+            and row.get("routable", True)
+            and isinstance(row.get("id"), str)
+            and row["id"]
+        ]
+        if routable_ids and all(model_id in row_deadlines for model_id in routable_ids):
+            deadline = min(deadline, max(row_deadlines[model_id] for model_id in routable_ids))
     remaining_days = (deadline - now).total_seconds() / 86_400
     age = max_age_days - remaining_days
     if deadline <= now:
@@ -1545,4 +1563,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(main())

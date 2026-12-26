@@ -64,6 +64,7 @@ from scripts.pricing.base import (
     safe_exception_message,
     safe_exception_summary,
 )
+from scripts.pricing.manifest import keep_lost_tiers, require_kept_tiers
 from scripts.pricing.quarantine import (
     MAX_RECHECKS,
     PROBE_TIMEOUT_SECONDS,
@@ -85,6 +86,7 @@ from scripts.pricing.quarantine import recheck as recheck_quarantine
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ingest_openrouter_catalog import build_snapshot as build_openrouter_snapshot  # noqa: E402
 
+from trusted_router import refreshed_data
 from trusted_router.model_aliases import (  # noqa: E402
     canonical_openrouter_model_id,
     merge_openrouter_model_rows,
@@ -104,7 +106,7 @@ HELD_FOR_REVIEW_HEADING = "Held for price review (last published prices kept):"
 RETIRED_PROVIDER_SLUGS: frozenset[str] = frozenset()
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SNAPSHOT_PATH = REPO_ROOT / "src" / "trusted_router" / "data" / "openrouter_snapshot.json"
+SNAPSHOT_PATH = refreshed_data.DIRECTORY / "openrouter_snapshot.json"
 PROVIDER_MANIFEST_DIR = SNAPSHOT_PATH.parent / "provider_models"
 
 # Provider modules in order of execution. Together stays first because existing
@@ -205,6 +207,8 @@ PROVIDER_SLUGS = [
     "doubleword",
     "hetzner",
     "lithosai",
+    "river",
+    "subquadratic",
     "coralbricks",
     "boundless",
     "zro",
@@ -1624,7 +1628,10 @@ def _write_provider_manifests(
             if isinstance(before_raw, dict) and isinstance(before_raw.get("models"), list):
                 before_rows = before_raw["models"]
 
+        by_hand = getattr(module, "TIERS_KEPT_BY_HAND", False)
         try:
+            if before_rows is not None:
+                keep_lost_tiers(result, before_rows, by_hand=by_hand)
             raw_notes = hook(result)
             after_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
             after_rows = after_raw.get("models") if isinstance(after_raw, dict) else None
@@ -1647,6 +1654,7 @@ def _write_provider_manifests(
                 )
                 if guarded is before_rows:
                     raise ValueError("manifest writer triggered mass-prune guard")
+                require_kept_tiers(before_rows, after_rows, by_hand=by_hand)
             if raw_notes is not None:
                 notes.extend(str(note) for note in raw_notes)
         except Exception as exc:
@@ -2161,4 +2169,5 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(main())

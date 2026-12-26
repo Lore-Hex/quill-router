@@ -37,6 +37,8 @@ jobs:
       - name: Smoke against https://trustedrouter.com
         env:
           TR_PROD_SMOKE: "1"
+          # What production serves is the live catalog, not the tests' frozen one.
+          TR_TEST_CATALOG: live
           # Signing secret for the webhook drift guard
           # (test_stripe_webhook_accepts_validly_signed_event). Must match
           # Secret Manager trustedrouter-stripe-webhook-secret and the live

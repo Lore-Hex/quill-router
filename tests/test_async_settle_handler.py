@@ -20,6 +20,7 @@ from tests.drain_pass_clock import (
     is_real_monotonic,
 )
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
+from tests.patience import HANG
 from tests.test_async_settle_ticket import runtime, settings
 from tests.test_billing_snapshot import CASES
 from tests.test_settle_outbox_drain import (
@@ -434,14 +435,14 @@ def test_drain_and_status_ownership(env, kind):
 
 @pytest.mark.parametrize('header', [None, 'async-v1', 'sync'])
 @pytest.mark.parametrize('enabled', [False, True])
-def test_dispatch_before_legacy_parser(env, header, enabled, monkeypatch, shadow_deadline_clock):
+def test_dispatch_before_legacy_parser(env, header, enabled, monkeypatch, deadline_clock):
     from trusted_router import storage_gcp_async_settle
     from trusted_router.routes import settlements
 
     # This checks dispatch, not runner scheduling latency. Keep the fake store
     # in one clock domain without freezing the event loop or its timeout tests.
     for module in (handler, settlements, storage_gcp_async_settle):
-        monkeypatch.setattr(module, 'time', shadow_deadline_clock)
+        monkeypatch.setattr(module, 'time', deadline_clock)
     body, _, _ = prepare(env)
     cfg = settings(settle_outbox_enabled=True)
     env[0].trust_settings = cfg
@@ -762,7 +763,7 @@ def test_concurrent_enqueue_vs_terminal(env, winner, first_commit, monkeypatch):
     # both serializations instead of letting thread scheduling choose coverage.
     def commit(tx):
         if role.name != first_commit:
-            assert committed.wait(timeout=10), 'competing transaction did not commit'
+            assert committed.wait(timeout=HANG), 'competing transaction did not commit'
         result = original_commit(tx)
         if role.name == first_commit:
             assert result, 'the first staged transaction must win its commit'
@@ -1083,8 +1084,9 @@ def test_sync_aged_or_other_leased_undecided_stays_finish_unconfirmed(env, monke
         assert other.value.status_code == 503
         assert 'async_settle.unavailable reason=finish_unconfirmed' in [r.getMessage() for r in caplog.records]
 
-    # An aged existing outbox row (> 3h) returns ApplyOutcome.ERROR, not
-    # LeaseRecordedOutcome, so finish keeps reporting finish_unconfirmed.
+    # An aged existing outbox row (> 3h) returns LeasedUndecidedExpiredOutcome
+    # (which equals ApplyOutcome.ERROR, not LeaseRecordedOutcome), so finish
+    # keeps reporting finish_unconfirmed and keeps the row's attempts.
     assert call(env, body).status_code == 202
     db.settle_outbox[(auth.id, 'settle')]['created_at'] = '2020-01-01T00:00:00Z'
     door.answers['/v1/settle'] = {'Status': 'recorded', 'Kind': '', 'Charge': 0, 'Outcome': '',
@@ -1093,12 +1095,17 @@ def test_sync_aged_or_other_leased_undecided_stays_finish_unconfirmed(env, monke
     assert row is not None
     aged_outcome = apply_mod.apply_frozen_settle(row)
     assert aged_outcome == apply_mod.ApplyOutcome.ERROR
+    assert isinstance(aged_outcome, apply_mod.LeasedUndecidedExpiredOutcome)
     assert not isinstance(aged_outcome, apply_mod.LeaseRecordedOutcome)
     caplog.clear()
     with pytest.raises(HTTPException) as aged:
         call(env, body, synchronous=True)
     assert aged.value.status_code == 503
     assert 'async_settle.unavailable reason=finish_unconfirmed' in [r.getMessage() for r in caplog.records]
+    persisted = db.settle_outbox[(auth.id, 'settle')]
+    assert persisted['status'] == 'pending'
+    assert persisted['attempts'] == 0
+    assert persisted['last_error'] == 'fast path undecided for over three hours'
 
 
 def test_sync_leased_settle_won_refund_records_and_answers_refund(env, monkeypatch):
@@ -1406,7 +1413,7 @@ def test_recovered_legacy_second_finish_and_shared_trace_cannot_forgedly_excuse(
 
 @pytest.mark.parametrize('elapsed', [1.999, 2.0])
 def test_settle_frontdoor_failed_mark_respects_route_deadline_boundary(
-    env, matrix_client, monkeypatch, shadow_deadline_clock, caplog, elapsed,
+    env, matrix_client, monkeypatch, deadline_clock, caplog, elapsed,
 ):
     """Should-fix 3: a frontdoor `failed` answer that finishes past the route's
     2 s budget keeps its 503 and warning but writes no gate mark."""
@@ -1420,7 +1427,7 @@ def test_settle_frontdoor_failed_mark_respects_route_deadline_boundary(
     from trusted_router.services import fastpath_frontdoor as fd
 
     for module in (handler, settlements_route, storage_gcp_async_settle):
-        monkeypatch.setattr(module, 'time', shadow_deadline_clock)
+        monkeypatch.setattr(module, 'time', deadline_clock)
     store, _db, rt, cfg = env
     cfg.fastpath_pilot_workspaces = 'ws-v1'
     cfg.parse_fastpath_pilot()
@@ -1437,11 +1444,11 @@ def test_settle_frontdoor_failed_mark_respects_route_deadline_boundary(
     monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
 
     answer = handler.response
-    started_at = shadow_deadline_clock.now
+    started_at = deadline_clock.now
 
     def late(row: Any, **kwargs: Any) -> Any:
         result = answer(row, **kwargs)
-        shadow_deadline_clock.now = started_at + elapsed
+        deadline_clock.now = started_at + elapsed
         return result
 
     monkeypatch.setattr(handler, 'response', late)

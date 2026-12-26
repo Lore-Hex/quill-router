@@ -707,6 +707,7 @@ def test_observed_priority_tier_forces_synchronous_settlement(
         assert env[1].settle_outbox
 
 
+@pytest.mark.live_catalog
 def test_the_private_tier_basis_fact_is_the_settle_paths_own_condition() -> None:
     """For every Credits endpoint: the fact is true exactly when
     _provider_price_tier_input_tokens would read the provider's basis."""
@@ -849,6 +850,7 @@ def test_a_partner_marker_never_reaches_an_async_answer(key: str | None) -> None
                 assert answer["async_eligible"] is True, (name, route, key)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("route_type", ASYNC_ROUTES)
 def test_no_endpoint_the_settle_path_prices_specially_is_async_eligible(route_type: str) -> None:
     """For every Credits endpoint in the catalog, authorized as its own
@@ -884,7 +886,9 @@ def test_no_endpoint_the_settle_path_prices_specially_is_async_eligible(route_ty
             assert answer["async_eligible"] is True, route.id
             assert beside["async_eligible"] is True, route.id
             eligible += 1
-    assert eligible >= 1_000 and 1 <= excluded <= 60, (eligible, excluded)
+    # It cannot pass empty, and what is left out stays a class of its own, however
+    # many routes the catalog has today.
+    assert eligible >= 500 and 1 <= excluded <= 0.1 * eligible, (eligible, excluded)
 
 
 def test_a_tool_or_media_model_is_not_a_chat_model() -> None:
@@ -896,6 +900,7 @@ def test_a_tool_or_media_model_is_not_a_chat_model() -> None:
         assert model is None or not model.supports_chat, model_id
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("tokens", [0, 1, 11, 12, 1234, 32000])
 def test_decide_catalog_input_only_price_matches_settle(tokens: int) -> None:
     hosted = [e for e in MODEL_ENDPOINTS.values() if MODELS[e.model_id].supports_decide

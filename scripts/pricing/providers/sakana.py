@@ -5,13 +5,13 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, PriceTier, fetch_html
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import (
     SAKANA_FUGU_MODEL_ID,
     SAKANA_NAMAZU_MODEL_ID,
@@ -23,7 +23,7 @@ SLUG = "sakana"
 BASE_URL = "https://api.sakana.ai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://console.sakana.ai/pricing"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/sakana.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "sakana.json"
 MANIFEST_STALE_FALLBACK = True
 
 MODEL_MAP = {

@@ -120,9 +120,9 @@
         "reasoning",
         "prompt_caching"
       ],
-      "input_token_price_per_m": 45000,
-      "output_token_price_per_m": 90000,
-      "cached_input_token_price_per_m": 9000,
+      "input_token_price_per_m": 90000,
+      "output_token_price_per_m": 180000,
+      "cached_input_token_price_per_m": 18000,
       "max_output_tokens": 128000
     },
     {
@@ -397,6 +397,6 @@
       "cached_input_token_price_per_m": 130000
     }
   ],
-  "generated_at": "2026-12-24T23:54:39Z",
+  "generated_at": "2026-12-26T01:46:37Z",
   "model_count": 13
 }

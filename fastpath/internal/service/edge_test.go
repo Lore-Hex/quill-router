@@ -525,6 +525,16 @@ func TestAFailedProcessIsNotServing(t *testing.T) {
 	}
 }
 
+// forget removes the ring row an earlier test's node left at ln's address: the
+// tests share a database, and the system hands out a closed port again.
+func forget(t *testing.T, ln net.Listener) {
+	t.Helper()
+	if _, err := shared.Apply(context.Background(), []*spanner.Mutation{
+		spanner.Delete("tr_fastpath_member", spanner.Key{ln.Addr().String()})}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestAnEdgeUpstreamIsAnHTTPURL: a scheme the edge cannot speak fails the
 // process before any row is taken, as a taken port does.
 func TestAnEdgeUpstreamIsAnHTTPURL(t *testing.T) {
@@ -535,6 +545,7 @@ func TestAnEdgeUpstreamIsAnHTTPURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	forget(t, ln)
 	cfg := config(ln)
 	cfg.Edge = EdgeConfig{Address: "127.0.0.1:0", Upstream: "ftp://python.internal", Token: "t"}
 	err = Run(context.Background(), cfg, Clients{Spanner: shared, PubSub: pubSub(t)})
@@ -563,6 +574,7 @@ func TestAnEdgeThatCannotListenFailsBeforeTheNodeJoins(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer taken.Close()
+	forget(t, ln)
 	cfg := config(ln)
 	cfg.Edge = EdgeConfig{Address: taken.Addr().String(), Upstream: "http://python.internal", Token: "t"}
 	err = Run(ctx, cfg, Clients{Spanner: shared, PubSub: pubSub(t)})
@@ -611,7 +623,7 @@ func TestTheEdgeAdmitsThroughTheNodesFrontDoorOnceItIsMade(t *testing.T) {
 	var e *edge.Edge
 	select {
 	case e = <-made:
-	case <-time.After(20 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("the edge was not made")
 	}
 	if before != nil {

@@ -24,6 +24,7 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG, HOLD, async_until
 from tests.wallet_email_helpers import WalletMailbox
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -2373,7 +2374,7 @@ def test_slow_signup_runs_off_the_event_loop(
     def blocking_signup(self: InMemoryStore, **kwargs: Any) -> Any:
         seen["thread"] = threading.get_ident()
         started.set()
-        assert release.wait(timeout=2.0), "signup ran on the blocked event loop"
+        assert release.wait(timeout=HOLD), "signup ran on the blocked event loop"
         return original(self, **kwargs)
 
     monkeypatch.setattr(InMemoryStore, "signup", blocking_signup)
@@ -2407,11 +2408,7 @@ def test_slow_signup_runs_off_the_event_loop(
                 )
                 try:
                     # Wait for the store call to begin, then prove the loop is alive.
-                    for _ in range(200):
-                        if started.is_set():
-                            break
-                        await asyncio.sleep(0.01)
-                    assert started.is_set(), "signup never started"
+                    await async_until(started.is_set, "signup never started")
                     ticks = 0
                     for _ in range(5):
                         await asyncio.sleep(0.01)
@@ -2420,7 +2417,7 @@ def test_slow_signup_runs_off_the_event_loop(
                     assert seen["thread"] != loop_thread
                 finally:
                     release.set()
-                response = await asyncio.wait_for(request, timeout=5.0)
+                response = await asyncio.wait_for(request, timeout=HANG)
         assert response.status_code == 302
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    asyncio.run(asyncio.wait_for(scenario(), timeout=HANG))

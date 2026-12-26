@@ -84,6 +84,7 @@ sys.path.insert(0, str(ROOT))
 # Settings must not take routing inputs from the shell that runs this.
 for _name in [name for name in os.environ if name.startswith("TR_")]:
     del os.environ[_name]
+os.environ["TR_TEST_CATALOG"] = "frozen"
 os.environ["TR_ENVIRONMENT"] = "test"
 os.environ["TR_STORAGE_BACKEND"] = "memory"
 
@@ -98,7 +99,7 @@ from google.api_core.exceptions import (  # noqa: E402
 )
 from pydantic import ValidationError  # noqa: E402
 
-from scripts.fastpath import affinity_rule  # noqa: E402
+from scripts.fastpath import affinity_rule, vector_files  # noqa: E402
 from tests.fakes.spanner import _FakeTransaction, _SpannerModule, make_fake_store  # noqa: E402
 from tests.test_fastpath_frontdoor import _Door, _transport  # noqa: E402
 from trusted_router import (  # noqa: E402
@@ -1653,14 +1654,15 @@ def cases() -> list[dict[str, Any]]:
     # are Tinfoil 0.80/2.80, Chutes 0.85/2.70, Together 0.95/3.30, Wafer
     # 1.00/3.20 and Fireworks 1.10/3.00, so each limit leaves another set of
     # candidates, and the estimate and the reservation are the largest
-    # survivor's. The fingerprint holds each float as Python's repr.
+    # survivor's. The region is a Google one, where Chutes is sold. The
+    # fingerprint holds each float as Python's repr.
     for name, limits in (
         ("float_at_a_price", {"prompt": 0.95}),
         ("floats_at_their_prices", {"prompt": 1.0, "completion": 3.2}),
         ("null_and_float", {"prompt": None, "completion": 2.8}),
         ("largest_go_reads", {"prompt": 999999999.999999}),
     ):
-        add(f"answer:provider:max_price:{name}", body={"provider": {"max_price": limits}})
+        add(f"answer:provider:max_price:{name}", body={"region": "us-central1", "provider": {"max_price": limits}})
     add("answer:provider:max_price:hold_cap", body={"max_output_tokens": HOLD_OUTPUT_TOKENS + 1,
                                                     "provider": {"max_price": {"completion": 3.0}}})
     add("answer:provider:max_price:flash@off_peak", at="off_peak",
@@ -1680,13 +1682,15 @@ def cases() -> list[dict[str, Any]]:
     # spellings, so these are answered: a capability-required parameter drops
     # the GLM 5.3 route that does not declare it; require_parameters holds
     # every route to the requested names through their aliases; min_privacy
-    # keeps the hosts of its tier.
+    # keeps the hosts of its tier (Chutes, the one Confidential host that is
+    # not Trusted, is sold to a request that names a Google gateway's region).
     add("answer:requested_parameters:tools", body={"requested_parameters": ["tools"]})
     add("answer:require_parameters:structured_alias",
         body={"requested_parameters": ["response_format"], "provider": {"require_parameters": True}})
     for spelling in ("zdr", "confidential", "trusted", " E2E "):
-        add(f"answer:provider:min_privacy:{spelling.strip().lower()}", body={"provider": {"min_privacy": spelling}})
-    add("answer:provider:min_privacy_and_order", body={"provider": {"min_privacy": "zdr", "order": ["chutes", "together"]}})
+        add(f"answer:provider:min_privacy:{spelling.strip().lower()}", body={"region": "us-central1", "provider": {"min_privacy": spelling}})
+    add("answer:provider:min_privacy_and_order",
+        body={"region": "us-central1", "provider": {"min_privacy": "zdr", "order": ["chutes", "together"]}})
     # The region a request routes to, and the regions payload.
     for region in ("us-east4", "europe-west4", "us-west1", " us-east4 ", "", "unknown-region"):
         add(f"answer:region:{region.strip() or 'empty'}{':spaced' if region != region.strip() else ''}",
@@ -3127,10 +3131,15 @@ def internal_models() -> list[str]:
     return sorted({MONITOR_MODEL_ID, *(m.id for m in MODELS.values() if m.internal_only)})
 
 
-def render_cases() -> str:
+def render_cases(part: int = 1, parts: int = 1) -> str:
+    """The file, or with `parts` what it would be with every parts-th case only."""
     header_policy = edge_policy_body(DEFAULT_POLICY, DEFAULT_KEY, ROUTING._instant(INSTANTS["peak"]))
     rows = []
-    for case in sorted(cases(), key=lambda c: c["name"]):
+    selected = sorted(cases(), key=lambda c: c["name"])
+    names = [case["name"] for case in selected]
+    if len(set(names)) != len(names):
+        raise AssertionError("case names must be unique")
+    for case in selected[part - 1::parts]:
         at = ROUTING._instant(case["_at"])
         policy = edge_policy_body(case["_policy"], case["_world"]["key"], at)
         result = run_case(case)
@@ -3140,9 +3149,6 @@ def render_cases() -> str:
         row["policy_patch"] = {k: v for k, v in policy.items() if k not in header_policy or v != header_policy[k]}
         row["labels"] = case_labels(case, result["expect"])
         rows.append(row)
-    names = [row["name"] for row in rows]
-    if len(set(names)) != len(names):
-        raise AssertionError("case names must be unique")
     snapshot = (ROOT / SNAPSHOT).read_bytes()
     return _lines({
         "generator": GENERATOR, "snapshot": SNAPSHOT, "snapshot_sha256": hashlib.sha256(snapshot).hexdigest(),
@@ -3234,13 +3240,4 @@ RENDERS = {"cases": (CASES_OUTPUT, render_cases), "fingerprints": (FINGERPRINT_O
            "async": (ASYNC_OUTPUT, render_async), "hosted": (HOSTED_OUTPUT, render_hosted)}
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
-    if args[:1] == ["--print"]:
-        sys.stdout.write(RENDERS[args[1]][1]())
-    else:
-        out_dir = Path(args[args.index("--out") + 1]) if "--out" in args else ROOT
-        for relative, render in RENDERS.values():
-            target = out_dir / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(render(), encoding="utf-8")
-            print(f"wrote {target}")
+    vector_files.write(sys.argv[1:], RENDERS, ROOT)

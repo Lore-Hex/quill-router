@@ -9,6 +9,7 @@ from scripts.pricing.base import ModelPrice, PriceTier, ProviderPricingResult
 from scripts.pricing.parsers.xiaomi import parse
 from scripts.pricing.providers import xiaomi
 from tests.pinned_manifests import XIAOMI_MIMO_V2_6, serve_manifest_rows
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import endpoints_for_model
 from trusted_router.pricing import _customer_price
 
@@ -171,10 +172,7 @@ def test_tiered_prices_fail_closed(manifest: Path, monkeypatch: pytest.MonkeyPat
 def test_xiaomi_serves_mimo_26(suffix: str) -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert any(
-        route.provider == "xiaomi" and route.usage_type == "Credits"
-        for route in endpoints_for_model(f"xiaomi/mimo-v2.6-{suffix}")
-    )
+    assert_still_served(f"xiaomi/mimo-v2.6-{suffix}@xiaomi/prepaid")
 
 
 @pytest.mark.parametrize("suffix", ["pro", "flash", "pro-ultraspeed"])

@@ -1,5 +1,9 @@
 const { expect, test } = require("@playwright/test");
 
+// Each test has a page of its own and changes nothing on the server, so CI's
+// shards may divide them.
+test.describe.configure({ mode: "parallel" });
+
 test("model providers default to privacy and keep details paired when sorted", async ({ page }) => {
   // Confidential.ai's 1017 route retires on 2026-12-25; Maple's managed
   // 1214 route is the confidential row that stays.
@@ -297,7 +301,6 @@ for (const width of [1440, 390]) {
   // Every reload renders the entire catalog. Bound the number per test.
   for (const kinds of [['image', 'video', 'speech'], ['embeddings', 'decision', 'text']]) {
     test(`type filters for ${kinds.join(', ')} at ${width}px`, async ({ page }) => {
-      test.slow();
       await page.setViewportSize({width, height: 900});
       await page.goto('/models');
       const cards = page.locator('[data-model-card]:visible');
@@ -314,7 +317,6 @@ for (const width of [1440, 390]) {
   }
 
   test(`media prices at ${width}px`, async ({ page }) => {
-    test.slow();
     await page.setViewportSize({width, height: 900});
     const cards = page.locator('[data-model-card]:visible');
     for (const [kind, unit] of [['image', '/image'], ['video', '/sec']]) {
@@ -336,7 +338,6 @@ for (const width of [1440, 390]) {
 for (const width of [1440, 390]) {
   test(`privacy, origin and open-weights filters combine and live in the URL at ${width}px`, async ({ page }) => {
     // Two full loads of the 900-model page plus every filter change.
-    test.slow();
     await page.setViewportSize({width, height: 844});
     await page.goto('/models?makes=text&q=glm&sort=name');
     const phone = width <= 900;

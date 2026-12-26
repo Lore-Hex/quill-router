@@ -4,22 +4,20 @@ import json
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import SOLAR_DECISIONS
 
 SLUG = "upstage"
 BASE_URL = "https://api.upstage.ai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://www.upstage.ai/pricing/api"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/upstage.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "upstage.json"
 MANIFEST_STALE_FALLBACK = True
 _PINNED_SOLAR = {
     "solar-pro4-260806": "upstage/solar-pro4",

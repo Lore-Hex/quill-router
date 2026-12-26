@@ -4,7 +4,7 @@
 //
 //	fastpath -roles admission -address 10.0.0.7:8080 -region us-central1 \
 //	    -database projects/P/instances/I/databases/spike -project P -key key.bin
-//	fastpath -roles auditor -region us-central1 \
+//	fastpath -roles auditor -address auditor-1 -region us-central1 \
 //	    -database projects/P/instances/I/databases/spike -project P
 //
 // With SPANNER_EMULATOR_HOST and PUBSUB_EMULATOR_HOST set, the clients
@@ -17,8 +17,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,8 +29,10 @@ import (
 	"cloud.google.com/go/pubsub/v2"
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -55,8 +59,11 @@ func run() error {
 	roles := flag.String("roles", "admission", "the roles to run: admission, auditor, or both, separated by a comma")
 	flag.StringVar(&cfg.Address, "address", "", "an admission node's host and port, as other nodes reach it; an auditor member's own names its row")
 	flag.StringVar(&cfg.Region, "region", "", "the settle log's region")
+	flag.TextVar(&cfg.RegionRange, "region-range", cfg.RegionRange,
+		"the address range of the region's nodes, 10.128.0.0/20 say: the node sees the members in it alone, and does not "+
+			"start unless -address is an IP address in it and a port, an auditor's too "+
+			"(docs/design/fast-admission-regions.md section 5); empty sees every member")
 	database := flag.String("database", "", "the spike's database: projects/P/instances/I/databases/D")
-	project := flag.String("project", "", "the Pub/Sub project")
 	keyPath := flag.String("key", "", "a file with the fleet's envelope key, at least 32 bytes")
 	keySecret := flag.String("key-secret", "",
 		"the fleet's envelope key as a Secret Manager version pinned by its number: projects/P/secrets/S/versions/N")
@@ -64,8 +71,7 @@ func run() error {
 		"keys also accepted when verifying, a rotation's other key, as pinned secret versions, separated by commas; "+
 			"see docs/runbooks/fastpath-key-rotation.md")
 	flag.Int64Var(&cfg.Shards, "shards", cfg.Shards, "every workspace's shard count")
-	topics := flag.String("topics", "settle-log,records", "the settle log's topic and the record topic")
-	subs := flag.String("subscriptions", "auditor,stager", "the auditor's subscriptions to the two topics")
+	project, name := logFlags(flag.CommandLine)
 	flag.DurationVar(&cfg.Store.Window, "window", cfg.Store.Window, "a lease's expiry window")
 	flag.DurationVar(&cfg.SpannerKeepaliveTimeout, "spanner-keepalive-timeout", cfg.SpannerKeepaliveTimeout,
 		"how long a Spanner gRPC connection waits for a keepalive ping reply (also Linux TCP_USER_TIMEOUT) before closing, "+
@@ -149,6 +155,10 @@ func run() error {
 		"write the rows of the leased settles whose authorization is marked, with the pending work "+
 			"(docs/design/fast-admission-terminals.md section 8, step 8); needs -roles auditor and the envelope key; "+
 			"off leaves every settle's to Python, and is right only while no open authorization is marked")
+	flag.IntVar(&cfg.Pending.Workers, "pending-workers", auditor.DefaultPendingWorkers,
+		"how many leases' pending work the auditor works at once, 1 to 64")
+	flag.IntVar(&cfg.MaxOutstanding, "max-outstanding", cfg.MaxOutstanding,
+		"how many messages each of the auditor's subscriptions has out at once, 1 to 10000")
 	debugAddress := flag.String("debug-address", service.DebugAddress,
 		"where the goroutine dump is served, GET /debug/goroutines (docs/runbooks/fastpath-alerts.md): a loopback IP address "+
 			"and port only; empty serves none")
@@ -174,14 +184,9 @@ func run() error {
 	if *database == "" || *project == "" {
 		return errors.New("-database and -project")
 	}
-	topicNames, subNames := strings.Split(*topics, ","), strings.Split(*subs, ",")
-	if len(topicNames) != 2 || len(subNames) != 2 {
-		return errors.New("-topics and -subscriptions name two each")
+	if err := name(&cfg); err != nil {
+		return err
 	}
-	cfg.SettleTopic = "projects/" + *project + "/topics/" + topicNames[0]
-	cfg.RecordTopic = "projects/" + *project + "/topics/" + topicNames[1]
-	cfg.SettleSubscription = "projects/" + *project + "/subscriptions/" + subNames[0]
-	cfg.RecordSubscription = "projects/" + *project + "/subscriptions/" + subNames[1]
 	// From here to service.Run the process reads its secrets and makes its
 	// clients, before the service's own watchdogs run: one of those stalled
 	// would leave the node down with no exit for systemd to restart. The
@@ -264,6 +269,43 @@ func run() error {
 	return err
 }
 
+// logFlags declares the settle log's project and names on fs. It returns the
+// project, and what gives a configuration the names once fs is parsed.
+func logFlags(fs *flag.FlagSet) (*string, func(cfg *service.Config) error) {
+	project := fs.String("project", "", "the Pub/Sub project")
+	topics := fs.String("topics", "", "the settle log's topic and the record topic; empty is the region's own (settlelog.Names)")
+	subs := fs.String("subscriptions", "",
+		"the auditor's subscriptions to the two topics; empty is the region's own (settlelog.Names)")
+	return project, func(cfg *service.Config) error { return nameLogs(cfg, *project, *topics, *subs) }
+}
+
+// nameLogs gives cfg its topics and subscriptions: the region's own, or the
+// two that topics or subs names. A node that is told its region's range has
+// other regions beside it, and opens no log but its own region's: another's
+// auditors book nothing of its leases.
+func nameLogs(cfg *service.Config, project, topics, subs string) error {
+	topicNames, subNames := settlelog.Names(cfg.Region)
+	ownTopics, ownSubs := topicNames, subNames
+	if topics != "" {
+		topicNames = strings.Split(topics, ",")
+	}
+	if subs != "" {
+		subNames = strings.Split(subs, ",")
+	}
+	if len(topicNames) != 2 || len(subNames) != 2 {
+		return errors.New("-topics and -subscriptions name two each")
+	}
+	if cfg.RegionRange != (netip.Prefix{}) && !(slices.Equal(topicNames, ownTopics) && slices.Equal(subNames, ownSubs)) {
+		return fmt.Errorf("with -region-range the topics and subscriptions are region %s's own: %s and %s",
+			cfg.Region, strings.Join(ownTopics, ","), strings.Join(ownSubs, ","))
+	}
+	cfg.SettleTopic = "projects/" + project + "/topics/" + topicNames[0]
+	cfg.RecordTopic = "projects/" + project + "/topics/" + topicNames[1]
+	cfg.SettleSubscription = "projects/" + project + "/subscriptions/" + subNames[0]
+	cfg.RecordSubscription = "projects/" + project + "/subscriptions/" + subNames[1]
+	return nil
+}
+
 // moneyFlags declares the store's money settings on fs
 // (docs/design/fast-admission-widening.md, (b)), each defaulting to cfg's,
 // today's values; service.CheckMoney holds them to their bounds once
@@ -295,7 +337,19 @@ func parsed(args []string, cfg service.Config) error {
 	if err := service.CheckMoney(cfg); err != nil {
 		return err
 	}
-	return service.CheckSpanner(cfg)
+	if err := service.CheckSpanner(cfg); err != nil {
+		return err
+	}
+	if err := service.CheckRange(cfg); err != nil {
+		return err
+	}
+	if n := cfg.Pending.Workers; n < 1 || n > 64 {
+		return fmt.Errorf("-pending-workers is 1 to 64, not %d", n)
+	}
+	if n := cfg.MaxOutstanding; n < 1 || n > 10000 {
+		return fmt.Errorf("-max-outstanding is 1 to 10000, not %d", n)
+	}
+	return nil
 }
 
 // newSpannerClient and spannerOptions make the node's Spanner client; tests

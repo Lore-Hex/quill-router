@@ -16,11 +16,14 @@ import os
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import IO, Any
+
+from tests.patience import HANG
 
 ROOT = Path(__file__).resolve().parents[2]
 FASTPATH_DIR = ROOT / "fastpath"
@@ -104,26 +107,28 @@ def _verify_junit(
     return seen
 
 
-def verify_fault_junit(xml_path: str | Path) -> list[str]:
-    """Verify a fastpath-faults JUnit report ran exactly REQUIRED_FAULT_CASES
-    with no skips, failures, or errors."""
-    return _verify_junit(
-        xml_path,
-        label="fault",
-        expected_classname=FAULT_TEST_CLASSNAME,
-        required_cases=REQUIRED_FAULT_CASES,
-    )
+# The parts of ci.yml's fastpath-faults job, each on a runner of its own: the
+# class name of a part's tests in a JUnit report, and its cases. The faults
+# took six minutes as one part.
+FAULT_PARTS = 3
+PARTS: dict[str, tuple[str, tuple[str, ...]]] = {
+    **{f"faults-{part}": (FAULT_TEST_CLASSNAME, REQUIRED_FAULT_CASES[part - 1::FAULT_PARTS])
+       for part in range(1, FAULT_PARTS + 1)},
+    "corpus": (CORPUS_TEST_CLASSNAME, REQUIRED_CORPUS_CASES),
+}
 
 
-def verify_corpus_junit(xml_path: str | Path) -> list[str]:
-    """Verify a fastpath-corpus JUnit report ran exactly REQUIRED_CORPUS_CASES
-    with no skips, failures, or errors."""
-    return _verify_junit(
-        xml_path,
-        label="corpus",
-        expected_classname=CORPUS_TEST_CLASSNAME,
-        required_cases=REQUIRED_CORPUS_CASES,
-    )
+def part_cases(part: str) -> list[str]:
+    """pytest's IDs of the part's cases."""
+    classname, cases = PARTS[part]
+    return [f"{classname.replace('.', '/')}.py::{case}" for case in cases]
+
+
+def verify_part(part: str, xml_path: str | Path) -> list[str]:
+    """Verify a JUnit report ran exactly the part's cases with no skips,
+    failures, or errors."""
+    classname, cases = PARTS[part]
+    return _verify_junit(xml_path, label=part, expected_classname=classname, required_cases=cases)
 
 
 def build_serve_binary(output_dir: Path) -> Path:
@@ -209,7 +214,7 @@ class FastpathNodes:
         if self._proc.poll() is None:
             self._proc.kill()
             try:
-                self._proc.wait(timeout=10)
+                self._proc.wait(timeout=HANG)
             except subprocess.TimeoutExpired:
                 pass
 
@@ -246,7 +251,7 @@ class FastpathNodes:
         line = self._read_line(waiting_for=waiting_for)
         if not line:
             try:
-                code: int | None = self._proc.wait(timeout=5)
+                code: int | None = self._proc.wait(timeout=HANG)
             except subprocess.TimeoutExpired:
                 code = self._proc.poll()
             raise RuntimeError(
@@ -257,7 +262,7 @@ class FastpathNodes:
             decoded = json.loads(line)
         except json.JSONDecodeError as exc:
             try:
-                code = self._proc.wait(timeout=5)
+                code = self._proc.wait(timeout=HANG)
             except subprocess.TimeoutExpired:
                 code = self._proc.poll()
             rest = ""
@@ -406,7 +411,7 @@ class FastpathNodes:
                 code = self._proc.wait(timeout=300)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
-                self._proc.wait(timeout=10)
+                self._proc.wait(timeout=HANG)
                 if not ignore:
                     raise RuntimeError(
                         f"fastpath server did not exit on EOF; stderr:\n{self._stderr_text()}"
@@ -420,3 +425,11 @@ class FastpathNodes:
             if self._proc.stdout is not None and not self._proc.stdout.closed:
                 self._proc.stdout.close()
             self._stderr.close()
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "cases":
+        print("\n".join(part_cases(sys.argv[2])))
+    else:
+        assert sys.argv[1] == "verify"
+        print(f"{len(verify_part(*sys.argv[2:]))} cases ran")

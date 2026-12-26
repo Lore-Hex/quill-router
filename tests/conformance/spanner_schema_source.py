@@ -380,7 +380,31 @@ def assert_no_shell_variables(statement: str, location: str) -> None:
     # Quoted SQL JSON paths ('$.expires_at' in a generated column, '$.name' in
     # a view) are not shell variables. No other dollar syntax (including
     # $DEFINITION or ${VAR}) is accepted.
-    assert "$" not in re.sub(r"'\$\.\w+'", "''", statement), f"{location}: unresolved shell variable: {statement}"
+    assert "$" not in re.sub(r"'\$(\.\w+)+'", "''", statement), f"{location}: unresolved shell variable: {statement}"
+
+
+# Views applied by hand from a file of plain SQL, with the grants on them.
+VIEW_FILES = ("ops/welcome/infra/welcome.sql",)
+
+
+_SQL_LITERAL_OR_COMMENT = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|--[^\n]*|\#[^\n]*|/\*.*?\*/""", re.S)
+
+
+def without_comments(text: str) -> str:
+    return _SQL_LITERAL_OR_COMMENT.sub(lambda m: m[0] if m[0][0] in "'\"" else " ", text)
+
+
+def view_file_ddl(text: str) -> list[str]:
+    """The views of such a file. Its grants are not in the metadata the audit reads."""
+    statements = [part.strip() for part in without_comments(text).split(";") if part.strip()]
+    for statement in statements:
+        # A lost semicolon would hide a statement in the one before it.
+        whole = len(re.findall(r"\b(?:CREATE|GRANT|DROP|ALTER)\b", _SQL_LITERAL_OR_COMMENT.sub("''", statement), flags=re.I)) == 1
+        assert whole and (
+            re.match(r"CREATE VIEW \w+ SQL SECURITY DEFINER AS\s", statement)
+            or re.fullmatch(r"GRANT SELECT ON VIEW \w+(?:,\s*\w+)* TO ROLE \w+", statement)
+        ), f"not one definer-rights view or a grant on one: {statement[:80]}"
+    return [statement for statement in statements if statement.startswith("CREATE VIEW ")]
 
 
 def schema_sources(root: Path = ROOT) -> list[Path]:
@@ -395,8 +419,8 @@ def schema_sources(root: Path = ROOT) -> list[Path]:
 def source_digests(root: Path = ROOT) -> dict[str, str]:
     # Also guard shell idioms the intentionally narrow extractor cannot expand.
     # A new migration or changed helper must be reviewed before regeneration.
-    return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in schema_sources(root)}
+    paths = [*schema_sources(root), *(root / name for name in VIEW_FILES if (root / name).is_file())]
+    return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
 
 
 def assert_schema_matches(ddl: tuple[str, ...], digests: dict[str, str], root: Path = ROOT) -> None:
@@ -665,6 +689,7 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
     creates: dict[str, str] = {}
     indexes: dict[str, str] = {}
     additions: dict[tuple[str, str], str] = {}
+    defaults: dict[tuple[str, str], str] = {}
     policies: dict[str, str] = {}
     commit_columns: set[tuple[str, str]] = set()
     retired_indexes: set[str] = set()
@@ -722,6 +747,11 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
             table, column, definition = match.groups()
             consume(match)
             additions[table, column] = definition.replace(r"\$", "$")
+        for match in re.finditer(r'"ALTER TABLE (\w+) ALTER COLUMN (\w+) SET DEFAULT ([^"]+)"', source):
+            table, column, default_expr = match.groups()
+            consume(match)
+            assert_no_shell_variables(default_expr, location(match))
+            defaults[table, column] = " ".join(default_expr.split())
         policy_calls = list(re.finditer(r'(?m)^\s*ensure_policy (\w+)\s*$', source))
         assert len(policy_calls) == calls.count("ensure_policy"), f"unparsed ensure_policy call in {path}"
         for match in policy_calls:
@@ -785,6 +815,12 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
         # Fresh CREATE wins over additive nullable rolling-upgrade definitions.
         if not re.search(rf"(?:\(|,)\s*{column}\s", creates[table]):
             result.append(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    for (table, column), default_expr in defaults.items():
+        assert table in creates, f"missing default table {table}"
+        assert (table, column) in additions or re.search(rf"(?:\(|,)\s*{column}\s", creates[table]), (
+            f"missing default column {table}.{column}"
+        )
+        result.append(f"ALTER TABLE {table} ALTER COLUMN {column} SET DEFAULT {default_expr}")
     for table, column in sorted(commit_columns):
         assert table in creates, f"missing commit timestamp table {table}"
         already_set = re.search(rf"\b{column} TIMESTAMP OPTIONS \(allow_commit_timestamp\s*=\s*true\)", creates[table])
@@ -792,6 +828,9 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
             result.append(f"ALTER TABLE {table} ALTER COLUMN {column} SET OPTIONS (allow_commit_timestamp=true)")
     result.extend(indexes.values())
     result.extend(f"ALTER TABLE {table} ADD ROW DELETION POLICY ({policy})" for table, policy in policies.items())
+    for name in VIEW_FILES:
+        if (root / name).is_file():
+            views += view_file_ddl((root / name).read_text(encoding="utf-8"))
     result.extend(views)  # Last: a view may read any table above.
     assert len(creates) >= 15 and len(indexes) >= 10, "schema extraction unexpectedly empty"
     for statement in result:

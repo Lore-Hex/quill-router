@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Collection
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import (
+    ModelPrice,
+    PriceTier,
     ProviderPricingResult,
     guard_manifest_prune,
     reconcile_manifest_tombstones,
@@ -181,6 +184,71 @@ def write_discovered_embedding_manifest(
     )
 
 
+def published_price(row: dict[str, Any]) -> ModelPrice | None:
+    """The price that a manifest row states, if it states one."""
+    tiers = row.get("price_tiers") or [row]
+    if any(tier.get(field) is None for tier in tiers for field in ("input_token_price_per_m", "output_token_price_per_m")):
+        return None
+    return ModelPrice(tiers=[
+        PriceTier(tier.get("max_prompt_tokens"), tier["input_token_price_per_m"], tier["output_token_price_per_m"],
+                  tier.get("cached_input_token_price_per_m"))
+        for tier in tiers
+    ])
+
+
+def _published_tiers(row: object, *, by_hand: bool) -> list[Any]:
+    """The prices by prompt length of a manifest row, if it has any that new
+    data may not replace unseen. A route coming back after being delisted takes
+    the new price, as its old one may be stale."""
+    tiers = row.get("price_tiers") if isinstance(row, dict) else None
+    if not isinstance(tiers, list) or len(tiers) < 2:
+        return []
+    assert isinstance(row, dict)
+    return tiers if by_hand or row.get("routable_reason") != "delisted-upstream" else []
+
+
+def keep_lost_tiers(result: ProviderPricingResult, rows: list[Any], *, by_hand: bool = False) -> None:
+    """Keep the published prices of a model that has more prices by prompt
+    length in the manifest's rows than in the fresh result.
+
+    What is left of the tiers under-bills every long prompt, and a redesigned
+    page or half an answer looks just like a price change. None of the
+    providers dropped a tier in the five weeks to 2026-12-25, so a person looks
+    at the first one that does. The fresh result itself takes the old price: the
+    manifest and the snapshot are both written from it.
+
+    by_hand: the provider's module holds the first tier's price as a constant,
+    and only the manifest has the rest. A price that agrees is no news, and a
+    route that comes back has no fresher one."""
+    for row in rows:
+        tiers = _published_tiers(row, by_hand=by_hand)
+        price = result.prices.get(row.get("id")) if tiers else None
+        if price is None or len(price.tiers) >= len(tiers):
+            continue
+        kept = published_price(row)
+        assert kept is not None, "the spike gate read both prices of every tier"
+        model_id = row["id"]
+        result.prices[model_id] = kept
+        if by_hand and price.tiers == [replace(kept.tiers[0], max_prompt_tokens=None)]:
+            continue
+        note = (
+            f"kept tiered prices for {model_id}: the new data has {len(price.tiers)} instead of {len(kept.tiers)}; "
+            "if that is right, remove price_tiers from the manifest by hand"
+        )
+        result.notes.append(note)
+        result.price_holds[model_id] = note
+
+
+def require_kept_tiers(before: list[Any], after: list[Any], *, by_hand: bool = False) -> None:
+    """Refuse a manifest whose writer took the tiers from somewhere else than
+    the result, and lost some."""
+    published = {row["id"]: len(tiers) for row in before if (tiers := _published_tiers(row, by_hand=by_hand))}
+    lost = sorted(row["id"] for row in after if isinstance(row, dict) and "input_token_price_per_m" in row
+                  and len(row.get("price_tiers") or [row]) < published.get(row.get("id"), 0))
+    if lost:
+        raise ValueError("manifest writer dropped the long-prompt price of " + ", ".join(lost))
+
+
 def write_discovered_chat_manifest(
     result: ProviderPricingResult,
     *,
@@ -190,7 +258,6 @@ def write_discovered_chat_manifest(
     pricing_source_url: str | None = None,
     operator_hold_reasons: dict[str, str] | None = None,
     confirmed_disabled_ids: Collection[str] = (),
-    hold_tier_removal: bool = False,
     qualified_fixed_image_prices: dict[str, dict[str, int]] | None = None,
     prepare_rows: Callable[[list[Any]], None] | None = None,
 ) -> list[str]:
@@ -251,32 +318,6 @@ def write_discovered_chat_manifest(
             row.pop("unresolved_since", None)
 
         price = result.prices.get(model_id)
-        previous_tiers = existing.get("price_tiers") if existing is not None else None
-        # Providers whose prices are read from a web page opt in: a page
-        # redesign can make the parser see one price where there are two, and
-        # the first tier alone under-bills every long prompt. A provider API
-        # that stops reporting a tier is taken at its word, and so is a route
-        # coming back after being delisted, whose old prices may be stale.
-        if (hold_tier_removal and existing is not None
-                and isinstance(previous_tiers, list) and len(previous_tiers) >= 2
-                and price is not None and len(price.tiers) == 1
-                and existing.get("routable_reason") != "delisted-upstream"):
-            # Retain every price field, including absence of a cached headline.
-            # Discovery/canary state and final operator holds still apply.
-            for field in ("input_token_price_per_m", "output_token_price_per_m",
-                          "cached_input_token_price_per_m", "price_tiers"):
-                if field in existing:
-                    row[field] = existing[field]
-                else:
-                    row.pop(field, None)
-            note = (
-                f"kept tiered prices for {model_id}: new parse returned a single price; "
-                "if the tiers are really gone, remove price_tiers from the manifest by hand"
-            )
-            result.notes.append(note)
-            result.price_holds[model_id] = note
-            present_rows[model_id] = row
-            continue
         if price is not None:
             if row.get("routable_reason") == "price-unavailable":
                 row.pop("routable", None)

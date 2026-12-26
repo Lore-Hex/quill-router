@@ -115,8 +115,9 @@ def _model_provider_privacy_override(
                 privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
                 stores_content=False, provider_zero_data_retention=True,
                 provider_confidential_compute=True, provider_e2ee=True,
-                provider_policy="The measured gateway uses Maple Transport V2 and verifies the signed "
-                "front release. The reviewed front routes this checkpoint only to its dedicated "
+                provider_policy="The measured gateway uses Maple Transport V2 and accepts only a front "
+                "release Maple has signed for production or TrustedRouter has reproduced. "
+                "The reviewed front routes this checkpoint only to its dedicated "
                 f"attested {worker} worker. Managed requests have zero prompt and output retention; "
                 "there is no plaintext or shared-provider fallback.",
                 provider_policy_url=f"https://github.com/Lore-Hex/quill-cloud-proxy/pull/{review}",
@@ -127,9 +128,10 @@ def _model_provider_privacy_override(
                 stores_content=False, provider_zero_data_retention=True,
                 provider_confidential_compute=True, provider_e2ee=True,
                 provider_policy="Managed API requests use Maple Transport V2. The measured gateway "
-                "accepts only the reproduced Maple front that pins the dedicated Ergo worker. "
+                "accepts only a Maple front whose attested measurement Maple has signed for production "
+                "or TrustedRouter has reproduced, as Maple's own SDK clients check. "
                 "Prompt and output retention is disabled for this managed account. No plaintext fallback.",
-                provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/issues/970",
+                provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/docs/providers/maple.md",
             )
     override = _MODEL_PROVIDER_PRIVACY_OVERRIDES.get(
         (model_id, provider_slug)
@@ -179,9 +181,10 @@ def _endpoint_privacy_override(
         endpoint.provider, endpoint.model_id, endpoint.upstream_id, endpoint.usage_type,
     )
     if retention is not None and not retention.permits_strict_zdr:
+        no_store = retention.permits_no_store
         return ModelProviderPrivacyOverride(
-            privacy_tier=PRIVACY_TIER_STANDARD,
-            stores_content=True,
+            privacy_tier=PRIVACY_TIER_NO_STORE if no_store else PRIVACY_TIER_STANDARD,
+            stores_content=not no_store,
             provider_zero_data_retention=False,
             provider_policy=retention.detail,
             provider_policy_url=retention.source_url,

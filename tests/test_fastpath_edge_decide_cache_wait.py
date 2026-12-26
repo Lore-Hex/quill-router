@@ -169,18 +169,15 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
     waits = _node_cache_waits(tf)
     assert [name for name, wait in waits.items() if wait and int(name.rsplit("-", 1)[1]) < FIRST_READING_NODE] == []
     # 17 was the canary, read beside 18 for an hour (the runbook's step 3).
-    # 19 and 20 carry the runbook's value and take the places of 17 and 18,
-    # which are removed: 20 was made by a change of its own, once 19 had
-    # served (docs/runbooks/fastpath-deploy.md, "A flag the unit passes"). 21
-    # and 22 take theirs the same way, and stand beside them until they leave.
-    assert waits == {f"tr-fastpath-{number}": "100ms" for number in (19, 20, 21, 22)}
-    # Each new node is where the one whose place it takes is, and of its size,
-    # so the two that stay are in two zones as the two before them were.
+    # 21 and 22 carry the runbook's value. They took the places of 19 and 20,
+    # each made by a change of its own (docs/runbooks/fastpath-deploy.md, "A
+    # flag the unit passes").
+    assert waits == {f"tr-fastpath-{number}": "100ms" for number in (21, 22)}
+    # Each is where the one whose place it took was, and of its size, so the
+    # two are in two zones as the two before them were.
     placed = dict(re.findall(
         r'^\s*"(tr-fastpath-\d+)"\s*=\s*\{\s*(zone\s*=\s*"[^"]*",\s*machine_type\s*=\s*"[^"]*"),', tf, re.M))
     assert placed == {
-        "tr-fastpath-19": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
-        "tr-fastpath-20": 'zone = "us-central1-b", machine_type = "e2-standard-4"',
         "tr-fastpath-21": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
         "tr-fastpath-22": 'zone = "us-central1-b", machine_type = "e2-standard-4"',
     }

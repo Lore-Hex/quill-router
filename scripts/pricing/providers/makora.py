@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import (
@@ -24,6 +23,7 @@ from scripts.pricing.base import (
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import canonicalize_native_model_id
 from scripts.pricing.openai_catalog import dollars_per_token_to_micro_per_m
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import (
     MAKORA_MUSE_SPARK_OPEN_816B_HOLD_REASON,
     MAKORA_MUSE_SPARK_OPEN_816B_MODEL_ID,
@@ -33,14 +33,7 @@ from trusted_router.provider_contracts import (
 SLUG = "makora"
 URL = "https://www.makora.com/"
 MODELS_URL = "https://inference.makora.com/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "makora.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "makora.json"
 
 EXPECTED_MODELS = [
     "deepseek/deepseek-v4-flash",

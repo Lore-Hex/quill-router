@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.patience import HANG
 from tests.test_refresh_workflow_dispatch import publication_prerequisites
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,7 +72,7 @@ class ScopeRepo:
     def git(self, *args: str, cwd: Path | None = None) -> str:
         result = subprocess.run(  # noqa: S603 -- isolated local repositories; file protocol only
             [self.env["REAL_GIT"], *args], cwd=cwd or self.clone, env=self.env,
-            text=True, capture_output=True, timeout=30,
+            text=True, capture_output=True, timeout=HANG,
         )
         assert result.returncode == 0, f"git {args}: {result.stdout}{result.stderr}"
         return result.stdout.strip()
@@ -154,6 +155,11 @@ class ScopeRepo:
         tests = [line for line in output.read_text().splitlines() if line.startswith("post_cutover_tests=")]
         assert len(tests) == 1, output.read_text()
         self.post_cutover_tests = tests[0].removeprefix("post_cutover_tests=").split()
+        shards = [line for line in output.read_text().splitlines() if line.startswith("post_cutover_shards=")]
+        assert len(shards) == 1, output.read_text()
+        # The job's matrix, whatever was selected: ci.yml reads it with fromJSON.
+        count = len(json.loads(shards[0].removeprefix("post_cutover_shards=")))
+        assert shards == [f"post_cutover_shards={list(range(1, count + 1))}"] and count >= 1
         drafts = [line for line in output.read_text().splitlines() if line.startswith("draft=")]
         assert len(drafts) == 1, output.read_text()
         self.draft = drafts[0] == "draft=true"
@@ -176,7 +182,7 @@ def scope_repo(tmp_path: Path) -> ScopeRepo:
     bin_dir.mkdir()
     commands = publication_prerequisites()
     git_exec_path = subprocess.run(  # noqa: S603 -- discover installed git locally
-        [commands["git"], "--exec-path"], text=True, capture_output=True, check=True, timeout=30,
+        [commands["git"], "--exec-path"], text=True, capture_output=True, check=True, timeout=HANG,
     ).stdout.strip()
     real_git = Path(git_exec_path) / "git"
     commands["git"] = str(real_git.resolve()) if real_git.is_file() else commands["git"]
@@ -283,6 +289,36 @@ def test_a_refresh_dispatch_on_a_base_whose_push_run_is_running_takes_the_data_o
     # A validated base needs no wait.
     assert scope_repo.run(event="workflow_dispatch", head=d, runs=[run_record(b)]) == "true"
     assert output_value(scope_repo, "base_pending") == "false"
+
+
+@pytest.mark.parametrize("parent", [("in_progress", None), ("completed", "failure"), ("completed", "cancelled")])
+@pytest.mark.parametrize("merged_since", [False, True])
+def test_a_snapshot_already_on_main_runs_the_complete_matrix_unless_its_parent_passed(
+    scope_repo: ScopeRepo, parent: tuple[str, str | None], merged_since: bool,
+) -> None:
+    # The price refresh publishes a checked snapshot onto a main commit whose
+    # own run may still be running, or fail before this step runs, and then
+    # dispatches the published SHA. No skip may stand on that parent: the run
+    # tests all of its code, so the deploy gate can act on it alone.
+    b = scope_repo.commit("B", {GO: "package store // b\n"})
+    d = scope_repo.commit("D", {SNAPSHOT: '{"v": 2}\n'})
+    scope_repo.push("automation/price-refresh-42")
+    scope_repo.push()
+    if merged_since:
+        scope_repo.commit("E", {DOC: "notes 2\n"})
+        scope_repo.push()
+    status, conclusion = parent
+    runs = [run_record(scope_repo.shas["A"]), run_record(b, status=status, conclusion=conclusion)]
+    assert scope_repo.run(event="workflow_dispatch", head=d, runs=runs) == "false"
+    assert output_value(scope_repo, "base_pending") == "false"
+    assert "is its own base" in scope_repo.last.stdout
+    assert scope_repo.flags == ALL
+    assert output_value(scope_repo, "post_cutover_tests") == ""  # The whole suite.
+    # Once the parent has passed, only the data is new.
+    assert scope_repo.run(event="workflow_dispatch", head=d, runs=[*runs, run_record(b)]) == "true"
+    assert output_value(scope_repo, "base_pending") == "false"
+    assert output_value(scope_repo, "base") == b
+    assert scope_repo.flags == CATALOG
 
 
 @pytest.mark.parametrize(("event", "runs"), [
@@ -439,9 +475,14 @@ def test_a_dispatch_compares_with_the_merge_base_of_main(scope_repo: ScopeRepo) 
     scope_repo.commit("E", {GO: "package store // e\n"})
     scope_repo.push()
     assert scope_repo.run(event="workflow_dispatch", head=d, runs=[run_record(a)]) == "true"
-    # A dispatch on main's own tip is its own base: nothing to compare.
+    # A dispatch on main's own tip compares with the commit before it, as the
+    # tip's push run does, if that commit passed. Else it is its own base.
     e = scope_repo.shas["E"]
-    assert scope_repo.run(event="workflow_dispatch", head=e, runs=[run_record(a), run_record(e)]) == "false"
+    before_e = scope_repo.git("rev-parse", f"{e}^")
+    assert scope_repo.run(event="workflow_dispatch", head=e, runs=[run_record(before_e)]) == "false"
+    assert f"({before_e}..{e})" in scope_repo.last.stdout
+    assert scope_repo.flags["run_fastpath"] is True
+    assert scope_repo.run(event="workflow_dispatch", head=e, runs=[run_record(e)]) == "false"
     assert "is its own base" in scope_repo.last.stdout
     assert scope_repo.flags == ALL
     # A dispatched branch carrying unmerged code and a final data commit.

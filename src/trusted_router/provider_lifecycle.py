@@ -235,6 +235,8 @@ SILICONFLOW_FLASH_1017_RETIREMENT_AT = datetime(2026, 12, 31, tzinfo=UTC)
 # 2026-10-30 10:00 PDT: Crusoe redirects four serverless models to replacements.
 CRUSOE_OCTOBER_30_RETIREMENT_AT = datetime(2026, 10, 30, 17, 0, tzinfo=UTC)
 TELNYX_NOVEMBER_2_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
+# Telnyx announced January 15 only; midnight UTC is our conservative assumption.
+TELNYX_KIMI_K3_RETIREMENT_AT = datetime(2027, 1, 15, tzinfo=UTC)
 INCEPTION_MERCURY_2_RETIREMENT_AT = datetime(2026, 11, 15, 0, 0, tzinfo=UTC)
 DEEPINFRA_LLAMA_31_70B_TURBO_RETIREMENT_AT = datetime(2026, 11, 3, 0, 0, tzinfo=UTC)
 DEEPINFRA_STEP_5_PREVIEW_RETIREMENT_AT = datetime(2026, 11, 4, 0, 0, tzinfo=UTC)
@@ -2447,6 +2449,15 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"mercury-2.5"}),
         effective_at=INCEPTION_MERCURY_2_RETIREMENT_AT,
         replacement_model_ids=("inception/mercury-3",),
+    ),
+    # Telnyx Inference will silently serve K3.1 Pro for K3 requests.
+    # Retire the old identity rather than accepting a different checkpoint.
+    _Retirement(
+        provider="telnyx",
+        model_ids=frozenset({"moonshotai/kimi-k3"}),
+        upstream_ids=frozenset({"moonshotai/Kimi-K3"}),
+        effective_at=TELNYX_KIMI_K3_RETIREMENT_AT,
+        replacement_model_ids=("moonshotai/kimi-k3.1-pro",),
     ),
     # Telnyx's Inference API notice (reminder received October 26) deprecates
     # these models from 2026-11-02 (date only; 00:00 UTC conservatively);

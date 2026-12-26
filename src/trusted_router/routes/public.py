@@ -144,6 +144,7 @@ from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
 from trusted_router.gift_catalog import gift_products
 from trusted_router.homepage import newest_models_shown
+from trusted_router.markdown_negotiation import MARKDOWN_CONTENT_TYPE
 from trusted_router.marketing_experiments import (
     GOOGLE_SEARCH_CELLS_BY_ID,
     GOOGLE_SEARCH_EXPERIMENT_ID,
@@ -189,6 +190,7 @@ from trusted_router.receipt_keys import (
 from trusted_router.request_limits import normalized_client_identity
 from trusted_router.routes.mcp import MCP_PROTOCOL_VERSION
 from trusted_router.routes.notes import register_notes
+from trusted_router.routes.oauth_keys import agent_auth_md
 from trusted_router.scopes import KNOWN_SCOPES
 from trusted_router.services.email import EmailMessage, get_email_service, sendable_address
 from trusted_router.services.reserved_tokens import (
@@ -1837,6 +1839,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             },
         )
 
+    @public_html_route("/digitalocean-vs-openrouter")
+    def seo_digitalocean_vs_openrouter() -> str:
+        return public_page_html(settings, "digitalocean-vs-openrouter")
+
     @public_html_route("/openrouter-alternative")
     def seo_openrouter_alternative(
         request: Request,
@@ -1905,6 +1911,30 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/llm-zero-data-retention")
     def seo_llm_zero_data_retention() -> str:
         return public_page_html(settings, "llm-zero-data-retention")
+
+    @public_html_route("/verify-ai-model")
+    def seo_verify_ai_model() -> str:
+        return public_page_html(settings, "verify-ai-model")
+
+    @public_html_route("/llm-model-substitution")
+    def seo_llm_model_substitution() -> str:
+        return public_page_html(settings, "llm-model-substitution")
+
+    @public_html_route("/confidential-inference-verification")
+    def seo_confidential_inference_verification() -> str:
+        return public_page_html(settings, "confidential-inference-verification")
+
+    @public_html_route("/compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry")
+    def seo_cloud_inference_hub() -> str:
+        return public_page_html(settings, "compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry")
+
+    @public_html_route("/multi-cloud-llm-api")
+    def seo_multi_cloud_llm_api() -> str:
+        return public_page_html(settings, "multi-cloud-llm-api")
+
+    @public_html_route("/bedrock-throttling-quota-guide")
+    def seo_bedrock_quota_guide() -> str:
+        return public_page_html(settings, "bedrock-throttling-quota-guide")
 
     @public_html_route("/claude-api-privacy")
     def seo_claude_api_privacy() -> str:
@@ -2467,19 +2497,32 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def oauth_authorization_server_metadata(request: Request) -> JSONResponse:
         """Describe the delegated API-key authorization flow to public clients."""
         origin = f"https://{request_control_domain(request, settings)}"
+        payload: dict[str, Any] = {
+            "issuer": origin,
+            "authorization_endpoint": f"{origin}/oauth/authorize",
+            "token_endpoint": f"{origin}/oauth/token",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "service_documentation": f"{origin}/sign-in-with-trustedrouter",
+            "scopes_supported": sorted(KNOWN_SCOPES),
+        }
+        if settings.agent_login_public:
+            payload["agent_auth_documentation"] = f"{origin}/auth.md"
         return JSONResponse(
-            {
-                "issuer": origin,
-                "authorization_endpoint": f"{origin}/oauth/authorize",
-                "token_endpoint": f"{origin}/oauth/token",
-                "response_types_supported": ["code"],
-                "grant_types_supported": ["authorization_code"],
-                "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": ["none"],
-                "service_documentation": f"{origin}/sign-in-with-trustedrouter",
-                "scopes_supported": sorted(KNOWN_SCOPES),
-            },
+            payload,
             headers={"cache-control": "public, max-age=300, s-maxage=3600"},
+        )
+
+    @app.api_route("/auth.md", methods=["GET", "HEAD"], include_in_schema=False)
+    def agent_auth_markdown() -> Response:
+        if not settings.agent_login_public:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return Response(
+            content=agent_auth_md(settings),
+            media_type=MARKDOWN_CONTENT_TYPE,
+            headers=public_document_headers("/auth.md"),
         )
 
     @app.api_route("/llms.txt", methods=["GET", "HEAD"], response_class=PlainTextResponse)

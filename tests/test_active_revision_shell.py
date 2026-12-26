@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import os
 import re
+import resource
 import subprocess
-import time
 from pathlib import Path
 
 import yaml
@@ -372,9 +372,10 @@ def test_redact_addresses_reads_a_long_token_in_linear_time(tmp_path: Path) -> N
     # 256 KiB without a break took about a minute when the pattern was retried
     # from every character; the traffic watchdog waits for this filter.
     token = "a" * (256 * 1024)
-    began = time.monotonic()
+    began = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
     assert _redact(tmp_path, f"{token} {token}@example.com\n") == f"{token} [address]\n"
-    assert time.monotonic() - began < 15
+    # Processor time, which a busy machine does not stretch.
+    assert resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - began < 15
 
 
 def test_redact_addresses_helper_masks_non_service_accounts_and_fails_closed(tmp_path: Path) -> None:

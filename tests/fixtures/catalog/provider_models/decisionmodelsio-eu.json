@@ -1,0 +1,798 @@
+{
+  "provider": "decisionmodelsio-eu",
+  "models": [
+    {
+      "display_name": "Decision Models s1-fast (EU)",
+      "title": "s1-fast",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/s1-fast",
+      "upstream_id": "s1-fast",
+      "context_length": 16192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Fast open typed-decision profile for text decisions; noul/choice/score answers with probabilities in milliseconds. An alias for the current Fast version (see model_version in every response and the S1-Model-Version header). s1-fast-1 is retired: requests for it are answered by s1-fast-2, and inputs s1-fast-2 cannot take are refused with HTTP 400.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
+        "example_input": "{\"model\": \"decisionmodelsio-eu/s1-fast\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
+        "example_output": "{\"model\": \"decisionmodelsio-eu/s1-fast\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
+      },
+      "routable": true,
+      "input_token_price_per_m": 21000,
+      "output_token_price_per_m": 0,
+      "decision_contract_hold": null,
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null
+    },
+    {
+      "display_name": "Decision Models s1-pro (EU)",
+      "title": "s1-pro",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/s1-pro",
+      "upstream_id": "s1-pro",
+      "context_length": 8192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Larger open typed-decision profile for text decisions; noul/choice/score answers with probabilities. An alias: in the EU tier s1-pro-5 (mammoth-1 27B, MIT, FP8), or s1-pro-3 (vLLM-SR d3 26B, Apache-2.0, FP8) if it cannot answer; in the Peer-to-Peer tier s1-pro-3. See model_version in every response and the S1-Model-Version header. Pin s1-pro-3 through at least 27 January 2027, or s1-pro-5 (EU tier). Text only; up to 3 questions per request, at most 8,192 input tokens per question including the state.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
+        "example_input": "{\"model\": \"decisionmodelsio-eu/s1-pro\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
+        "example_output": "{\"model\": \"decisionmodelsio-eu/s1-pro\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
+      },
+      "routable": true,
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "decision_contract_hold": null,
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "settlement_prices": {
+        "input_token_price_per_m": 84000,
+        "output_token_price_per_m": 0
+      }
+    },
+    {
+      "display_name": "Decision Models s1-vision (EU)",
+      "title": "s1-vision",
+      "model_type": "decision",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/s1-vision",
+      "upstream_id": "s1-vision",
+      "context_length": 16192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Image + text typed-decision profile: one image plus state, noul/choice/score answers with probabilities. Requests that contain an image are billed at the image_requests rate. An alias for the current Vision version (see model_version in every response and the S1-Model-Version header). s1-vision-1 is retired: requests for it are answered by s1-vision-2, and inputs s1-vision-2 cannot take are refused with HTTP 400.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-image-pricing-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "routable": false,
+      "input_token_price_per_m": 32000,
+      "output_token_price_per_m": 0,
+      "decision_contract_hold": "decision-image-pricing-unsupported",
+      "decision_image_input_price_per_m": 228000,
+      "pricing_valid_until": null,
+      "routable_reason": "decision-image-pricing-unsupported",
+      "settlement_prices": {
+        "input_token_price_per_m": 40000,
+        "output_token_price_per_m": 0
+      }
+    },
+    {
+      "display_name": "Decision Models s1-llm-auto-router (EU)",
+      "title": "s1-llm-auto-router",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/s1-llm-auto-router",
+      "upstream_id": "s1-llm-auto-router",
+      "context_length": 0,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Fixed-schema routing classifier for LLM auto-routers: answers category, difficulty, stakes and four routing flags for one request in a single CPU pass (~26 ms). Not a general typed-decision model.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-fixed-questions-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "routable": false,
+      "routable_reason": "decision-fixed-questions-unsupported",
+      "input_token_price_per_m": 1000,
+      "output_token_price_per_m": 0,
+      "decision_contract_hold": "decision-fixed-questions-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "missing_since": "2026-12-23"
+    },
+    {
+      "display_name": "Decision Models quyet-1-large (EU)",
+      "title": "quyet-1-large",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/quyet-1-large",
+      "upstream_id": "quyet-1-large",
+      "context_length": 8000,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Named open typed-decision model Quyet-1.0-Large (FP8); noul/choice/score answers with probabilities. Text only, exactly one question per request, at most 8,000 input tokens and 10 options per question. Billed at its own price, see prices.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 38000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-11-07"
+    },
+    {
+      "display_name": "Decision Models s1-fast-2 (EU)",
+      "title": "s1-fast-2",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/s1-fast-2",
+      "upstream_id": "s1-fast-2",
+      "context_length": 16192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Current Fast version: a 26B-A4B open typed-decision model; noul/choice/score answers with probabilities. Text only, exactly one question per request, at most 16,192 input tokens and 26 options per question. Billed at the s1-fast price. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
+        "example_input": "{\"model\": \"decisionmodelsio-eu/s1-fast-2\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
+        "example_output": "{\"model\": \"decisionmodelsio-eu/s1-fast-2\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
+      },
+      "decision_contract_hold": null,
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": true,
+      "input_token_price_per_m": 21000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Decision Models s1-pro-2 (EU)",
+      "title": "s1-pro-2",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/s1-pro-2",
+      "upstream_id": "s1-pro-2",
+      "retirement_at": "2026-11-30T23:00:00Z",
+      "replacement_model_id": "decisionmodelsio-eu/s1-pro",
+      "context_length": 8192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Previous Pro version, kept for customers who pin it: Perplexity Decider v1.1 27B, an open typed-decision model served in NVFP4; noul/choice/score answers with probabilities. The planned retirement has been postponed. We will announce a new date before retirement. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
+        "example_input": "{\"model\": \"decisionmodelsio-eu/s1-pro-2\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
+        "example_output": "{\"model\": \"decisionmodelsio-eu/s1-pro-2\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
+      },
+      "decision_contract_hold": null,
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "settlement_prices": {
+        "input_token_price_per_m": 84000,
+        "output_token_price_per_m": 0
+      },
+      "missing_since": "2026-12-23",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "Decision Models s1-vision-2 (EU)",
+      "title": "s1-vision-2",
+      "model_type": "decision",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/s1-vision-2",
+      "upstream_id": "s1-vision-2",
+      "context_length": 16192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Current Vision version: one image plus state, noul/choice/score answers with probabilities. Exactly one question per request, at most 16,192 input tokens and 26 options per question. Requests that contain an image are billed at the image_requests rate. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-image-pricing-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-image-pricing-unsupported",
+      "decision_image_input_price_per_m": 228000,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-image-pricing-unsupported",
+      "input_token_price_per_m": 32000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Decision Models s1-pro-3 (EU)",
+      "title": "s1-pro-3",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/s1-pro-3",
+      "upstream_id": "s1-pro-3",
+      "retirement_at": "2026-11-30T23:00:00Z",
+      "replacement_model_id": "decisionmodelsio-eu/s1-pro",
+      "context_length": 16384,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Previous Pro version, available through at least 27 January 2027: vLLM-SR d3 26B, an open typed-decision model (Apache-2.0, by the vLLM Semantic Router project), served in FP8; noul/choice/score answers with probabilities. Text only; up to 3 questions per request, each answered separately, with at most 16,384 input tokens per question including the state. Billed at the s1-pro price.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
+        "example_input": "{\"model\": \"decisionmodelsio-eu/s1-pro-3\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
+        "example_output": "{\"model\": \"decisionmodelsio-eu/s1-pro-3\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
+      },
+      "decision_contract_hold": null,
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": true,
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "settlement_prices": {
+        "input_token_price_per_m": 84000,
+        "output_token_price_per_m": 0
+      }
+    },
+    {
+      "display_name": "Decision Models reax-1 (EU)",
+      "title": "reax-1",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/reax-1",
+      "upstream_id": "reax-1",
+      "context_length": 8192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "REAX 1: open 27B typed-decision model by Decision Models (Apache-2.0); noul/choice/score answers with probabilities. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price. `reax-1` always points to the current REAX 1 release. We may replace the model behind this id with a newer REAX version at any time, with the same API and price; we switch only to a version that measures at least as well on our evaluations. For reproducibility, pin a dated id such as `reax-1-20261021`; pinned ids stay available for at least 30 days after they stop being current. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
+    },
+    {
+      "display_name": "Decision Models reax-1-20261021 (EU)",
+      "title": "reax-1-20261021",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/reax-1-20261021",
+      "upstream_id": "reax-1-20261021",
+      "context_length": 8192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Pinned REAX 1 release of 21 October 2026 (decisionmodels/reax-1 revision ca2a0cc54a537c1f5cf24e5b09387cfb357b6518); the current target of `reax-1`. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price. Pinned ids stay available for at least 30 days after they stop being current.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
+    },
+    {
+      "display_name": "Decision Models reax-1.2 (EU)",
+      "title": "reax-1.2",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/reax-1.2",
+      "upstream_id": "reax-1.2",
+      "context_length": 8192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "REAX 1.2: open 27B typed-decision model by Decision Models (Apache-2.0); noul/choice/score answers with probabilities. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price. `reax-1.2` always points to the current REAX 1.2 release. We may replace the model behind this id with a newer REAX version at any time, with the same API and price; we switch only to a version that measures at least as well on our evaluations. For reproducibility, pin a dated id such as `reax-1.2-20261022`; pinned ids stay available for at least 30 days after they stop being current.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
+    },
+    {
+      "display_name": "Decision Models reax-1.2-20261022 (EU)",
+      "title": "reax-1.2-20261022",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/reax-1.2-20261022",
+      "upstream_id": "reax-1.2-20261022",
+      "context_length": 8192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Pinned REAX 1.2 release of 22 October 2026 (decisionmodels/reax-1.2 revision dafb179a69404efb486c594b6078e74f7b16daae); the current target of `reax-1.2`. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price. Pinned ids stay available for at least 30 days after they stop being current.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
+    },
+    {
+      "display_name": "Decision Models reax-1.3 (EU)",
+      "title": "reax-1.3",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/reax-1.3",
+      "upstream_id": "reax-1.3",
+      "context_length": 28672,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Typed decisions with probabilities.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
+    },
+    {
+      "display_name": "Decision Models s1-pro-4 (EU)",
+      "title": "s1-pro-4",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/s1-pro-4",
+      "upstream_id": "s1-pro-4",
+      "context_length": 16384,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "vLLM-SR d3-turbo 26B (Apache-2.0), served by the REAX Engine",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
+        "example_input": "{\"model\": \"decisionmodelsio-eu/s1-pro-4\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
+        "example_output": "{\"model\": \"decisionmodelsio-eu/s1-pro-4\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
+      },
+      "decision_contract_hold": null,
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-11-09",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "Decision Models s1-pro-5 (EU)",
+      "title": "s1-pro-5",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/s1-pro-5",
+      "upstream_id": "s1-pro-5",
+      "context_length": 8192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Pinned Pro version: mammoth-1 (baselabs/mammoth-1 revision 61cec44c281c693992e3d6ebeb44dd3402dfa186), a 27B open typed-decision model served in FP8; noul/choice/score answers with probabilities. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price. The pinned id always answers with the same model weights.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
+        "example_input": "{\"model\": \"decisionmodelsio-eu/s1-pro-5\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
+        "example_output": "{\"model\": \"decisionmodelsio-eu/s1-pro-5\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
+      },
+      "decision_contract_hold": null,
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": true,
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "settlement_prices": {
+        "input_token_price_per_m": 84000,
+        "output_token_price_per_m": 0
+      }
+    },
+    {
+      "display_name": "Decision Models bison-1 (EU)",
+      "title": "bison-1",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/bison-1",
+      "upstream_id": "bison-1",
+      "context_length": 28672,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "bison-1: a separately selectable typed-decision model (noul/choice/score answers with probabilities). Text only; up to 3 questions per request, answered together in one model call, at most 28,672 rendered tokens per request and per packed sequence (prompt template included; never truncated). EU tier only. One request is served at a time: when the model is busy the answer is HTTP 503 capacity_limit, not billed, and there is no fallback to another model. Use a client timeout of at least 35 seconds. Billed at the s1-pro price. `bison-1` points to the current bison-1 release; to name the exact weights, use `bison-1-v1.0`.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
+    },
+    {
+      "display_name": "Decision Models bison-1-v1.0 (EU)",
+      "title": "bison-1-v1.0",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/bison-1-v1.0",
+      "upstream_id": "bison-1-v1.0",
+      "context_length": 28672,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Pinned bison-1 release v1.0 (baselabs/bison-1 revision bf8350b2c59eb6c36e95d02a2af870aec18724a7); the current target of `bison-1`. Text only; up to 3 questions per request, answered together in one model call, at most 28,672 rendered tokens per request and per packed sequence (prompt template included; never truncated). EU tier only. One request is served at a time: when the model is busy the answer is HTTP 503 capacity_limit, not billed, and there is no fallback to another model. Use a client timeout of at least 35 seconds. Billed at the s1-pro price. The pinned id always answers with the same model weights.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
+    },
+    {
+      "display_name": "Decision Models torchcast-decision-31b (EU)",
+      "title": "torchcast-decision-31b",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/torchcast-decision-31b",
+      "upstream_id": "torchcast-decision-31b",
+      "context_length": 16011,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Torchcast Decision 31B: a separately selectable 31B typed-decision model (noul/choice/score answers with probabilities). Text only; exactly one question per request, at most 16,011 rendered tokens per model forward pass (prompt template included); a choice question needs at least 2 options, and choice questions with more than 26 options are admitted by a conservative bound. EU tier only. One request is served at a time: when the model is busy the answer is HTTP 503 capacity_limit, not billed, and there is no fallback to another model. Use a client timeout of at least 35 seconds. Billed at the s1-pro price. `torchcast-decision-31b` points to the current Torchcast Decision 31B release; to name the exact weights, use `torchcast-decision-31b-v1.0`.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-11-26"
+    },
+    {
+      "display_name": "Decision Models torchcast-decision-31b-v1.0 (EU)",
+      "title": "torchcast-decision-31b-v1.0",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/torchcast-decision-31b-v1.0",
+      "upstream_id": "torchcast-decision-31b-v1.0",
+      "context_length": 16011,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "Pinned Torchcast Decision 31B release v1.0 (torchcast-ai/torchcast-decision-31b revision 9f59dd971a096d7082690a5cda5aa63561473fc9); the current target of `torchcast-decision-31b`. Text only; exactly one question per request, at most 16,011 rendered tokens per model forward pass (prompt template included); a choice question needs at least 2 options, and choice questions with more than 26 options are admitted by a conservative bound. EU tier only. One request is served at a time: when the model is busy the answer is HTTP 503 capacity_limit, not billed, and there is no fallback to another model. Use a client timeout of at least 35 seconds. Billed at the s1-pro price. The pinned id always answers with the same model weights.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-11-26"
+    },
+    {
+      "display_name": "Decision Models clef-flash (EU)",
+      "title": "clef-flash",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/clef-flash",
+      "upstream_id": "clef-flash",
+      "context_length": 8192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "9B decision model, text only, up to 3 questions per request, 8,192 input tokens per question.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 38000,
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-23"
+    },
+    {
+      "display_name": "Decision Models reax-1.5 (EU)",
+      "title": "reax-1.5",
+      "model_type": "decision",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/reax-1.5",
+      "upstream_id": "reax-1.5",
+      "context_length": 28672,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "reax-1.5: a separately selectable typed-decision model (noul/choice/score answers with probabilities). Text and images (1 PNG, JPEG, or WebP image up to 4 MiB / 2,000,000 px via POST /v1/multimodal); up to 3 questions per request, answered together in one model call, at most 28,672 estimated tokens per request (never truncated; a request the model cannot answer in full is refused, not billed). EU tier only. When the model is busy the answer is HTTP 503 capacity_limit, not billed, and there is no fallback to another model. Use a client timeout of at least 35 seconds. Text requests are billed at USD 0.041 per million input tokens (EUR 0.036); image requests at USD 0.285 per million input tokens (EUR 0.25), output free. Every account gets one one-time allowance of 200 free requests (not per day), counted per e-mail domain and client IP.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
+      },
+      "decision_contract_hold": "decision-model-namespace-unsupported",
+      "decision_image_input_price_per_m": 285000,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "decision-model-namespace-unsupported",
+      "input_token_price_per_m": 41000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Decision Models s1-fast-tee (EU)",
+      "title": "s1-fast-tee",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "decisionmodelsio-eu/s1-fast-tee",
+      "upstream_id": "s1-fast-tee",
+      "context_length": 16192,
+      "supported_features": [],
+      "supported_sampling_parameters": [],
+      "documentation": {
+        "description": "TEE variant of s1-fast: the same model, answered only by attested trusted execution environments (confidential CPU and GPU) in the EU. No fallback to other hardware: when no attested node is free the answer is HTTP 503 capacity_limit, not billed. EU tier only. Billed at USD 0.051 per million input tokens (EUR 0.045), output free. The Standard variant is s1-fast.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
+        "example_input": "{\"model\": \"decisionmodelsio-eu/s1-fast-tee\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
+        "example_output": "{\"model\": \"decisionmodelsio-eu/s1-fast-tee\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
+      },
+      "decision_contract_hold": null,
+      "decision_image_input_price_per_m": null,
+      "pricing_valid_until": null,
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "input_token_price_per_m": 51000,
+      "output_token_price_per_m": 0
+    }
+  ],
+  "source": "https://api.decisionmodels.io/v1/models",
+  "pricing_source": "https://api.decisionmodels.io/v1/models",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 23
+}

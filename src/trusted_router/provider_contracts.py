@@ -373,11 +373,35 @@ NEMOTRON_DECISION = "nvidia/nemotron-3.5-decision-8b"
 NEMOTRON_DECISION_NATIVE = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
 DEEPINFRA_DECISIONS = {**{mid: mid for mid in DREX_DECISIONS}, NEMOTRON_DECISION: NEMOTRON_DECISION_NATIVE}
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
+TINFOIL_DECISIONS = {
+    "tinfoil/decision-small": "vllm-sr/d3-mini",
+    "tinfoil/decision-medium": "vllm-sr/d3-flash",
+    "tinfoil/decision-large": "vllm-sr/d3",
+}
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
 NEAR_SAGE2 = "levanto/sage2"
 # QCP #1335 (5979cd74): NEAR System One is deployed only on the GCP fleet.
 NEAR_SAGE2_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+SUBQ_SNAP_NATIVE = "subq-snap-1.3"
+SUBQ_SNAP_1_3 = f"subquadratic/{SUBQ_SNAP_NATIVE}"
+SUBQ_MODELS = {
+    "subq-savant-1.4": "subquadratic/subq-savant-1.4",
+    "subq-savant-1.5": "subquadratic/subq-savant-1.5",
+    SUBQ_SNAP_NATIVE: SUBQ_SNAP_1_3,
+}
+RIVER_MODELS = {
+    "GLM-5.3": "z-ai/glm-5.3",
+    "zai-org/GLM-5.3-Flash": "z-ai/glm-5.3-flash",
+    "Qwen/Qwen3.8-27B-FP8": "qwen/qwen3.8-27b",
+    "Qwen/Qwen4-35B-A3B-FP8": "qwen/qwen4-35b-a3b",
+    "deepseek-ai/DeepSeek-V4.1-Flash": "deepseek/deepseek-v4.1-flash",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": DEEPSEEK_FLASH_1214,
+    "moonshotai/Kimi-K3": "moonshotai/kimi-k3",
+    "moonshotai/Kimi-K3.1-Pro": "moonshotai/kimi-k3.1-pro",
+    "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4": "nvidia/nemotron-3.5-super-vl",
+}
 FIREWORKS_NATIVE_PROTOCOLS = {
     "qwen/qwen3-embedding-8b": ("accounts/fireworks/models/qwen3-embedding-8b", "embeddings"),
     "fireworks/qwen3-reranker-8b": ("accounts/fireworks/models/qwen3-reranker-8b", "rerank"),
@@ -391,8 +415,11 @@ SYSTEM_ONE_ROUTES = {
     "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
     **{mid: ("deepinfra", native) for mid, native in DEEPINFRA_DECISIONS.items()},
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
+    # Same single prepaid route contract. The gateway uses Tinfoil's native /decisions wire.
+    **{mid: ("tinfoil", mid.removeprefix("tinfoil/")) for mid in TINFOIL_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
     NEAR_SAGE2: ("near-ai", NEAR_SAGE2),
+    SUBQ_SNAP_1_3: ("subquadratic", SUBQ_SNAP_NATIVE),
 }
 COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "command-r-plus-08-2024"})
 DEEPINFRA_TTS_NATIVE = {
@@ -522,7 +549,8 @@ _PHALA_GLM_DISPATCH = frozenset({
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
     for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research",
-                 "hetzner", "lithosai", "onton", "stealth", "general-reasoning")
+                 "hetzner", "lithosai", "onton", "stealth", "general-reasoning",
+                 "river", "subquadratic")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
@@ -530,11 +558,12 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
 # keys do not use the operator's team, so this is not a provider-wide rule.
 # Phala's replacement key (December 17) is also GCP-only: the sealed AWS and
 # Azure bundles still hold the rejected one. The same goes for Inceptron's
-# (December 19), W&B's (December 21), and Thinking Machines' (December 24).
+# (December 19), W&B's (December 21), Thinking Machines' (December 24), and
+# Chutes' (December 25; the old key's account is out of funds).
 # Drop each entry once those bundles are rebuilt and serving.
 CREDENTIAL_GATEWAY_REGIONS = {
     (slug, "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("friendli", "phala", "inceptron", "wandb", "thinkingmachines")
+    for slug in ("friendli", "phala", "inceptron", "wandb", "thinkingmachines", "chutes")
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
@@ -596,6 +625,10 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
     ("near-ai", NEAR_AI_GATEWAY_MODEL): NEAR_AI_GATEWAY_REGIONS,
     ("near-ai", NEAR_SAGE2): NEAR_SAGE2_REGIONS,
+    # QCP #1305 reports these two without their cached tokens, as the settle rule
+    # below expects. An older AWS gateway includes them, which would bill them twice.
+    **{("azure", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid in ("anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6")},
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}) for route in USAGE_TRAILER_ROUTES},
 }
 
@@ -633,6 +666,10 @@ def provider_model_operator_held(
             return True
     if provider_slug == "general-reasoning":
         return model_id != RELIC_MODEL or native_id != RELIC_NATIVE
+    if provider_slug == "river":
+        return RIVER_MODELS.get(native_id) != model_id
+    if provider_slug == "subquadratic":
+        return SUBQ_MODELS.get(native_id) != model_id
     if provider_slug == "stealth":
         return model_id != STEALTH_ELIZA_QUARK or native_id != STEALTH_ELIZA_QUARK
     if provider_slug == "onton":

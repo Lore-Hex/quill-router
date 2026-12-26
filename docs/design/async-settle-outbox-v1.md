@@ -1326,8 +1326,9 @@ that note exactly (any later failure or other park writes a different one),
 created at most three hours and one park ago, and due at most five minutes
 ahead: the limits within which the drain parks such a row. A row parked for
 longer, due before it was written, or with no due time keeps its creation age,
-and past three hours the drain stops parking the row and spends its attempts,
-so it counts again, toward `dead`. For admission, the publisher reads these rows only when
+and past three hours the drain parks the row under another note, `fast path
+undecided for over three hours`, so it counts again. It spends no attempt then
+either. For admission, the publisher reads these rows only when
 the p95 is over the 5-second admission limit without them (so a healthy drain
 pays nothing), in
 the same snapshot as the covering read, and only when that read was not cut
@@ -2101,6 +2102,12 @@ Reservation-based balance remains the money-safety invariant. No cap SQL or
 legacy settlement SQL changes in PR G.
 
 ### Evidence bundle and read boundaries
+
+> Only `post-flip` is left. The settlement shadow and the commands that read its
+> evidence (`shadow-serving`, `header-probe`, `fleet-budgets`,
+> `fleet-budgets-pre`, `pre-flip`) were removed on 2026-12-25, after the pilot
+> had become the way every workspace settles. The steps below are the record of
+> how it was turned on.
 
 > The rules identified in [v2 §§5, 7–8](async-settle-shadow-v2.md) amend this section once P5 land; v2 §1.1 defines the exact scope.
 

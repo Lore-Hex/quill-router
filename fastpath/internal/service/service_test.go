@@ -100,12 +100,12 @@ func pubSub(t *testing.T) *pubsub.Client {
 }
 
 // fakePubSub is pubSub with its server.
-func fakePubSub(t *testing.T) (*pubsub.Client, *pstest.Server) {
+func fakePubSub(t *testing.T, dial ...grpc.DialOption) (*pubsub.Client, *pstest.Server) {
 	t.Helper()
 	ctx := context.Background()
 	srv := pstest.NewServer()
 	t.Cleanup(func() { _ = srv.Close() })
-	conn, err := grpc.NewClient(srv.Addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(srv.Addr, append(dial, grpc.WithTransportCredentials(insecure.NewCredentials()))...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,8 +188,16 @@ func config(ln net.Listener) Config {
 		"projects/spike/subscriptions/stager"
 	cfg.Store.RequiredTier = 3
 	cfg.CompareRecords = false // its own tests turn it on
+	// A test that stopped a process mid-call can leave a transaction open in
+	// the emulator, which runs one at a time and lets go of that one only
+	// after some refusals.
+	cfg.startDeadline, cfg.startStall = hang, 4*hang
 	return cfg
 }
+
+// hang is how long a test waits for what is sure to come. It only ends a run
+// that hangs, so it is long enough for the slowest machine.
+const hang = 2 * time.Minute
 
 // start runs a process until stop is called or the test ends, and fails
 // the test if it ends with an error.
@@ -207,7 +215,7 @@ func start(t *testing.T, cfg Config, c Clients) (stop func()) {
 				if err != nil {
 					t.Errorf("the process ended with %v", err)
 				}
-			case <-time.After(30 * time.Second):
+			case <-time.After(hang):
 				t.Error("the process did not stop")
 			}
 		})
@@ -217,9 +225,10 @@ func start(t *testing.T, cfg Config, c Clients) (stop func()) {
 }
 
 // eventually retries f until it reports done, or fails the test after
-// within.
+// within, or after hang if that is longer.
 func eventually(t *testing.T, within time.Duration, what string, f func() (bool, error)) {
 	t.Helper()
+	within = max(within, hang)
 	deadline := time.Now().Add(within)
 	for {
 		done, err := f()
@@ -1184,20 +1193,30 @@ func admitted(t *testing.T, gw frontdoor.Gateway, ws, request string, owner net.
 	return sealed, e
 }
 
-// TestALeaseIsRenewedWhileItsOwnerRuns: the owner renews its lease, every
-// RenewEvery, a window ahead, so it stays open past its first expiry.
+// TestALeaseIsRenewedWhileItsOwnerRuns: the owner renews its lease a window
+// ahead, again and again, so it stays open past its first expiry, and never
+// lets a window go by before it asks for the next renewal. How often it asks
+// is TestRunRenewsEveryRenewEvery's.
 func TestALeaseIsRenewedWhileItsOwnerRuns(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
 	}
 	ctx := context.Background()
+	var gaps renewalGaps
+	go gaps.run(t.Context())
+	db, err := emulator.Client(ctx, "spike", option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(gaps.unary)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
 	ln := listen(t)
 	ws := ownedBy(t, shared, ln)
 	cfg := short(config(ln))
 	cfg.Auditor = false
-	start(t, cfg, Clients{Spanner: shared, PubSub: pubSub(t)})
+	start(t, cfg, Clients{Spanner: db, PubSub: pubSub(t)})
 	gw := frontdoor.Gateway{Client: &http.Client{Timeout: 10 * time.Second}, Base: "http://" + ln.Addr().String()}
 	_, e := admitted(t, gw, ws, "r1", ln)
+	gaps.begin()
 	s, err := store.New(shared, cfg.Store)
 	if err != nil {
 		t.Fatal(err)
@@ -1207,10 +1226,89 @@ func TestALeaseIsRenewedWhileItsOwnerRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, 3*cfg.Store.Window, "the lease renewed past its first expiry", func() (bool, error) {
+	// Three renewals at least, and the owner asked for the next: after a stop of
+	// the machine a single one moves the expiry as far.
+	eventually(t, 3*cfg.Store.Window, "the lease renewed three times and past its first expiry", func() (bool, error) {
 		l, _, err := s.ReadLease(ctx, ref)
-		return err == nil && l.State == "open" && l.Expiry.After(first.Expiry.Add(cfg.Store.Window)), err
+		renewals, _ := gaps.seen()
+		return err == nil && renewals >= 3 && l.State == "open" && l.Expiry.After(first.Expiry.Add(cfg.Store.Window)), err
 	})
+	if _, longest := gaps.seen(); longest > cfg.Store.Window {
+		t.Errorf("%v went by before the owner asked for a renewal, and the lease's window is %v", longest, cfg.Store.Window)
+	}
+}
+
+// renewalGaps measures how long an owner leaves its leases alone: from when one
+// renewal is answered, or begin, until it asks for the next. How long Spanner
+// takes is not in it, and neither is a stop of the machine: the time is counted
+// in steps of a ticker of this process, which drops those that a stop, however
+// long, left unread.
+type renewalGaps struct {
+	mu       sync.Mutex
+	ran      int // steps so far
+	since    int // the step at which the gap under way began
+	begun    bool
+	longest  int
+	commits  int // renewals that were committed; an aborted try is none
+	renewals int // of those, the ones after which the owner asked again
+}
+
+const renewalGapStep = 100 * time.Millisecond
+
+func (g *renewalGaps) run(ctx context.Context) {
+	ticker := time.NewTicker(renewalGapStep)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			g.mu.Lock()
+			g.ran++
+			g.mu.Unlock()
+		}
+	}
+}
+
+// begin starts the first gap, unless a renewal was asked for already.
+func (g *renewalGaps) begin() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.begun {
+		g.since, g.begun = g.ran, true
+	}
+}
+
+// seen gives the renewals committed before the owner last asked, and the longest gap.
+func (g *renewalGaps) seen() (renewals int, longest time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.renewals, time.Duration(g.longest) * renewalGapStep
+}
+
+func (g *renewalGaps) unary(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker,
+	opts ...grpc.CallOption) error {
+	tagged, ok := req.(interface{ GetRequestOptions() *sppb.RequestOptions })
+	if !ok || !strings.Contains(tagged.GetRequestOptions().GetTransactionTag(), "renew") {
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+	g.mu.Lock()
+	if _, asks := req.(*sppb.ExecuteBatchDmlRequest); asks {
+		g.renewals = g.commits
+		if g.begun {
+			g.longest = max(g.longest, g.ran-g.since)
+		}
+	}
+	g.mu.Unlock()
+	err := invoker(ctx, method, req, reply, cc, opts...)
+	g.mu.Lock()
+	g.since, g.begun = g.ran, true
+	// An answer without a time asks for the commit once more.
+	if answer, commits := reply.(*sppb.CommitResponse); commits && err == nil && answer.GetCommitTimestamp() != nil {
+		g.commits++
+	}
+	g.mu.Unlock()
+	return err
 }
 
 // TestAnUnreachableOwnersLeaseIsRevoked: three nodes, and a lease whose
@@ -3717,5 +3815,134 @@ func TestForcedHandoff100OpenHolds(t *testing.T) {
 	alertMu.Unlock()
 	if len(gotAlerts) != 0 {
 		t.Fatalf("expected zero auditor alerts, got %+v", gotAlerts)
+	}
+}
+
+type viewStub struct {
+	view   ring.View
+	readAt time.Time
+}
+
+func (v viewStub) View() (ring.View, time.Time) { return v.view, v.readAt }
+
+// TestAnAuditorDividesOnlyByAFreshView: an auditor leaves a lease to another by a
+// view it read lately, and leaves none by an older one.
+func TestAnAuditorDividesOnlyByAFreshView(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	view := ring.View{Members: []store.Member{
+		{Address: "self:1", Roles: []string{ring.AuditorRole}, State: store.Serving, Live: true},
+		{Address: "peer:1", Roles: []string{ring.AuditorRole}, State: store.Serving, Live: true},
+	}}
+	others := "lease-0"
+	for i := 1; view.Rank(ring.AuditorRole, "self:1", others) == 0; i++ {
+		others = fmt.Sprintf("lease-%d", i)
+	}
+	for _, tc := range []struct {
+		name   string
+		readAt time.Time
+		want   int
+	}{
+		{"fresh", now.Add(-time.Minute), 1},
+		{"old", now.Add(-time.Minute - time.Nanosecond), 0},
+		{"never read", time.Time{}, 0},
+	} {
+		rank := auditorRank(viewStub{view, tc.readAt}, "self:1", time.Minute, now.Sub)
+		if got := rank(others); got != tc.want {
+			t.Errorf("%s: place %d, want %d", tc.name, got, tc.want)
+		}
+	}
+	// The view is read anew for each lease: the peer goes, and its lease is self's.
+	members := &viewStub{view, now}
+	rank := auditorRank(members, "self:1", time.Minute, now.Sub)
+	if got := rank(others); got != 1 {
+		t.Fatalf("beside the peer: place %d, want 1", got)
+	}
+	gone := slices.Clone(view.Members)
+	gone[1].State = store.Leaving
+	members.view = ring.View{Members: gone}
+	if got := rank(others); got != 0 {
+		t.Fatalf("after the peer went: place %d, want 0", got)
+	}
+}
+
+// fixedRing is a membership of a fixed set.
+type fixedRing struct{ members []store.Member }
+
+func (r fixedRing) Join(context.Context, string, []string) (int64, time.Time, error) {
+	return 1, time.Now(), nil
+}
+
+func (r fixedRing) Heartbeat(context.Context, string, int64, string) (bool, time.Time, error) {
+	return true, time.Now(), nil
+}
+
+func (r fixedRing) Members(context.Context) ([]store.Member, time.Time, error) {
+	return slices.Clone(r.members), time.Now(), nil
+}
+
+// TestANodeDividesThePendingWork: a node that admits and audits divides the
+// pending work by its view of the members. One that only audits has no such view
+// and works every lease.
+func TestANodeDividesThePendingWork(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	for _, admission := range []bool{true, false} {
+		t.Run(fmt.Sprintf("admission_%v", admission), func(t *testing.T) {
+			endsWithinAMinute(t)
+			cfg := Defaults()
+			cfg.Admission, cfg.Auditor = admission, true
+			cfg.Region, cfg.Key = "us-central1", key
+			cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
+			cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor",
+				"projects/spike/subscriptions/stager"
+			cfg.CompareRecords = false
+			cfg.HandOff = 0
+			cfg.Pending.Workers = 5
+			cfg.Address = "auditor-alone:1"
+			if admission {
+				ln := listen(t)
+				cfg.Listener, cfg.Address = ln, ln.Addr().String()
+			}
+			members := []store.Member{
+				{Address: cfg.Address, Epoch: 1, Roles: roles(cfg), State: store.Serving, Live: true},
+				{Address: "peer:1", Epoch: 1, Roles: []string{ring.AuditorRole}, State: store.Serving, Live: true},
+			}
+			cfg.ringStore = fixedRing{members}
+			made := make(chan auditor.PendingConfig, 1)
+			saved := newPending
+			defer func() { newPending = saved }()
+			newPending = func(c auditor.PendingConfig) (*auditor.Pending, error) {
+				made <- c
+				return saved(c)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			ps := pubSub(t)
+			go func() { done <- Run(ctx, cfg, Clients{Spanner: shared, PubSub: ps}) }()
+			var pc auditor.PendingConfig
+			select {
+			case pc = <-made:
+			case err := <-done:
+				t.Fatalf("the node ended first: %v", err)
+			}
+			if (pc.Rank != nil) != admission || pc.Workers != 5 {
+				t.Fatalf("divides: %v, want %v; workers %d, want 5", pc.Rank != nil, admission, pc.Workers)
+			}
+			if admission {
+				for i := range 50 {
+					lease := fmt.Sprintf("lease-%d", i)
+					want := ring.View{Members: members}.Rank(ring.AuditorRole, cfg.Address, lease)
+					if got := pc.Rank(lease); got != want {
+						t.Fatalf("%s: place %d, want %d", lease, got, want)
+					}
+				}
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

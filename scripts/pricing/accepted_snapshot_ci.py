@@ -4,7 +4,7 @@ The hourly refresh (.github/workflows/refresh-prices.yml) may publish a
 data-only snapshot on the strength of its CI run on an earlier main: the
 snapshot commit is carried onto main's newer head and pushed at once instead
 of starting a new 20-minute CI run that main's next merge would cancel again
-(the publication step's comment lists the five rules). The carried SHA itself
+(the publication step's comment lists the rules). The carried SHA itself
 has had no CI run yet, so right after the push the step dispatches one on the
 refresh branch, and this step waits for it:
 
@@ -16,9 +16,9 @@ refresh branch, and this step waits for it:
   fails the refresh run loudly (the refresh-failed alert fires) and says how
   to revert.
 
-One rerun of only the failed jobs absorbs a single flaky shard, as the
-snapshot's own CI poll does. The run is found by the refresh branch and the
-exact SHA, then polled by id.
+One rerun of only the failed jobs absorbs a single flaky shard, or one cut
+off at its time limit, as the snapshot's own CI poll does. The run is found
+by the refresh branch and the exact SHA, then polled by id.
 
     python3 -m scripts.pricing.accepted_snapshot_ci --repo OWNER/NAME --sha SHA --branch BRANCH \
         [--job-started UPTIME_SECONDS --deadline-minutes MINUTES]
@@ -68,7 +68,9 @@ from pathlib import Path
 
 CI_WORKFLOW = "ci.yml"
 POLL_SECONDS: float = 15
-# A data-only run takes 13-28 minutes; a rerun of one shard about 12 more.
+# The accepted SHA is on main, so its run is the complete matrix, unless the
+# commit under it has passed its own (.github/workflows/ci.yml): 31 minutes
+# at the median and 55 at most on 2026-12-21/25; a rerun of one shard about 12 more.
 TIMEOUT_SECONDS: float = 90 * 60
 # The dispatch was made just before this step: a run not listed by then never will be.
 # A requested rerun is looked for as long.
@@ -79,6 +81,9 @@ GH_TIMEOUT_SECONDS: float = 120
 # search for its attempt.
 RERUN_RESERVE_SECONDS: float = GH_TIMEOUT_SECONDS + FIND_SECONDS
 RUN_FIELDS = "databaseId,headSha,status,conclusion,attempt"
+# What one rerun may still turn green. A run with a job past its time limit
+# concludes "cancelled"; the rerun restarts the jobs that were cut off.
+RERUN_CONCLUSIONS = {"failure", "cancelled", "timed_out"}
 
 # The pause and the clock (patched in tests).
 _sleep = time.sleep
@@ -217,7 +222,7 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
                 if conclusion == "success":
                     print(f"accepted snapshot {sha} passed its own CI run {run_id}")
                     return 0
-                if conclusion == "failure" and rerun_attempt is None:
+                if conclusion in RERUN_CONCLUSIONS and rerun_attempt is None:
                     # Read again: the view above took its time. A rerun whose
                     # request and search would not end before the time limit
                     # is not started.

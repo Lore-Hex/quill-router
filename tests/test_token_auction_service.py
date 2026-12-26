@@ -41,6 +41,7 @@ import trusted_router.token_auction.schema_cli as schema_cli
 import trusted_router.token_auction.service as service_mod
 import trusted_router.token_auction.tick_cli as tick_cli
 from tests.fakes.production_storage import PRODUCTION_SPANNER_STORAGE
+from tests.patience import HANG
 from trusted_router.config import (
     AUCTION_MAX_OFFERED_GRANT_AGE_SECONDS,
     SERVICE_SURFACE_SECRET_OWNERS,
@@ -2066,7 +2067,7 @@ def test_index_level_reads_all_four_grades_from_real_token_index_shape(
         AS_OF_ISO="2026-12-02",
         QUOTES={
             "ALL": {"label": "NYTE Token Index", "value": 320, "change_7d": 8.3},
-            "AAA": {"label": "AAA Frontier", "value": 1922, "change_7d": 6.7},
+            "AAA": {"label": "AAA SOTA", "value": 1922, "change_7d": 6.7},
             "A": {"label": "A Advanced", "value": 981.5, "change_7d": 10.7},
             "B": {"label": "B Professional", "value": 133, "change_7d": -4.9},
             "C": {"label": "C Efficient", "value": 32.125, "change_7d": 0.0},
@@ -6589,7 +6590,7 @@ def test_concurrent_get_auction_service_and_lazy_pool_open_initialize_once(
 
     def _worker_singleton() -> None:
         try:
-            barrier1.wait(timeout=10.0)
+            barrier1.wait(timeout=HANG)
             svc = get_auction_service(cfg)
             with res_lock:
                 got_services.append(svc)
@@ -6601,7 +6602,7 @@ def test_concurrent_get_auction_service_and_lazy_pool_open_initialize_once(
     for t in threads1:
         t.start()
     for t in threads1:
-        t.join(timeout=10.0)
+        t.join(timeout=HANG)
         assert not t.is_alive()
 
     assert not got_errors
@@ -6637,7 +6638,7 @@ def test_concurrent_get_auction_service_and_lazy_pool_open_initialize_once(
 
     def _worker_open(idx: int) -> None:
         try:
-            barrier2.wait(timeout=10.0)
+            barrier2.wait(timeout=HANG)
             if idx % 3 == 0:
                 svc.open()
             elif idx % 3 == 1:
@@ -6652,7 +6653,7 @@ def test_concurrent_get_auction_service_and_lazy_pool_open_initialize_once(
     for t in threads2:
         t.start()
     for t in threads2:
-        t.join(timeout=10.0)
+        t.join(timeout=HANG)
         assert not t.is_alive()
 
     assert not open_errors

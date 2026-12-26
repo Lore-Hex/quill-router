@@ -84,6 +84,9 @@ def _freeze_today(monkeypatch: pytest.MonkeyPatch, today: date) -> None:
 
 @pytest.fixture
 def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict[str, str]]:
+    # The day after the snapshot below was read, and the last of the prices in
+    # it: the pages also state those of 2027.
+    _freeze_today(monkeypatch, date(2026, 12, 31))
     snapshot = tmp_path / "speech.json"
     snapshot.write_text(json.dumps({
         "checked_on": "2026-12-30",

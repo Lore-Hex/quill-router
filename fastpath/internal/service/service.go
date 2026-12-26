@@ -20,6 +20,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -63,6 +64,10 @@ type Config struct {
 	// Region is the settle log's region: the owner's shard keys carry it,
 	// and the ticker ticks its leases.
 	Region string
+	// RegionRange is the address range of the region's nodes: a node sees
+	// the members in it alone (ring.Cell), and one whose own address is not
+	// in it does not start. The zero range sees every member.
+	RegionRange netip.Prefix
 	// Key is the fleet's envelope key, which the node seals with; AcceptKeys
 	// are the keys it also verifies with, a rotation's other key
 	// (docs/design/fast-admission-production-rollout.md, W6).
@@ -424,7 +429,27 @@ func (c Config) valid() error {
 	case c.MaxOutstanding < 1 || c.Ring <= 0 || c.Switch <= 0 || c.Stopping <= 0 || c.HandOff < 0:
 		return errors.New("service: a positive subscription bound, ring interval and stopping time, and a hand-off time")
 	}
+	if err := CheckRange(c); err != nil {
+		return err
+	}
 	return CheckSpanner(c)
+}
+
+// CheckRange says what is wrong with the region's address range, nil when
+// nothing is. A range of every address would let the regions mix. A node
+// whose own address is outside its range would not see itself, and the
+// region's other nodes would not see it.
+func CheckRange(c Config) error {
+	if c.RegionRange == (netip.Prefix{}) {
+		return nil
+	}
+	if c.RegionRange.Bits() == 0 {
+		return fmt.Errorf("service: region %s's range %s is every address", c.Region, c.RegionRange)
+	}
+	if !ring.Within(c.RegionRange, c.Address) {
+		return fmt.Errorf("service: the address %q is not in region %s's range %s", c.Address, c.Region, c.RegionRange)
+	}
+	return nil
 }
 
 // SpannerKeepaliveTime is the keepalive ping interval on the Spanner client's
@@ -565,6 +590,9 @@ var spannerKeepaliveOption = grpc.WithKeepaliveParams
 // newEdge is edge.New; a test reads the edge's config through it.
 var newEdge = edge.New
 
+// newPending is auditor.NewPending; a test reads its config through it.
+var newPending = auditor.NewPending
+
 // SpannerOptions are the Spanner client's options for keepaliveTimeout: nil
 // when keepaliveTimeout is 0 (leaving spanner.NewClient at its own defaults),
 // else gRPC keepalive with SpannerKeepaliveTime (120 s) and that ACK timeout,
@@ -641,8 +669,9 @@ func Run(ctx context.Context, cfg Config, c Clients) error {
 }
 
 // start starts the process's parts, ctx being Run's: the Spanner client's
-// session under WarmStall, then under StartStall the edge and its pass
-// totals start lines, then the admission node and the auditor member. A
+// session under WarmStall, then under StartStall what its subscriptions
+// read, the edge and its pass totals start lines, then the admission node
+// and the auditor member. A
 // watchdog that fires fails the process, which arms its exit (FailStop).
 func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store, settle *settlelog.Log,
 	records *settlelog.Records) {
@@ -674,6 +703,10 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 		// reads) have the other three: one held longer, by its lines or
 		// anything else, fails before it takes its ring row, not after.
 		p.joinWithin, p.joinBy = stall/4, began.Add(stall/4)
+	}
+	if err := p.readsItsTopics(cfg, c.PubSub); err != nil {
+		p.startFailed(ctx, err)
+		return
 	}
 	// The edge and its pass totals start lines come before the admission node:
 	// one that cannot listen, has no upstream or stalls writing its start
@@ -1019,9 +1052,16 @@ type parts struct {
 	leaving []func()
 	// retiring also follows Leave, which keeps the parts running.
 	retiring atomic.Bool
+	// door is the front door of a node that is given its region's range: the
+	// balancer has another region then, so it passes over the node while its
+	// front door is withdrawn.
+	door atomic.Pointer[frontdoor.FrontDoor]
 	// admitter is the edge's: the admission node's front door, bound once
 	// it is made, and none on a process without one.
 	admitter edge.LateAdmitter
+	// members is the admission node's view of the membership, by which its
+	// auditor divides the pending work; nil in a process without admission.
+	members *ring.Watcher
 	// edgeStarted is the edge's PassTotalsStarted channel, set once the edge
 	// is made so start waits for its start lines before admission joins the
 	// ring.
@@ -1043,9 +1083,11 @@ type parts struct {
 
 // serving is the edge's answer to the balancer: the node serves until the
 // process begins leaving (Leave, or the caller's context) or a part has
-// failed, which ends the parts without their leaving.
+// failed, which ends the parts without their leaving, and not while door is
+// withdrawn.
 func (p *parts) serving() bool {
-	return !p.retiring.Load() && p.ctx.Err() == nil
+	door := p.door.Load()
+	return !p.retiring.Load() && p.ctx.Err() == nil && (door == nil || !door.Withdrawn())
 }
 
 // defaultStopping is Defaults().Stopping: past the load balancer's 24 s
@@ -1125,7 +1167,8 @@ func (p *parts) fail(err error) {
 
 // StartDeadline bounds each Spanner call a process makes as it starts,
 // before its parts run: its ring row's join, the first read of the members
-// and the first read of the switch. Run's context has no deadline, nor have
+// and the first read of the switch. It bounds the two questions of
+// readsItsTopics together, too. Run's context has no deadline, nor have
 // Spanner's reads, so one that stalled would hold the start for good: the
 // auditor would never start, nor the admission node serve, while the edge,
 // which serves before them, answered the balancer serving all the while.
@@ -1217,7 +1260,7 @@ func (p *parts) watch(stall time.Duration, why error, f func() error) error {
 	return f()
 }
 
-// startCall runs one of the start's Spanner calls under StartDeadline.
+// startCall runs one of the start's calls under StartDeadline.
 func startCall[T any](p *parts, cfg Config, what string, f func(context.Context) (T, error)) (T, error) {
 	ctx, cancel := context.WithTimeout(p.ctx, cmp.Or(cfg.startDeadline, StartDeadline))
 	defer cancel()
@@ -1226,6 +1269,25 @@ func startCall[T any](p *parts, cfg Config, what string, f func(context.Context)
 		err = fmt.Errorf("service: %s as the process started: %w", what, err)
 	}
 	return v, err
+}
+
+// readsItsTopics refuses a node with a RegionRange whose auditor would read
+// other topics than it publishes to: with two regions, a subscription made on
+// the other's topic has its name right and leaves its own region's records
+// unread (docs/design/fast-admission-regions.md, section 5, point 3). It asks
+// before the edge serves and the node takes its ring row, both of its
+// questions under StartDeadline.
+func (p *parts) readsItsTopics(cfg Config, client *pubsub.Client) error {
+	if cfg.RegionRange == (netip.Prefix{}) || !cfg.Auditor {
+		return nil
+	}
+	_, err := startCall(p, cfg, "asking what its subscriptions read", func(ctx context.Context) (struct{}, error) {
+		if err := settlelog.Reads(ctx, client, cfg.SettleSubscription, cfg.SettleTopic); err != nil {
+			return struct{}{}, err
+		}
+		return struct{}{}, settlelog.Reads(ctx, client, cfg.RecordSubscription, cfg.RecordTopic)
+	})
+	return err
 }
 
 // join takes the process's ring row, its join under StartDeadline; its
@@ -1244,13 +1306,40 @@ func (p *parts) watchMembers(cfg Config, s *store.Store) (*ring.Watcher, error) 
 	})
 }
 
+// frontDoor is the front door's settings, with what the node's own address
+// and its region's range say: an owner outside the range is another region's,
+// and a node that cannot publish to one of topics withdraws.
+func (c Config) frontDoor(topics ...frontdoor.Topic) frontdoor.Config {
+	fc := c.FrontDoor
+	fc.Self = c.Address
+	if c.RegionRange != (netip.Prefix{}) {
+		fc.Elsewhere = func(owner string) bool { return !ring.Within(c.RegionRange, owner) }
+		fc.Topics = topics
+	}
+	return fc
+}
+
+// openDoor makes the node's front door, and has the health check go by it in a
+// node with its region's range (door).
+func (p *parts) openDoor(cfg Config, fc frontdoor.Config) (*frontdoor.FrontDoor, error) {
+	door, err := frontdoor.New(fc)
+	if err == nil && cfg.RegionRange != (netip.Prefix{}) {
+		p.door.Store(door)
+	}
+	return door, err
+}
+
 // membership is the ring's store: the process's, unless a test gives its
 // own.
 func (c Config) membership(s *store.Store) ring.Membership {
+	var m ring.Membership = s
 	if c.ringStore != nil {
-		return c.ringStore
+		m = c.ringStore
 	}
-	return s
+	if c.RegionRange != (netip.Prefix{}) {
+		m = ring.Cell{Membership: m, Range: c.RegionRange}
+	}
+	return m
 }
 
 // readSwitch reads the switch before the node serves, under StartDeadline.
@@ -1364,6 +1453,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 		return err
 	}
 	p.stop(members.Stop)
+	p.members = members
 
 	// The switch is read once before serving, and then every interval: a
 	// node that cannot read it admits for no workspace. The owner asks it
@@ -1420,15 +1510,15 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	client := &http.Client{Transport: rt}
 	// Once every caller has stopped, its idle connections close.
 	p.stop(transport.CloseIdleConnections)
-	fc := cfg.FrontDoor
+	fc := cfg.frontDoor(settle, records)
 	fc.Enabled = sw.Enabled
 	fc.Owners = owners{self: cfg.Address, local: local, remote: frontdoor.HTTPOwners{Client: client, Scheme: "http"}}
 	fc.Store, fc.Records, fc.Members, fc.Key, fc.Accept = s, frontdoor.FromRecords(records), members, cfg.Key,
 		cfg.AcceptKeys
 	fc.Shards = func(string) int64 { return cfg.Shards }
-	fc.Self, fc.Peers, fc.Node = cfg.Address, frontdoor.HTTPPeers{Client: client, Scheme: "http"}, node
+	fc.Peers, fc.Node = frontdoor.HTTPPeers{Client: client, Scheme: "http"}, node
 	fc.Clock = orNow(cfg.frontDoorClock)
-	door, err := frontdoor.New(fc)
+	door, err := p.openDoor(cfg, fc)
 	if err != nil {
 		return err
 	}
@@ -1563,12 +1653,31 @@ func roles(cfg Config) []string {
 		out = append(out, ring.OwnerRole, "frontdoor")
 	}
 	if cfg.Auditor {
-		out = append(out, "auditor")
+		out = append(out, ring.AuditorRole)
 	}
 	if cfg.Edge.Address != "" {
 		out = append(out, "edge")
 	}
 	return out
+}
+
+// maxAuditorView is how old the view of the membership may be before an
+// auditor no longer leaves work to others by it, or three Ring intervals when
+// that is longer.
+const maxAuditorView = time.Minute
+
+// auditorRank is self's place for a lease among the live, serving auditors
+// members names. It is 0, so that self leaves nothing to the others, when the
+// view is older than maxAge.
+func auditorRank(members interface{ View() (ring.View, time.Time) }, self string, maxAge time.Duration,
+	since func(time.Time) time.Duration) func(leaseID string) int {
+	return func(leaseID string) int {
+		view, readAt := members.View()
+		if since(readAt) > maxAge {
+			return 0
+		}
+		return view.Rank(ring.AuditorRole, self, leaseID)
+	}
 }
 
 // auditor starts an auditor member: the runtime on the settle log's
@@ -1584,7 +1693,7 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 		p.stop(node.Stop)
 	}
 	rc := cfg.Runtime
-	rc.Store, rc.Records, rc.Alert, rc.Clock = s, auditor.FromRecords(records), cfg.Alert, orNow(cfg.auditorClock)
+	rc.Store, rc.Region, rc.Records, rc.Alert, rc.Clock = s, cfg.Region, auditor.FromRecords(records), cfg.Alert, orNow(cfg.auditorClock)
 	rt, err := auditor.New(rc)
 	if err != nil {
 		return err
@@ -1621,10 +1730,13 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 
 	pc := cfg.Pending
 	pc.Store, pc.Records, pc.Alert = s, auditor.FromRecords(records), cfg.Alert
+	if p.members != nil {
+		pc.Rank = auditorRank(p.members, cfg.Address, max(maxAuditorView, 3*cfg.Ring), time.Since)
+	}
 	if cfg.WriteSettles {
 		pc.Settles = &auditor.SettleRowsConfig{Store: s, Open: cfg.openHold}
 	}
-	pending, err := auditor.NewPending(pc)
+	pending, err := newPending(pc)
 	if err != nil {
 		return err
 	}

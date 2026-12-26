@@ -1237,6 +1237,17 @@ resource "google_storage_bucket" "fastpath_archive" {
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
 
+  # Nobody deletes or replaces a file of the settle log in its first 35 days:
+  # longer than a lease can still be refilled (31 days, design section 4.8). A
+  # refill cannot see that a file is gone. Google's docs of its Cloud Storage
+  # subscriptions say that they write to a bucket with such a rule.
+  dynamic "retention_policy" {
+    for_each = each.key == "settle-log" ? [1] : []
+    content {
+      retention_period = 35 * 24 * 60 * 60
+    }
+  }
+
   lifecycle {
     prevent_destroy = true
   }
@@ -1259,6 +1270,21 @@ resource "google_storage_bucket_iam_member" "fastpath_settle_log_archive_reader"
   bucket = google_storage_bucket.fastpath_archive["settle-log"].name
   role   = "roles/storage.objectViewer"
   member = "serviceAccount:tr-ops-local@${local.gcp_project_id}.iam.gserviceaccount.com"
+}
+
+# The same command reads how far behind that archive's subscription is, so the
+# account reads the project's metrics, which Google grants for a whole project
+# alone. An owner granted it by hand on 2026-12-25, as the project's other
+# roles (infra/README.md): the account that applies this root cannot.
+resource "google_project_iam_member" "fastpath_ops_metrics_reader" {
+  project = local.gcp_project_id
+  role    = "roles/monitoring.viewer"
+  member  = "serviceAccount:tr-ops-local@${local.gcp_project_id}.iam.gserviceaccount.com"
+}
+
+import {
+  to = google_project_iam_member.fastpath_ops_metrics_reader
+  id = "${local.gcp_project_id} roles/monitoring.viewer serviceAccount:tr-ops-local@${local.gcp_project_id}.iam.gserviceaccount.com"
 }
 
 resource "google_pubsub_subscription" "fastpath_archive" {
@@ -1536,8 +1562,8 @@ resource "google_compute_instance" "fastpath_node" {
   # 21 and 22 take the places of 19 and 20 the same way, to run without root
   # (#3918): the script 19 and 20 were made with has no DynamicUser. 21 was made
   # first and alone, and 22 by a change of its own, once 21 had been verified
-  # and had served for an hour with nothing paged. 19 and 20 leave after that,
-  # one at a time.
+  # and had served for an hour with nothing paged. 19 and 20 were drained one at a
+  # time, left the edge backend in one apply, and were removed by a change each.
   #
   # cache_wait is the node's own fastpath-edge-decide-cache-wait: "" adds
   # nothing, so the node carries local.fastpath_edge_decide_cache_wait's
@@ -1547,11 +1573,9 @@ resource "google_compute_instance" "fastpath_node" {
   # be on (tests/test_fastpath_edge_decide_cache_wait.py). Every entry names
   # cache_wait, so the entries share one shape. 17 carried 100ms first, the
   # canary of docs/runbooks/fastpath-deploy.md, "The decide cache's wait"
-  # step 2, read beside 18 for an hour (step 3); both are removed since, and
-  # 19 and 20 serve in their places with the same value.
+  # step 2, read beside 18 for an hour (step 3). The nodes that have taken
+  # their places since carry the same value.
   for_each = {
-    "tr-fastpath-19" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
-    "tr-fastpath-20" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-21" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-22" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }

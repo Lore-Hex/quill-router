@@ -41,6 +41,7 @@ from contextlib import suppress
 
 import pytest
 
+from tests.patience import HANG, no_waiting
 from trusted_router.axiom_config import (
     _DroppingQueueHandler,
     _make_axiom_shutdown,
@@ -112,14 +113,15 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
 
     def emit_record() -> None:
         emitting_thread_ids.append(threading.get_ident())
-        handler.handle(_record("event happened"))
+        with no_waiting():
+            handler.handle(_record("event happened"))
         emit_returned.set()
 
     emitter = threading.Thread(target=emit_record, daemon=True)
     emitter.start()
     try:
-        assert shipper.started.wait(timeout=5), "record never reached the shipper"
-        assert emit_returned.wait(timeout=5), "emit waited for the blocked shipper"
+        assert shipper.started.wait(timeout=HANG), "record never reached the shipper"
+        assert emit_returned.wait(timeout=HANG), "emit waited for the blocked shipper"
         assert not shipper.release_event.is_set(), "shipper was released before emit returned"
         assert not shipper.finished.is_set(), "emit waited for the blocked shipper"
         assert shipper.thread_id != test_thread_id, "shipping ran on the test thread"
@@ -127,9 +129,9 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
         assert shipper.thread_id == worker.ident
     finally:
         shipper.release_event.set()
-        emitter.join(timeout=5)
+        emitter.join(timeout=HANG)
         listener.enqueue_sentinel()
-        worker.join(timeout=5)
+        worker.join(timeout=HANG)
         assert not emitter.is_alive(), "emitting thread did not stop"
         assert not worker.is_alive(), "shipper worker did not stop"
 
@@ -448,13 +450,14 @@ def test_a_full_queue_drops_instead_of_blocking() -> None:
     returned = threading.Event()
 
     def overflow() -> None:
-        handler.handle(_record("overflow"))
+        with no_waiting():
+            handler.handle(_record("overflow"))
         returned.set()
 
     caller = threading.Thread(target=overflow, daemon=True)
     caller.start()
     try:
-        assert returned.wait(timeout=5), "a full queue waited for capacity"
+        assert returned.wait(timeout=HANG), "a full queue waited for capacity"
         assert handler.queue.qsize() == 1, "overflow item was not dropped"
         assert handler._dropped == 1, "drop was not counted"
     finally:
@@ -462,7 +465,7 @@ def test_a_full_queue_drops_instead_of_blocking() -> None:
         # an unexpectedly empty queue must not mask the assertion above.
         with suppress(queue.Empty):
             handler.queue.get_nowait()
-        caller.join(timeout=5)
+        caller.join(timeout=HANG)
 
     assert not caller.is_alive()
 

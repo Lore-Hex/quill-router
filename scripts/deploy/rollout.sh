@@ -1003,15 +1003,22 @@ ENV_VARS=(
   "TR_FASTPATH_HEARTBEAT_MARK_PERCENT=${TR_FASTPATH_HEARTBEAT_MARK_PERCENT}"
   # Step 10 of the same design: the routers publish fastpath_edge_settles in the
   # signed edge policy, so the edge prices a marked async-v1 settle beside Python
-  # and compares the two. It answers none: TR_FASTPATH_EDGE_SETTLE_WORKSPACES and
-  # TR_FASTPATH_EDGE_SETTLE_PERCENT stay unset until step 11. On once every node
-  # and the load generator run f2d71bb2e (#3802), whose policy reader knows the
-  # member: an older node refuses the whole policy. Way back, before any node
-  # goes back (docs/runbooks/fastpath-deploy.md, "Raising the settle route
-  # weight", step 6): the route at weight 0 first, then false here and in
-  # tests/test_fastpath_lists.py together, deployed in every region until no
-  # older revision is left.
+  # and compares the two. On once every node and the load generator run f2d71bb2e
+  # (#3802), whose policy reader knows the member: an older node refuses the
+  # whole policy. Way back, before any node goes back
+  # (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step
+  # 6): step 11's percent below at 0 first, then the route at weight 0, then
+  # false here and in tests/test_fastpath_lists.py together, deployed in every
+  # region until no older revision is left.
   "TR_FASTPATH_EDGE_SETTLES=true"
+  # Step 11: of this share of the workspaces the edge answers a marked settle by
+  # itself, once the lease's owner has given it the win. One in a hundred of
+  # those stays Python's, and is compared. A size is changed here and in
+  # tests/test_fastpath_lists.py together. The way back is "0", deployed to every
+  # region; should the edge's own 5xx roll that deploy back, the settle route goes
+  # to weight 0 first (docs/runbooks/fastpath-deploy.md, "Answering settles", "To
+  # stop").
+  "TR_FASTPATH_EDGE_SETTLE_PERCENT=10"
   # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
   # the signed edge policy, so the edge checks and prices a second-marked
   # heartbeat beside Python and compares the two. It answers none:
@@ -1038,49 +1045,11 @@ ENV_VARS=(
   "TR_SPEND_LEASE_ACCEPTED_GCP_IMAGE_DIGESTS="
   # Runbook step 8: the staged pins below govern admission and protection.
   # Keep these literals authoritative; never inherit them from an old revision.
-  # Shadow paused: v1 polls fleet-v1 while its publisher is disabled, so it
-  # cannot qualify evidence and generates cross-region read-deadline alerts.
-  # Re-enable only after independent shadow health and cohort prerequisites
-  # pass; start a new evidence window. Do not enable fast drain to seed health.
-  # See docs/incidents/2026-10-13-shadow-missing-health-alerts.md.
-  # October 24: canary 3 hit its API-failure stop gate (docs/incidents/
-  # 2026-10-24-shadow-canary-api-failures.md). The repairs it required landed
-  # afterwards: the publisher's microsecond-safe observation bound, renewal
-  # after failed cycles and spread takeover (#2054), the fleet-wide runtime stop
-  # marker, operator CLI and in-process API-failure breaker (#2053), and the
-  # permit-row allocation backoff (#2058). Shadow v2 canary 4: the v2 policy,
-  # the probe workspace and the primary health region, with the runtime
-  # expiry below as the canary's stop. Gates for the canary hour, measured from
-  # the moment the health region serves these pins: publications >= 80% after a
-  # 5-minute warm-up, unknown <= 5%, readers installed >= 80% per region,
-  # Spanner sessions bounded, no API-failure or session incident; otherwise opt
-  # out by emptying the policy, workspaces, health-region and expiry lines
-  # together (keep the bucket and regions; regions need not be emptied to
-  # disable shadow). Historical canary gates kept money and fast drain off;
-  # the staged protection/admission pins below now govern pilot enablement.
-  # October 28: scope shadow to us-central1, us-east4 and europe-west4 after
-  # client deadlines in southamerica-east1 falsely tripped the fleet stop
-  # while Spanner was healthy. Add the operator's pilot workspace to exercise
-  # real-traffic cached-input and reasoning-token billing shapes in shadow.
-  # October 29: canary 4 hit its API-failure stop gate twice (05:11Z, 06:28Z):
-  # every follower claims the one publish row at each takeover (spread 1,
-  # #2119), and lock waits past the 500 ms cycle became client cancellations.
-  # Opt out per the gate above; keep the bucket and regions. Re-enable only
-  # with a reviewed contention repair and another bounded canary. See
-  # docs/incidents/2026-10-29-shadow-canary-4-takeover-contention.md.
-  "TR_ASYNC_SETTLE_SHADOW_ATTACHMENT_BUCKET=tr-async-settle-shadow-attachments-quill-cloud-proxy"
+  # Reserved, always empty: the settlement shadow that read these two was
+  # removed on 2026-12-25, but both are members of the signed edge policy that
+  # every serving node reads strictly.
   "TR_ASYNC_SETTLE_SHADOW_POLICY="
-  "TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION="
-  "TR_ASYNC_SETTLE_SHADOW_REGIONS=us-central1,us-east4,europe-west4"
   "TR_ASYNC_SETTLE_SHADOW_WORKSPACES="
-  # Runtime stop for any shadow canary: an ISO-8601 UTC instant at most 14 days
-  # ahead of start-up (e.g. 2026-10-24T15:00:00Z). Every request and owner tick
-  # checks it, so the canary turns itself off without a deploy. Deployed
-  # environments treat an empty or invalid value as expired: v2 pins without a
-  # valid one do nothing. It gates shadow v2 only; v1 still installs whenever
-  # the workspaces are set and the policy is empty. The activation tool's
-  # release shadow-opt-in requires --expires-at and opt-out clears it.
-  "TR_ASYNC_SETTLE_SHADOW_EXPIRES_AT="
   # R3: turned on for the customer pilot, after the probe drain measurement,
   # single crash trial and rollback rehearsal; every workspace since
   # 2026-11-10 (below). Apply on R1 protection, retain worker drain.
@@ -1097,8 +1066,10 @@ ENV_VARS=(
   # 2026-11-10: every workspace (the operator; docs/design/fast-admission-widening.md
   # section 9.1). The async pilot set is empty, which in all mode admits each
   # workspace but the reserved list below. The pilot cap stays per workspace.
-  # The way back is this one pin: name the R3 pilot set again (the operator
-  # workspace and the probe's, as this line read before 2026-11-10).
+  # The way back is this one pin: name the operator workspace here again. The
+  # R3 pilot set, as this line read before 2026-11-10, had the probe's too. That
+  # one is on the reserved list below since 2026-12-25, and the settings refuse
+  # to start with it here.
   "TR_ASYNC_SETTLE_PILOT_WORKSPACES="
   # Async settle takes no request the fast path takes (G15 section 4.5). With
   # the pilot set empty the rule is per request: Python's own answer to an
@@ -1120,7 +1091,7 @@ ENV_VARS=(
   # below), the edge answers a request it leases itself with no ticket,
   # but for the overlap list's, which pass to Python; with neither, every
   # such authorize passes to Python.
-  "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES=84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8"
+  "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES=84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8,162e441a-5d13-414f-92bd-7c6cd805faa3"
   # Edge tickets (docs/design/fast-admission-e2-g15-async.md, the edge
   # tickets section): for the workspaces named here the edge answers the
   # async-v1 authorize itself and asks Python's sign-only route for the

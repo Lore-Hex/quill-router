@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Wafer serverless API. Refreshed hourly from Wafer's OpenAI-compatible /v1/models feed.",
   "provider": "wafer",
   "source": "https://pass.wafer.ai/v1/models",
-  "generated_at": "2026-12-24T23:54:39Z",
+  "generated_at": "2026-12-26T01:46:38Z",
   "price_scale": "microdollars_per_million",
   "zdr_header": "Wafer-ZDR: required",
   "model_count": 22,
@@ -491,7 +491,14 @@
       "context_length": 262144,
       "input_token_price_per_m": 30000,
       "output_token_price_per_m": 180000,
-      "cached_input_token_price_per_m": 3000
+      "cached_input_token_price_per_m": 3000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ]
     },
     {
       "id": "z-ai/glm-5.4",
@@ -507,10 +514,17 @@
         "structured-outputs",
         "reasoning"
       ],
-      "context_length": 262144,
+      "context_length": 1048576,
       "input_token_price_per_m": 1200000,
       "output_token_price_per_m": 4000000,
-      "cached_input_token_price_per_m": 220000
+      "cached_input_token_price_per_m": 220000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ]
     }
   ]
 }

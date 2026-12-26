@@ -1,0 +1,289 @@
+{
+  "provider": "scaleway",
+  "models": [
+    {
+      "display_name": "deepseek-v4-flash-0731",
+      "title": "deepseek-v4-flash-0731",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4-flash-0731",
+      "upstream_id": "deepseek-v4-flash-0731",
+      "created": 1786376637,
+      "routable": true,
+      "input_token_price_per_m": 449190,
+      "output_token_price_per_m": 898380,
+      "cached_input_token_price_per_m": 89838,
+      "context_length": 256000,
+      "max_output_tokens": 32768
+    },
+    {
+      "display_name": "gemma-4-26b-a4b-it",
+      "title": "gemma-4-26b-a4b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-26b-a4b-it",
+      "upstream_id": "gemma-4-26b-a4b-it",
+      "created": 1777469299,
+      "routable": true,
+      "input_token_price_per_m": 280744,
+      "output_token_price_per_m": 561488,
+      "context_length": 256000,
+      "max_output_tokens": 32768
+    },
+    {
+      "display_name": "llama-3.3-70b-instruct",
+      "title": "llama-3.3-70b-instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta-llama/llama-3.3-70b-instruct",
+      "upstream_id": "llama-3.3-70b-instruct",
+      "created": 1736258559,
+      "routable": true,
+      "input_token_price_per_m": 1010678,
+      "output_token_price_per_m": 1010678,
+      "context_length": 128000,
+      "max_output_tokens": 16384
+    },
+    {
+      "display_name": "mistral-medium-3.5-128b",
+      "title": "mistral-medium-3.5-128b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/mistral-medium-3.5-128b",
+      "upstream_id": "mistral-medium-3.5-128b",
+      "created": 1778158991,
+      "routable": true,
+      "input_token_price_per_m": 1684463,
+      "output_token_price_per_m": 8422313,
+      "context_length": 256000,
+      "max_output_tokens": 16384
+    },
+    {
+      "display_name": "mistral-small-3.2-24b-instruct-2506",
+      "title": "mistral-small-3.2-24b-instruct-2506",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/mistral-small-3.2-24b-instruct-2506",
+      "upstream_id": "mistral-small-3.2-24b-instruct-2506",
+      "created": 1755006551,
+      "routable": true,
+      "input_token_price_per_m": 168447,
+      "output_token_price_per_m": 393042,
+      "context_length": 128000,
+      "max_output_tokens": 32768
+    },
+    {
+      "display_name": "pixtral-12b-2409",
+      "title": "pixtral-12b-2409",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/pixtral-12b-2409",
+      "upstream_id": "pixtral-12b-2409",
+      "created": 1730385501,
+      "routable": false,
+      "input_token_price_per_m": 236313,
+      "output_token_price_per_m": 236313,
+      "missing_since": "2026-10-20",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "gpt-oss-120b",
+      "title": "gpt-oss-120b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-oss-120b",
+      "upstream_id": "gpt-oss-120b",
+      "created": 1755093042,
+      "routable": true,
+      "input_token_price_per_m": 168447,
+      "output_token_price_per_m": 673785,
+      "context_length": 128000,
+      "max_output_tokens": 32768
+    },
+    {
+      "display_name": "qwen3-235b-a22b-instruct-2507",
+      "title": "qwen3-235b-a22b-instruct-2507",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-235b-a22b-instruct-2507",
+      "upstream_id": "qwen3-235b-a22b-instruct-2507",
+      "created": 1754049528,
+      "routable": true,
+      "input_token_price_per_m": 842232,
+      "output_token_price_per_m": 2526694,
+      "context_length": 250000,
+      "max_output_tokens": 16384
+    },
+    {
+      "display_name": "qwen3-coder-30b-a3b-instruct",
+      "title": "qwen3-coder-30b-a3b-instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-coder-30b-a3b-instruct",
+      "upstream_id": "qwen3-coder-30b-a3b-instruct",
+      "created": 1755006551,
+      "routable": false,
+      "input_token_price_per_m": 236313,
+      "output_token_price_per_m": 945252,
+      "missing_since": "2026-10-20",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "qwen3.5-397b-a17b",
+      "title": "qwen3.5-397b-a17b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.5-397b-a17b",
+      "upstream_id": "qwen3.5-397b-a17b",
+      "created": 1773394870,
+      "routable": true,
+      "input_token_price_per_m": 673785,
+      "output_token_price_per_m": 4042710,
+      "context_length": 250000,
+      "max_output_tokens": 16384
+    },
+    {
+      "display_name": "qwen3.6-35b-a3b",
+      "title": "qwen3.6-35b-a3b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.6-35b-a3b",
+      "upstream_id": "qwen3.6-35b-a3b",
+      "created": 1778158991,
+      "routable": true,
+      "input_token_price_per_m": 280744,
+      "output_token_price_per_m": 1684463,
+      "context_length": 256000,
+      "max_output_tokens": 32768
+    },
+    {
+      "display_name": "glm-5.2",
+      "title": "glm-5.2",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.2",
+      "upstream_id": "glm-5.2",
+      "retirement_at": "2026-11-16T00:00:00Z",
+      "replacement_model_id": "z-ai/glm-5.3",
+      "created": 1782376549,
+      "routable": false,
+      "input_token_price_per_m": 2088828,
+      "output_token_price_per_m": 6382530,
+      "missing_since": "2026-11-17",
+      "routable_reason": "delisted-upstream"
+    }
+  ],
+  "source": "https://api.scaleway.ai/v1/models",
+  "pricing_source": "https://api.scaleway.com/product-catalog/v2alpha1/public-catalog/products",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 12
+}

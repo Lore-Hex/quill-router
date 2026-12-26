@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import base64
 import binascii
-import datetime
 import hmac
 import json
 import logging
 import os
 import re
 import sys
-import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -31,31 +29,6 @@ from trusted_router.trust_ownership import (
 )
 
 logger = logging.getLogger(__name__)
-
-# One expiry covers the whole evidence window; renewal deploys are unacceptable.
-# Stop early via the runtime stop marker / CLI (#2053) or an opt-out PR; this
-# upper bound turns a forgotten canary off.
-SHADOW_CANARY_MAX_SECONDS = 14 * 86400
-_LOGGED_SHADOW_EXPIRY_ERRORS: set[str] = set()
-
-
-def parse_shadow_expiry(raw: str, now: float | None = None) -> float:
-    """Strictly parse a shadow canary expiry; raises ValueError when invalid.
-
-    Deploy tests and the activation tool use this directly. Settings instead
-    treat an invalid value as already expired, so a shadow-only typo can never
-    fail a production revision's configuration.
-    """
-    try:
-        instant = datetime.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-    except ValueError as error:
-        raise ValueError("async settle shadow expiry must be an ISO-8601 instant") from error
-    if instant.tzinfo is None:
-        raise ValueError("async settle shadow expiry needs an explicit UTC offset")
-    expiry = instant.timestamp()
-    if expiry - (time.time() if now is None else now) > SHADOW_CANARY_MAX_SECONDS:
-        raise ValueError("async settle shadow expiry exceeds the canary maximum")
-    return expiry
 
 # Target names the synthetic monitor already assigns itself. A configured
 # entry reusing one would quietly merge two different measurements into one
@@ -522,7 +495,6 @@ SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "aws_secret_access_key": frozenset({"control", "actions"}),
     "synthetic_monitor_api_key": frozenset({"internal", "observer"}),
     "stage_d_probe_api_key": frozenset({"internal"}),
-    "async_settle_shadow_probe_api_key": frozenset({"internal"}),
     "federation_peer_token": frozenset({"internal"}),
     "federation_home_token": frozenset({"internal"}),
     "federation_credit_inbound_token": frozenset({"internal"}),
@@ -552,51 +524,6 @@ def operator_credential_setting_names(settings_type: type[BaseSettings]) -> froz
     )
     discovered.discard("operator_token")
     return frozenset(discovered)
-
-
-def validate_shadow_probe_key(settings: Any, key: str) -> None:
-    """One inventory for startup and mounted credentials, using each structured credential's runtime parser."""
-    if not key:
-        return
-
-    names = set(SERVICE_SURFACE_SECRET_OWNERS) | {"bootstrap_management_key"}
-    names.discard("async_settle_shadow_probe_api_key")
-    credentials = []
-    for name in names:
-        value = getattr(settings, name, None)
-        if not isinstance(value, str) or not value:
-            continue
-        credentials.append(value)
-        if name == "federation_settlement_inbound_tokens":
-            credentials.extend(parse_settlement_inbound_tokens(value))
-        elif name in {"google_alias_credentials_json", "github_alias_credentials_json"}:
-            credentials.extend(secret for pair in _parse_oauth_alias_credentials(value, name).values()
-                               for secret in pair)
-        elif name in {"postgres_dsn", "auction_database_url"}:
-            from trusted_router.postgres_dsn import dsn_field
-            credentials.append(dsn_field(value, "password"))
-        elif name in {"clickhouse_url", "provider_analytics_clickhouse_url", "operational_analytics_clickhouse_url"}:
-            import httpx
-
-            from trusted_router.clickhouse_endpoints import parse_endpoints
-            for endpoint in parse_endpoints(value):
-                url = httpx.URL(endpoint)
-                credentials.extend((url.username, url.password))
-        elif name == "sentry_dsn":
-            from sentry_sdk.utils import Dsn
-            dsn = Dsn(value)
-            credentials.extend((dsn.public_key, dsn.secret_key or ""))
-        elif name == "byok_envelope_key_b64":
-            # The same URL-safe decoder used by byok_crypto and key_management.
-            from trusted_router.byok_crypto import _unb64
-            credentials.append(_unb64(value).decode("utf-8", errors="replace"))
-        elif name in {"attribution_cookie_key", "adyen_hmac_key"}:
-            decoded = bytes.fromhex(value) if name == "adyen_hmac_key" else base64.b64decode(value, validate=True)
-            credentials.append(decoded.decode("utf-8", errors="replace"))
-    if key and (any(char.isspace() for char in key) or any(
-        secret and hmac.compare_digest(key.encode(), secret.encode()) for secret in credentials
-    )):
-        raise ValueError("TR_ASYNC_SETTLE_SHADOW_PROBE_API_KEY must be distinct and whitespace-free")
 
 
 def _sensitive_setting_is_configured(field_name: str, value: object) -> bool:
@@ -877,6 +804,11 @@ class Settings(BaseSettings):
     # default. Wallets that already have an account still sign in; this
     # switch and ``new_signups_enabled`` must both be on to create one.
     wallet_signup_enabled: bool = False
+
+    # Advertise the one-command coding-agent login flow (/auth.md, /llms.txt,
+    # homepage block, /docs/agent-setup panel). The command is in the npm package
+    # since 0.14.0. Off hides the texts; the /auth/agent endpoints stay on.
+    agent_login_public: bool = True
 
     # Hourly abuse tripwires (services/abuse_tripwires.py): shared client
     # sessions across workspaces and first-week single-model spend. Alert
@@ -1409,30 +1341,17 @@ class Settings(BaseSettings):
     # Independently provisioned mounted file. Never a receipt/real issuer key.
     speculation_shadow_private_key_file: str = ""
 
-    # Dormant async v1 authorize metadata; activation requires later PR gates.
-    async_settle_shadow_attachment_bucket: str = ""
+    # Reserved names. The settlement shadow that read them was removed on
+    # 2026-12-25, but both are members of the signed edge policy, which every
+    # serving node reads strictly (edge_policy.py, Go's routingsnapshot). A
+    # workspace listed here is kept off the fast path and has no other effect.
     async_settle_shadow_policy: str = ""
-    async_settle_shadow_health_region: str = ""
-    # Optional comma-separated serving-region allowlist for shadow v2 only.
-    # Empty preserves fleet-wide behavior; otherwise TR_SERVING_REGION must
-    # be explicit and listed. The health publisher region must also be listed.
-    async_settle_shadow_regions: str = ""
-    _async_settle_shadow_region_ids: frozenset[str] = PrivateAttr(default=frozenset())
+    async_settle_shadow_workspaces: str = ""
+    _async_settle_shadow_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     # Enclave regions whose settlement router meets the async handoff budget.
     # Empty preserves fleet-wide negotiation; this is not the serving region.
     async_settle_negotiation_regions: str = ""
     _async_settle_negotiation_region_ids: frozenset[str] = PrivateAttr(default=frozenset())
-    async_settle_shadow_workspaces: str = ""
-    _async_settle_shadow_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
-    # Runtime stop for a shadow v2 canary: an ISO-8601 instant with an explicit
-    # UTC offset. Checked on every request and owner tick, so a canary turns
-    # itself off without a deploy. Deployed environments treat an absent value
-    # as already expired; at most SHADOW_CANARY_MAX_SECONDS ahead of start-up.
-    # An invalid value counts as expired (logged once). It gates shadow v2 only:
-    # v1 still installs when workspaces are set and the raw policy is empty.
-    async_settle_shadow_expires_at: str = ""
-    _async_settle_shadow_expiry: float | None = PrivateAttr(default=None)
-    _async_settle_shadow_stopped: bool = PrivateAttr(default=False)
     async_settle_pilot_workspaces: str = ""
     _async_settle_pilot_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     # Async settle takes no request the fast path takes
@@ -1868,9 +1787,6 @@ class Settings(BaseSettings):
     # Second internal probe credential, used by the enclave rollout gate
     # for the Stage D cohort. Empty leaves only the synthetic monitor key.
     stage_d_probe_api_key: str = ""
-    async_settle_shadow_probe_api_key: str = Field(default="", repr=False)
-    async_settle_shadow_probe_repetitions: int = Field(default=1, ge=1, le=8)
-    async_settle_shadow_probe_cadence_minutes: int = Field(default=4, ge=1, le=30)
     synthetic_monitor_model: str = "trustedrouter/monitor"
     # Exact HTTPS control-plane origin synthetic canaries exercise. None falls
     # back to the canonical GCP plane. Observer-authenticated requests cannot
@@ -2227,18 +2143,6 @@ class Settings(BaseSettings):
         return self._async_settle_shadow_workspace_ids
 
     @model_validator(mode="after")
-    def parse_shadow_regions(self) -> Settings:
-        regions = frozenset(part.strip() for part in self.async_settle_shadow_regions.split(",") if part.strip())
-        if any(re.fullmatch(r"[a-z0-9\-]{1,32}", value) is None for value in regions):
-            raise ValueError("invalid async settle shadow region set")
-        if (regions and self.async_settle_shadow_health_region
-                and self.async_settle_shadow_health_region not in regions):
-            raise ValueError("TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION must be in TR_ASYNC_SETTLE_SHADOW_REGIONS "
-                             "so the shadow health publisher is not excluded")
-        self._async_settle_shadow_region_ids = regions
-        return self
-
-    @model_validator(mode="after")
     def parse_negotiation_regions(self) -> Settings:
         regions = frozenset(part.strip() for part in self.async_settle_negotiation_regions.split(",") if part.strip())
         if any(re.fullmatch(r"[a-z0-9\-]{1,32}", value) is None for value in regions):
@@ -2249,58 +2153,6 @@ class Settings(BaseSettings):
     def async_settle_negotiation_region_allowed(self, region: str | None) -> bool:
         return not self._async_settle_negotiation_region_ids or (
             bool(region) and region in self._async_settle_negotiation_region_ids)
-
-    @property
-    def async_settle_shadow_region_ids(self) -> frozenset[str]:
-        return self._async_settle_shadow_region_ids
-
-    def async_settle_shadow_region_allowed(self) -> bool:
-        # Fastpath uses this same process-region resolver. Require the explicit
-        # serving pin here: its primary_region fallback must not opt a boot in.
-        return not self._async_settle_shadow_region_ids or (
-            bool(self.serving_region) and self.effective_serving_region in self._async_settle_shadow_region_ids)
-
-    def regional_async_settle_shadow_policy(self) -> str:
-        """Region-filtered raw pin; preserve existing expiry checks at each layer."""
-        return self.async_settle_shadow_policy if self.async_settle_shadow_region_allowed() else ""
-
-    @model_validator(mode="after")
-    def parse_shadow_expiry(self) -> Settings:
-        raw = self.async_settle_shadow_expires_at.strip()
-        if not raw:
-            self._async_settle_shadow_expiry = None
-            return self
-        try:
-            self._async_settle_shadow_expiry = parse_shadow_expiry(raw)
-        except ValueError as error:
-            # Fail closed, never fail the revision: an invalid expiry is expired.
-            self._async_settle_shadow_expiry = float("-inf")
-            reason = str(error)
-            if reason not in _LOGGED_SHADOW_EXPIRY_ERRORS:
-                _LOGGED_SHADOW_EXPIRY_ERRORS.add(reason)
-                logger.warning("async settle shadow expiry invalid; shadow pins are off reason=%s", reason)
-        return self
-
-    def stop_async_settle_shadow(self) -> None:
-        """Process-local terminal latch shared by every shadow entry point."""
-        self._async_settle_shadow_stopped = True
-
-    def async_settle_shadow_live(self, now: float | None = None) -> bool:
-        """Whether shadow pins may act now. Monotone: once False, never True again.
-
-        Local and test environments without an expiry run unbounded; every
-        deployed environment needs an unexpired ``async_settle_shadow_expires_at``.
-        """
-        if self._async_settle_shadow_stopped or not self.async_settle_shadow_region_allowed():
-            return False
-        expiry = self._async_settle_shadow_expiry
-        if expiry is None:
-            return self.environment.lower() in {"local", "test"}
-        return (time.time() if now is None else now) < expiry
-
-    def effective_async_settle_shadow_policy(self, now: float | None = None) -> str:
-        """The shadow policy pin, or "" outside its region, expiry or stop gates."""
-        return self.async_settle_shadow_policy if self.async_settle_shadow_live(now) else ""
 
     @model_validator(mode="after")
     def parse_fastpath_pilot(self) -> Settings:
@@ -2793,9 +2645,8 @@ class Settings(BaseSettings):
         """Whether the edge answers the workspace's second-marked heartbeats
         itself (services/fastpath_shares), as the edge's
         EdgePolicy.AnswersHeartbeats, going by what is configured: the
-        publisher withholds the answers while the router is read-only, rate
-        limits are on, or the body limits are not the edge's
-        (services/edge_policy)."""
+        publisher withholds the answers while the router is read-only or the
+        body limits are not the edge's (services/edge_policy_publisher)."""
         if not self.fastpath_edge_heartbeats:
             return False
         from trusted_router.services.fastpath_shares import answers_heartbeats_of
@@ -2886,9 +2737,6 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def production_is_fail_closed(self) -> Settings:
-        if 60 % self.async_settle_shadow_probe_cadence_minutes:
-            raise ValueError("TR_ASYNC_SETTLE_SHADOW_PROBE_CADENCE_MINUTES must divide 60")
-        validate_shadow_probe_key(self, self.async_settle_shadow_probe_api_key)
         environment = self.environment.lower()
         surface = self.service_surface
         if self.gift_card_secret and not re.fullmatch(
@@ -3875,7 +3723,6 @@ _LOCAL_KEY_FALLBACKS: tuple[str, ...] = (
     "byok_envelope_key_b64",
     "byok_envelope_key_ref",
     "synthetic_monitor_api_key",
-    "async_settle_shadow_probe_api_key",
 )
 
 
@@ -3921,8 +3768,3 @@ def get_settings() -> Settings:
     `_settings_customise_sources` on Settings itself, so this is now a
     pure factory with no side effects."""
     return Settings()
-
-
-def in_v2_cohort(pin: str, workspace: str, money_flag: bool, cohort: frozenset[str] | set[str]) -> bool:
-    """The only v2 request dormancy gate; capability is a separate protocol fact."""
-    return pin == "shadow-v2" and workspace in cohort and not money_flag

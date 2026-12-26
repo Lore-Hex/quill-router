@@ -6,17 +6,28 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
 	"cloud.google.com/go/spanner"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -51,6 +62,15 @@ func TestTheRecordComparersDefaults(t *testing.T) {
 	if err := cfg.valid(); err != nil {
 		t.Fatalf("a record comparer on an admission node: %v", err)
 	}
+	// The address is 127.0.0.1's: a node outside its region's range does not run.
+	cfg.RegionRange = netip.MustParsePrefix("127.0.0.0/8")
+	if err := cfg.valid(); err != nil {
+		t.Fatalf("a node in its region's range: %v", err)
+	}
+	cfg.RegionRange = netip.MustParsePrefix("10.128.0.0/20")
+	if err := cfg.valid(); err == nil || !strings.Contains(err.Error(), "is not in region us-central1's range") {
+		t.Fatalf("a node outside its region's range: %v", err)
+	}
 }
 
 // aloneRing is a ring of one node, which serves however late its heartbeats.
@@ -62,6 +82,186 @@ type aloneRing struct {
 func (r *aloneRing) Members(context.Context) ([]store.Member, time.Time, error) {
 	return []store.Member{{Address: r.address, Epoch: 1, Roles: []string{ring.OwnerRole}, State: store.Serving, Live: true}},
 		time.Now(), nil
+}
+
+// TestANodeGivenItsRegionsRangeSeesItsMembersAlone: the view that the node
+// goes by has them alone, whole and whatever their role and state. With no
+// range it has every member, whatever its name, as before the setting.
+func TestANodeGivenItsRegionsRangeSeesItsMembersAlone(t *testing.T) {
+	member := func(address, state string, live bool, roles ...string) store.Member {
+		return store.Member{Address: address, Epoch: 7, Roles: roles, State: state, Live: live}
+	}
+	first := []store.Member{
+		member("10.128.0.35:8080", store.Serving, true, ring.OwnerRole),
+		member("10.128.0.36:8080", store.Serving, true, ring.AuditorRole),
+		member("10.128.0.37:8080", store.Withdrawn, true, ring.OwnerRole, ring.AuditorRole),
+		member("10.128.0.38:8080", store.Leaving, false, ring.OwnerRole),
+	}
+	second := []store.Member{member("10.142.0.35:8080", store.Serving, true, ring.OwnerRole)}
+	all := append(slices.Concat(first, second), member("auditor-1", store.Serving, true, ring.AuditorRole))
+	for _, tc := range []struct {
+		within string
+		want   []store.Member
+	}{{"", all}, {"10.128.0.0/20", first}, {"10.142.0.0/20", second}, {"10.150.0.0/20", nil}} {
+		bubble.Test(t, func(t *testing.T) {
+			cfg := Defaults()
+			cfg.ringStore = fixedRing{members: all}
+			if err := cfg.RegionRange.UnmarshalText([]byte(tc.within)); err != nil {
+				t.Fatal(err)
+			}
+			w, err := (&parts{ctx: context.Background()}).watchMembers(cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Stop()
+			if view, _ := w.View(); !reflect.DeepEqual(view.Members, tc.want) {
+				t.Errorf("within %q: %+v, want %+v", tc.within, view.Members, tc.want)
+			}
+		})
+	}
+}
+
+// TestTheRangeIsOnTheProcesssOwnStore: a process that no test gives a ring
+// reads its members from its store, through the range when it has one.
+func TestTheRangeIsOnTheProcesssOwnStore(t *testing.T) {
+	s, within := new(store.Store), netip.MustParsePrefix("10.128.0.0/20")
+	if got := (Config{}).membership(s); got != ring.Membership(s) {
+		t.Errorf("with no range: %#v, want the store", got)
+	}
+	if got, want := (Config{RegionRange: within}).membership(s), (ring.Cell{Membership: s, Range: within}); got != ring.Membership(want) {
+		t.Errorf("with a range: %#v, want %#v", got, want)
+	}
+	// One that is no range, which the command line refuses, is not taken for none.
+	cfg := Config{Region: "us-central1", Address: "10.128.0.35:8080", RegionRange: netip.PrefixFrom(within.Addr(), 33)}
+	if _, own := cfg.membership(s).(ring.Cell); !own || CheckRange(cfg) == nil {
+		t.Errorf("with 33 bits: %#v, %v; want it refused, and no member seen", cfg.membership(s), CheckRange(cfg))
+	}
+}
+
+// TestAnOwnerOutsideTheRangeIsElsewhere: to the front door that the node runs.
+func TestAnOwnerOutsideTheRangeIsElsewhere(t *testing.T) {
+	cfg := Config{Address: "10.128.0.35:8080", FrontDoor: Defaults().FrontDoor}
+	if fc := cfg.frontDoor(); fc.Elsewhere != nil || fc.Self != cfg.Address || fc.OwnerWait != Defaults().FrontDoor.OwnerWait {
+		t.Errorf("with no range: %+v, want no owner elsewhere", fc)
+	}
+	cfg.RegionRange = netip.MustParsePrefix("10.128.0.0/20")
+	elsewhere := cfg.frontDoor().Elsewhere
+	for owner, want := range map[string]bool{cfg.Address: false, "10.128.0.36:8080": false, "10.142.0.35:8080": true} {
+		if got := elsewhere(owner); got != want {
+			t.Errorf("%s is elsewhere: %v, want %v", owner, got, want)
+		}
+	}
+}
+
+// lostTopic is a topic of the node's that takes its records or not.
+type lostTopic struct{ lost error }
+
+func (l *lostTopic) Watch(func())                {}
+func (l *lostTopic) Lost() error                 { return l.lost }
+func (l *lostTopic) Probe(context.Context) error { return nil }
+
+// TestOnlyANodeWithARangeGoesByItsTopics: with the range the node does not
+// serve the balancer while its front door is withdrawn, for either topic.
+// Without it, neither the front door nor the health check asks them.
+func TestOnlyANodeWithARangeGoesByItsTopics(t *testing.T) {
+	for _, within := range []string{"", "10.128.0.0/20"} {
+		cfg := Defaults()
+		cfg.Address = "10.128.0.35:8080"
+		if err := cfg.RegionRange.UnmarshalText([]byte(within)); err != nil {
+			t.Fatal(err)
+		}
+		settle, records := &lostTopic{}, &lostTopic{}
+		fc := cfg.frontDoor(settle, records)
+		fc.Enabled, fc.Shards = func(string) bool { return true }, func(string) int64 { return 1 }
+		fc.Owners, fc.Store, fc.Records = struct{ frontdoor.Owners }{}, struct{ frontdoor.Store }{}, struct{ frontdoor.RecordLog }{}
+		fc.Members, fc.Peers, fc.Node = struct{ frontdoor.Members }{}, struct{ frontdoor.Peers }{}, struct{ frontdoor.States }{}
+		fc.Key, fc.HoldLife = make([]byte, frontdoor.MinKeySize), time.Hour
+		p := &parts{ctx: context.Background()}
+		door, err := p.openDoor(cfg, fc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, topic := range []*lostTopic{settle, records} {
+			if door.Withdrawn() || !p.serving() {
+				t.Errorf("within %q: withdrawn %v, serving %v, with both topics", within, door.Withdrawn(), p.serving())
+			}
+			topic.lost = context.DeadlineExceeded
+			if ranged := within != ""; door.Withdrawn() != ranged || p.serving() == ranged {
+				t.Errorf("within %q, a topic lost: withdrawn %v, serving %v", within, door.Withdrawn(), p.serving())
+			}
+			topic.lost = nil
+		}
+		if ranged := within != ""; (p.door.Load() == door) != ranged {
+			t.Errorf("within %q: the health check goes by the front door %v", within, !ranged)
+		}
+	}
+}
+
+// TestANodeThatCannotPublishLeavesTheBalancer: a whole node with a range, for
+// each of its topics. Its calls to one are refused, its health check fails once
+// two leases' or two requests' were, and it serves again by its probe alone:
+// the topic answers nothing else until the node has.
+func TestANodeThatCannotPublishLeavesTheBalancer(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	for _, name := range []string{"settle-log", "records"} {
+		t.Run(name, func(t *testing.T) {
+			var refused, probes atomic.Bool // the topic refuses all; it takes a probe
+			serves := make(chan struct{})   // the node serves again, so the topic takes every call
+			taken := sync.OnceFunc(func() { close(serves) })
+			ps, _ := fakePubSub(t, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any,
+				cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if p, ok := req.(*pubsubpb.PublishRequest); ok && refused.Load() && p.Topic == "projects/spike/topics/"+name {
+					if !probes.Load() {
+						return status.Error(codes.PermissionDenied, "refused")
+					}
+					if p.Messages[0].Attributes[settlelog.ProbeAttr] == "" {
+						<-serves
+					}
+				}
+				return invoker(ctx, method, req, reply, cc, opts...)
+			}))
+			ln, edgeLn := listen(t), listen(t)
+			cfg := config(ln)
+			cfg.Auditor, cfg.RegionRange, cfg.FrontDoor.ProbeEvery = false, netip.MustParsePrefix("127.0.0.0/8"), 50*time.Millisecond
+			cfg.Edge = EdgeConfig{Address: edgeLn.Addr().String(), Listener: edgeLn, Upstream: "http://python.invalid", Token: "token-1"}
+			start(t, cfg, Clients{Spanner: shared, PubSub: ps})
+			t.Cleanup(taken) // before the node stops, which waits for its calls
+			client := &http.Client{Timeout: 10 * time.Second}
+			gw := frontdoor.Gateway{Client: client, Base: "http://" + ln.Addr().String()}
+			var sealed []string
+			for range 2 {
+				s, _ := admitted(t, gw, ownedBy(t, shared, ln), "r1", ln)
+				sealed = append(sealed, s)
+			}
+			healthy := func() bool {
+				resp, err := client.Get("http://" + edgeLn.Addr().String() + "/internal/gateway/edge/health")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = io.Copy(io.Discard, resp.Body) // so the next asks on the same connection
+				if resp.Body.Close(); err != nil {
+					t.Fatal(err)
+				}
+				return resp.StatusCode == http.StatusOK
+			}
+			if !healthy() {
+				t.Fatal("the node does not serve before its topic refuses it")
+			}
+			refused.Store(true)
+			eventually(t, time.Minute, "the health check failing", func() (bool, error) {
+				for _, s := range sealed {
+					_, _ = gw.Settle(ctx, frontdoor.SettleOf{Envelope: s, Charge: 30,
+						Full: []byte(`{"request":"r1","charge":30}`), Money: []byte(`{"cost":30}`)})
+				}
+				return !healthy(), nil
+			})
+			probes.Store(true)
+			eventually(t, time.Minute, "the node serving again", func() (bool, error) { return healthy(), nil })
+		})
+	}
 }
 
 func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {

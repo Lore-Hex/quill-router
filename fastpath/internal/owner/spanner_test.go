@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -62,6 +65,18 @@ type fakeSpanner struct {
 	readsWait bool
 	// readEnded, when set, hears of each such read's end.
 	readEnded chan struct{}
+	// debt marks workspaces in debt. debtCalls has each question's workspaces,
+	// failDebt fails that many of them, and with debtAnswer set an answer, once
+	// read, waits for it. One whose context ended meanwhile waits for debtReturn,
+	// when set, and with debtLate has its answer all the same. failRenewals fails
+	// every renewal.
+	debt         map[string]bool
+	debtCalls    [][]string
+	failDebt     int
+	debtAnswer   chan struct{}
+	debtReturn   chan struct{}
+	debtLate     bool
+	failRenewals bool
 }
 
 func (f *fakeSpanner) Grant(ctx context.Context, req store.GrantRequest) (store.GrantResult, error) {
@@ -102,7 +117,7 @@ func (f *fakeSpanner) granted() []store.GrantRequest {
 }
 
 func newFakeSpanner() *fakeSpanner {
-	return &fakeSpanner{refuse: map[string]bool{}, drain: map[string][]store.DrainRow{}}
+	return &fakeSpanner{refuse: map[string]bool{}, drain: map[string][]store.DrainRow{}, debt: map[string]bool{}}
 }
 
 // appendRow adds a front door's row to a lease's drain log, committed at
@@ -170,6 +185,9 @@ func (f *fakeSpanner) ReadHoldDrainRows(ctx context.Context, ref store.LeaseRef,
 func (f *fakeSpanner) Renew(ctx context.Context, owner store.Owner, refs []store.LeaseRef) ([]store.RenewResult, time.Time, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failRenewals {
+		return nil, time.Time{}, errors.New("unavailable")
+	}
 	var round []string
 	out := make([]store.RenewResult, len(refs))
 	for i, ref := range refs {
@@ -248,6 +266,43 @@ func (f *fakeSpanner) state() (rounds [][]string, writes, landed []int64, draine
 	return slices.Clone(f.rounds), slices.Clone(f.writes), slices.Clone(f.landed), slices.Clone(f.drained)
 }
 
+func (f *fakeSpanner) InDebt(ctx context.Context, workspaces []string) (map[string]bool, error) {
+	f.mu.Lock()
+	f.debtCalls = append(f.debtCalls, slices.Clone(workspaces))
+	fails, answer := f.failDebt > 0, f.debtAnswer
+	if fails {
+		f.failDebt--
+	}
+	out := make(map[string]bool, len(workspaces))
+	for _, ws := range workspaces {
+		out[ws] = f.debt[ws]
+	}
+	f.mu.Unlock()
+	if fails {
+		return nil, errors.New("debt read failed")
+	}
+	if answer != nil {
+		select {
+		case <-answer:
+		case <-ctx.Done():
+			if f.debtReturn != nil {
+				<-f.debtReturn
+			}
+			if f.debtLate {
+				return out, nil
+			}
+			return nil, ctx.Err()
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeSpanner) debtReadCalls() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.debtCalls)
+}
+
 func spannerFixture(t *testing.T, allocation int64, overrun func(int64) int64, changes ...func(*Config)) (*fixture,
 	*fakeSpanner) {
 	t.Helper()
@@ -266,6 +321,34 @@ func (f *fixture) lastRecord(t *testing.T) record.Record {
 		t.Fatal("no record")
 	}
 	return recs[len(recs)-1]
+}
+
+// TestRunRenewsEveryRenewEvery: the owner's loop renews once in each
+// RenewEvery, not later, so a lease has several renewals in its window.
+func TestRunRenewsEveryRenewEvery(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		const every = 5 * time.Second
+		f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.RenewEvery = every })
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); f.owner.Run(ctx) }()
+		synctest.Wait()
+		renewals := func() int { rounds, _, _, _ := sp.state(); return len(rounds) }
+		for n := range 4 {
+			time.Sleep(every - time.Nanosecond)
+			synctest.Wait()
+			if got := renewals(); got != n {
+				t.Fatalf("%d renewals just before %v, want %d", got, time.Duration(n+1)*every, n)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if got := renewals(); got != n+1 {
+				t.Fatalf("%d renewals after %v, want %d", got, time.Duration(n+1)*every, n+1)
+			}
+		}
+		cancel()
+		<-done
+	})
 }
 
 // TestARenewalTakesSpannersExpiry: the lease's cutoff moves to the expiry
@@ -854,4 +937,525 @@ func TestAbandonmentAndARenewalRace(t *testing.T) {
 		}
 		f.owner.Stop()
 	}
+}
+
+// inShards puts the fixture's lease into its shard, so that a request finds it
+// through the owner, and adds a lease of ws-2 in a shard of its own.
+func inShards(t *testing.T, f *fixture) (key1, key2 ShardKey) {
+	t.Helper()
+	key1 = ShardKey{Workspace: "ws-1", Region: "us-central1", Shard: 0}
+	key2 = ShardKey{Workspace: "ws-2", Region: "us-central1", Shard: 0}
+	f.owner.mu.Lock()
+	sh1, sh2 := f.owner.shardLocked(key1), f.owner.shardLocked(key2)
+	f.lease.shard = sh1
+	sh1.leases = append(sh1.leases, f.lease)
+	f.owner.mu.Unlock()
+	if _, err := f.owner.take("lease-2", "ws-2", 1000, start.Add(time.Minute), sh2); err != nil {
+		t.Fatal(err)
+	}
+	return key1, key2
+}
+
+func (f *fakeSpanner) mark(workspace string, inDebt bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.debt[workspace] = inDebt
+}
+
+// TestTheLeasesOfAWorkspaceInDebtClose: one question for the workspaces of the
+// open leases, each once. Every lease of the marked one closes: it admits
+// nothing, returns its free room at the next round, serves its open hold until
+// that ends, and does not open again when the mark is gone. The other
+// workspace's lease goes on.
+func TestTheLeasesOfAWorkspaceInDebtClose(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := spannerFixture(t, 1000, nil)
+		ctx := context.Background()
+		key1, key2 := inShards(t, f)
+		lease1b, err := f.owner.take("lease-1b", "ws-1", 500, start.Add(time.Minute), f.lease.shard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hold, err := f.owner.Admit(key1, Admission{Estimate: 200, Boot: boot})
+		if err != nil || hold.Lease != "lease-1" {
+			t.Fatalf("the first request: %+v %v", hold, err)
+		}
+		round := func() {
+			t.Helper()
+			f.owner.CloseInDebt(ctx)
+			if err := f.owner.Renew(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		sp.mark("ws-1", true)
+		round()
+		if calls := sp.debtReadCalls(); len(calls) != 1 || !slices.Equal(calls[0], []string{"ws-1", "ws-2"}) {
+			t.Fatalf("the questions: %v, want one for ws-1 and ws-2", calls)
+		}
+		if _, err := f.owner.Admit(key1, Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("a request of a workspace in debt: %v, want ErrNoRoom", err)
+		}
+		if r := f.lastRecord(t); r.Checkpoint == nil || r.Checkpoint.Return != 800 || r.Checkpoint.Final ||
+			r.Checkpoint.Open != 1 || r.Checkpoint.OpenSum != 200 {
+			t.Fatalf("lease-1's checkpoint: %+v, want 800 returned and the hold of 200 open", r.Checkpoint)
+		}
+		// lease-1b has no hold open, so its checkpoint is its last.
+		if r := f.log.records(t, "lease-1b"); len(r) != 1 || r[0].Checkpoint == nil || r[0].Checkpoint.Return != 500 ||
+			!r[0].Checkpoint.Final {
+			t.Fatalf("lease-1b's records: %+v, want a final checkpoint that returns 500", r)
+		}
+		<-lease1b.stopped
+		if r := f.log.records(t, "lease-2"); len(r) != 1 || r[0].Checkpoint == nil || r[0].Checkpoint.Return != 0 ||
+			r[0].Checkpoint.Final {
+			t.Fatalf("lease-2's records: %+v, want a checkpoint that returns nothing", r)
+		}
+		if got, err := f.owner.Admit(key2, Admission{Estimate: 50, Boot: boot}); err != nil || got.Lease != "lease-2" {
+			t.Fatalf("a request of the other workspace: %+v %v", got, err)
+		}
+
+		sp.mark("ws-1", false)
+		round()
+		if calls := sp.debtReadCalls(); len(calls) != 2 || !slices.Equal(calls[1], []string{"ws-2"}) {
+			t.Fatalf("the questions: %v, want the second for ws-2 alone", calls)
+		}
+		if rounds, _, _, _ := sp.state(); len(rounds) != 2 || !slices.Contains(rounds[1], "lease-1") {
+			t.Fatalf("the renewals: %v, want lease-1, whose hold is open, still renewed", rounds)
+		}
+		if _, err := f.owner.Admit(key1, Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("a request once the mark is gone: %v, want ErrNoRoom of the closed lease", err)
+		}
+
+		if _, err := f.lease.Settle(ctx, hold.Auth, 150, sum("hold")); err != nil {
+			t.Fatalf("settling the hold of a closed lease: %v", err)
+		}
+		round()
+		if r := f.lastRecord(t); r.Checkpoint == nil || r.Checkpoint.Consumed != 150 || r.Checkpoint.Return != 50 ||
+			!r.Checkpoint.Final {
+			t.Fatalf("lease-1's last checkpoint: %+v, want 150 consumed, 50 returned, final", r.Checkpoint)
+		}
+		<-f.lease.stopped
+	})
+}
+
+// TestAFailedDebtQuestionClosesNothing: it is logged once, and the next one
+// closes the lease.
+func TestAFailedDebtQuestionClosesNothing(t *testing.T) {
+	logged := &lines{}
+	f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Logf = logged.logf })
+	ctx := context.Background()
+	key1, _ := inShards(t, f)
+	sp.mark("ws-1", true)
+	sp.failDebt = 1
+
+	f.owner.CloseInDebt(ctx)
+	if logs := logged.all(); len(logs) != 1 || !strings.Contains(logs[0], "debt read failed") {
+		t.Fatalf("the log after a failed question: %q, want one line", logs)
+	}
+	if _, err := f.owner.Admit(key1, Admission{Estimate: 100, Boot: boot}); err != nil {
+		t.Fatalf("a request after a failed question: %v", err)
+	}
+	f.owner.CloseInDebt(ctx)
+	if _, err := f.owner.Admit(key1, Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("a request after the next question: %v, want ErrNoRoom", err)
+	}
+	if logs := logged.all(); len(logs) != 1 {
+		t.Fatalf("the log after an answer: %q, want no new line", logs)
+	}
+}
+
+// TestAnOwnerWithNoOpenLeaseAsksForNoDebt: with no lease, with one that is
+// closing already, and once it has stopped.
+func TestAnOwnerWithNoOpenLeaseAsksForNoDebt(t *testing.T) {
+	f, sp := spannerFixture(t, 1000, nil)
+	ctx := context.Background()
+	f.admit(t, 100, false) // keeps the lease, which is closing below
+	f.lease.Close()
+	f.owner.CloseInDebt(ctx)
+	f.owner.Let("lease-1")
+	f.owner.CloseInDebt(ctx)
+	f.owner.Stop()
+	f.owner.CloseInDebt(ctx)
+	if calls := sp.debtReadCalls(); len(calls) != 0 {
+		t.Fatalf("the questions: %v, want none", calls)
+	}
+}
+
+// asksWithoutALock fails when a question about debt holds a lock while it waits
+// for its answer. A test that leaves a question open begins with it: with a lock
+// held it would stand at that mutex until the bubble's minute is over.
+func asksWithoutALock(t *testing.T) {
+	t.Helper()
+	f, sp := spannerFixture(t, 1000, nil)
+	synctest.Wait() // the fixture's own workers are at rest
+	sp.debtAnswer = make(chan struct{})
+	asked := make(chan struct{})
+	go func() {
+		defer close(asked)
+		f.owner.CloseInDebt(context.Background())
+	}()
+	synctest.Wait()
+	calls, held := len(sp.debtReadCalls()), []string{}
+	for name, mu := range map[string]*sync.Mutex{
+		"the owner's": &f.owner.mu, "the lease's": &f.lease.mu, "the renewals'": &f.owner.round, "the reaper's": &f.owner.reaping,
+	} {
+		if !mu.TryLock() {
+			held = append(held, name)
+			continue
+		}
+		mu.Unlock()
+	}
+	close(sp.debtAnswer)
+	<-asked
+	if calls != 1 || len(held) != 0 {
+		t.Fatalf("%d questions under way, want one, and it holds %v lock, want none", calls, held)
+	}
+}
+
+// TestADebtAnswerIsNotAboutALeaseThatCameMeanwhile: the mark was read, then
+// cleared, and a new lease granted, before the answer came. The lease that the
+// question was about closes and the new one admits.
+func TestADebtAnswerIsNotAboutALeaseThatCameMeanwhile(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		asksWithoutALock(t)
+		f, sp := spannerFixture(t, 1000, nil)
+		key1, _ := inShards(t, f)
+		sp.mark("ws-1", true)
+		answer := make(chan struct{})
+		sp.debtAnswer = answer
+		asked := make(chan struct{})
+		go func() {
+			defer close(asked)
+			f.owner.CloseInDebt(context.Background())
+		}()
+		synctest.Wait() // the marks are read, and the answer is under way
+		sp.mark("ws-1", false)
+		if _, err := f.owner.take("lease-1b", "ws-1", 500, start.Add(time.Minute), f.lease.shard); err != nil {
+			t.Fatal(err)
+		}
+		close(answer)
+		<-asked
+		if _, err := f.lease.Admit(Admission{Estimate: 10, Boot: boot}); !errors.Is(err, ErrClosing) {
+			t.Fatalf("the lease that was asked about: %v, want ErrClosing", err)
+		}
+		if got, err := f.owner.Admit(key1, Admission{Estimate: 10, Boot: boot}); err != nil || got.Lease != "lease-1b" {
+			t.Fatalf("a request on the lease that came meanwhile: %+v %v", got, err)
+		}
+	})
+}
+
+// TestALateDebtAnswerClosesNothing: a question has the time to the next one.
+// Its answer after that, or none, is logged once and closes nothing, though
+// Spanner's client may still give one.
+func TestALateDebtAnswerClosesNothing(t *testing.T) {
+	for _, late := range []bool{true, false} {
+		bubble.Test(t, func(t *testing.T) {
+			asksWithoutALock(t)
+			logged := &lines{}
+			f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.RenewEvery, c.Logf = 7*time.Second, logged.logf })
+			key1, _ := inShards(t, f)
+			sp.mark("ws-1", true)
+			sp.debtAnswer, sp.debtLate = make(chan struct{}), late
+			began := time.Now()
+			f.owner.CloseInDebt(context.Background())
+			if took := time.Since(began); took != 7*time.Second {
+				t.Fatalf("a question without an answer took %v, want the seven seconds to the next", took)
+			}
+			if _, err := f.owner.Admit(key1, Admission{Estimate: 1, Boot: boot}); err != nil {
+				t.Fatalf("a request after an answer that came late (%v): %v", late, err)
+			}
+			if logs := logged.all(); len(logs) != 1 || !strings.Contains(logs[0], "deadline exceeded") {
+				t.Fatalf("the log: %q, want one line of the deadline", logs)
+			}
+		})
+	}
+}
+
+// overdue is a context whose time is over and that does not say so yet, as one
+// is while its timer's callback waits to run.
+type overdue struct{ context.Context }
+
+func (overdue) Deadline() (time.Time, bool) { return time.Now(), true }
+
+// TestADebtAnswerIsLateByTheClock: an answer that comes when its time is over
+// closes nothing, also before its context has heard of it.
+func TestADebtAnswerIsLateByTheClock(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		logged := &lines{}
+		f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Logf = logged.logf })
+		sp.mark("ws-1", true)
+		f.owner.CloseInDebt(overdue{context.Background()})
+		if calls := sp.debtReadCalls(); len(calls) != 1 {
+			t.Fatalf("the questions: %v, want one", calls)
+		}
+		if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); err != nil {
+			t.Fatalf("a request after an answer that came late: %v", err)
+		}
+		if logs := logged.all(); len(logs) != 1 || !strings.Contains(logs[0], "deadline exceeded") {
+			t.Fatalf("the log: %q, want one line of the deadline", logs)
+		}
+	})
+}
+
+// running starts Run at a round every five seconds, and gives what lets one
+// round's time go by: the owner's clock moves with the bubble's, and Spanner
+// gives a renewal thirty seconds from it.
+func running(t *testing.T, f *fixture, sp *fakeSpanner) (round func()) {
+	t.Helper()
+	ran := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		defer close(ran)
+		f.owner.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-ran
+	})
+	synctest.Wait()
+	return func() {
+		f.clock.advance(5 * time.Second)
+		sp.mu.Lock()
+		sp.expiry = f.clock.Now().Add(30 * time.Second)
+		sp.mu.Unlock()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+	}
+}
+
+func everyFiveSeconds(c *Config) {
+	c.RenewEvery = 5 * time.Second
+	c.Logf = func(string, ...any) {}
+}
+
+// TestTheDebtQuestionsGoByTheRenewalsTime: one as each such time is over.
+func TestTheDebtQuestionsGoByTheRenewalsTime(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := spannerFixture(t, 1000, nil, everyFiveSeconds, func(c *Config) { c.RenewEvery = 7 * time.Second })
+		ctx, cancel := context.WithCancel(context.Background())
+		ran := make(chan struct{})
+		go func() {
+			defer close(ran)
+			f.owner.Run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-ran
+		}()
+		synctest.Wait()
+		for i := range 3 {
+			time.Sleep(7*time.Second - 1)
+			synctest.Wait()
+			if calls := sp.debtReadCalls(); len(calls) != i {
+				t.Fatalf("%d questions just before round %d, want %d", len(calls), i+1, i)
+			}
+			time.Sleep(1)
+			synctest.Wait()
+			if calls := sp.debtReadCalls(); len(calls) != i+1 {
+				t.Fatalf("%d questions at round %d, want %d", len(calls), i+1, i+1)
+			}
+		}
+	})
+}
+
+// TestNothingWaitsForADebtAnswer: while no question is answered the leases are
+// renewed and admit long past the expiry they came with, and the first answer
+// closes the lease. A question that its deadline ends gives way to the next;
+// one that goes on after its deadline (stuck) holds up the questions alone.
+func TestNothingWaitsForADebtAnswer(t *testing.T) {
+	for _, stuck := range []bool{false, true} {
+		bubble.Test(t, func(t *testing.T) {
+			asksWithoutALock(t)
+			f, sp := spannerFixture(t, 1000, nil, everyFiveSeconds)
+			key1, key2 := inShards(t, f)
+			sp.mark("ws-1", true)
+			sp.debtAnswer = make(chan struct{})
+			questions, end := 20, func() {}
+			if stuck {
+				questions, end = 1, stick(sp)
+			}
+			round := running(t, f, sp)
+			t.Cleanup(end)
+			for i := range 20 { // 100 seconds: the leases came with 60
+				round()
+				for _, key := range []ShardKey{key1, key2} {
+					if _, err := f.owner.Admit(key, Admission{Estimate: 1, Boot: boot}); err != nil {
+						t.Fatalf("%s's request at round %d, with no answer about debt: %v", key.Workspace, i+1, err)
+					}
+				}
+			}
+			if rounds, _, _, _ := sp.state(); len(rounds) != 20 {
+				t.Fatalf("%d rounds of renewals, want 20", len(rounds))
+			}
+			if calls := sp.debtReadCalls(); len(calls) != questions {
+				t.Fatalf("%d questions about debt, want %d", len(calls), questions)
+			}
+			sp.mu.Lock()
+			reads := len(sp.cursors)
+			sp.mu.Unlock()
+			if reads != 40 {
+				t.Fatalf("%d reads of the two leases' drain logs, want 40", reads)
+			}
+			checkpoints := 0
+			for _, r := range f.log.records(t, "lease-1") {
+				if r.Checkpoint != nil {
+					checkpoints++
+				}
+			}
+			if checkpoints != 20 {
+				t.Fatalf("%d checkpoints of lease-1, want 20", checkpoints)
+			}
+			sp.mu.Lock()
+			sp.debtAnswer = nil
+			sp.mu.Unlock()
+			end()
+			round()
+			if _, err := f.owner.Admit(key1, Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+				t.Fatalf("a request once a question is answered: %v, want ErrNoRoom", err)
+			}
+		})
+	}
+}
+
+// stick makes a question that its context ended go on until end is called.
+func stick(sp *fakeSpanner) (end func()) {
+	sp.debtReturn = make(chan struct{})
+	return sync.OnceFunc(func() { close(sp.debtReturn) })
+}
+
+// TestTheReaperWaitsForNoDebtAnswer: each pass reaps what is due by then,
+// beside a question that never ends.
+func TestTheReaperWaitsForNoDebtAnswer(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		asksWithoutALock(t)
+		f, sp, _ := adoptFixture(t, everyFiveSeconds)
+		var holds []string
+		var due []time.Time
+		for range 2 {
+			a := f.admit(t, 100, true)
+			deadline, err := f.lease.Heartbeat(context.Background(), a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10,
+				Running: 20, Basis: []byte("terms")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			holds, due = append(holds, a), append(due, deadline.Add(time.Minute))
+			f.clock.advance(5 * time.Second)
+		}
+		f.clock.advance(due[0].Sub(f.clock.Now()) - time.Second) // one is due in each of the next two rounds
+		renew(t, f)
+		sp.debtAnswer = make(chan struct{})
+		end := stick(sp)
+		round := running(t, f, sp)
+		t.Cleanup(end)
+		for i, hold := range holds {
+			round()
+			if r := lastTerminal(t, f); r.Kind != record.Reap || r.Auth != hold {
+				t.Fatalf("the reaper's pass %d: %+v, want hold %s reaped", i+1, r, hold)
+			}
+		}
+		if calls := sp.debtReadCalls(); len(calls) != 1 {
+			t.Fatalf("the questions: %v, want one under way", calls)
+		}
+	})
+}
+
+// TestRunEndsWithItsDebtQuestion: Run returns once the question that its
+// context ended has.
+func TestRunEndsWithItsDebtQuestion(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		asksWithoutALock(t)
+		f, sp := spannerFixture(t, 1000, nil, everyFiveSeconds)
+		sp.debtAnswer = make(chan struct{})
+		end := stick(sp)
+		defer end()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ran := make(chan struct{})
+		go func() {
+			defer close(ran)
+			f.owner.Run(ctx)
+		}()
+		synctest.Wait()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if calls := sp.debtReadCalls(); len(calls) != 1 {
+			t.Fatalf("the questions: %v, want one under way", calls)
+		}
+		began := time.Now()
+		cancel()
+		synctest.Wait()
+		select {
+		case <-ran:
+			t.Fatal("Run returned with its question still under way")
+		default:
+		}
+		end()
+		<-ran
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("Run took %v to end, want its question ended with its context", took)
+		}
+	})
+}
+
+// TestDebtClosesALeaseWhoseRenewalsFail: the question does not depend on a
+// renewal, which may fail for as long as the lease has left.
+func TestDebtClosesALeaseWhoseRenewalsFail(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := spannerFixture(t, 1000, nil, everyFiveSeconds)
+		key1, _ := inShards(t, f)
+		sp.failRenewals = true
+		round := running(t, f, sp)
+		round()
+		if _, err := f.owner.Admit(key1, Admission{Estimate: 1, Boot: boot}); err != nil {
+			t.Fatalf("a request before the mark: %v", err)
+		}
+		sp.mark("ws-1", true)
+		round()
+		if _, err := f.owner.Admit(key1, Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("a request after the mark, the renewals failing: %v, want ErrNoRoom", err)
+		}
+	})
+}
+
+// TestStoppingEndsADebtQuestion: Stop ends the question and returns once it
+// has ended, and nothing is logged of it.
+func TestStoppingEndsADebtQuestion(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		asksWithoutALock(t)
+		logged := &lines{}
+		f, sp := spannerFixture(t, 1000, nil, func(c *Config) { c.Logf = logged.logf })
+		sp.debtAnswer = make(chan struct{})
+		end := stick(sp)
+		defer end()
+		asked := make(chan struct{})
+		go func() {
+			defer close(asked)
+			f.owner.CloseInDebt(context.Background())
+		}()
+		synctest.Wait()
+		if calls := sp.debtReadCalls(); len(calls) != 1 {
+			t.Fatalf("the questions: %v, want one under way", calls)
+		}
+		began := time.Now()
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			f.owner.Stop()
+		}()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("Stop returned with the question still under way")
+		default:
+		}
+		end()
+		<-stopped
+		<-asked
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("Stop took %v, want the question ended at once", took)
+		}
+		if logs := logged.all(); len(logs) != 0 {
+			t.Fatalf("the log: %q, want nothing of a question that Stop ended", logs)
+		}
+	})
 }
