@@ -18,7 +18,6 @@ from typing import Any
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, validate
 from scripts.pricing.manifest import (
-    set_manifest_canary_state,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
@@ -325,11 +324,9 @@ def fetch() -> ProviderPricingResult:
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
-    notes = write_discovered_chat_manifest(
+    return write_discovered_chat_manifest(
         result,
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=URL,
     )
-    set_manifest_canary_state(MANIFEST_PATH, healthy=_LIVE_CANARY_OK)
-    return notes

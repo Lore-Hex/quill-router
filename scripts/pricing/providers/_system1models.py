@@ -16,7 +16,6 @@ from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import (
     apply_canary_results,
-    set_manifest_canary_state,
     write_discovered_chat_manifest,
 )
 from trusted_router import refreshed_data
@@ -129,6 +128,8 @@ class System1Catalog:
         self.manifest_path = refreshed_data.PROVIDER_MODELS / f"{self.slug}.json"
         self.upstream_id_map: dict[str, str] = {}
         self.rows: dict[str, dict[str, Any]] = {}
+        # Upstream IDs that answered as another region, tier or model than asked.
+        self.broken_promises: set[str] = set()
 
     def canonical_model_id(self, native_id: str) -> str | None:
         # Dotted versions are native IDs too (reax-1.2, reax-1.3 from 2026-11):
@@ -319,6 +320,7 @@ class System1Catalog:
         return prices, rows
 
     def probe(self, key: str, row: dict[str, Any]) -> bool:
+        stated: list[tuple[Any, str]] = []
         try:
             response = httpx.post(
                 f"{BASE_URL}/systemone",
@@ -339,7 +341,12 @@ class System1Catalog:
             if not response.is_success:
                 self._log_failed_probe(row, f"HTTP {response.status_code} {_error_code(response)}")
                 return False
+            # A wrong region, tier or model counts also in an answer that is
+            # otherwise unreadable.
+            stated = [(response.headers.get("S1-Region"), self.tier)]
             body = response.json()
+            if isinstance(body, dict):
+                stated += [(body.get("model"), row["upstream_id"]), (body.get("tier"), self.tier)]
             usage = body["usage"]
             checks = {
                 "region header": response.headers.get("S1-Region") == self.tier,
@@ -352,10 +359,14 @@ class System1Catalog:
             }
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             self._log_failed_probe(row, type(exc).__name__)
+            if any(name is not None and name != promised for name, promised in stated):
+                self.broken_promises.add(row["upstream_id"])
             return False
         wrong = [name for name, right in checks.items() if not right]
         if wrong:
             self._log_failed_probe(row, "unexpected " + ", ".join(wrong))
+        if not {"region header", "model name", "tier"}.isdisjoint(wrong):
+            self.broken_promises.add(row["upstream_id"])
         return not wrong
 
     def _log_failed_probe(self, row: dict[str, Any], reason: str) -> None:
@@ -363,6 +374,7 @@ class System1Catalog:
 
     def fetch(self) -> ProviderPricingResult:
         self.rows = {}
+        self.broken_promises.clear()
         self.upstream_id_map.clear()
         key = os.environ.get(self.key_env, "").strip()
         if not key:
@@ -381,6 +393,8 @@ class System1Catalog:
             source="api",
             fetched_url=URL,
             include_in_price_index=False,
+            broken_promises=frozenset(
+                model for model, row in rows.items() if row["upstream_id"] in self.broken_promises),
         )
 
     def write_provider_manifest(self, result: ProviderPricingResult) -> list[str]:
@@ -396,13 +410,6 @@ class System1Catalog:
                 if type(prompt) is int and prompt > 0 and type(output) is int and output == 0:
                     row["settlement_prices"] = {"input_token_price_per_m": prompt, "output_token_price_per_m": output}
         holds = {model: row["decision_contract_hold"] for model, row in self.rows.items() if row["decision_contract_hold"]}
-        # An all-failed live canary is evidence of unavailability, not a
-        # discovery disappearance. The mass-prune guard must not keep serving
-        # these old routes. Recovery is checked on the next hourly refresh.
-        candidates = [row for row in self.rows.values() if not row["decision_contract_hold"]]
-        all_failed = bool(candidates) and all(row.get("routable") is False for row in candidates)
-        if all_failed and self.manifest_path.exists():
-            set_manifest_canary_state(self.manifest_path, healthy=False)
         notes = write_discovered_chat_manifest(
             result,
             manifest_path=self.manifest_path,

@@ -841,6 +841,32 @@ def test_canary_requires_matching_tier_model_and_billable_usage(monkeypatch, cap
     assert caplog.messages == (
         [f"{adapter.slug}: test request to s1-fast failed: {reason}"] if reason else []
     )
+    # Only an answer from elsewhere takes a live route off sale after one test.
+    elsewhere = change in {"header", "tier", "model"}
+    assert adapter.broken_promises == ({"s1-fast"} if elsewhere else set())
+    monkeypatch.setenv(adapter.key_env, f"test-{tier}")
+    monkeypatch.setattr(_system1models, "fetch_json", lambda *_a: catalog("s1-fast"))
+    assert adapter.fetch().broken_promises == ({f"{adapter.slug}/s1-fast"} if elsewhere else frozenset())
+
+
+@pytest.mark.parametrize("region, body, broken", [
+    ("global", {"model": "s1-fast", "tier": "global"}, True),
+    ("eu", {"model": "s1-other", "tier": "eu", "usage": {}, "answers": {}}, True),
+    ("global", "<html>oops</html>", True),
+    ("eu", {"model": "s1-fast", "tier": "eu"}, False),
+    ("eu", "<html>oops</html>", False),
+    (None, "<html>oops</html>", False),
+    ("eu", ["no", "object"], False),
+])
+def test_an_unreadable_answer_from_elsewhere_still_counts_as_one(monkeypatch, region, body, broken) -> None:
+    from scripts.pricing.providers import _system1models
+
+    adapter = _system1models.System1Catalog("eu")
+    content = {"text": body} if isinstance(body, str) else {"json": body}
+    monkeypatch.setattr(_system1models.httpx, "post", lambda url, **_: httpx.Response(
+        200, request=httpx.Request("POST", url), headers={"S1-Region": region} if region else {}, **content))
+    assert adapter.probe("test-eu", {"upstream_id": "s1-fast"}) is False
+    assert adapter.broken_promises == ({"s1-fast"} if broken else set())
 
 
 @pytest.mark.parametrize(
