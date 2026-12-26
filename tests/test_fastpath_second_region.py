@@ -2,6 +2,7 @@
 subscriptions, archives and release bucket are the first region's
 (infra/fastpath.tf) but for the region and the names, which are the code's."""
 
+import json
 import os
 import re
 import subprocess
@@ -147,7 +148,7 @@ def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
 
 # Each says what it was asked, a call a line with a tab after each argument. No answer, so no read goes on.
 STUB = """#!/usr/bin/env bash
-[ "$*" = "auth print-access-token" ] && echo a-token && exit
+[ "${0##*/}/$#/$1/$2" = "gcloud/2/auth/print-access-token" ] && echo a-token && exit
 { printf '%s\\t' "${0##*/}" "$@"; echo; } >>"$ASKED"
 """
 
@@ -165,7 +166,7 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
         (tmp_path / tool).write_text(STUB, encoding="utf-8")
         (tmp_path / tool).chmod(0o755)
     (tmp_path / "date").write_text("""#!/usr/bin/env bash
-[ "$*" = "-u +%Y-%m-%dT%H:%M:%SZ" ] && echo NOW
+[ "$#/$1/$2" = "2/-u/+%Y-%m-%dT%H:%M:%SZ" ] && echo NOW
 """, encoding="utf-8")
     (tmp_path / "date").chmod(0o755)
     asked = tmp_path / "asked"
@@ -223,3 +224,38 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
                                       'AND timestamp>="FROM"',
          of, "--format=value(timestamp,protoPayload.methodName,protoPayload.resourceName)"],
     ]
+
+
+def _points(value: str, **labels: str) -> dict[str, object]:
+    return {"metric": {"labels": labels}, "points": [
+        {"interval": {"endTime": "T2"}, "value": {"int64Value": value}},
+        {"interval": {"endTime": "T1"}, "value": {"int64Value": "0"}}]}
+
+
+@pytest.mark.parametrize(("answer", "said"), [
+    ({}, []),
+    ({"timeSeries": [_points("0"), _points("0", operation_type="update")]}, []),
+    # A seek has no such label, and a read is no change.
+    ({"timeSeries": [_points("3")]}, ["T2 seek"]),
+    ({"timeSeries": [_points("3", operation_type="get"), _points("3", operation_type="get_iam_policy")]}, []),
+    ({"timeSeries": [_points("3", operation_type="get"), _points("1", operation_type="update")]}, ["T2 update"]),
+    ({"timeSeries": [], "nextPageToken": "more"}, ["incomplete"]),
+    ({"executionErrors": [{"code": 14}]}, ["incomplete"]),
+    ({"unreachable": ["somewhere"], "timeSeries": [_points("1")]}, ["incomplete", "T2 seek"]),
+    ({"error": {"message": "refused"}}, ["refused"]),
+])
+def test_the_metrics_read_names_each_change_and_each_answer_that_is_none(
+    tmp_path: Path, answer: dict[str, object], said: list[str],
+) -> None:
+    (read,) = [block for block in re.findall(r"```bash\n(.*?)```", RUNBOOK, re.S) if "seek_request_count" in block]
+    (tmp_path / "gcloud").write_text("#!/usr/bin/env bash\necho a-token\n", encoding="utf-8")
+    (tmp_path / "curl").write_text("#!/usr/bin/env bash\nprintf %s \"$ANSWER\"\n", encoding="utf-8")
+    for tool in ("gcloud", "curl"):
+        (tmp_path / tool).chmod(0o755)
+    ran = subprocess.run(["bash", "-c", read], capture_output=True, text=True,  # noqa: S603, S607
+                         env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "ANSWER": json.dumps(answer),
+                              "TOPIC": "a-topic", "ARCHIVE": "an-archive"})
+    assert (ran.returncode, ran.stderr) == (0, "")
+    assert ran.stdout.splitlines() == [line for name in (
+        "subscription/seek_request_count", "subscription/config_updates_count", "topic/config_updates_count",
+    ) for line in (f"{name}:", *said)]

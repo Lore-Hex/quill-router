@@ -1456,7 +1456,10 @@ refuses: it is tried again in its turn, and is written once the cause is mended.
 3. If the `stager` subscription still has messages older than `acked`, it is
    behind, and the record is most likely among them: see
    [Subscription lag](#subscription-lag). It is staged and written by itself.
-4. Only if the subscription has nothing that old, look in the archive. Its files
+4. Only if the subscription has nothing that old, look in the archive. Each region
+   has its own, and a front door sends a record to its own region's before it asks
+   the lease's owner. So once both regions have nodes, look in the other region's
+   too before you call a record lost: the lease's region does not say which. The files
    are named by the minute they were written: begin a minute before `began` and go
    on in the order of their names. Most records are there within minutes, and none
    comes later than 31 days and a minute after `acked`. The message is the one

@@ -22,13 +22,23 @@ def _read(*parts: str) -> str:
 
 
 def _tf(path: Path) -> str:
-    """Read a Terraform file, rejecting block comments and dropping comment lines."""
+    """Read a Terraform file, rejecting block comments and dropping comment lines.
+    A heredoc has none: each of its lines is what it says."""
     text = path.read_text(encoding="utf-8")
     assert "/*" not in text, (
         f"{path.name}: these files use # comments so the checks can read them "
         "(a block comment can hide a resource or a meta-argument)"
     )
-    lines = [line for line in text.splitlines() if not line.lstrip().startswith(("#", "//"))]
+    lines, ends = [], ""
+    for line in text.splitlines():
+        if ends:
+            ends = "" if line.strip() == ends else ends
+        elif line.lstrip().startswith(("#", "//")):
+            continue
+        elif opened := re.search(r"<<-?(\w+)$", line):
+            ends = opened[1]
+        lines.append(line)
+    assert not ends, f"{path.name}: the heredoc {ends} does not end"
     return "\n".join(lines) + "\n"
 
 
@@ -78,6 +88,7 @@ def _threshold(policy: str) -> int:
 
 def _condition(policy: str) -> list[str]:
     """The one condition's lines but for its name, with single spaces."""
+    assert len(re.findall(r'^\s*(?:dynamic\s+"?)?conditions\b', policy, re.M)) == 1
     (block,) = re.findall(r"^  conditions \{\n(.*?)^  \}$", policy, re.M | re.S)
     said = [line for line in block.splitlines() if line.strip()]
     assert all(line.startswith("    ") for line in said)
