@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_json, validate
+from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_catalog_json, validate
 from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
@@ -41,7 +41,7 @@ _LIVE_CANARY_OK = False
 
 
 def _rows(url: str) -> list[dict[str, Any]]:
-    payload = fetch_json(url, single_page=True)
+    payload = fetch_catalog_json(url)
     rows = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
         raise RuntimeError(f"0G: {url} has no data list")
@@ -255,4 +255,5 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=URL,
+        pricing_source_url=URL,
     )
