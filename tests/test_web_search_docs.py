@@ -65,6 +65,23 @@ def test_nimble_search_is_opt_in_and_disclosed(client: TestClient) -> None:
     assert nimble["policy_url"] == "https://www.nimbleway.com/privacy-policy"
 
 
+def test_claude_search_states_its_price_and_limits(client: TestClient) -> None:
+    page = BeautifulSoup(client.get("/docs/web-search").text, "html.parser")
+    section = page.select_one("h2#claude").find_parent("section")
+    assert json.loads(section.select_one("pre code").get_text()) == {
+        "type": "web_search_20250305",
+        "name": "web_search",
+        "max_uses": 3,
+    }
+    text = section.get_text(" ", strip=True)
+    assert "/v1/messages" in text
+    assert "$0.01055" in text
+    assert "1 to 10 and is 5 if you leave it out" in text
+    assert "A failed search is free" in text
+    assert "If you close a stream early, Claude still finishes the answer and you pay for it" in text
+    assert "pause_turn" in text
+
+
 def test_webrouter_is_distinct_from_direct_nimble_search(client: TestClient) -> None:
     page = BeautifulSoup(client.get("/docs/web-search").text, "html.parser")
     section = page.select_one("h2#webrouter").find_parent("section")
