@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FASTPATH = ROOT / "infra" / "fastpath.tf"
 POLICIES = ROOT / "infra" / "fastpath_alerts.tf"
+SECOND_REGION = ROOT / "infra" / "fastpath_second_region.tf"
 
 
 _TRAILING = r"\s*(?:(?:#|//).*)?"
@@ -226,14 +227,20 @@ def test_the_lag_policy_watches_every_subscription_of_the_fast_path() -> None:
     subscriptions = re.findall(r'^resource "google_pubsub_subscription" "(\w+)"', fastpath, re.M)
     assert sorted(subscriptions) == ["fastpath_archive", "fastpath_auditor", "fastpath_stager"]
     tf = _tf(POLICIES)
-    for subscription in subscriptions:
+    second = re.findall(r'^resource "google_pubsub_subscription" "(\w+)"', _tf(SECOND_REGION), re.M)
+    assert sorted(second) == ["fastpath_second", "fastpath_second_archive"]
+    for subscription in subscriptions + second:
         assert f"google_pubsub_subscription.{subscription}" in tf, subscription
     # The metric's subscription_id label is the short name ("auditor"), not
     # the resource's full ID (projects/P/subscriptions/auditor). The auditor's
     # has its own policies; the ten-minute one watches the rest.
     assert "google_pubsub_subscription.fastpath_stager.name," in tf
-    assert "google_pubsub_subscription.fastpath_auditor.name," not in tf
-    assert tf.count("google_pubsub_subscription.fastpath_auditor.name") == 3
+    assert _local_list(tf, "fastpath_auditor_subscriptions") == [
+        "google_pubsub_subscription.fastpath_auditor.name",
+        'google_pubsub_subscription.fastpath_second["auditor"].name',
+    ]
+    assert tf.count("google_pubsub_subscription.fastpath_auditor.name") == 1
+    assert tf.count('google_pubsub_subscription.fastpath_second["auditor"].name') == 1
     assert "[for subscription in google_pubsub_subscription.fastpath_archive : subscription.name]" in tf
     assert not re.search(r"(fastpath_auditor|fastpath_stager|subscription)\.id\b", tf)
     # The condition itself: the fast path's subscriptions only, their oldest
@@ -304,7 +311,10 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
     lag = _resource(tf, "google_monitoring_alert_policy", "fastpath_auditor_lag")
     assert lag.count("condition_threshold {") == 1
     assert '"metric.type = \\"pubsub.googleapis.com/subscription/oldest_unacked_message_age\\""' in lag
-    assert '"resource.labels.subscription_id = \\"${google_pubsub_subscription.fastpath_auditor.name}\\""' in lag
+    assert (
+        '"resource.labels.subscription_id = one_of(${join(", ", '
+        '[for name in local.fastpath_auditor_subscriptions : "\\"${name}\\""])})"'
+    ) in lag
     assert re.search(r'^\s+comparison\s+= "COMPARISON_GT"$', lag, re.M)
     threshold = _threshold(lag)
     assert re.search(r'^\s+duration\s+= "60s"$', lag, re.M)
@@ -322,7 +332,7 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
     lines = [line.strip() for line in query.group(1).splitlines()]
     selector = (
         '{monitored_resource="pubsub_subscription",'
-        'subscription_id="${google_pubsub_subscription.fastpath_auditor.name}"}'
+        'subscription_id=~"${join("|", local.fastpath_auditor_subscriptions)}"}'
     )
     # Messages waiting the whole window, kept unless a nonzero ack rate in
     # the same window matches them: an absent ack series fires as a zero one.
@@ -338,7 +348,7 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
         assert "docs/runbooks/fastpath-alerts.md" in policy
     # The ten-minute policy no longer watches the auditor's subscription.
     assert 'name                       = "auditor"' in fastpath
-    assert "fastpath_auditor" not in _resource(tf, "google_monitoring_alert_policy", "fastpath_subscription_lag")
+    assert "auditor" not in _resource(tf, "google_monitoring_alert_policy", "fastpath_subscription_lag")
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     assert "TR Fast path: auditor lag" in runbook and "TR Fast path: auditor acknowledges nothing" in runbook
 
@@ -403,6 +413,8 @@ def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
     assert record_subs == [
         "google_pubsub_subscription.fastpath_stager.name",
         'google_pubsub_subscription.fastpath_archive["records"].name',
+        'google_pubsub_subscription.fastpath_second["stager"].name',
+        'google_pubsub_subscription.fastpath_second_archive["records"].name',
     ]
     assert not re.search(r'fastpath_archive\["[^"]+"\]\.id\b', tf)
     expected_filter = (
@@ -469,8 +481,8 @@ def test_the_record_lag_policies_match_the_runbook_headings_and_list() -> None:
         assert f"- **{display_name}**," in top_list
 
 
-def test_the_ten_minute_lag_policy_keeps_its_three_subscriptions_and_threshold() -> None:
-    """The ten-minute policy is unchanged: stager and both archives at 600 s."""
+def test_the_ten_minute_lag_policy_keeps_its_subscriptions_and_threshold() -> None:
+    """The ten-minute policy: each region's stager and both archives at 600 s."""
     fastpath = _tf(FASTPATH)
     tf = _tf(POLICIES)
     lag_subs = re.search(r"fastpath_lag_subscriptions = concat\(\n(.*?)\n  \)", tf, re.S)
@@ -479,10 +491,12 @@ def test_the_ten_minute_lag_policy_keeps_its_three_subscriptions_and_threshold()
     assert lag_parts == [
         "[",
         "google_pubsub_subscription.fastpath_stager.name",
+        'google_pubsub_subscription.fastpath_second["stager"].name',
         "]",
         "[for subscription in google_pubsub_subscription.fastpath_archive : subscription.name]",
+        "[for subscription in google_pubsub_subscription.fastpath_second_archive : subscription.name]",
     ]
-    # Three subscriptions in all: stager plus the two archive keys.
+    # Three subscriptions of each region: its stager plus the two archive keys.
     assert sorted(_archive_retentions(fastpath)) == ["records", "settle-log"]
     lag = _resource(tf, "google_monitoring_alert_policy", "fastpath_subscription_lag")
     assert (
