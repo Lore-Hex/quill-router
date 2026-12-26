@@ -61,7 +61,11 @@ def responses(monkeypatch, *, headers, has_signer, enabled, replay, eligible):
     if replay:  # what _replay_response passes
         captured.update(idempotent_replay=True, stage_d_reason_override='replayed', async_effective_at=None)
     before = _state(db)
-    current, frozen = original(**captured), FROZEN_GATEWAY._gateway_authorize_response(**captured)
+    # Later than the frozen copy: the answer to an aligned-only request. It is
+    # off for the ordinary requests compared here, and then changes nothing.
+    known_to_frozen = {name: captured[name] for name in captured if name != 'aligned_only'}
+    assert captured['aligned_only'] is False
+    current, frozen = original(**captured), FROZEN_GATEWAY._gateway_authorize_response(**known_to_frozen)
     assert _state(db) == before, 'building a response wrote something'
     # Pull request 2219, later than the frozen copy: the enclave's terminal
     # identity binding needs the stored nonce on a fresh async answer too. It
