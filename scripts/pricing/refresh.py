@@ -64,7 +64,14 @@ from scripts.pricing.base import (
     safe_exception_message,
     safe_exception_summary,
 )
-from scripts.pricing.manifest import keep_lost_tiers, require_kept_tiers
+from scripts.pricing.manifest import (
+    CANARY_FAILED_REASON,
+    CANARY_FAILURES_BEFORE_HOLD,
+    keep_lost_tiers,
+    keep_routes_until_repeated_failure,
+    proven_canary_holds,
+    require_kept_tiers,
+)
 from scripts.pricing.quarantine import (
     MAX_RECHECKS,
     PROBE_TIMEOUT_SECONDS,
@@ -1637,6 +1644,16 @@ def _write_provider_manifests(
             after_rows = after_raw.get("models") if isinstance(after_raw, dict) else None
             if not isinstance(after_rows, list) or not after_rows:
                 raise ValueError("manifest writer produced no model rows")
+            kept: dict[str, int] = {}
+            proven: frozenset[str] = frozenset()
+            # A provider that refused our key gave no list and ran no test.
+            if before_rows is not None and result.source != "api_auth_failed":
+                written = json.dumps(after_rows)
+                proven = proven_canary_holds(before_rows, after_rows, hold_now=result.broken_promises)
+                kept = keep_routes_until_repeated_failure(before_rows, after_rows, hold_now=result.broken_promises)
+                if json.dumps(after_rows) != written:
+                    manifest_path.write_text(
+                        json.dumps(after_raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             if before_rows is not None:
                 confirm = getattr(module, "confirmed_manifest_quarantines", None)
                 confirmed_ids = (
@@ -1646,17 +1663,22 @@ def _write_provider_manifests(
                 guarded = guard_manifest_prune(
                     before_rows,
                     after_rows,
-                    provider_slug=slug,
+                    provider_slug=manifest_path.stem,
                     allow_confirmed_delistings=bool(
                         getattr(module, "ALLOW_CONFIRMED_MASS_DELISTINGS", False)
                     ),
-                    confirmed_disabled_ids=confirmed_ids,
+                    confirmed_disabled_ids={*confirmed_ids, *proven},
                 )
                 if guarded is before_rows:
                     raise ValueError("manifest writer triggered mass-prune guard")
                 require_kept_tiers(before_rows, after_rows, by_hand=by_hand)
             if raw_notes is not None:
                 notes.extend(str(note) for note in raw_notes)
+            for model_id, failures_in_a_row in kept.items():
+                if result.price_holds.get(model_id) == CANARY_FAILED_REASON:
+                    del result.price_holds[model_id]  # It is not held after all.
+                notes.append(f"{slug}: {model_id} failed its test {failures_in_a_row} time(s) in a row; "
+                             f"it leaves sale at {CANARY_FAILURES_BEFORE_HOLD}")
         except Exception as exc:
             # A hook may fail after a partial write. Roll back before using the
             # same last-known-good recovery path as a provider fetch failure.

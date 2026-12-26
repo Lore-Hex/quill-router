@@ -315,12 +315,16 @@ func (s *settles) compare(job *settleJob) {
 		ask    *asyncsettle.Ask
 		reason string
 		failed string
+		marked bool
 	)
 	if readReason != asyncsettle.ReasonNone {
 		reason = string(readReason)
 	} else {
 		authID = parsed.AuthorizationID
-		ask, reason, failed = s.prepare(context.Background(), parsed, job.pol, snap, job.admitter)
+		ask, reason, failed, marked = s.prepare(context.Background(), parsed, job.pol, snap, job.admitter)
+		if !parsed.Streamed && marked {
+			job.req.notStreaming = true
+		}
 	}
 
 	if failed != "" {

@@ -1235,6 +1235,61 @@ def test_edge_totals_with_held_back_is_read_and_ignored() -> None:
     assert any("malformed edge_settles totals line" in fault for fault in bad["first_of_them"])
 
 
+def test_edge_totals_with_not_streaming_is_read_and_validated() -> None:
+    """Decision 6: comparison_day reads edge settles total lines with and
+    without not_streaming={...}, validates its counts against totals, and
+    refuses it on non-settle lines."""
+    without_ns = (
+        f"node-a fastpath edge settles total: metric=edge_settles process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":3,"answered":1,"same":2}} held_back={{"same":1}}\n'
+    )
+    with_ns = (
+        f"node-a fastpath edge settles total: metric=edge_settles process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":3,"answered":1,"same":2}} '
+        f'held_back={{"same":1}} not_streaming={{"answered":1,"same":1}}\n'
+    )
+    parsed_without = comparison_day.read([without_ns], "settle", size=True)
+    assert parsed_without.faults == []
+    assert dict(parsed_without.totals["a1"][0].not_streaming) == {}
+
+    parsed_with = comparison_day.read([with_ns], "settle", size=True)
+    assert parsed_with.faults == []
+    assert dict(parsed_with.totals["a1"][0].not_streaming) == {"answered": 1, "same": 1}
+
+    # Plain mode (without --size) accepts not_streaming too.
+    parsed_plain = comparison_day.read([with_ns], "settle")
+    assert parsed_plain.faults == []
+    assert dict(parsed_plain.totals["a1"][0].not_streaming) == {"answered": 1, "same": 1}
+
+    # Exceeds totals is refused.
+    over_totals = (
+        f"node-a fastpath edge settles total: metric=edge_settles process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":2,"same":2}} held_back={{}} not_streaming={{"same":3}}\n'
+    )
+    assert any("impossible not_streaming" in f for f in comparison_day.read([over_totals], "settle").faults)
+
+    # arrived in not_streaming is refused.
+    has_arrived = (
+        f"node-a fastpath edge settles total: metric=edge_settles process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":2,"same":2}} held_back={{}} not_streaming={{"arrived":1}}\n'
+    )
+    assert any("not_streaming" in f for f in comparison_day.read([has_arrived], "settle").faults)
+
+    # Unknown word under --size is refused.
+    bad_word = (
+        f"node-a fastpath edge settles total: metric=edge_settles process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":2,"same":2}} held_back={{}} not_streaming={{"bogus":1}}\n'
+    )
+    assert any("invalid settle word" in f for f in comparison_day.read([bad_word], "settle", size=True).faults)
+
+    # not_streaming on heartbeat lines is refused.
+    hb_with_ns = (
+        f"node-a fastpath edge heartbeats total: metric=edge_heartbeats process=a1 last=1 "
+        f'at_ms={START + MINUTE} totals={{"arrived":1,"same":1}} held_back={{}} not_streaming={{"same":1}}\n'
+    )
+    assert any("unexpected not_streaming" in f for f in comparison_day.read([hb_with_ns], "edge_heartbeat").faults)
+
+
 RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md"
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
 NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"

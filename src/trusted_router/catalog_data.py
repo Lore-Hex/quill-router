@@ -2518,11 +2518,12 @@ PROVIDERS: dict[str, Provider] = {
             supports_byok=False,
             stores_content=False,
             provider_policy=(
-                "Typed decision models, not chat completions. Decision Models states that prompts "
-                "and outputs are processed in memory, never stored or used for training. "
+                "Typed decision models, not chat completions. Decision Models states that its gateway "
+                "logs and usage database hold no prompts or outputs, and that it does not train on them. It "
+                "does not rule out that content reaches a disk elsewhere, such as in swap or a crash dump. "
                 "Operational billing metadata is retained. No confidential-compute or "
                 "E2EE claim is made. "
-                + ("This route enforces the EU tier; inference stays within the EU (currently Finland)."
+                + ("This route enforces the EU tier; inference stays within the EU."
                    if tier == "EU" else
                    "Global uses spare EU capacity and may use worldwide capacity for opted-in keys; "
                    "it is not an EU residency guarantee.")

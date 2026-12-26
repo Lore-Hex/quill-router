@@ -309,7 +309,7 @@ APART = {
 }
 TOTALS = re.compile(
     r"\bmetric=(\w+) process=([0-9a-f]+) last=([01]) at_ms=(\d+) "
-    r"totals=(\{[^{}]*\})(?: held_back=(\{[^{}]*\}))?\s*$"
+    r"totals=(\{[^{}]*\})(?: held_back=(\{[^{}]*\}))?(?: not_streaming=(\{[^{}]*\}))?\s*$"
 )
 SETTLE_APART_WORDS = frozenset(word for word in SETTLE_WORDS if word.split(".")[0] in APART["settle"])
 ONE_APART = re.compile(
@@ -342,6 +342,7 @@ class Line(NamedTuple):
     totals: dict[str, int]
     instance: str = ""
     held_back: Mapping[str, int] = _EMPTY_COUNTS
+    not_streaming: Mapping[str, int] = _EMPTY_COUNTS
 
     @property
     def open(self) -> int:
@@ -583,7 +584,7 @@ def _parse_counts(
 def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
     """Read each process's valid totals in order, its instance, its apart lines,
     each instance's differs lines, and any line-level faults."""
-    said_raw: dict[str, set[tuple[str, int, bool, str, str]]] = defaultdict(set)
+    said_raw: dict[str, set[tuple[str, int, bool, str, str, str]]] = defaultdict(set)
     proc_instances: dict[str, set[str]] = defaultdict(set)
     apart: dict[tuple[str, str], dict[int, str]] = defaultdict(dict)
     diffs: dict[str, set[tuple[int | None, str]]] = defaultdict(set)
@@ -627,8 +628,10 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
 
         m_tot = TOTALS.search(rest) if instance else None
         if m_tot and m_tot.group(1) == want_metric:
-            _, process, last, at_str, raw_totals, raw_held_back = m_tot.groups()
-            said_raw[process].add((instance, int(at_str), last == "1", raw_totals, raw_held_back or ""))
+            _, process, last, at_str, raw_totals, raw_held_back, raw_not_streaming = m_tot.groups()
+            said_raw[process].add(
+                (instance, int(at_str), last == "1", raw_totals, raw_held_back or "", raw_not_streaming or "")
+            )
         elif METRIC_TAG[of].search(text):
             m_any = TOTALS.search(text)
             if m_any and m_any.group(1) == want_metric:
@@ -694,7 +697,7 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
     valid_totals: dict[str, list[Line]] = {}
     for process, found in sorted(said_raw.items()):
         parsed_lines: list[Line] = []
-        for instance, at, last, raw_totals, raw_held_back in sorted(found):
+        for instance, at, last, raw_totals, raw_held_back, raw_not_streaming in sorted(found):
             cleaned = _parse_counts(raw_totals, process=process, at=at, what="totals", faults=faults)
             if cleaned is None:
                 continue
@@ -777,12 +780,42 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     )
                     continue
                 cleaned_held = parsed_held
+            cleaned_not_streaming: dict[str, int] = {}
+            if raw_not_streaming:
+                if of != "settle":
+                    faults.add(f"process {process} has unexpected not_streaming for {of} at {at}")
+                    continue
+                by_ns = _parse_counts(
+                    raw_not_streaming, process=process, at=at, what="not_streaming", faults=faults,
+                )
+                if by_ns is None:
+                    continue
+                if "arrived" in by_ns:
+                    faults.add(f"process {process} has invalid settle word 'arrived' in not_streaming at {at}")
+                    continue
+                if size:
+                    its_words, asked, _held_back_words = EDGE_WORDS["settle"]
+                    unknown_ns = next((k for k in by_ns if k not in its_words and not asked.fullmatch(k)), None)
+                    if unknown_ns is not None:
+                        faults.add(f"process {process} has invalid settle word {unknown_ns!r} in not_streaming at {at}")
+                        continue
+                if any(count > cleaned.get(word, 0) for word, count in by_ns.items()):
+                    faults.add(f"process {process} has impossible not_streaming at {at}: more than its totals")
+                    continue
+                cleaned_not_streaming = by_ns
             proc_instances[process].add(instance)
-            parsed_lines.append(Line(at, last, cleaned, instance, cleaned_held))
+            parsed_lines.append(Line(at, last, cleaned, instance, cleaned_held, cleaned_not_streaming))
         if parsed_lines:
             deduped: list[Line] = []
             seen_parsed: set[
-                tuple[int, bool, tuple[tuple[str, int], ...], tuple[tuple[str, int], ...], str]
+                tuple[
+                    int,
+                    bool,
+                    tuple[tuple[str, int], ...],
+                    tuple[tuple[str, int], ...],
+                    tuple[tuple[str, int], ...],
+                    str,
+                ]
             ] = set()
             for one in parsed_lines:
                 sig = (
@@ -790,6 +823,7 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     one.last,
                     tuple(sorted(one.totals.items())),
                     tuple(sorted(one.held_back.items())),
+                    tuple(sorted(one.not_streaming.items())),
                     one.instance,
                 )
                 if sig not in seen_parsed:
@@ -804,6 +838,8 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     sorted(one.totals.items()),
                     sum(one.held_back.values()),
                     sorted(one.held_back.items()),
+                    sum(one.not_streaming.values()),
+                    sorted(one.not_streaming.items()),
                     one.instance,
                 )
             )

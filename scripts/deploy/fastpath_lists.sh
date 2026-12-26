@@ -74,3 +74,12 @@ TR_FASTPATH_SETTLE_MARK_PERCENT="100"
 # marks, and live second-marked streams keep theirs until they end.
 TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES=""
 TR_FASTPATH_HEARTBEAT_MARK_PERCENT="0"
+
+# TR_FASTPATH_NOT_STREAMING_PERCENT: share of workspaces, by a hash of the id
+# at step 17, whose leased non-streaming chat and responses requests freeze
+# their candidates' prices on the authorization row and take lease_mark="settle"
+# (step 17 of docs/design/fast-admission-not-streaming.md;
+# services/fastpath_marks.py). Requires TR_FASTPATH_SETTLE_MARK_PERCENT="100".
+# Rendered by rollout.sh and copied by the settle-drain worker. 0 here stops
+# new freezing and marks, and existing marked rows keep theirs until settled.
+TR_FASTPATH_NOT_STREAMING_PERCENT="0"

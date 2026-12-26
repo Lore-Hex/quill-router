@@ -17117,6 +17117,25 @@ def test_each_route_reads_the_lines_that_the_edge_writes(name: str) -> None:
     assert route.compared_total.search(
         f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 totals={{}} held_back={{}}"
     )
+    with_ns = (
+        f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+        f'totals={{"arrived":2,"answered":1,"same":1}} held_back={{}} not_streaming={{"answered":1,"same":1}}'
+    )
+    match_ns = route.compared_total.search(with_ns)
+    if name == "settle":
+        assert match_ns is not None
+        parsed = gate._parse_settle_line("node-1", match_ns, "a" * 32)
+        assert parsed.totals == {"arrived": 2, "answered": 1, "same": 1}
+        bad_ns = (
+            f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+            f'totals={{"arrived":1,"same":1}} held_back={{}} not_streaming={{"same":-1}}'
+        )
+        bad_match = route.compared_total.search(bad_ns)
+        assert bad_match is not None
+        with pytest.raises(gate.Refused, match="not_streaming"):
+            gate._parse_settle_line("node-1", bad_match, "a" * 32)
+    else:
+        assert match_ns is None
     assert route.differs.search(f"{differs}gwa-1")
     # Another line can be given the name in an id.
     assert not route.differs.search(f"fastpath.other authorization_id=fastpath.{name}_differs")

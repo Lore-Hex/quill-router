@@ -50,6 +50,7 @@ OPTIONAL_COPIED_BOOLS = ("TR_FASTPATH_FULL_RECORD", "TR_FASTPATH_MARKED_SETTLES"
 OPTIONAL_COPIED_MARKS = {
     "TR_FASTPATH_SETTLE_MARK_WORKSPACES": (r"(?:[A-Za-z0-9_./:@+\-]{1,64}(?:,[A-Za-z0-9_./:@+\-]{1,64}){0,31})?", ""),
     "TR_FASTPATH_SETTLE_MARK_PERCENT": (r"0|[1-9][0-9]?|100", "0"),
+    "TR_FASTPATH_NOT_STREAMING_PERCENT": (r"0|[1-9][0-9]?|100", "0"),
 }
 # Whose front doors the routers ask (Settings.fastpath_cells), copied so too: the
 # worker asks them what a lease decided, and a cell on trial is asked by neither.

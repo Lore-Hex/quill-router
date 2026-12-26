@@ -2,7 +2,7 @@
 
 *Status: design (step 15 of `docs/design/fast-admission-terminals.md`, section 8).*
 *Date: 2026-12-23.*
-*Depends on: steps 1 to 14 of `docs/design/fast-admission-terminals.md`, and `docs/design/fast-admission-streams.md`.*
+*Depends on: steps 1 to 14 and 17 of `docs/design/fast-admission-terminals.md`, and `docs/design/fast-admission-streams.md`.*
 
 ## Context
 

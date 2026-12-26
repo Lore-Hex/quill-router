@@ -1393,6 +1393,11 @@ class Settings(BaseSettings):
     async_settle_enabled: bool = False
     # Permit ordinary decide async eligibility; off preserves the previous answer.
     async_settle_decide_route: bool = False
+    # A chat or responses request with an image can get a ticket
+    # (docs/design/fast-admission-not-streaming.md section 2, "Images"); the edge
+    # reads it as the policy's async_settle.image_input. Off, any input_modalities
+    # keeps one from a request, as before.
+    async_settle_image_input: bool = False
     async_settle_protection: bool = False
     async_settle_admission_refresh_enabled: bool = False
     async_settle_handoff_mode: Literal["outbox", "memory"] = "outbox"
@@ -1591,6 +1596,15 @@ class Settings(BaseSettings):
     # its leased branch reads no tr_key_limit row. Any other spelling refuses
     # to start.
     fastpath_pilot_soft_caps: Literal["off", "shadow", "enforce"] = "off"
+    # Whether a budget_strict key with no limit at all joins Stage D's cohort
+    # as an uncapped key does (docs/design/fast-admission-e2-strict-keys.md
+    # section 10): its streams freeze their prices and are heartbeated, so the
+    # Go edge may put them on a lease. Read by authorize and published in the
+    # edge policy as `fastpath_strict_streams`. A strict key with any limit
+    # stays out whatever this says. Off by default; it moves only once every
+    # node reads the policy member, since a node from before refuses the whole
+    # policy.
+    fastpath_strict_streams: bool = False
     # Streams on the lease (docs/design/fast-admission-streams.md section
     # 5.4). `fastpath_pilot_streams`: this process's pilot admits a stream the
     # enclave heartbeats under a lease (section 5.1's rule). It moves only
@@ -1676,6 +1690,15 @@ class Settings(BaseSettings):
     # members, since an older one refuses the whole policy.
     fastpath_heartbeat_mark_workspaces: str = ""
     fastpath_heartbeat_mark_percent: int = Field(default=0, ge=0, le=100)
+    # Whose leased chat and responses requests that do not stream freeze their
+    # candidates' prices at admission and have their settles marked
+    # (docs/design/fast-admission-not-streaming.md section 4, step 17): a
+    # percent of all workspaces, by a hash of the id at step 17. Read at
+    # admission only, by this process and, through the edge policy, by the Go
+    # edge: a row keeps what it was admitted with. Above 0 requires
+    # fastpath_settle_mark_percent of 100, and moves only once every node runs
+    # the release that reads the policy member.
+    fastpath_not_streaming_percent: int = Field(default=0, ge=0, le=100)
     # Whether the Go edge works marked async-v1 settles out beside Python, and
     # whose settles it also answers itself (docs/design/
     # fast-admission-terminals.md section 5.1, steps 10 and 11). Published in
@@ -1686,6 +1709,13 @@ class Settings(BaseSettings):
     fastpath_edge_settles: bool = False
     fastpath_edge_settle_workspaces: str = ""
     fastpath_edge_settle_percent: int = Field(default=0, ge=0, le=100)
+    # Whether the Go edge also answers marked async-v1 settles that did not
+    # stream, beside streams (docs/design/fast-admission-not-streaming.md
+    # section 4). Published in the edge policy only as true beside
+    # fastpath_edge_settles with answer_percent 100. Off, the edge still prices
+    # such settles beside Python and compares. Requires fastpath_edge_settles
+    # and fastpath_edge_settle_percent of 100.
+    fastpath_edge_settle_not_streaming: bool = False
     # Whether the Go edge checks and prices heartbeats beside Python, and whose
     # second-marked heartbeats it would answer (docs/design/
     # fast-admission-terminals.md section 5.2, steps 13 and 14). Published in
@@ -2250,6 +2280,8 @@ class Settings(BaseSettings):
                 raise ValueError("fast path heartbeat marks require fastpath_marked_heartbeats")
             if self.fastpath_heartbeat_mark_percent and self.fastpath_settle_mark_percent != 100:
                 raise ValueError("fast path heartbeat mark percent requires fastpath_settle_mark_percent of 100")
+        if self.fastpath_not_streaming_percent and self.fastpath_settle_mark_percent != 100:
+            raise ValueError("fast path not-streaming percent requires fastpath_settle_mark_percent of 100")
         self._fastpath_heartbeat_mark_workspace_ids = heartbeat_marked
         return self
 
@@ -2296,6 +2328,14 @@ class Settings(BaseSettings):
             workspace_id, workspaces=self._fastpath_settle_mark_workspace_ids,
             percent=self.fastpath_settle_mark_percent,
         )
+
+    def fastpath_freezes_not_streaming_of(self, workspace_id: str) -> bool:
+        """Whether a leased request of the workspace that does not stream
+        freezes its prices and has its settle marked (services/fastpath_shares),
+        as the edge's EdgePolicy.FreezesNotStreaming."""
+        from trusted_router.services.fastpath_shares import freezes_not_streaming_of
+
+        return freezes_not_streaming_of(workspace_id, percent=self.fastpath_not_streaming_percent)
 
     def fastpath_marks_heartbeats_of(self, workspace_id: str) -> bool:
         """Whether a leased stream of the workspace is to get the second mark
@@ -2597,6 +2637,13 @@ class Settings(BaseSettings):
         if workspaces or self.fastpath_edge_settle_percent:
             if not self.fastpath_edge_settles:
                 raise ValueError("fast path edge settle answers require fastpath_edge_settles")
+        if self.fastpath_edge_settle_not_streaming and (
+            not self.fastpath_edge_settles or self.fastpath_edge_settle_percent != 100
+        ):
+            raise ValueError(
+                "fastpath_edge_settle_not_streaming requires fastpath_edge_settles "
+                "and fastpath_edge_settle_percent of 100"
+            )
         if self.fastpath_edge_settles:
             if not self.fastpath_marked_settles:
                 raise ValueError("fast path edge settles require fastpath_marked_settles")
