@@ -98,6 +98,8 @@ ADDITIONAL_COST_ROUTE_TYPES = frozenset(
     {
         "responses.web_search.planner",
         "chat.completions.web_search.planner",
+        # Claude's own web search, which runs inside the one model call.
+        "messages",
         "images",
         design_billing.ROUTE,
         "audio.speech",

@@ -591,6 +591,7 @@ def test_settlement_over_reservation_emits_bounded_billing_warning(
     (
         "responses.web_search.planner",
         "chat.completions.web_search.planner",
+        "messages",
     ),
 )
 def test_web_search_additional_cost_is_reserved_and_settled_exactly_once(

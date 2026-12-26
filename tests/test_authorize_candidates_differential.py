@@ -23,7 +23,8 @@ too, without changing the frozen file.
 
 The frozen leg also applies an independent search-processor privacy contract:
 Trusted, NYTE aliases, suffixes and fallback lists cannot authorize search.
-And it calls the fast path's pilot_reason through a stand-in that supplies the
+It accepts a hosted-tool reservation on the Messages route, for Claude's own
+web search. And it calls the fast path's pilot_reason through a stand-in that supplies the
 three edge reasons the frozen route predates, each false, as that route had them.
 """
 
@@ -392,6 +393,8 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     and str(provider.get("min_privacy") or "").strip().lower() == "trusted"
                 )
 
+            # Claude's own web search is reserved on the Messages route since 2026-12-26.
+            scope.setattr(module, "_ADDITIONAL_COST_ROUTE_TYPES", module._ADDITIONAL_COST_ROUTE_TYPES | {"messages"})
             scope.setattr(module, "_is_web_search_restricted_model", reference_search_model)
             scope.setattr(module, "_is_web_search_restricted_provider", reference_search_provider)
             old_chat = module.chat_route_endpoint_candidates
