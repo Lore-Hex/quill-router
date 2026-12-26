@@ -43,10 +43,11 @@ job in SKIPPED_FOR_DATA_ONLY reads none of those files (Go store tests, TLA+
 model checks, the frozen-main settle oracle with its fixture catalog, the BYOK
 write-format diff, the frontend build, the Spanner conformance suites, the
 fault tests beside them, which freeze their own fixture route and prices, and
-the coverage floor over the Python suite). The jobs that do read them run on every
-commit: lint's catalog history check, the production import, the default-clock
-suite and the browser smoke, and the post-cutover suite, whose flag every
-catalog data path sets. tests/test_ci_workflow.py holds the workflow text to
+the coverage floor over the Python suite, and the Python and browser suites,
+which read the frozen catalog in tests/fixtures/catalog). The jobs that do read
+them run on every commit: lint's catalog history check, the production import
+and live-catalog, the tests that must hold for whatever the providers publish.
+tests/test_ci_workflow.py holds the workflow text to
 these lists, and holds DATA_ONLY_PATHS to the files refresh-prices.yml stages.
 
 Path-scoped jobs. Each flag names the files its jobs read; the jobs run on
@@ -145,16 +146,12 @@ later push until a run passes it again, and its red holds every deploy.
   red on the next change that runs it, or at the cutover.
 
   run_heavy (test-heavy). The test files in HEAVY_TESTS (scripts/ci/
-  heavy_tests.txt: the slowest of the async settle family, 28% of the default
-  suite's recorded weight) left the
-  `test` shards, which leave them out (shard_files.py --without-heavy);
+  heavy_tests.txt: the async settle proof oracle) left the `test` shards,
+  which leave them out (shard_files.py --without-heavy);
   test-heavy runs them, with coverage, in HEAVY_SHARDS shards, whenever a
   change can reach them:
     - all of src/ (HEAVY_INPUTS), catalog data included: their imports alone
-      reach most of the application (the evidence file starts
-      trusted_router.main in a subprocess), one of them parses every .py
-      file under src/, and others start `python -c` and `python -m pytest`
-      and read src/ files from git history;
+      reach most of the application;
     - heavy_closure(): from HEAVY_TESTS and tests/conftest.py (every test
       runs under it, and its fixtures run inside theirs), every module
       imported anywhere in a file, named as a string or imported by code in
@@ -195,10 +192,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-# Every file the refresh commits except parser code, Go alias vectors, and
-# model_routing_evidence.json. Model/workload ordering refreshes deliberately
-# require the complete matrix, including Python/Go equivalence tests. The
-# social-card directory admits only what scripts/generate_provider_og.py
+# Every file the refresh commits except parser code. The social-card
+# directory admits only what scripts/generate_provider_og.py
 # writes: one PNG per provider and its manifest.
 DATA_ONLY_PATHS: tuple[str, ...] = (
     "src/trusted_router/data/openrouter_snapshot.json",
@@ -206,6 +201,8 @@ DATA_ONLY_PATHS: tuple[str, ...] = (
     "src/trusted_router/data/speech_pricing.json",
     "src/trusted_router/data/transcription_pricing.json",
     "src/trusted_router/data/provider_routing_evidence.json",
+    "src/trusted_router/data/model_routing_evidence.json",
+    "src/trusted_router/data/featherless_directory.json",
     "src/trusted_router/data/provider_models/*.json",
     "src/trusted_router/data/model_changes.jsonl",
     "src/trusted_router/data/model_changes_state.json",
@@ -217,6 +214,13 @@ DATA_ONLY_PATHS: tuple[str, ...] = (
 # workflow; test_ci_workflow derives the list from the workflow text and
 # compares.
 SKIPPED_FOR_DATA_ONLY: frozenset[str] = frozenset({
+    # These read a frozen catalog (tests/frozen_catalog.py); live-catalog runs
+    # what must hold for the published one.
+    "test",
+    "test-heavy",
+    "test-post-cutover",
+    "browser",
+    "browser-post-cutover",
     "frontend",
     "spanner-emulator",
     "coverage",
@@ -290,7 +294,6 @@ FASTPATH_INPUTS: tuple[str, ...] = (
 # loads for every test.
 ORACLE_TESTS: tuple[str, ...] = (
     "tests/test_async_settle_proof_oracle.py",
-    "tests/test_async_settle_shadow_v2_gate_window.py",
 )
 TEST_HARNESS: tuple[str, ...] = ("tests/conftest.py",)
 ORACLE_INPUTS: tuple[str, ...] = ("src/**", ".test_durations", ".test_durations-oracle")
@@ -713,7 +716,7 @@ HEAVY_TESTS: tuple[str, ...] = tuple(
     if line.strip() and not line.lstrip().startswith("#"))
 # The heavy lane's shards (ci.yml's test-heavy matrix; test_ci_workflow
 # holds the two together).
-HEAVY_SHARDS = 8
+HEAVY_SHARDS = 1
 # The post-cutover suite's shards when it runs whole; a selection of its files
 # runs in as many as its weight needs (shard_files.shards_for).
 POST_CUTOVER_SHARDS = 44

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests.fixture_routes import serve_on_fixture_route
-from trusted_router import provider_locations
+from trusted_router import provider_locations, refreshed_data
 from trusted_router.catalog import PROVIDERS
 from trusted_router.config import Settings
 from trusted_router.dashboard import _provider_detail_view, public_provider_detail_html
@@ -96,7 +96,7 @@ def test_duplicate_model_rows_cannot_hide_a_location() -> None:
 
 def test_location_snapshot_uses_existing_manifest_and_survives_bad_file(monkeypatch) -> None:
     provider_locations._telnyx_location_snapshot.cache_clear()
-    manifest = Path(provider_locations.__file__).parent / "data/provider_models/telnyx.json"
+    manifest = refreshed_data.PROVIDER_MODELS / "telnyx.json"
     expected = telnyx_model_locations(json.loads(manifest.read_text()))
     assert provider_model_locations("telnyx") == expected
     provider_locations._telnyx_location_snapshot.cache_clear()

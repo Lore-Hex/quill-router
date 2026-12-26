@@ -386,6 +386,7 @@ def test_telnyx_regions_follow_default_tier_and_clear_removed_declarations(
     assert all(row["provider_regions"] == [] for row in json.loads(manifest_path.read_text())["models"])
 
 
+@pytest.mark.live_catalog
 def test_telnyx_manifest_is_loaded_as_prepaid_and_byok_catalog_routes() -> None:
     manifest = json.loads(telnyx.MANIFEST_PATH.read_text(encoding="utf-8"))
     manifest_model_ids = {str(row["id"]) for row in manifest["models"]}

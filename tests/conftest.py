@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import os
 
+# The suite reads a catalog of its own, not the one the price refresh rewrites
+# every hour (tests/frozen_catalog.py). Before anything imports the application.
+os.environ.setdefault("TR_TEST_CATALOG", "frozen")
+
 # The per-test footprint recorder, opt-in (the Test map workflow's shards set
 # TR_TESTMAP_OUT). Imported before anything else so the application's
 # import-time reads and memoized functions are recorded; see the module.
@@ -420,21 +424,15 @@ def pytest_collection_modifyitems(items):
 
 
 @pytest.fixture
-def shadow_deadline_clock(monkeypatch):
-    """Deterministic budgets for fake shadow I/O, without freezing asyncio.
+def deadline_clock(monkeypatch):
+    """Deterministic budgets for fake Spanner I/O, without freezing asyncio.
 
-    Patch module references, not the process-wide time module: Runtime, the
-    evidence adapter and the shared Spanner RPC wrapper must use one domain.
-    UTC/counter clocks remain independently controlled by each witness.
+    Patch module references, not the process-wide time module: the admission
+    adapter and the shared Spanner RPC wrapper must use one domain.
     """
     import time
 
-    from trusted_router import (
-        storage_gcp_async_admission,
-        storage_gcp_async_settle_shadow,
-        storage_gcp_io,
-    )
-    from trusted_router.services import async_settle_shadow, async_settle_shadow_cohort_runtime
+    from trusted_router import storage_gcp_async_admission, storage_gcp_io
 
     class Clock:
         now = 16.0
@@ -446,8 +444,7 @@ def shadow_deadline_clock(monkeypatch):
             return getattr(time, name)
 
     clock = Clock()
-    for module in (async_settle_shadow, async_settle_shadow_cohort_runtime, storage_gcp_async_settle_shadow,
-                   storage_gcp_async_admission, storage_gcp_io):
+    for module in (storage_gcp_async_admission, storage_gcp_io):
         monkeypatch.setattr(module, 'time', clock)
     return clock
 
@@ -509,41 +506,6 @@ def _pin_settle_handler_budgets(monkeypatch, package='trusted_router'):
 def pin_settle_handler_budgets():
     """The budget pin above, for a test that runs a second copy of the settle path."""
     return _pin_settle_handler_budgets
-
-
-@pytest.fixture
-def shadow_witness_dates(monkeypatch, shadow_deadline_clock):
-    """The shadow witnesses' UTC date, inside the window of their fixed days.
-
-    The evidence store and the runtime keep a day for 30 days by the UTC date
-    they read. The witnesses write days from 2026-10-06 (NOW) and sign their
-    bindings then, so both read 2026-10-06 12:00 plus the injected monotonic
-    time, not the calendar, which left them on 2026-11-06. A witness that
-    patches time.time or dt.datetime keeps its own clock.
-    """
-    import datetime as dt
-    import time
-
-    from trusted_router import storage_gcp_async_settle_shadow
-
-    wall = dt.datetime(2026, 10, 6, 12, tzinfo=dt.UTC).timestamp()
-    real_time, real_datetime = time.time, dt.datetime
-    clock = shadow_deadline_clock
-    monkeypatch.setattr(type(clock), 'time',
-                        lambda self: wall + self.now if time.time is real_time else time.time(), raising=False)
-
-    class StoreDateTime(dt.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls.fromtimestamp(clock.time(), dt.UTC).astimezone(tz)
-
-    class StoreDates:
-        def __getattr__(self, name):
-            if name == 'datetime' and dt.datetime is real_datetime:
-                return StoreDateTime
-            return getattr(dt, name)
-
-    monkeypatch.setattr(storage_gcp_async_settle_shadow, 'dt', StoreDates())
 
 
 @pytest.fixture(autouse=True, scope='session')
@@ -610,110 +572,26 @@ def patched_safe_egress_resolve_has_no_wall_clock_timeout() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def deterministic_shadow_budgets(request, monkeypatch):
-    """Fake shadow I/O and TestClient bodies consume only injected time.
+def deterministic_settle_handler_budgets(request, monkeypatch):
+    """The settle handler and TestClient bodies consume only injected time.
 
     Body-limit behavior has its own tests. Here in-memory ASGI receive must
     finish independently of scheduler load, including the handler HTTP oracle.
     Do not patch the event loop's clock or process-wide asyncio/time objects.
     """
-    name = request.node.path.name
-    if request.node.path.parent.name != 'tests' or not (
-            name.startswith('test_async_settle_shadow') or name in _SETTLE_HANDLER_BUDGET_FILES):
+    if request.node.path.parent.name != 'tests' or request.node.path.name not in _SETTLE_HANDLER_BUDGET_FILES:
         return
     from types import SimpleNamespace
 
     from trusted_router import request_body_limit
 
-    if name.startswith('test_async_settle_shadow'):
-        request.getfixturevalue('shadow_witness_dates')
-    if name in _SETTLE_HANDLER_BUDGET_FILES:
-        _pin_settle_handler_budgets(monkeypatch)
+    _pin_settle_handler_budgets(monkeypatch)
+
     async def receive_without_elapsed_budget(awaitable, timeout):
         return await awaitable
     monkeypatch.setattr(request_body_limit, 'asyncio', SimpleNamespace(
         get_running_loop=lambda: SimpleNamespace(time=lambda: 16.0),
         wait_for=receive_without_elapsed_budget))
-
-
-@pytest.fixture(scope='module', autouse=True)
-def _p5_cache_counts(request):
-    """Check module teardown independently of the data-release fixture."""
-    from tests.shadow_v2_gate_cache import (
-        PACKAGE_MODULES,
-        assert_released_data,
-        installed_lookups,
-        live_objects,
-        reachable_objects,
-    )
-
-    if request.node.path.name not in PACKAGE_MODULES:
-        yield
-        return
-    # Count after importing the common function-fixture support. Its SDK and
-    # fake classes are permanent imports, not P5 fixture data. No fixture data
-    # is built or cached here.
-    from importlib import import_module
-    for name in ('tests.fakes.postgres', 'tests.fakes.spanner',
-                 'trusted_router.storage_postgres',
-                 'trusted_router.storage_gcp_async_admission',
-                 'trusted_router.storage_gcp_async_settle_shadow',
-                 'trusted_router.services.async_settle_shadow'):
-        import_module(name)
-    # This is the default-selection object budget. Oracle selections retain
-    # long-family graphs while their teardown reports are still alive; their
-    # separate CI job has a time cap, not this default-suite object margin.
-    oracle_selection = any(item.path == request.node.path and
-                           item.get_closest_marker('proof_oracle')
-                           for item in request.session.items)
-    lookups_before = installed_lookups()
-    # Module roots in a shared worker can reach the whole application heap.
-    # Walking it retains those objects and can exhaust memory before a budget
-    # assertion runs. Restrict both heap measurements to package-only sessions;
-    # xdist workers each see the whole session selection, not just their tasks.
-    measure_objects = all(item.path.name in PACKAGE_MODULES for item in request.session.items)
-    if measure_objects:
-        reachable_before = reachable_objects()
-        before = live_objects()
-        baseline = getattr(request.session, '_p5_objects_before', before)
-        request.session._p5_objects_before = baseline
-    else:
-        print(f'P5 {request.node.path.name}: reachable_objects and live_objects '
-              'budget checks skipped (mixed session; heap measurements are package-only)')
-    yield
-    if measure_objects:
-        after = live_objects()
-        reachable_after = reachable_objects()
-        reachable_margin = 5000
-        print(f'P5 reachable {request.node.path.name}: before={reachable_before} '
-              f'after={reachable_after} margin={reachable_margin}')
-        assert reachable_after <= reachable_before + reachable_margin, (
-            request.node.path.name, reachable_before, reachable_after, reachable_margin)
-    assert installed_lookups() == lookups_before
-    assert_released_data()
-    if not measure_objects:
-        return
-    # A fixed allowance for pytest reports and modules first imported by tests.
-    module_margin = package_margin = 35000
-    print(f'P5 objects {request.node.path.name}: baseline={baseline} before={before} after={after} '
-          f'module_margin={module_margin} package_margin={package_margin} oracle={oracle_selection}')
-    if oracle_selection:
-        return
-    assert after <= before + module_margin, (request.node.path.name, before, after, module_margin)
-    assert after <= baseline + package_margin, (request.node.path.name, baseline, after, package_margin)
-
-
-@pytest.fixture(scope='module', autouse=True)
-def _p5_cache_lifetime(request, _p5_cache_counts):
-    """Release module data before the separate count fixture checks teardown."""
-    from tests.shadow_v2_gate_cache import PACKAGE_MODULES, release_data_caches
-
-    yield
-    if request.node.path.name in PACKAGE_MODULES:
-        oracle_selection = any(item.path == request.node.path and
-                               item.get_closest_marker('proof_oracle')
-                               for item in request.session.items)
-        release_data_caches(shared=oracle_selection)
 
 
 @pytest.fixture

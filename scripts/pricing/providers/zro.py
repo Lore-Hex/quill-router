@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -19,12 +18,13 @@ from scripts.pricing.manifest import (
 )
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 
 SLUG = "zro"
 BASE_URL = "https://zro.moonmath.ai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://zro.moonmath.ai/docs/models"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/zro.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "zro.json"
 MANIFEST_STALE_FALLBACK = True
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}

@@ -2103,6 +2103,12 @@ legacy settlement SQL changes in PR G.
 
 ### Evidence bundle and read boundaries
 
+> Only `post-flip` is left. The settlement shadow and the commands that read its
+> evidence (`shadow-serving`, `header-probe`, `fleet-budgets`,
+> `fleet-budgets-pre`, `pre-flip`) were removed on 2026-12-25, after the pilot
+> had become the way every workspace settles. The steps below are the record of
+> how it was turned on.
+
 > The rules identified in [v2 §§5, 7–8](async-settle-shadow-v2.md) amend this section once P5 land; v2 §1.1 defines the exact scope.
 
 `pilot_enablement.py` has `shadow-serving`, `header-probe`, `fleet-budgets`,

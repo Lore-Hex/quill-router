@@ -13,10 +13,9 @@ import json
 import logging
 from dataclasses import dataclass, replace
 from datetime import date, datetime
-from pathlib import Path
 from typing import Any
 
-from trusted_router import provider_contracts
+from trusted_router import provider_contracts, refreshed_data
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
     union_supported_parameters,
@@ -203,9 +202,9 @@ def _build_endpoints(models: dict[str, Model]) -> dict[str, ModelEndpoint]:
     return endpoints
 
 
-_INGEST_PATH = Path(__file__).parent / "data" / "openrouter_snapshot.json"
+_INGEST_PATH = refreshed_data.DIRECTORY / "openrouter_snapshot.json"
 
-_PROVIDER_MODELS_DIR = Path(__file__).parent / "data" / "provider_models"
+_PROVIDER_MODELS_DIR = refreshed_data.PROVIDER_MODELS
 
 logger = logging.getLogger(__name__)
 

@@ -223,7 +223,7 @@
       "tee_attested": true,
       "tee_type": "TDX",
       "tee_verifier": "dstack",
-      "private_provider_count": 2,
+      "private_provider_count": 1,
       "pricing_policy": "maximum-active-private-route",
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4400000,
@@ -347,5 +347,5 @@
     }
   ],
   "model_count": 6,
-  "generated_at": "2026-12-25T17:45:22Z"
+  "generated_at": "2026-12-26T00:54:57Z"
 }

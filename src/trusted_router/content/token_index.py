@@ -13,7 +13,7 @@ QUOTES: dict[str, dict[str, object]] = {
         "change_7d": -16.0
     },
     "AAA": {
-        "label": "AAA Frontier",
+        "label": "AAA SOTA",
         "value": 2026,
         "change_7d": 7.4
     },
@@ -36,7 +36,7 @@ QUOTES: dict[str, dict[str, object]] = {
 GRADES: list[dict[str, object]] = [
     {
         "code": "AAA",
-        "name": "Frontier",
+        "name": "SOTA",
         "use": "Frontier research, the hardest reasoning, strategic synthesis. The leading labs' current flagships.",
         "examples": [
             "Gemini 4 Neon",
@@ -48,7 +48,7 @@ GRADES: list[dict[str, object]] = [
     {
         "code": "A",
         "name": "Advanced",
-        "use": "Coding agents, complex analysis, professional workflows that need near-frontier capability.",
+        "use": "Coding agents, complex analysis, professional workflows that need near-SOTA capability.",
         "examples": [
             "GPT-6.1 Sol",
             "Claude Sonnet 5.6",
@@ -85,7 +85,7 @@ GRADES: list[dict[str, object]] = [
 ]
 CHART_ALT: dict[str, str] = {
     "nyte": "Line chart of the NYTE Token Index in US dollars per billion tokens from October 2025 to December 2026, peaking near $918 in January and ending near $270.",
-    "grades": "Log-scale chart of the four NYTE grade indices in US dollars per billion tokens from October 2025 to December 2026, ending with Frontier near $2,026, Advanced near $1,011, Professional near $119, Efficient near $24."
+    "grades": "Log-scale chart of the four NYTE grade indices in US dollars per billion tokens from October 2025 to December 2026, ending with SOTA near $2,026, Advanced near $1,011, Professional near $119, Efficient near $24."
 }
 
 

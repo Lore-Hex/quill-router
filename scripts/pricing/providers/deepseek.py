@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -22,20 +21,14 @@ from scripts.pricing.base import (
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import price_aliases_for_versioned_families, remember_upstream_id
 from scripts.pricing.openai_catalog import discover_available_priced_chat_catalog
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 from trusted_router.provider_lifecycle import deepseek_off_peak_price, provider_model_retired
 
 SLUG = "deepseek"
 URL = "https://api-docs.deepseek.com/quick_start/pricing/"
 MODELS_URL = "https://api.deepseek.com/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "deepseek.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "deepseek.json"
 EXPECTED_MODELS = ["deepseek/deepseek-v4-flash"]
 _NATIVE_TO_MODEL_ID = {
     "deepseek-flash": "deepseek/deepseek-flash",

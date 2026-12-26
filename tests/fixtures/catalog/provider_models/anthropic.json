@@ -1,0 +1,507 @@
+{
+  "_about": "Hourly provider-native Anthropic catalog. Availability, exact upstream IDs, context limits, output limits, and capabilities come from Anthropic's authenticated Models API. Token and cache-read prices come from Anthropic's public pricing page. Pricing fields are provider cost in microdollars/M; the runtime applies the standard customer markup. Anthropic remains non-ZDR in TrustedRouter until its contracted ZDR start date is separately activated.",
+  "models": [
+    {
+      "id": "anthropic/claude-sonnet-5",
+      "display_name": "Claude Sonnet 5",
+      "title": "claude-sonnet-5",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "upstream_id": "claude-sonnet-5",
+      "status": 1,
+      "created_at": "2026-06-29T00:00:00Z",
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "id": "anthropic/claude-opus-4.8",
+      "display_name": "Claude Opus 4.8",
+      "title": "claude-opus-4-8",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 25000000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "upstream_id": "claude-opus-4-8",
+      "status": 1,
+      "created_at": "2026-05-28T00:00:00Z",
+      "cached_input_token_price_per_m": 500000
+    },
+    {
+      "id": "anthropic/claude-fable-5",
+      "display_name": "Claude Fable 5",
+      "title": "claude-fable-5",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 10000000,
+      "output_token_price_per_m": 50000000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "upstream_id": "claude-fable-5",
+      "status": 1,
+      "created_at": "2026-06-07T00:00:00Z",
+      "cached_input_token_price_per_m": 1000000
+    },
+    {
+      "display_name": "Claude Haiku 4.5",
+      "title": "claude-haiku-4-5-20251001",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-haiku-4.5",
+      "context_length": 200000,
+      "max_output_tokens": 64000,
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "upstream_id": "claude-haiku-4-5-20251001",
+      "created_at": "2025-10-15T00:00:00Z",
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 5000000,
+      "cached_input_token_price_per_m": 100000
+    },
+    {
+      "display_name": "Claude Opus 4.5",
+      "title": "claude-opus-4-5-20251101",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-opus-4.5",
+      "context_length": 200000,
+      "max_output_tokens": 64000,
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "upstream_id": "claude-opus-4-5-20251101",
+      "retirement_at": "2027-01-22T20:00:00Z",
+      "replacement_model_id": "anthropic/claude-opus-5.6",
+      "created_at": "2025-11-24T00:00:00Z",
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 25000000,
+      "cached_input_token_price_per_m": 500000
+    },
+    {
+      "display_name": "Claude Opus 4.6",
+      "title": "claude-opus-4-6",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-opus-4.6",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "upstream_id": "claude-opus-4-6",
+      "created_at": "2026-02-04T00:00:00Z",
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 25000000,
+      "cached_input_token_price_per_m": 500000
+    },
+    {
+      "display_name": "Claude Opus 4.7",
+      "title": "claude-opus-4-7",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-opus-4.7",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "upstream_id": "claude-opus-4-7",
+      "created_at": "2026-04-14T00:00:00Z",
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 25000000,
+      "cached_input_token_price_per_m": 500000
+    },
+    {
+      "display_name": "Claude Opus 5",
+      "title": "claude-opus-5",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-opus-5",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "upstream_id": "claude-opus-5",
+      "created_at": "2026-07-24T00:00:00Z",
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 25000000,
+      "cached_input_token_price_per_m": 500000
+    },
+    {
+      "display_name": "Claude Sonnet 4.5",
+      "title": "claude-sonnet-4-5-20250929",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-sonnet-4.5",
+      "context_length": 1000000,
+      "max_output_tokens": 64000,
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "upstream_id": "claude-sonnet-4-5-20250929",
+      "retirement_at": "2026-11-30T17:00:00Z",
+      "replacement_model_id": "anthropic/claude-sonnet-5.5",
+      "created_at": "2025-09-29T00:00:00Z",
+      "input_token_price_per_m": 3000000,
+      "output_token_price_per_m": 15000000,
+      "cached_input_token_price_per_m": 300000
+    },
+    {
+      "display_name": "Claude Sonnet 4.6",
+      "title": "claude-sonnet-4-6",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-sonnet-4.6",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "upstream_id": "claude-sonnet-4-6",
+      "created_at": "2026-02-17T00:00:00Z",
+      "input_token_price_per_m": 3000000,
+      "output_token_price_per_m": 15000000,
+      "cached_input_token_price_per_m": 300000
+    },
+    {
+      "display_name": "Claude Fable 5.1",
+      "title": "claude-fable-5-1",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-fable-5.1",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "features": [
+        "function-calling"
+      ],
+      "upstream_id": "claude-fable-5-1",
+      "input_token_price_per_m": 10000000,
+      "output_token_price_per_m": 50000000,
+      "cached_input_token_price_per_m": 250000,
+      "limits_source": "placeholder"
+    },
+    {
+      "display_name": "Claude Opus 5.5",
+      "title": "claude-opus-5-5",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-opus-5.5",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "features": [
+        "function-calling"
+      ],
+      "upstream_id": "claude-opus-5-5",
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000,
+      "limits_source": "placeholder"
+    },
+    {
+      "display_name": "Claude Sonnet 5.5",
+      "title": "claude-sonnet-5-5",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-sonnet-5.5",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "features": [
+        "function-calling"
+      ],
+      "upstream_id": "claude-sonnet-5-5",
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 100000,
+      "limits_source": "placeholder"
+    },
+    {
+      "display_name": "Claude Haiku 5.5",
+      "title": "claude-haiku-5-5",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-haiku-5.5",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "features": [
+        "function-calling"
+      ],
+      "upstream_id": "claude-haiku-5-5",
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 10000,
+      "limits_source": "placeholder",
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 100000,
+          "input_token_price_per_m": 100000,
+          "output_token_price_per_m": 500000,
+          "cached_input_token_price_per_m": 10000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 500000,
+          "output_token_price_per_m": 2500000,
+          "cached_input_token_price_per_m": 50000
+        }
+      ]
+    },
+    {
+      "display_name": "Claude Fable 5.2",
+      "title": "claude-fable-5-2",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-fable-5.2",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "features": [
+        "function-calling"
+      ],
+      "upstream_id": "claude-fable-5-2",
+      "input_token_price_per_m": 8000000,
+      "output_token_price_per_m": 40000000,
+      "cached_input_token_price_per_m": 200000,
+      "limits_source": "placeholder"
+    },
+    {
+      "display_name": "Claude Opus 5.6",
+      "title": "claude-opus-5-6",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-opus-5.6",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "limits_source": "placeholder",
+      "features": [
+        "function-calling"
+      ],
+      "upstream_id": "claude-opus-5-6",
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "Claude Sonnet 5.6",
+      "title": "claude-sonnet-5-6",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-sonnet-5.6",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "limits_source": "placeholder",
+      "features": [
+        "function-calling"
+      ],
+      "upstream_id": "claude-sonnet-5-6",
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 100000
+    }
+  ],
+  "provider": "anthropic",
+  "source": "https://www.anthropic.com/pricing",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 17
+}

@@ -298,6 +298,7 @@ def _hold_passes_the_floor(rate: int) -> bool:
     return HOLD_OUTPUT_TOKENS * rate > FLOOR * 1_000_000
 
 
+@pytest.mark.live_catalog
 def test_the_largest_ordinary_hold_fits_under_the_floor() -> None:
     """The largest ordinary output hold, capped at 16,384 tokens or the
     lower enforced fixed image budget, fits under the

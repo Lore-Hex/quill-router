@@ -38,6 +38,7 @@ def test_hy4_capabilities_and_identity_do_not_replace_preview() -> None:
     ]
 
 
+@pytest.mark.live_catalog
 def test_hy4_manifest_preserves_managed_canary_gate_and_privacy() -> None:
     from trusted_router.catalog import PROVIDERS, model_open_weights
 

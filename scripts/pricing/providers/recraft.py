@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -13,13 +12,12 @@ from bs4 import BeautifulSoup
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, validate
 from scripts.pricing.manifest import guard_fixed_output_prices, write_discovered_chat_manifest
+from trusted_router import refreshed_data
 
 SLUG = "recraft"
 BASE_URL = "https://external.api.recraft.ai/v1"
 URL = "https://www.recraft.ai/docs/api-reference/pricing"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/recraft.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "recraft.json"
 
 MODELS = {
     "Recraft V4.1 Flash V2": ("recraft/recraft-v4.1-flash-v2", "recraftv4_1_flash_v2"),

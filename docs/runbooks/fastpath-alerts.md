@@ -128,7 +128,7 @@ page names does not change.
 | `unreadable_record` | The auditor cannot read a record. | Turn the workspace off. Keep the archive's copy of the message for the fix. |
 | `unappliable_record` | The auditor cannot apply a record, or a row of a draining lease's drain log. | A record: as `unreadable_record`. A drain-log row: the rows before it are booked, and it and those after it wait, as do the lease's reaps and its close. [The auditor's own line](#the-auditors-own-lines) says what is wrong with the row. Find why the row and its hold in `tr_lease_hold` disagree before changing either. Once they agree, restart the lease's auditor, which reads both again. |
 | `record_of_no_lease` | A record names a lease the store does not have. | As `unreadable_record`. |
-| `record_of_other_region` | An auditor got a record of a lease whose region is not its own. The subject names the lease. It books nothing of that lease and acknowledges none of its records: they stay in the log, 31 days at most, and the `auditor` subscription's oldest message can page too. | There is one region today, so a node runs, or ran, with another `-region` than us-central1. Look at every node's settings (`tr '\0' ' ' < /proc/$(systemctl show -p MainPID --value fastpath)/cmdline`) and stop a node that has another: the records that it holds of the others' leases come to the others, which book them. A lease that it was granted itself has the wrong region in its row in `tr_lease`, and no auditor of us-central1 books or closes it, unless its release is from before this alert: such a one takes the lease for its own, so read each node's release as well. The wrong node may have booked some of its records, and acknowledged those. Leave such a lease as it is, and book or close none by hand: what is booked, what is still in the log and what the archive has are to be put together first, and the way to do that is written and reviewed before it is used, within the 31 days. What to do with two regions is written before the second one's first node starts (`docs/design/fast-admission-regions.md`, section 5). |
+| `record_of_other_region` | An auditor got a record of a lease whose region is not its own. The subject names the lease. It books nothing of that lease and acknowledges none of its records: they stay in the log, 31 days at most, and the `auditor` subscription's oldest message can page too. | A node without its region's range (`-region-range`) runs, or ran, with a `-region` that is not its own; one with it opens no log but its own region's. Look at every node's settings (`tr '\0' ' ' < /proc/$(systemctl show -p MainPID --value fastpath)/cmdline`) and stop a node that has another: the records that it holds of the others' leases come to the others, which book them. A lease that it was granted itself has the wrong region in its row in `tr_lease`, and no auditor of its own region books or closes it, unless its release is from before this alert: such a one takes the lease for its own, so read each node's release as well. The wrong node may have booked some of its records, and acknowledged those. Leave such a lease as it is, and book or close none by hand: what is booked, what is still in the log and what the archive has are to be put together first, and the way to do that is written and reviewed before it is used, within the 31 days. With two regions, the auditors of the region that the row names may close such a lease without its charges, as its records are in the other region's log: that does not change what to do here, and the records in the log and the archive are what is then left to book it by. |
 | `unknown_record_kind` | The stager dropped a record topic message of no kind it knows. | A node on another release is one cause: check that every node runs the pinned release (`fastpath-deploy.md`). |
 | `full_record_of_no_authorization` | The stager dropped a full record that was empty or whose authorization names no lease. | Read the subject's records. A winner that needed the record leaves its pack's work waiting, and `pending_work_overdue` follows. |
 | `full_record_of_no_lease` | The stager dropped a full record of a lease the store does not have: never granted, or gone seven days after its close with its work done. | The second is the normal end of a redelivery. Otherwise as `full_record_of_no_authorization`. |
@@ -593,6 +593,10 @@ the two was wrong: Python's comes before the rest. `what=answer_body` is an
 answer of Python's that the edge could not read. `what=owner_answer` compares
 with the front door's answer and not with Python's: its `python_status=0` is no
 failure of Python's. Then find the cause, add it to the corpus, and only then go on.
+From step 14 on the edge answers, and a difference is of the hundredth that it
+leaves to Python, of a workspace that it does not answer yet, or of an owner's
+answer: stop its answers first (`fastpath-deploy.md`, "Answering heartbeats", "To
+stop").
 
 ## Nothing compared
 
@@ -957,9 +961,10 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
   head-words, difference classes (`accept_vs_refuse`, `refuse_vs_accept`,
   `refusal_status`, `refusal_reason`, `seq`, `cap_micro`, `running_micro`,
   `clamped_running`, `answer_body`), and sub-reasons.
-- `fastpath edge heartbeats total: metric=edge_heartbeats process=<hex> last=<0|1> at_ms=<epoch> totals={...} held_back={}`:
+- `fastpath edge heartbeats total: metric=edge_heartbeats process=<hex> last=<0|1> at_ms=<epoch> totals={...} held_back={...}`:
   cumulative per-process totals written whole once a minute (also when quiet,
-  `totals={}`) and with `last=1` once its last heartbeat drains; read by
+  `totals={}`), with those of step 14's hundredth among them in `held_back`, and
+  with `last=1` once its last heartbeat drains; read by
   `scripts/fastpath/comparison_day.py --of edge_heartbeat`.
 - `fastpath.heartbeat_differs authorization_id=<id> seq=<n> what=<class> edge_status=<n> edge_reason=<word> python_status=<n> python_reason=<word> trace=<id>[ reread=failed]`:
   one ERROR line per heartbeat where the edge's pre-owner verdict differed

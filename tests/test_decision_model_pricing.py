@@ -319,6 +319,7 @@ def test_typesafe_refuses_a_non_text_page() -> None:
         typesafe.parse(None)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("module", [typesafe])
 def test_each_manifest_is_a_decision_row_the_catalog_will_read(module: Any) -> None:
     raw = json.loads(Path(module.MANIFEST_PATH).read_text(encoding="utf-8"))

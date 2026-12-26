@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 from decimal import ROUND_HALF_UP, Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -21,20 +20,14 @@ from scripts.pricing.base import (
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import remember_upstream_id
+from trusted_router import refreshed_data
 
 SLUG = "digitalocean"
 URL = "https://inference.do-ai.run/v1/models"
 PRICING_URL = (
     "https://docs.digitalocean.com/products/inference/details/pricing/index.html.md"
 )
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "digitalocean.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "digitalocean.json"
 EXPECTED_MODELS = ["deepseek/deepseek-v4-flash", "z-ai/glm-5.2"]
 
 # Provider id -> (TrustedRouter id, exact label on DigitalOcean's pricing page).

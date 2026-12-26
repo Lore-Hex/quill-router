@@ -31,7 +31,7 @@ from trusted_router.authorize_refusal_log import note_refusal, raise_site, schem
 from trusted_router.axiom_config import init_axiom
 from trusted_router.catalog import validate_auto_model_order
 from trusted_router.catalog_ingest import report_refused_manifest_rows
-from trusted_router.config import Settings, get_settings, in_v2_cohort
+from trusted_router.config import Settings, get_settings
 from trusted_router.dashboard import public_not_found_html, public_not_found_markdown
 from trusted_router.domains import request_hostname, subdomain_signin_origin
 from trusted_router.errors import error_response
@@ -409,18 +409,6 @@ def _configure_application_logging() -> None:
         app_logger.addHandler(handler)
 
 
-def _v2_install_hook(app: Any, settings: Settings, backend: Any, workspace: str) -> None:
-    if not in_v2_cohort(settings.regional_async_settle_shadow_policy(), workspace,
-                        settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids):
-        return None
-    from trusted_router.services.async_settle_shadow_cohort_runtime import install
-    install(app, settings, backend)
-    from trusted_router.services.async_settle_shadow_startup_harness import (
-        install as install_startup,
-    )
-    install_startup(app, settings, getattr(app.state, "async_settle_shadow_cohort", None))
-
-
 def create_app(
     settings: Settings | None = None,
     *,
@@ -542,22 +530,6 @@ def create_app(
             install as install_admission_refresh,
         )
         install_admission_refresh(app, settings)
-        # An expired or region-excluded v2 canary installs neither v2 nor v1,
-        # because v1 still requires the raw policy pin to be empty.
-        if settings.effective_async_settle_shadow_policy() == "shadow-v2" and settings.async_settle_shadow_workspace_ids and not settings.async_settle_enabled:
-            from trusted_router.services.async_settle_shadow_health import (
-                install as install_shadow_health,
-            )
-            install_shadow_health(app, settings, typed_billing_store(STORE))
-            _v2_install_hook(app, settings, typed_billing_store(STORE),
-                next(iter(settings.async_settle_shadow_workspace_ids)))
-        elif settings.async_settle_shadow_workspace_ids and not settings.async_settle_shadow_policy:
-            from trusted_router.services.async_settle_shadow import install as install_settle_shadow
-            install_settle_shadow(app, settings, typed_billing_store(STORE))
-    from trusted_router.services.async_settle_shadow_startup_harness import (
-        install as install_startup_harness,
-    )
-    install_startup_harness(app, settings)
     app.state.settings = settings
     stage_d_policy_resolver = StageDPolicyResolver(
         settings,

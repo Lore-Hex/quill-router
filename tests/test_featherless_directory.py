@@ -2,18 +2,21 @@
 
 import json
 from datetime import date as calendar_date
-from pathlib import Path
 
+import pytest
+
+from trusted_router import refreshed_data
 from trusted_router.featherless_listing import valid_native
 from trusted_router.featherless_on_demand import directory
 
 PATH = "/providers/featherless/models"
 
 
+@pytest.mark.live_catalog
 def test_featherless_directory_names():
     date, entries = directory()
     assert calendar_date.fromisoformat(date) >= calendar_date(2026, 12, 13)
-    path = Path(__file__).parents[1] / "src/trusted_router/data/featherless_directory.json"
+    path = refreshed_data.DIRECTORY / "featherless_directory.json"
     names = json.loads(path.read_text())["names"]
     assert len(names) >= 19000
     assert names == list(entries)

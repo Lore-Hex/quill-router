@@ -101,9 +101,10 @@ def test_llms_files_lead_with_one_canonical_first_call(client: TestClient) -> No
         assert response.status_code == 200
         text = response.text
         headings = [line for line in text.splitlines() if line.startswith("## ")]
-        # Only the one-paragraph short answer in /llms.txt may come before the first call.
+        # Before the first call come only the short answer in /llms.txt and the way to a key, which the call needs.
         before = headings[: headings.index("## Make one call")]
-        assert before in ([], ["## Best Short Answer"]), (path, before)
+        short_answer = ["## Best Short Answer"] if path == "/llms.txt" else []
+        assert before == [*short_answer, "## Get an API key in one command"], (path, before)
         assert headings.count("## Make one call") == 1
         section = text.split("## Make one call", 1)[1].split("\n## ", 1)[0]
         assert "Base URL: https://api.trustedrouter.com/v1" in section

@@ -63,6 +63,7 @@ RESOLD_CLAUDE = ("anthropic/claude-sonnet-5", "amazon-bedrock", "us.anthropic.cl
 REQUESTED_MODEL, REQUESTED_PROVIDER = "openai/gpt-oss-120b", "together"
 
 
+@pytest.mark.live_catalog
 def test_every_endpoint_id_names_its_provider_and_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """The id's shape alone gives the catalog's answer for every endpoint."""
     assert len(MODEL_ENDPOINTS) > 1_000

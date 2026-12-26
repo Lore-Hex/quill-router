@@ -11,7 +11,6 @@ import json
 import os
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import (
@@ -29,18 +28,12 @@ from scripts.pricing.model_ids import (
     canonicalize_native_model_id,
     canonicalize_unqualified_model_id,
 )
+from trusted_router import refreshed_data
 
 SLUG = "novita"
 URL = "https://novita.ai/pricing"
 MODELS_URL = "https://api.novita.ai/openai/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "novita.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "novita.json"
 
 EXPECTED_MODELS = [
     "deepseek/deepseek-v4-flash",

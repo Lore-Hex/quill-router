@@ -116,6 +116,7 @@ from scripts.pricing.video_sources import (
     VIDEO_PRICE_PROVIDER_SLUGS,
     audit_video_price_sources,
 )
+from trusted_router import refreshed_data
 from trusted_router.model_aliases import canonical_router_model_id
 from trusted_router.provider_manifest_policy import (
     EXPIRED_PROVIDER_MANIFEST,
@@ -126,7 +127,7 @@ from trusted_router.provider_manifest_policy import (
 
 ROOT = Path(__file__).resolve().parent.parent
 PROVIDERS_DIR = ROOT / "scripts" / "pricing" / "providers"
-MANIFEST_DIR = ROOT / "src" / "trusted_router" / "data" / "provider_models"
+MANIFEST_DIR = refreshed_data.PROVIDER_MODELS
 DEFAULT_MAX_AGE_DAYS = 14
 ZAI_MODEL_DISCOVERY_URL = "https://docs.z.ai/devpack/latest-model.md"
 _ZAI_MODEL_RE = re.compile(r"\bglm-\d+(?:\.\d+)?(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?(?:\[1m\])?\b", re.I)
@@ -1545,4 +1546,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(main())

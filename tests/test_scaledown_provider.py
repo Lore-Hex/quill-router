@@ -851,6 +851,7 @@ def test_provider_privacy_and_hourly_discovery_contracts():
     )
 
 
+@pytest.mark.live_catalog
 def test_live_manifest_publishes_four_credits_routes_with_free_output():
     # Each routable task row of the committed manifest becomes one Credits
     # route; a row the refresh tombstoned is simply not expected. The input

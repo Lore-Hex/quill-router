@@ -8,7 +8,6 @@ import os
 import re
 import unicodedata
 from decimal import Decimal
-from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -16,14 +15,13 @@ from bs4 import BeautifulSoup
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import apply_canary_results, write_discovered_chat_manifest
+from trusted_router import refreshed_data
 
 SLUG = "scaledown"
 BASE_URL = "https://api.scaledown.xyz"
 URL = "https://scaledown.ai/llms.txt"
 PRICING_URL = "https://scaledown.ai/#pricing"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/scaledown.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "scaledown.json"
 MANIFEST_STALE_FALLBACK = True
 
 # Native paths are necessary: /v1/models and /v1/chat/completions in the docs

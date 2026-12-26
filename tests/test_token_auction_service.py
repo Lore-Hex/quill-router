@@ -2067,7 +2067,7 @@ def test_index_level_reads_all_four_grades_from_real_token_index_shape(
         AS_OF_ISO="2026-12-02",
         QUOTES={
             "ALL": {"label": "NYTE Token Index", "value": 320, "change_7d": 8.3},
-            "AAA": {"label": "AAA Frontier", "value": 1922, "change_7d": 6.7},
+            "AAA": {"label": "AAA SOTA", "value": 1922, "change_7d": 6.7},
             "A": {"label": "A Advanced", "value": 981.5, "change_7d": 10.7},
             "B": {"label": "B Professional", "value": 133, "change_7d": -4.9},
             "C": {"label": "C Efficient", "value": 32.125, "change_7d": 0.0},

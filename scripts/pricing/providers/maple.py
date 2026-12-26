@@ -9,13 +9,13 @@ from __future__ import annotations
 import json
 import re
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import write_discovered_chat_manifest
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import (
     DEEPSEEK_FLASH_1214,
     MAPLE_ERGO_MODEL_ID,
@@ -45,7 +45,7 @@ MODEL_DOCS_URL = "https://maple.ai/docs/proxy/models"
 MODEL_ID = MAPLE_MODEL_ID
 NATIVE_ID = MAPLE_NATIVE_ID
 DISPLAY_NAME = "DeepSeek V4.1 Flash Uncensored"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/maple.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "maple.json"
 MANIFEST_STALE_FALLBACK = True
 INCLUDE_IN_PRICE_INDEX = True
 _CHAT_MODELS = {

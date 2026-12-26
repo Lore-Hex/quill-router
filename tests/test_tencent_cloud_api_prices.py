@@ -12,11 +12,11 @@ import pytest
 
 from scripts.pricing.base import ModelPrice, PriceTier
 from scripts.pricing.providers import _direct_openai, tencent, tencent_cloud_api
-from trusted_router import provider_lifecycle
+from trusted_router import provider_lifecycle, refreshed_data
 from trusted_router.pricing import _provider_manifest_price_tiers, select_price_tier
 
 FIXTURES = Path(__file__).parent / "fixtures/pricing"
-MANIFEST = Path(__file__).parents[1] / "src/trusted_router/data/provider_models/tencent.json"
+MANIFEST = refreshed_data.PROVIDER_MODELS / "tencent.json"
 SCHEDULED = frozenset({"deepseek-v4.1-flash", "deepseek-v4-flash-0731", "deepseek-v4-pro-0813"})
 
 

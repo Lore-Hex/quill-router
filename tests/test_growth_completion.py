@@ -3,12 +3,14 @@ import copy
 import datetime as dt
 import json
 import logging
+import re
 
 import pytest
 
 from clickhouse.refresh_workspace_directory import _project_workspace
 from scripts.axiom_growth import gateway_attempts as ga
 from scripts.axiom_growth import model as m
+from scripts.axiom_growth import runtime
 from tests.test_axiom_growth_worker import NOW, FakeIO, cycle, state
 
 
@@ -289,6 +291,25 @@ def test_schema_registration_is_not_a_fake_customer_or_conversion():
                 'input_tokens', 'output_tokens'} & one.keys()
 
 
+def test_a_run_holds_the_lease_and_gives_it_back(monkeypatch):
+    saved = []
+
+    class Bucket:
+        def load(self, name):
+            if name != 'lock.json.gz':
+                raise ValueError('the run fails here')
+            return {'until': '2025-01-01T00:00:00Z'}, '1'
+
+        def save(self, name, value, generation):
+            saved.append(m.date(value['until']))
+            return '2'
+    monkeypatch.setattr(runtime, 'Sources', Bucket)
+    with pytest.raises(ValueError, match='fails here'):
+        runtime.main()
+    held, given_back = saved
+    assert held - given_back == runtime.LEASE == dt.timedelta(minutes=10)
+
+
 def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
     from pathlib import Path
 
@@ -312,12 +333,28 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
         assert spec['default'] == 'keep' and spec['options'] == ['keep', 'true', 'false']
     assert 'new_gateway="$old_gateway"' in run and 'new_owners="$old_owners"' in run and 'keep) ;;' in run
     assert '--update-env-vars "GROWTH_GATEWAY_ATTEMPTS_ENABLED=$new_gateway,GROWTH_BILLING_OWNERS_ENABLED=$new_owners"' in run
-    assert '--memory 4Gi' in run
-    assert '.resources.limits.memory' in run and '--memory "$old_memory"' in run
-    assert 'test -n "$old_memory"' in run and 'test "$old_memory" != null' in run
+    assert '--cpu 2 --memory 8Gi' in run  # Cloud Run gives more than 4 GiB only with 2 CPUs.
+    assert '--cpu "$old_cpu" --memory "$old_memory"' in run
+    # A run that is stopped must not hold the lease beyond the next one's start, nor two run at once.
+    new, old = re.findall(r'--task-timeout (\S+)', run)
+    assert new == '540s' and int(new[:-1]) + 60 == runtime.LEASE.total_seconds() and old == '"${old_timeout}s"'
+    assert "old_timeout=$(jq -r '.spec.template.spec.template.spec.timeoutSeconds' " in run
+    assert '[[ "$old_timeout" =~ ^[0-9]+$ ]]' in run
+    for limit in ('cpu', 'memory'):
+        assert f'.resources.limits.{limit}' in run
+        assert f'test -n "$old_{limit}"' in run and f'test "$old_{limit}" != null' in run
     # Last, so a release that rolls back leaves the shadow on the worker's old image.
     assert steps[-1]['run'].count('gcloud run jobs') == 1 == steps[-1]['run'].count('--image')
     assert 'gcloud run jobs update "$SHADOW_JOB"' in steps[-1]['run'] and '--image "$GROWTH_IMAGE"' in steps[-1]['run']
+    # It reads the same checkpoint; Terraform has the same number, or its next plan would take it back.
+    assert '--memory 4Gi' in steps[-1]['run']
+    assert 'limits = { cpu = "1", memory = "4Gi" }' in Path('ops/growth-partition-shadow/main.tf').read_text()
+    # So does the seed's, of the same checkpoint. The trial holds it and the rows that it makes of it.
+    replay = Path('ops/growth-source-replay')
+    seed = (replay / 'main.tf').read_text().split('"trusted-router-growth-seed-inventory"')[1]
+    assert seed.count('limits = {') == 1 and 'limits = { cpu = "1", memory = "4Gi" }' in seed
+    trial = (replay / 'trial.tf').read_text()
+    assert 'limits = { cpu = "2", memory = "8Gi" }' in trial and trial.count('timeout         = "540s"') == 1
     assert job['env']['SHADOW_JOB'] == 'trusted-router-growth-partition-shadow'
     assert 'continue-on-error' not in steps[-1] and 'if' not in steps[-1]
     assert steps[-1]['run'].startswith('set -euo pipefail\n')  # A failed update fails the run.

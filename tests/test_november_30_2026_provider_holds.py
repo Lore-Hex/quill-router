@@ -86,6 +86,7 @@ def test_lifted_privatemode_routes_are_built_and_probed() -> None:
         assert (model_id in probed) == live, model_id
 
 
+@pytest.mark.live_catalog
 def test_no_held_route_is_served_or_probed() -> None:
     from trusted_router.catalog import MODEL_ENDPOINTS
     from trusted_router.synthetic.probes import rotation_candidates

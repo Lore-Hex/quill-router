@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -33,6 +32,7 @@ from scripts.pricing.openai_catalog import (
     positive_int,
     probe_openai_chat,
 )
+from trusted_router import refreshed_data
 from trusted_router.image_generation import ATLAS_JOB_PRICES
 from trusted_router.provider_contracts import ATLAS_IMAGES, DEEPSEEK_FLASH_1214
 
@@ -40,14 +40,7 @@ SLUG = "atlas-cloud"
 URL = "https://api.atlascloud.ai/v1/models"
 TARIFF_URL = "https://api.atlascloud.ai/api/v1/models"
 QUOTE_URL = "https://api.atlascloud.ai/api/v1/model/calculate"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "atlas-cloud.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "atlas-cloud.json"
 EXPECTED_MODELS = [
     "z-ai/glm-5.2",
     "moonshotai/kimi-k2.7-code",

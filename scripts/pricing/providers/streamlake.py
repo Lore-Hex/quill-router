@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -11,6 +10,7 @@ from bs4 import BeautifulSoup
 from scripts.pricing.base import ModelPrice, fetch_html, fetch_provider
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import (
     STREAMLAKE_KIMI_K2_0905_HOLD_REASON,
     STREAMLAKE_KIMI_K2_0905_MODEL_ID,
@@ -20,7 +20,7 @@ SLUG = "streamlake"
 BASE_URL = "https://vanchin.streamlake.ai/api/gateway/v1/endpoints"
 URL = "https://www.streamlake.ai/document/DOC/mgrnm4xm362hvp5wyce"
 CATALOG_URL = "https://www.streamlake.ai/document/DOC/mh1gbfvrdn6hpbzxixv"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/streamlake.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "streamlake.json"
 MANIFEST_STALE_FALLBACK = True
 EXPECTED_MODELS = ["z-ai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash"]
 

@@ -122,7 +122,7 @@ resource "google_cloud_run_v2_job" "seed" {
         command = ["python"]
         args    = ["-m", "scripts.axiom_growth.writer_seed"]
         resources {
-          limits = { cpu = "1", memory = "2Gi" }
+          limits = { cpu = "1", memory = "4Gi" }
         }
         env {
           name  = "GROWTH_STATE_BUCKET"

@@ -7,7 +7,6 @@ import os
 import re
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -26,6 +25,7 @@ from scripts.pricing.catalog_pages import collect_catalog
 from scripts.pricing.manifest import apply_canary_results, write_discovered_chat_manifest
 from scripts.pricing.model_ids import remember_upstream_id
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import (
     CLOUDFLARE_CLAIRIC_MODELS,
     THIRD_PARTY_PASSTHROUGH_HOLD_REASON,
@@ -41,14 +41,7 @@ _TABLE_CHAT = frozenset({
     "@cf/ibm-granite/granite-4.0-h-micro",
     "@cf/daily-co/phonellm-mini-alpha-2",
 })
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "cloudflare-workers-ai.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "cloudflare-workers-ai.json"
 EXPECTED_MODELS = ["moonshotai/kimi-k2.7-code"]
 CLAIRIC_MODEL = "cloudflare/clairic"
 CLAIRIC_UPSTREAM = "@cf/cloudflare/clairic"

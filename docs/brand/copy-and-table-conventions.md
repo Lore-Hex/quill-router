@@ -202,7 +202,7 @@ sign-off from a person.
 
 Leave existing pages as they are on these points until a decision is recorded here.
 
-- **Quality tiers** (AAA · Frontier, A · Advanced, B · Professional,
+- **Quality tiers** (AAA · SOTA, A · Advanced, B · Professional,
   C · Efficient). They may be dropped. Do not build new UI on them.
 - **Performance tables.** Which speed figures stay in the row on phones, and what
   the expanded row holds. The other table rules apply now.

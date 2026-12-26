@@ -10,10 +10,11 @@ once a minute, and with last=1 once its last request has ended:
 
 The edge's totals line and Python's heartbeat_rules totals line may carry a
 second member after totals={...}, written " held_back={...}". For --of settle
-it is read with --size alone, which needs it on every line: it has the ends, by
-the same words, of the settles that the edge would have answered but for step
-11's hundredth, and none rises between two lines by more than its word does in
-the totals. For --of heartbeat it is validated strictly (valid JSON
+and --of edge_heartbeat it is read with --size alone, which needs it on every
+line: it has the ends, by the same words, of the settles or heartbeats that the
+edge would have answered but for the hundredth of step 11 or 14, and none rises
+between two lines by more than its word does in the totals. For --of heartbeat
+it is validated strictly (valid JSON
 with no duplicate keys, whole numbers of zero or more, keys of the form
 <same|differs>@YYYY-MM-DDTHH naming a valid UTC admission hour, at most 28
 distinct hours, never exceeding totals for any word cumulatively or in any
@@ -124,14 +125,19 @@ What is checked:
   marks may not exist before step 12's sizes).
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
-- With --size, for --of heartbeat and --of settle (and optional --end, defaulting
-  to 24 hours after --start), the window [start, end) may be any positive length
-  for --of heartbeat and four hours or more for --of settle, --earlier is not
-  accepted, and the size counts when it is whole with no wrong ends, the step's
+- With --size (and optional --end, defaulting
+  to 24 hours after --start), the window [start, end) is four hours or more,
+  --earlier is not accepted, and the size counts when it is whole with no wrong ends, the step's
   new path served at least 1,000 strictly within the window, and at least 10 of
-  the step's hundredth were compared strictly within it. For --of settle a
-  difference that the totals show within ten minutes of either end is a wrong
-  end too, so the lines have to reach past both.
+  the step's hundredth were compared strictly within it. A difference that the
+  totals show within ten minutes of either end is a wrong end too, so the lines
+  have to reach past both. One of --of heartbeat is a day at most: a process says
+  its held-back ones for the latest HEARTBEAT_HELD_BACK_HOURS hours of admission
+  alone, so a longer window would lose the first of them.
+- With --size --tenth, for the first size of a step when it has too few for that:
+  the window is a day or more, the new path served at least 100 within it, and
+  nothing is asked of the hundredth. All else is as of any size, and the size
+  after it is a half and not all (design section 8.1).
   For --of heartbeat (step 12) those are the second-marked heartbeats that
   received an owner verdict (heartbeat_marked), and the held-back ones from
   streams admitted in UTC hours starting at least HELD_BACK_CLOCK_SKEW_MS after
@@ -139,6 +145,16 @@ What is checked:
   edge answered (answered), and those held back. There answered is no wrong end,
   and nor is asked.<reason>: the edge asked the lease and had no win to answer
   with, so Python has that settle and answers it.
+  For --of edge_heartbeat (step 14) they are the heartbeats that the edge
+  answered by their lease owner's verdict (answered.accepted, answered.owner_*),
+  and those held back. There no answered.<reason> is a wrong end, nor are
+  unwritten, whose caller had gone, same.would_pass and asked.<reason>, but for
+  asked.accepted, asked.stale, asked.rejected and asked.invalid: there the owner
+  gave a verdict that is not as the rules have it, and the edge wrote a line of
+  the difference.
+- With --size, for --of settle and --of edge_heartbeat, every key of totals and of
+  held_back must be a word that the edge writes of such a request; another one, or
+  one for what a node did not tell apart, is a fault.
 
 It prints what it found as JSON, writes the authorizations of those counted apart to
 the --apart file one per line, and exits 1 unless the day counts.
@@ -166,6 +182,7 @@ LEAST = 1000
 WINDOW_MS = 4 * 3_600_000
 SIZE_SERVED_LEAST = 1000
 SIZE_HELD_BACK_LEAST = 10
+TENTH_SERVED_LEAST = 100
 EARLIER_MAX = 7
 FORCED = 5
 DAY_MS = 24 * 3_600_000
@@ -177,10 +194,22 @@ HELD_BACK_CLOCK_SKEW_MS = 60_000
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 BOUNDARY_PRECISION_ERROR = "window boundary cannot be finer than whole milliseconds"
 COMPARED = ("same", "differs")
-# What a step's new path did, for the steps whose sizes are read here (12 and 11).
-SERVED = {"heartbeat": ("heartbeat_marked",), "settle": ("answered",)}
+# What a step's new path did, for the steps whose sizes are read here (12, 11 and 14).
+SERVED = {
+    "heartbeat": ("heartbeat_marked",),
+    "settle": ("answered",),
+    # The lease owner's verdicts. What the edge refuses by itself, as when heartbeats are off, asks no owner.
+    "edge_heartbeat": (
+        "answered.accepted", "answered.owner_stale_seq", "answered.owner_endpoint_mismatch",
+        "answered.owner_usage_regression",
+    ),
+}
 # The ends that are right at a size and wrong on the day of the gate before it.
-SIZE_RIGHT = {"heartbeat": frozenset({"heartbeat_marked"}), "settle": frozenset({"answered", "asked"})}
+SIZE_RIGHT = {
+    "heartbeat": frozenset({"heartbeat_marked"}),
+    "settle": frozenset({"answered", "asked"}),
+    "edge_heartbeat": frozenset({"answered", "asked", "same.would_pass", "unwritten"}),
+}
 HEARTBEAT_HELD_BACK_HOURS = 28
 HEARTBEAT_TOTAL_WORDS = frozenset({
     "arrived",
@@ -219,6 +248,33 @@ SETTLE_WORDS = SETTLE_HELD_BACK_WORDS | {
 }
 # The lease's owner names the cause of an answer that is no win.
 SETTLE_ASKED = re.compile(r"asked\.[a-z0-9_-]+")
+# Every end that the edge counts of a heartbeat (heartbeats.recordEnd in heartbeat.go). One that was held
+# back had its row, open and marked, so it ends in none of those that come before the row is known.
+EDGE_HEARTBEAT_HELD_BACK_WORDS = frozenset({
+    "same", "differs", "same.would_pass", "owner_refused", "owner_retry", "retry", "row_changed", "unanswered",
+    "failed.panic", "passed.no_rules", "passed.no_snapshot", "passed.boot_unread", "passed.boot_unchecked",
+    "passed.usage_overflow",
+})
+# The owner's verdicts that the edge doesn't answer with, as they are not what the rules have. It writes a
+# line of each as of a difference, and counts it here alone.
+EDGE_HEARTBEAT_NOT_THE_RULES = frozenset({"asked.accepted", "asked.stale", "asked.rejected", "asked.invalid"})
+EDGE_HEARTBEAT_WORDS = EDGE_HEARTBEAT_HELD_BACK_WORDS | frozenset(SERVED["edge_heartbeat"]) | {
+    "arrived", "unwritten", "gap.body", "failed.body", "failed.busy",
+    "passed.body", "passed.content_type", "passed.not_marked", "passed.row_canceled", "passed.row_unread",
+    "passed.row_unreadable", "passed.boot_missing", "passed.cached_refusal",
+    # Its own refusals, by the reasons in verdict.go.
+    *(f"answered.{why}" for why in (
+        "heartbeats_disabled", "unknown_authorization", "boot_not_accepted", "out_of_cohort", "bad_started_at",
+        "bad_usage", "already_terminal", "endpoint_mismatch", "usage_exceeds_cap")),
+}
+# Any status of the owner's but "other", under which a node counts what it doesn't tell apart: one of
+# those above could be there.
+EDGE_HEARTBEAT_ASKED = re.compile(r"asked\.(?!other$)[a-z0-9_-]+")
+# The words of a size's totals and of its hundredth, for the comparisons whose totals are the edge's.
+EDGE_WORDS = {
+    "settle": (SETTLE_WORDS, SETTLE_ASKED, SETTLE_HELD_BACK_WORDS),
+    "edge_heartbeat": (EDGE_HEARTBEAT_WORDS, EDGE_HEARTBEAT_ASKED, EDGE_HEARTBEAT_HELD_BACK_WORDS),
+}
 METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles", "edge_heartbeat": "edge_heartbeats"}
 # A comparison without one writes no numbered lines.
 APART_LINE = {"heartbeat": "fastpath.heartbeat_rules_apart", "settle": "fastpath.settle_apart"}
@@ -236,8 +292,8 @@ SNAPSHOT_ENDED = re.compile(r"(?<!\S)fastpath edge snapshot: expired sha256=\S+ 
 WRONG_WORDS = {
     "heartbeat": frozenset({"differs", "answered", "heartbeat_marked"}),
     "settle": frozenset({"differs", "passed.no_rules", "answered"}),
-    # The last two are of an edge that answers, as "answered.<reason>" is.
-    "edge_heartbeat": frozenset({"differs", "passed.no_rules", "same.would_pass", "unwritten"}),
+    # All but the first two are of an edge that answers, as "answered.<reason>" is.
+    "edge_heartbeat": EDGE_HEARTBEAT_NOT_THE_RULES | {"differs", "passed.no_rules", "same.would_pass", "unwritten"},
 }
 WRONG_PREFIXES = {
     "heartbeat": frozenset({"failed", "asked"}),
@@ -647,11 +703,12 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                 if unknown is not None:
                     faults.add(f"process {process} has unknown heartbeat word {unknown!r} in totals at {at}")
                     continue
-            if of == "settle" and size:
-                unknown = next((k for k in cleaned if k not in SETTLE_WORDS and not SETTLE_ASKED.fullmatch(k)), None)
+            if of in EDGE_WORDS and size:
+                its_words, asked, held_back_words = EDGE_WORDS[of]
+                unknown = next((k for k in cleaned if k not in its_words and not asked.fullmatch(k)), None)
                 if unknown is not None:
                     # "passed.other" and its like: a node counts 64 words, and what came after is not told apart.
-                    kind = "more settle words than it counts," if unknown.endswith(".other") else "invalid settle word"
+                    kind = f"more {of} words than it counts," if unknown.endswith(".other") else f"invalid {of} word"
                     faults.add(f"process {process} has {kind} {unknown!r} in totals at {at}")
                     continue
             arrived_count = cleaned.get("arrived", 0)
@@ -663,16 +720,16 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                 )
                 continue
             cleaned_held: dict[str, int] = {}
-            if of == "settle" and size:
+            if of in EDGE_WORDS and size:
                 if not raw_held_back:
                     faults.add(f"process {process} has no held_back at {at}")
                     continue
                 by_word = _parse_counts(raw_held_back, process=process, at=at, what="held_back", faults=faults)
                 if by_word is None:
                     continue
-                unknown = next((k for k in by_word if k not in SETTLE_HELD_BACK_WORDS), None)
+                unknown = next((k for k in by_word if k not in held_back_words), None)
                 if unknown is not None:
-                    faults.add(f"process {process} has invalid settle word {unknown!r} in held_back at {at}")
+                    faults.add(f"process {process} has invalid {of} word {unknown!r} in held_back at {at}")
                     continue
                 if any(count > cleaned.get(word, 0) for word, count in by_word.items()):
                     faults.add(f"process {process} has impossible held_back at {at}: more than its totals")
@@ -856,7 +913,7 @@ def faults_of(
     for one, after in zip(lines, lines[1:], strict=False):
         if any(after.totals.get(word, 0) < n for word, n in one.totals.items()):
             found.append(f"process {process} counts less at {after.at} than at {one.at}")
-        if of == "settle":
+        if of in EDGE_WORDS:
             for word in sorted(one.held_back.keys() | after.held_back.keys()):
                 more = after.held_back.get(word, 0) - one.held_back.get(word, 0)
                 if more < 0:
@@ -900,6 +957,19 @@ def faults_of(
     return found
 
 
+def size_fault(of: str, start: int, end: int, *, tenth: bool = False) -> str | None:
+    """Why [start, end) is no window of a size, or none."""
+    if end <= start:
+        return "a size's end must be after its start"
+    if end - start < WINDOW_MS:
+        return "a size's window is four hours or more"
+    if of == "heartbeat" and end - start > DAY_MS:
+        return "a size of heartbeats is a day at most"
+    if tenth and end - start < DAY_MS:
+        return "a tenth with too few has run a day or more"
+    return None
+
+
 def day(
     lines: Iterable[str],
     of: str,
@@ -910,18 +980,18 @@ def day(
     earlier: Sequence[int] = (),
     *,
     size: bool = False,
+    tenth: bool = False,
     passes: Mapping[str, Passes] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """What the day (or size, when `size=True`) from `start` to `end`, in
     milliseconds, came to, and the authorizations of the requests counted
-    apart."""
+    apart. `tenth` is a first size that has too few for the numbers of a size."""
+    if tenth and not size:
+        raise ValueError("--tenth is for a size")
     if size:
-        if of not in SERVED:
-            raise ValueError(f"--size is not for --of {of}")
-        if end <= start:
-            raise ValueError("a size end must be after its start")
-        if of == "settle" and end - start < WINDOW_MS:
-            raise ValueError("a size of settles is four hours or more")
+        fault = size_fault(of, start, end, tenth=tenth)
+        if fault:
+            raise ValueError(fault)
         if earlier:
             raise ValueError("--earlier does not apply to a size")
         least = LEAST
@@ -1175,18 +1245,21 @@ def day(
         "whole": whole,
     }
     if size:
+        served_least = TENTH_SERVED_LEAST if tenth else SIZE_SERVED_LEAST
+        held_back_least = 0 if tenth else SIZE_HELD_BACK_LEAST
         result.update({
             "size": True,
+            "tenth": tenth,
             "served": size_served,
-            "served_least": SIZE_SERVED_LEAST,
+            "served_least": served_least,
             "held_back_compared": size_held_back_compared,
-            "held_back_least": SIZE_HELD_BACK_LEAST,
+            "held_back_least": held_back_least,
             "held_back_ends": dict(sorted(held_back_ends.items())),
             "counts": (
                 whole
                 and not wrong
-                and size_served >= SIZE_SERVED_LEAST
-                and size_held_back_compared >= SIZE_HELD_BACK_LEAST
+                and size_served >= served_least
+                and size_held_back_compared >= held_back_least
             ),
         })
     else:
@@ -1201,6 +1274,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--start", type=boundary_milliseconds, required=True)
     parser.add_argument("--end", type=boundary_milliseconds)
     parser.add_argument("--size", action="store_true")
+    parser.add_argument("--tenth", action="store_true")
     parser.add_argument("--served", type=Path, required=True, metavar="FILE")
     parser.add_argument("--passes", type=Path, metavar="FILE")
     parser.add_argument("--apart", type=Path)
@@ -1208,8 +1282,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--earlier", action="append", type=non_negative_int, default=[], metavar="N")
     parser.add_argument("logs", nargs="*")
     args = parser.parse_args(argv)
-    if args.size and args.of not in SERVED:
-        parser.error(f"--size is not for --of {args.of}")
     if args.size and args.earlier:
         parser.error("--earlier cannot be used with --size")
     if (args.of in PASSES) != bool(args.passes):
@@ -1217,10 +1289,11 @@ def main(argv: list[str] | None = None) -> int:
     if len(args.earlier) > EARLIER_MAX:
         parser.error(f"--earlier takes at most {EARLIER_MAX} days")
     end = args.end if args.end is not None else args.start + DAY_MS
-    if args.size and end <= args.start:
-        parser.error("--end must be after --start")
-    if args.size and args.of == "settle" and end - args.start < WINDOW_MS:
-        parser.error("a size of settles is four hours or more")
+    fault = size_fault(args.of, args.start, end, tenth=args.tenth) if args.size else None
+    if fault:
+        parser.error(fault)
+    if args.tenth and not args.size:
+        parser.error("--tenth is for a size")
     if args.end is not None and not args.size:
         if end - args.start < WINDOW_MS:
             parser.error("a gate's window is four hours or more")
@@ -1245,6 +1318,7 @@ def main(argv: list[str] | None = None) -> int:
             args.explained,
             args.earlier,
             size=args.size,
+            tenth=args.tenth,
             passes=passes,
         )
     if args.apart:

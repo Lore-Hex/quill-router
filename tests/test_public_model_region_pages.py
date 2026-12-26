@@ -294,6 +294,7 @@ def test_liberty_leads_the_us_page_and_is_framed_as_open_weight(client: TestClie
     assert "open weight" in body[liberty_at : liberty_at + 400].lower()
 
 
+@pytest.mark.live_catalog
 def test_every_liberty_route_really_is_open_weight() -> None:
     """The claim the panel makes, checked against the catalog rather than the copy.
 

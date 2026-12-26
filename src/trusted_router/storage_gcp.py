@@ -2799,6 +2799,7 @@ class SpannerStore(OperationalAnalyticsReads):
         spawn_cloud: str | None = None,
         client_app_id: str = "",
         scopes: list[str] | None = None,
+        raw_code: str | None = None,
     ) -> tuple[str, OAuthAuthorizationCode]:
         return self.oauth_code_store.create(
             workspace_id=workspace_id,
@@ -2816,6 +2817,7 @@ class SpannerStore(OperationalAnalyticsReads):
             spawn_cloud=spawn_cloud,
             client_app_id=client_app_id,
             scopes=scopes,
+            raw_code=raw_code,
         )
 
     def consume_oauth_authorization_code(self, raw_code: str) -> OAuthAuthorizationCode | None:

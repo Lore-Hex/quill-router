@@ -342,6 +342,15 @@ def test_grok_api_discovers_new_model_with_exact_tiered_prices(
         lambda **kwargs: probed.append(str(kwargs["model"])) or True,
     )
 
+    # Half of the long-context tariff is no tariff: the published one stays.
+    half = grok.fetch_json()
+    for missing in ("long_context_threshold", "completion_text_token_price_long_context"):
+        rows = [{k: v for k, v in row.items() if k != missing} for row in half["models"]]
+        with monkeypatch.context() as patch:
+            patch.setattr(grok, "fetch_json", lambda *_args, rows=rows, **_kwargs: {"models": rows})
+            with pytest.raises(RuntimeError, match="only part of the long-context tariff of grok-6"):
+                grok.fetch()
+
     result = grok.fetch()
     grok.write_provider_manifest(result)
 

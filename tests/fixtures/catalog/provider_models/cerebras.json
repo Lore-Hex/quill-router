@@ -1,0 +1,284 @@
+{
+  "_about": "Provider-native supplement generated from Cerebras's public model catalog. Canonical model IDs and cerebras/* provider aliases are included when the upstream catalog exposes them.",
+  "provider": "cerebras",
+  "source": "https://api.cerebras.ai/public/v1/models",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "model_count": 8,
+  "models": [
+    {
+      "id": "openai/gpt-oss-120b",
+      "upstream_id": "gpt-oss-120b",
+      "display_name": "OpenAI GPT OSS",
+      "title": "gpt-oss-120b",
+      "context_length": 131072,
+      "max_output_tokens": 40960,
+      "input_token_price_per_m": 350000,
+      "output_token_price_per_m": 750000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "high-throughput",
+        "json-mode",
+        "reasoning",
+        "response-format",
+        "structured-outputs",
+        "tool-choice",
+        "tools"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1
+    },
+    {
+      "id": "cerebras/gpt-oss-120b",
+      "upstream_id": "gpt-oss-120b",
+      "display_name": "OpenAI GPT OSS",
+      "title": "gpt-oss-120b",
+      "context_length": 131072,
+      "max_output_tokens": 40960,
+      "input_token_price_per_m": 350000,
+      "output_token_price_per_m": 750000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "high-throughput",
+        "json-mode",
+        "reasoning",
+        "response-format",
+        "structured-outputs",
+        "tool-choice",
+        "tools"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1
+    },
+    {
+      "id": "z-ai/glm-4.7",
+      "upstream_id": "zai-glm-4.7",
+      "display_name": "Z.ai GLM 4.7",
+      "title": "zai-glm-4.7",
+      "context_length": 131072,
+      "max_output_tokens": 40960,
+      "input_token_price_per_m": 2250000,
+      "output_token_price_per_m": 2750000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "high-throughput",
+        "json-mode",
+        "parallel-tool-calls",
+        "reasoning",
+        "response-format",
+        "structured-outputs",
+        "tool-choice",
+        "tools"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "missing_since": "2026-08-19",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "cerebras/zai-glm-4.7",
+      "upstream_id": "zai-glm-4.7",
+      "display_name": "Z.ai GLM 4.7",
+      "title": "zai-glm-4.7",
+      "context_length": 131072,
+      "max_output_tokens": 40960,
+      "input_token_price_per_m": 2250000,
+      "output_token_price_per_m": 2750000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "high-throughput",
+        "json-mode",
+        "parallel-tool-calls",
+        "reasoning",
+        "response-format",
+        "structured-outputs",
+        "tool-choice",
+        "tools"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "missing_since": "2026-08-19",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "Gemma 4 31B",
+      "title": "gemma-4-31b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "cerebras/gemma-4-31b",
+      "upstream_id": "gemma-4-31b",
+      "retirement_at": "2026-09-03T00:00:00Z",
+      "replacement_model_id": "qwen/qwen3.8-27b",
+      "features": [
+        "function-calling",
+        "high-throughput",
+        "json-mode",
+        "parallel-tool-calls",
+        "reasoning",
+        "response-format",
+        "structured-outputs",
+        "tool-choice",
+        "tools"
+      ],
+      "context_length": 131072,
+      "max_output_tokens": 40960,
+      "input_token_price_per_m": 990000,
+      "output_token_price_per_m": 1490000,
+      "missing_since": "2026-09-03",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "Gemma 4 31B",
+      "title": "gemma-4-31b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-31b-it",
+      "upstream_id": "gemma-4-31b",
+      "retirement_at": "2026-09-03T00:00:00Z",
+      "replacement_model_id": "qwen/qwen3.8-27b",
+      "features": [
+        "function-calling",
+        "high-throughput",
+        "json-mode",
+        "parallel-tool-calls",
+        "reasoning",
+        "response-format",
+        "structured-outputs",
+        "tool-choice",
+        "tools"
+      ],
+      "context_length": 131072,
+      "max_output_tokens": 40960,
+      "input_token_price_per_m": 990000,
+      "output_token_price_per_m": 1490000,
+      "missing_since": "2026-09-03",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "Qwen 3.8 27B",
+      "title": "qwen-3.8-27b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "cerebras/qwen-3.8-27b",
+      "upstream_id": "qwen-3.8-27b",
+      "features": [
+        "function-calling",
+        "high-throughput",
+        "json-mode",
+        "parallel-tool-calls",
+        "reasoning",
+        "response-format",
+        "structured-outputs",
+        "tool-choice",
+        "tools"
+      ],
+      "context_length": 65536,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 990000,
+      "output_token_price_per_m": 1490000
+    },
+    {
+      "display_name": "Qwen 3.8 27B",
+      "title": "qwen-3.8-27b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.8-27b",
+      "upstream_id": "qwen-3.8-27b",
+      "features": [
+        "function-calling",
+        "high-throughput",
+        "json-mode",
+        "parallel-tool-calls",
+        "reasoning",
+        "response-format",
+        "structured-outputs",
+        "tool-choice",
+        "tools"
+      ],
+      "context_length": 65536,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 990000,
+      "output_token_price_per_m": 1490000
+    }
+  ],
+  "price_scale": "microdollars_per_million"
+}

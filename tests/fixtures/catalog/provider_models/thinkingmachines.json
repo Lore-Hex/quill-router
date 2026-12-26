@@ -1,0 +1,109 @@
+{
+  "source": "https://tinker-docs.thinkingmachines.ai/tinker/models/",
+  "generated_at": "2026-12-09T10:24:50Z",
+  "provider": "thinkingmachines",
+  "currency": "USD",
+  "price_unit": "microdollars_per_million_tokens",
+  "model_count": 5,
+  "models": [
+    {
+      "id": "thinkingmachines/inkling",
+      "retirement_at": "2026-12-14T00:00:00Z",
+      "upstream_id": "thinkingmachines/Inkling:peft:262144:sampling-nvfp4",
+      "display_name": "Thinking Machines Inkling 256K",
+      "context_length": 262144,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 4050000,
+      "cached_input_token_price_per_m": 170000
+    },
+    {
+      "id": "thinkingmachines/inkling-small",
+      "upstream_id": "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4",
+      "display_name": "Thinking Machines Inkling Small 256K",
+      "model_type": "chat",
+      "context_length": 262144,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 60000
+    },
+    {
+      "id": "thinkingmachines/inkling-2-mini",
+      "upstream_id": "thinkingmachines/Inkling-2-Mini:peft:262144",
+      "display_name": "Thinking Machines Inkling 2 Mini 256K",
+      "model_type": "chat",
+      "context_length": 262144,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 15000
+    },
+    {
+      "id": "thinkingmachines/inkling-2-small",
+      "upstream_id": "thinkingmachines/Inkling-2-Small:peft:262144",
+      "display_name": "Thinking Machines Inkling 2 Small 256K",
+      "model_type": "chat",
+      "context_length": 262144,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1000000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
+      "id": "z-ai/glm-5.3",
+      "upstream_id": "zai-org/GLM-5.3:peft:262144",
+      "display_name": "Z.ai GLM 5.3 256K",
+      "model_type": "chat",
+      "context_length": 262144,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_token_price_per_m": 3780000,
+      "output_token_price_per_m": 12150000,
+      "cached_input_token_price_per_m": 756000
+    }
+  ]
+}

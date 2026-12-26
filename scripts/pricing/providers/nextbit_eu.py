@@ -1,15 +1,15 @@
 """NextBit's separate Spain-only, zero-retention catalog and inference API."""
 
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from scripts.pricing.providers.nextbit import EXPLICIT_MODEL_MAP
+from trusted_router import refreshed_data
 
 SLUG = "nextbit-eu"
 BASE_URL = "https://eu.api.nextbit256.com/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/nextbit-eu.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "nextbit-eu.json"
 MANIFEST_STALE_FALLBACK = True
 # Operator route holds. Discovery, a passing price fetch or a private canary
 # never clears one: the shared writer re-applies it at the manifest boundary
