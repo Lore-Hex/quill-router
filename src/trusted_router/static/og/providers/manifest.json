@@ -874,10 +874,10 @@
   },
   "river": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 9,
     "name": "River AI",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "river"
   },
