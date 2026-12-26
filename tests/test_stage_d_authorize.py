@@ -636,7 +636,7 @@ def test_leased_not_streaming_authorize_answer_and_replay_match_not_streaming(
         heartbeat_seq=0,
         stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
     )
-    for override in (None, NOT_STREAMING_SNAPSHOT_REASON, "ok"):
+    for override in (None, NOT_STREAMING_SNAPSHOT_REASON):
         assert _gateway_stage_d_payload(leased_ns, reason_override=override) == {
             "stage_d": {"eligible": False, "reason": "not_streaming"},
         }

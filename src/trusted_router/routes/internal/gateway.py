@@ -4073,16 +4073,11 @@ def _gateway_stage_d_payload(
         {"candidate_prices": billing_snapshot["candidates"], "cap_micro": int(authorization.estimated_microdollars)}
         if billing_snapshot is not None and authorization.stage_d_reason == ESTIMATED_USAGE_SNAPSHOT_REASON else {}
     )
-    if reason_override is not None and reason_override != "ok":
-        reason = "not_streaming" if reason_override == NOT_STREAMING_SNAPSHOT_REASON else reason_override
-        return {"stage_d": {"eligible": False, "reason": reason}, **billing_fields}
     snapshot = authorization.pricing_snapshot
-    reason = (
-        authorization.stage_d_reason
-        if authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
-        else (reason_override or authorization.stage_d_reason or "settlement_backend")
-    )
+    reason = reason_override or authorization.stage_d_reason or "settlement_backend"
     if reason == NOT_STREAMING_SNAPSHOT_REASON:
+        # Its frozen prices are for the settle: the gateway is told what it is
+        # told of any request that does not stream.
         reason = "not_streaming"
     if snapshot is None or reason != "ok":
         return {"stage_d": {"eligible": False, "reason": reason}, **billing_fields}
