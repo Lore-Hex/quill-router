@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from trusted_router import provider_contracts, refreshed_data
@@ -280,6 +280,16 @@ def provider_manifest_deadlines() -> dict[str, datetime]:
             _provider_manifest_valid_until(provider_slug, raw) or _EXPIRED_PROVIDER_MANIFEST
         )
     return deadlines
+
+
+def provider_manifest_refreshed_at(provider_slug: str) -> datetime | None:
+    """When a live refresh last wrote this provider's bundled price list, if known."""
+    try:
+        raw = json.loads((_PROVIDER_MODELS_DIR / f"{provider_slug}.json").read_text(encoding="utf-8"))
+        refreshed = datetime.fromisoformat(raw["generated_at"].replace("Z", "+00:00"))
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return None
+    return refreshed.astimezone(UTC) if refreshed.tzinfo is not None else None
 
 
 def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:

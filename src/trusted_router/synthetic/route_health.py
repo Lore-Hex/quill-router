@@ -1446,12 +1446,24 @@ CATALOG_FRESHNESS_WARNING_HOURS = 48
 # flag it permanently. Fewer than six hours left means no refresh has renewed
 # it for at least six hours past a boundary, which is worth a page.
 ROLLING_ROW_DEADLINE_WARNING_HOURS = 6
+# A price list renewed within the last day has twelve days or more before its
+# age ends it, so a nearer deadline is an end date the provider published (a
+# sale). The hourly refresh reads the next price by itself, so nobody has to do
+# anything before that date; a route still ended this long after it means that
+# the refresh or its rollout did not bring the next price.
+CATALOG_REFRESH_WORKING_HOURS = 24
+PUBLISHED_PRICE_END_GRACE_HOURS = 6
 
 
 def report_catalog_freshness(
     *, endpoints: Iterable[ModelEndpoint] | None = None, now: dt.datetime | None = None,
+    refreshed_at: Callable[[str], dt.datetime | None] | None = None,
 ) -> list[str]:
     """Alert before runtime expiry hides a provider, without reading request data.
+
+    A price list that no refresh has renewed is reported 48 hours before its
+    routes end. A published price's end is reported only when the routes are
+    still ended hours later, as long as the provider's refresh works.
 
     The provider-wide message is reserved for the case where every one of the
     provider's routes expires. Routes without a deadline never expire, so they
@@ -1459,8 +1471,10 @@ def report_catalog_freshness(
     rows gets the per-model message instead.
     """
     from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.catalog_ingest import provider_manifest_refreshed_at
     from trusted_router.synthetic.alerts import ops_alert
 
+    refreshed_at = refreshed_at or provider_manifest_refreshed_at
     now = now or dt.datetime.now(dt.UTC)
     soon = now + dt.timedelta(hours=CATALOG_FRESHNESS_WARNING_HOURS)
     rolling_soon = now + dt.timedelta(hours=ROLLING_ROW_DEADLINE_WARNING_HOURS)
@@ -1477,6 +1491,16 @@ def report_catalog_freshness(
         ]
         if not expiring:
             continue
+        refreshed = refreshed_at(provider)
+        age = now - refreshed if refreshed is not None else None
+        if age is not None and dt.timedelta(0) <= age <= dt.timedelta(hours=CATALOG_REFRESH_WORKING_HOURS):
+            ended = now - dt.timedelta(hours=PUBLISHED_PRICE_END_GRACE_HOURS)
+            expiring = [
+                (deadline, route) for deadline, route in expiring
+                if getattr(route, "model_id", None) in rolling or deadline <= ended
+            ]
+            if not expiring:
+                continue
         deadline = min(deadline for deadline, _route in expiring)
         expired = deadline <= now
         if len(expiring) == len(routes):
@@ -1500,6 +1524,8 @@ def report_catalog_freshness(
                 f"deadline={deadline.isoformat()}. Only these models' routes are affected; "
                 "verify a current tariff and confirm the refreshed routes are eligible before resuming service."
             )
+        if age is not None and age > dt.timedelta(hours=CATALOG_REFRESH_WORKING_HOURS):
+            message += f" The hourly refresh last renewed its price list {age.days} days ago."
         ops_alert(message, fingerprint=["catalog-freshness", provider], tags={"route_provider": provider})
         flagged.append(provider)
     return flagged

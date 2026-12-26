@@ -118,6 +118,96 @@ def test_rolling_row_ceilings_page_only_when_refresh_stops_renewing_them(monkeyp
     assert f"{provider} models" in events[0][0] and " expired; " in events[0][0]
 
 
+SALE_END = datetime(2026, 12, 28, 7, 59, tzinfo=UTC)
+
+
+def _sale_alerts(monkeypatch, now, refreshed, *, others=()):
+    """What a provider's sale that ends at SALE_END reports at `now`."""
+    events = []
+    monkeypatch.setattr("trusted_router.synthetic.alerts.ops_alert", lambda message, **kw: events.append(message))
+    endpoints = [
+        SimpleNamespace(provider="sale-host", model_id=f"sale/{name}", catalog_valid_until=deadline)
+        for name, deadline in [("a", SALE_END), ("b", SALE_END), *others]
+    ]
+    flagged = route_health.report_catalog_freshness(endpoints=endpoints, now=now, refreshed_at=lambda _: refreshed)
+    assert flagged == (["sale-host"] if events else [])
+    return events
+
+
+@pytest.mark.parametrize("others", [(), [("listed", None)]], ids=["every route", "some routes"])
+def test_a_published_price_end_is_reported_only_if_the_refresh_does_not_replace_it(monkeypatch, others):
+    # A sale's end date is no fault: the hourly refresh reads the next price
+    # by itself. It becomes one when the route is still ended hours later.
+    grace = timedelta(hours=route_health.PUBLISHED_PRICE_END_GRACE_HOURS)
+    second = timedelta(seconds=1)
+    for now in (SALE_END - timedelta(hours=47), SALE_END - second, SALE_END, SALE_END + grace - second):
+        assert _sale_alerts(monkeypatch, now, now - timedelta(hours=1), others=others) == []
+    now = SALE_END + grace
+    (message,) = _sale_alerts(monkeypatch, now, now - timedelta(hours=1), others=others)
+    assert " expired; deadline=2026-12-28T07:59:00+00:00." in message
+    assert "last renewed" not in message
+
+
+@pytest.mark.parametrize(
+    ("refreshed_before", "says"),
+    [
+        (timedelta(hours=24), None),
+        (timedelta(hours=24, seconds=1), "last renewed its price list 1 days ago"),
+        (timedelta(days=12), "last renewed its price list 12 days ago"),
+    ],
+)
+def test_without_a_working_refresh_the_end_is_reported_two_days_ahead(monkeypatch, refreshed_before, says):
+    # Nothing will bring the next price, or renew the list, by itself.
+    now = SALE_END - timedelta(hours=47)
+    events = _sale_alerts(monkeypatch, now, now - refreshed_before)
+    if says is None:
+        assert events == []
+        return
+    (message,) = events
+    assert message.startswith("catalog-freshness: sale-host expires within 48 hours;")
+    assert says in message
+
+
+@pytest.mark.parametrize("refreshed", [None, SALE_END], ids=["unknown", "later than now"])
+def test_a_refresh_time_that_proves_nothing_keeps_the_early_warning(monkeypatch, refreshed):
+    (message,) = _sale_alerts(monkeypatch, SALE_END - timedelta(hours=47), refreshed)
+    assert "expires within 48 hours" in message and "last renewed" not in message
+
+
+def test_a_working_refresh_does_not_quiet_a_rolling_ceiling_it_stopped_renewing(monkeypatch):
+    provider, models = next(iter(sorted(route_health.ROW_ONLY_PRICE_DEADLINES.items())))
+    now = datetime(2026, 12, 9, 16, tzinfo=UTC)
+    monkeypatch.setattr("trusted_router.synthetic.alerts.ops_alert", lambda *a, **kw: None)
+    endpoints = [
+        SimpleNamespace(provider=provider, model_id=sorted(models)[0], catalog_valid_until=now + timedelta(hours=5)),
+        SimpleNamespace(provider=provider, model_id="other/chat", catalog_valid_until=None),
+    ]
+    assert route_health.report_catalog_freshness(
+        endpoints=endpoints, now=now, refreshed_at=lambda _: now - timedelta(hours=1),
+    ) == [provider]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('{"generated_at": "2026-12-26T14:46:24Z"}', datetime(2026, 12, 26, 14, 46, 24, tzinfo=UTC)),
+        ('{"generated_at": "2026-12-26T14:46:24"}', None),
+        ('{"generated_at": 5}', None),
+        ("{}", None),
+        ("[]", None),
+        ("not json", None),
+        (None, None),
+    ],
+)
+def test_the_refresh_time_is_the_bundled_lists_own_or_unknown(monkeypatch, tmp_path, body, expected):
+    from trusted_router import catalog_ingest
+
+    monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
+    if body is not None:
+        (tmp_path / "sale-host.json").write_text(body, encoding="utf-8")
+    assert catalog_ingest.provider_manifest_refreshed_at("sale-host") == expected
+
+
 @pytest.mark.parametrize("kind", ["availability", "degradation"])
 def test_sustained_availability_alert_does_not_include_provider_text(monkeypatch, kind):
     events = []
