@@ -159,15 +159,14 @@ def _catalog() -> tuple[dict[str, ModelPrice], dict[str, dict[str, Any]]]:
     return zero_g.parse_private_catalog(models, providers)
 
 
-def _serve(monkeypatch: pytest.MonkeyPatch, answers: dict[str, Any], next_page_of: str = "") -> list[str]:
+def _serve(monkeypatch: pytest.MonkeyPatch, answers: dict[str, Any]) -> list[str]:
     """0G's API with these answers, whatever page is asked; the addresses that were asked."""
     asked: list[str] = []
 
     def answer(request: httpx.Request) -> httpx.Response:
         asked.append(str(request.url))
         url = asked[-1].partition("?")[0]
-        link = {"link": f'<{url}?page=2>; rel="next"'} if url == next_page_of else {}
-        return httpx.Response(200, json=answers[url], headers=link)
+        return httpx.Response(200, json=answers[url])
 
     monkeypatch.setattr(
         pricing_base, "_provider_client",
@@ -299,7 +298,7 @@ def test_zero_g_canary_requires_exact_openai_pong(
 
 
 @pytest.mark.parametrize("url", ["https://router-api.0g.ai/v1/models", "https://router-api.0g.ai/v1/providers"])
-@pytest.mark.parametrize("reply", [[], {}, {"data": None}, {"data": {}}])
+@pytest.mark.parametrize("reply", [[], {}, {"data": None}, {"data": {}}, {"data": []}])
 def test_zero_g_an_answer_without_its_list_changes_nothing(
     url: str, reply: object, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -320,15 +319,14 @@ def test_zero_g_an_answer_without_its_list_changes_nothing(
         {"next_cursor": "more"},
         {"pagination": {"page": 1, "total_pages": 3}},
         {"total": 250},
-        {},  # Only its header names a next page.
     ],
-    ids=lambda mark: next(iter(mark), "header"),
+    ids=lambda mark: next(iter(mark)),
 )
 def test_zero_g_a_part_of_a_list_changes_nothing(
     url: str, mark: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A model or a dearer provider that is only on the next page would be taken off sale or billed too low."""
-    _serve(monkeypatch, {**_marketplace(), url: {**_marketplace()[url], **mark}}, "" if mark else url)
+    _serve(monkeypatch, {**_marketplace(), url: {**_marketplace()[url], **mark}})
     monkeypatch.setattr(zero_g, "probe_openai_chat", lambda **_kwargs: pytest.fail("no list, no canary"))
     monkeypatch.setattr(zero_g, "_DISCOVERED_MANIFEST_ROWS", before := {"kept": {}})
 

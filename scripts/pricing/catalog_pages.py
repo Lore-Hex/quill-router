@@ -95,7 +95,10 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
 
 def _http_next(response: object) -> str | None:
     links = getattr(response, "links", None)
-    return links.get("next", {}).get("url") if isinstance(links, dict) else None
+    for link in links.values() if isinstance(links, dict) else ():
+        if "next" in link.get("rel", "").lower().split():  # RFC 8288: in any case, and one of several.
+            return link.get("url")
+    return None
 
 
 class TextResponse(Protocol):
@@ -174,6 +177,8 @@ def collect_catalog(
     contract: tuple[str, Any, Any] | None = None
     for page in range(1, _MAX_PAGES + 1):
         response.raise_for_status()
+        if getattr(response, "status_code", 200) == 206:
+            raise ValueError("catalog reply is only part of the list")
         payload = response.json()
         if page == 1:
             contract = _page_contract(payload)

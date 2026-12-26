@@ -77,6 +77,29 @@ def test_second_page_http_failure_never_returns_page_one() -> None:
         catalog_get(client, URL)
 
 
+@pytest.mark.parametrize("relation", ["next", "NEXT", "next last", "last  Next"])
+def test_a_link_header_names_the_next_page_in_any_case_and_among_others(relation: str) -> None:
+    def serve(req: httpx.Request) -> httpx.Response:
+        if req.url.params.get("page") == "2":
+            return httpx.Response(200, json=[{"id": "two"}])
+        links = f'<?plan=paid&page=1>; rel="prev", <?plan=paid&page=2>; rel="{relation}"'
+        return httpx.Response(200, json=[{"id": "one"}], headers={"Link": links})
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        assert catalog_get(client, URL).json() == [{"id": "one"}, {"id": "two"}]
+
+
+@pytest.mark.parametrize("partial", ["one", "two"])
+def test_a_partial_reply_is_never_a_page(partial: str) -> None:
+    def serve(req: httpx.Request) -> httpx.Response:
+        page = "two" if "cursor" in req.url.params else "one"
+        body = {"data": [{"id": page}], "next_cursor": "more" if page == "one" else None}
+        return httpx.Response(206 if page == partial else 200, json=body)
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client, pytest.raises(ValueError, match="only part"):
+        catalog_get(client, URL)
+
+
 def test_first_unauthorized_is_preserved_for_provider_specific_handler() -> None:
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(403))) as client:
         assert catalog_get(client, URL).status_code == 403

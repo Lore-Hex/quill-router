@@ -43,7 +43,7 @@ _LIVE_CANARY_OK = False
 def _rows(url: str) -> list[dict[str, Any]]:
     payload = fetch_catalog_json(url)
     rows = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
+    if not isinstance(rows, list) or not rows:
         raise RuntimeError(f"0G: {url} has no data list")
     return [row for row in rows if isinstance(row, dict)]
 
