@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from trusted_router import provider_contracts, refreshed_data
@@ -282,6 +282,39 @@ def provider_manifest_deadlines() -> dict[str, datetime]:
             _provider_manifest_valid_until(provider_slug, raw) or _EXPIRED_PROVIDER_MANIFEST
         )
     return deadlines
+
+
+# Where a provider's prices are not in the one file named after it.
+_PRICE_LIST_FILES = {"scaledown": ("scaledown", "scaledown_toolcall"), "stealth": ("onton",)}
+
+
+def price_list_time(value: object) -> datetime | None:
+    """The moment a price list gives for its last refresh, or None if it gives none."""
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return at.astimezone(UTC) if at.tzinfo is not None else None
+    except (ValueError, OverflowError):  # OverflowError: year 1 or 9999, and not in UTC
+        return None
+
+
+def provider_manifest_refreshed_at(provider_slug: str) -> datetime | None:
+    """When a live refresh last renewed this provider's bundled price list, if known.
+
+    The oldest of its files counts: each one is refreshed by itself. A file
+    without a usable time says nothing.
+    """
+    renewed = []
+    for name in _PRICE_LIST_FILES.get(provider_slug, (provider_slug,)):
+        try:
+            raw = json.loads((_PROVIDER_MODELS_DIR / f"{name}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        at = price_list_time(raw.get("generated_at")) if isinstance(raw, dict) else None
+        if at is not None:
+            renewed.append(at)
+    return min(renewed, default=None)
 
 
 def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:

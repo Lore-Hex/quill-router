@@ -105,6 +105,12 @@ PROVIDER_MANIFEST_MAX_AGE_DAYS = 14
 EXPIRED_PROVIDER_MANIFEST = datetime.min.replace(tzinfo=UTC)
 # SubQ's 50% off launch sale runs until 2026-12-27 23:59 PST (UTC-8).
 SUBQ_SALE_ENDS_AT = datetime(2026, 12, 28, 7, 59, tzinfo=UTC)
+# These sales end by themselves: the provider's reader has this end and the
+# price that follows, and the price change has its approval. Every other end
+# date, a later one of the same provider too, needs a person first (a review
+# date of ours, a promotion whose next price is not approved), so it is
+# reported ahead of time.
+SELF_RENEWING_SALE_ENDS = {"subquadratic": SUBQ_SALE_ENDS_AT}
 _SUBQ_SAVANT_IDS = frozenset({
     "subquadratic/subq-savant-1.4",
     "subquadratic/subq-savant-1.5",
