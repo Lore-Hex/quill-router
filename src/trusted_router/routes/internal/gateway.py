@@ -1770,6 +1770,7 @@ def _authorize_gateway_sync_impl(
                 frozenset() if catalog_video_request
                 else effective_route_preferences.input_modalities
             ),
+            aligned_only=body.aligned_only,
             available=(
                 functools.partial(available_from_gateway, body_region=body.region, region=region)
                 if moved_batch_item else None
@@ -1922,7 +1923,8 @@ def _authorize_gateway_sync_impl(
             provider="featherless", usage_type="Credits",
             upstream_id=route_model_id.removeprefix(featherless_on_demand.PREFIX),
         )
-        if not _routing.endpoint_matches_provider(
+        # An on-demand model is anyone's upload, so it is never aligned.
+        if route_preferences.aligned_only or not _routing.endpoint_matches_provider(
             host, route_preferences, _routing._required_privacy_postures(route_preferences),
         ):
             raise api_error(400, "No route candidates match the requested provider filters", ErrorType.MODEL_NOT_SUPPORTED)
@@ -3714,6 +3716,7 @@ def _authorization_endpoint_candidates(
     video_replay: bool = False,
     measured_privacy_pool: bool = False,
     input_modalities: frozenset[str] = frozenset(),
+    aligned_only: bool = False,
     available: Callable[[ModelEndpoint], bool] | None = None,
 ) -> list[tuple[Model, ModelEndpoint]]:
     user_model_pair = _authorized_user_model_pair(authorization)
@@ -3725,6 +3728,7 @@ def _authorization_endpoint_candidates(
         endpoint_ids = [authorization.endpoint_id]
     privacy_excluded = False
     modality_excluded = False
+    aligned_excluded = False
     for endpoint_id in endpoint_ids:
         endpoint = (
             featherless_on_demand.frozen(authorization, endpoint_id)
@@ -3768,7 +3772,18 @@ def _authorization_endpoint_candidates(
         if not endpoint_supports_input_modalities(endpoint, input_modalities):
             modality_excluded = True
             continue
+        # The review of a model can change between a request and its replay.
+        if aligned_only and not is_aligned_route(model, endpoint):
+            aligned_excluded = True
+            continue
         candidates.append((model, endpoint))
+    if not candidates and aligned_excluded:
+        raise api_error(
+            409,
+            "This authorization's routes are no longer on the aligned-only list; "
+            "retry with a new idempotency key",
+            ErrorType.BAD_REQUEST,
+        )
     if not candidates and modality_excluded:
         raise api_error(
             409,

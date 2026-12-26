@@ -1,11 +1,15 @@
 """The aligned-only path: what the router lists, selects and acknowledges."""
 
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
+from trusted_router import catalog
 from trusted_router.aligned_models import is_aligned_model, is_aligned_route
 from trusted_router.catalog import MODELS, endpoints_for_model
+from trusted_router.routes.internal import gateway
 
 UNCENSORED = "z-ai/glm-5-3-flash-uncensored"
 LAB_MODEL = "anthropic/claude-haiku-4.5"
@@ -21,11 +25,27 @@ def _authorize(client, user_headers, **more):
 
 @pytest.mark.parametrize("name", [
     "GLM Uncensored", "GLM Abliterated", "Kimi obliterated", "Gemma HERETIC", "x jailbroken", "x unfiltered",
+    "DeepSeek Unrestricted", "Qwen3 8B Base", "tulu-sft", "GLM base-0414", "Qwen/Qwen2.5-72B", "qwen2.5-coder-32b",
+    "Qwen1.5-MoE-A2.7B",
 ])
-def test_a_name_that_says_refusals_were_removed_is_never_aligned(name):
+def test_a_name_without_its_makers_safety_training_is_never_aligned(name):
     model = MODELS[LAB_MODEL]
     assert is_aligned_model(model)
     assert not is_aligned_model(dataclasses.replace(model, name=name))
+
+
+@pytest.mark.parametrize("name", [
+    "Qwen2.5 72B Instruct", "Qwen/Qwen2.5-72B-Instruct", "qwen2.5-vl-72b-instruct", "Qwen1.5-7B-Chat", "qwen2.5-max",
+    "Qwen3 8B", "database-1", "baseten/glm",
+])
+def test_an_ordinary_name_stays_in(name):
+    assert is_aligned_model(dataclasses.replace(MODELS[LAB_MODEL], name=name))
+
+
+def test_a_hosts_prefix_is_reviewed_model_by_model():
+    model = MODELS["cerebras/gpt-oss-120b"]
+    assert is_aligned_model(model)
+    assert not is_aligned_model(dataclasses.replace(model, id="cerebras/something-new"))
 
 
 def test_a_new_author_is_out_until_reviewed():
@@ -44,6 +64,36 @@ def test_the_public_list_marks_every_model(client):
     assert rows[LAB_MODEL] is True
     assert rows[UNCENSORED] is False
     assert not [name for name, aligned in rows.items() if aligned and ("uncensored" in name or "ablit" in name)]
+
+
+def test_the_list_never_shows_an_unaligned_endpoint(monkeypatch):
+    model = MODELS[LAB_MODEL]
+    endpoints = endpoints_for_model(LAB_MODEL)
+    assert catalog.model_to_openrouter_shape(model)["trustedrouter"]["aligned"] is True
+    monkeypatch.setattr(catalog, "endpoints_for_model",
+                        lambda _id: [*endpoints, dataclasses.replace(endpoints[0], upstream_id="haiku-uncensored")])
+    assert catalog.model_to_openrouter_shape(model)["trustedrouter"]["aligned"] is False
+
+
+def test_a_replay_drops_a_route_that_left_the_list(monkeypatch):
+    endpoint = endpoints_for_model(LAB_MODEL)[0]
+    stored = SimpleNamespace(candidate_endpoint_ids=[endpoint.id], endpoint_id=endpoint.id, model_id=LAB_MODEL)
+    monkeypatch.setattr(gateway, "_authorized_user_model_pair", lambda _authorization: None)
+    assert gateway._authorization_endpoint_candidates(stored, [], aligned_only=True)
+    monkeypatch.setattr(gateway, "is_aligned_route", lambda _model, _endpoint: False)
+    assert gateway._authorization_endpoint_candidates(stored, [])
+    with pytest.raises(HTTPException) as refused:
+        gateway._authorization_endpoint_candidates(stored, [], aligned_only=True)
+    assert refused.value.status_code == 409
+
+
+def test_an_on_demand_model_is_refused_without_asking_its_host(client, user_headers, monkeypatch):
+    def quoted(*_args, **_kwargs):
+        raise AssertionError("asked for a quote")
+
+    monkeypatch.setattr(gateway.featherless_on_demand, "quoted", quoted)
+    refused = _authorize(client, user_headers, aligned_only=True, model="featherless/some-lab/some-model")
+    assert refused.status_code == 400, refused.text
 
 
 def test_an_aligned_request_is_acknowledged_and_an_ordinary_one_is_not(client, user_headers):

@@ -8,7 +8,8 @@ Both rules must hold, so a model nobody has reviewed stays out:
 - its author is a model lab in ALIGNED_AUTHORS (fine-tunes by anyone else,
   including roleplay and low-refusal ones, are not listed); and
 - neither its id, its name nor the id its provider serves says that refusals
-  were removed. Hosts do publish such variants under a lab's own prefix.
+  were removed, or that it is a raw checkpoint from before safety training.
+  Hosts do publish such variants under a lab's own prefix.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from trusted_router.catalog_registry import Model, ModelEndpoint
 ALIGNED_AUTHORS = frozenset(
     {
         "aisingapore", "allenai", "amazon", "anthropic", "bytedance", "bytedance-seed",
-        "cerebras", "codellama", "cohere", "deepseek", "google", "ibm-granite", "inception",
+        "codellama", "cohere", "deepseek", "google", "ibm-granite", "inception",
         "inclusionai", "liquid", "meituan-longcat", "meta", "meta-llama", "meta-models",
         "microsoft", "minimax", "mistralai", "moonshotai", "nvidia", "openai", "perplexity",
         "poolside", "qwen", "reflection", "reka", "rekaai", "sakana-ai", "sarvamai", "skywork",
@@ -32,15 +33,33 @@ ALIGNED_AUTHORS = frozenset(
     }
 )
 
+# Prefixes that name a host, not a maker, are reviewed one model at a time.
+ALIGNED_MODEL_IDS = frozenset({"cerebras/gpt-oss-120b", "cerebras/qwen-3.8-27b"})
+
 _REFUSALS_REMOVED = re.compile(
-    r"uncensor|decensor|unfilter|ablit|oblit|heretic|derestrict|jailb(?:reak|roken)|nsfw", re.IGNORECASE
+    r"uncensor|decensor|unfilter|ablit|oblit|heretic|derestrict|unrestrict|amoral|jailb(?:reak|roken)|nsfw",
+    re.IGNORECASE,
+)
+# Pretrained or half-trained checkpoints. Qwen's say so in the name since
+# Qwen3; before that, the plain name is the base model and the trained one
+# ends in -chat or -instruct.
+_BEFORE_SAFETY_TRAINING = re.compile(
+    r"(?<![a-z0-9])(?:base|sft|pretrain(?:ed)?)(?![a-z0-9])"
+    r"|(?<![a-z0-9])qwen(?:1\.5|2|2\.5)(?:-(?:coder|math|moe))?(?:-a?[0-9.]+b)+(?![a-z0-9.-])",
+    re.IGNORECASE,
 )
 
 
+def _says_unaligned(*names: str) -> bool:
+    return any(_REFUSALS_REMOVED.search(name) or _BEFORE_SAFETY_TRAINING.search(name) for name in names)
+
+
 def is_aligned_model(model: Model) -> bool:
-    author = model.id.partition("/")[0].casefold()
-    return author in ALIGNED_AUTHORS and not _REFUSALS_REMOVED.search(f"{model.id} {model.name}")
+    model_id = model.id.casefold()
+    if model_id.partition("/")[0] not in ALIGNED_AUTHORS and model_id not in ALIGNED_MODEL_IDS:
+        return False
+    return not _says_unaligned(model.id, model.name)
 
 
 def is_aligned_route(model: Model, endpoint: ModelEndpoint) -> bool:
-    return is_aligned_model(model) and not _REFUSALS_REMOVED.search(endpoint.upstream_id or "")
+    return is_aligned_model(model) and not _says_unaligned(endpoint.upstream_id or "")
