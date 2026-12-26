@@ -568,6 +568,26 @@ def test_guard_manifest_prune_only_allows_explicit_retained_quarantines() -> Non
     assert guard_manifest_prune(old, new, confirmed_disabled_ids={"a"}) is old
 
 
+def test_guard_manifest_prune_leaves_retired_models_out(monkeypatch) -> None:  # noqa: ANN001
+    # Inception's list was stuck from 2026-12-25: two of its three rows were
+    # models that our lifecycle had retired in November.
+    monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", "2026-12-26T00:00:00Z")
+    retired = [{"id": f"inception/{name}", "upstream_id": name} for name in ("mercury-2", "mercury-2.5")]
+    old = [*retired, {"id": "inception/mercury-3"}, {"id": "inception/mercury-4"}]
+    gone = [{**row, "routable": False, "routable_reason": "delisted-upstream"} for row in retired]
+    new = [*gone, *old[2:]]
+    assert guard_manifest_prune(old, new, provider_slug="inception") is new
+    # A tombstone, not a deletion; and only at the provider that retired it.
+    assert guard_manifest_prune(old, old[2:], provider_slug="inception") is old
+    assert guard_manifest_prune(old, new, provider_slug="other") is old
+    assert guard_manifest_prune(old, new) is old
+    # They are no routes, so they do not hide the loss of half of the others.
+    lost = [*gone, old[2], {**old[3], "routable": False}]
+    assert guard_manifest_prune(old, lost, provider_slug="inception") is old
+    monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", "2026-11-14T00:00:00Z")
+    assert guard_manifest_prune(old, new, provider_slug="inception") is old
+
+
 def test_guard_manifest_prune_allows_confirmed_provider_delistings() -> None:
     old_rows = [{"id": "a"}, {"id": "b"}, {"id": "c"}]
     new_rows = [

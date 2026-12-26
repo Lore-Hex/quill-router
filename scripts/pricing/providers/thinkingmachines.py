@@ -10,7 +10,7 @@ from decimal import Decimal
 from urllib.parse import urlsplit
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_json
-from scripts.pricing.manifest import set_manifest_model_canary_states
+from scripts.pricing.manifest import published_price, set_manifest_model_canary_states
 from scripts.pricing.openai_catalog import probe_openai_chat
 from scripts.pricing.parsers.thinkingmachines import _SAMPLER_IDS, _SERVERLESS_IDS
 from trusted_router import refreshed_data
@@ -127,8 +127,8 @@ _FIELD_SHAPES = {
 def _json_prices(
     payload: object, model_ids: dict[str, str], fields: tuple[str, str, str]
 ) -> dict[str, ModelPrice]:
-    if not isinstance(payload, list):
-        raise RuntimeError("thinkingmachines: pricing feed must be a list")
+    if not isinstance(payload, list) or not payload:
+        raise RuntimeError("thinkingmachines: pricing feed must be a list with rows")
     row_keys = _DOCUMENTED_ROW_KEYS[fields]
     prices: dict[str, ModelPrice] = {}
     for row in payload:
@@ -163,10 +163,41 @@ def _json_prices(
         if model_id in prices and prices[model_id] != price:
             raise RuntimeError(f"thinkingmachines: conflicting prices for {native_id}")
         prices[model_id] = price
-    missing = set(model_ids.values()) - prices.keys()
-    if missing:
-        raise RuntimeError(f"thinkingmachines: missing exact model prices: {sorted(missing)}")
     return prices
+
+
+def _published_prices() -> dict[str, ModelPrice]:
+    """The price each committed row sells at now, by model."""
+    if not MANIFEST_PATH.exists():
+        return {}
+    rows = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")).get("models")
+    return {
+        row["id"]: price
+        for row in (rows if isinstance(rows, list) else ())
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+        and (price := published_price(row)) is not None
+    }
+
+
+def _hold_unlisted(prices: dict[str, ModelPrice]) -> dict[str, str]:
+    """Keep the last price of a model whose exact ID left the feeds.
+
+    One unlisted model must not stop the others: Inkling Small's ID left
+    serverless.json on 2026-12-10, and every Tinker price stood still with it.
+    Its route goes on at the price it has, and the review list names it. When
+    the feeds lose half of the models or more, or one that never had a price,
+    the feeds are not what this reader knows, and the provider is held whole.
+    """
+    wanted = {**_live_ids(_SERVERLESS_IDS), **_live_ids(_SAMPLER_IDS)}
+    unlisted = {model_id: native_id for native_id, model_id in wanted.items() if model_id not in prices}
+    published = _published_prices() if unlisted else {}
+    if len(unlisted) * 2 >= len(wanted) or not unlisted.keys() <= published.keys():
+        raise RuntimeError(f"thinkingmachines: missing exact model prices: {sorted(unlisted)}")
+    holds = {}
+    for model_id, native_id in sorted(unlisted.items()):
+        prices[model_id] = published[model_id]
+        holds[model_id] = f"kept the price of {model_id}: the price feeds no longer list {native_id}"
+    return holds
 
 
 def fetch() -> ProviderPricingResult:
@@ -183,7 +214,8 @@ def fetch() -> ProviderPricingResult:
             fetch_json(SAMPLER_URL), _live_ids(_SAMPLER_IDS), ("prefill", "cached_prefill", "sample")
         )
     )
-    notes = ["verified exact deployed IDs against official serverless.json and models.json"]
+    holds = _hold_unlisted(prices)
+    notes = ["verified exact deployed IDs against official serverless.json and models.json", *holds.values()]
     notes.extend(_run_access_canary())
     return ProviderPricingResult(
         slug=SLUG,
@@ -191,6 +223,7 @@ def fetch() -> ProviderPricingResult:
         source="api",
         fetched_url=URL,
         notes=notes,
+        price_holds=holds,
     )
 
 

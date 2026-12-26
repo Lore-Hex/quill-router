@@ -15,8 +15,10 @@ from scripts.pricing.base import safe_exception_summary
 from scripts.pricing.catalog_pages import collect_text_pages, lists_endpoint
 from scripts.pricing.currency import ECB_FX_URL, eur_microdollars_per_million, usd_per_eur
 from scripts.pricing.deepinfra_native import tariff as deepinfra_tariff
+from scripts.pricing.gemini_prices import standard_document
+from scripts.pricing.hand_read import hand_read
 from scripts.pricing.mistral_media import audio_input_rate
-from scripts.pricing.tinfoil_audio import VOXTRAL_ID, token_prices
+from scripts.pricing.tinfoil_audio import VOXTRAL_ID, UnbillableAudioTariff, token_prices
 from trusted_router import refreshed_data
 from trusted_router.transcription import DEEPINFRA_AUDIO, TRANSCRIPTION_MODELS
 
@@ -43,6 +45,26 @@ def parse_token_prices(raw: str) -> dict[str, int]:
     return token_prices(matches[0])
 
 
+# Fish Audio prints two columns while a launch price runs: the price now, and
+# the list price from the first day of 2027.
+_FISH_DATED_HEADER = "| Model Name | Price through December 31, 2026 (USD) | Price from January 1, 2027 (USD) |"
+
+
+def _fish_list_price(name: str, source: str) -> str | None:
+    """The price of an audio hour once any launch price has ended."""
+    row = rf"(?m)^\| \x60{re.escape(name)}\x60(?: \(recommended\))? \| \$(\d+(?:\.\d+)?) / audio hour"
+    if _FISH_DATED_HEADER not in source.splitlines():
+        prices = re.findall(row + r" \|$", source)
+        return prices[0] if len(prices) == 1 else None
+    dated = re.findall(row + r"( \(launch price\))? \| \$(\d+(?:\.\d+)?) / audio hour \|$", source)
+    if len(dated) != 1:
+        return None
+    now, launch, later = dated[0]
+    if now != later and (not launch or f"\x60{name}\x60 is billed at a launch promotion price of ${now} / audio hour." not in source):
+        raise ValueError(f"Fish Audio changes the price of {name} on 2027-01-01; review before publishing")
+    return later
+
+
 def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) -> int:
     if model == "google/chirp-3":
         rows = [[c.get_text(" ", strip=True) for c in r.find_all("td")] for r in BeautifulSoup(raw, "html.parser").find_all("tr")]
@@ -54,8 +76,11 @@ def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) ->
     if model in {"fish-audio/transcribe-1-pro", "fish-audio/transcribe-2-pro", "x-ai/grok-stt-2.0", "meta/muse-voice-transcribe-1.0"}:
         source = raw.replace(r"\$", "$")
         if model.startswith("fish-audio/"):
-            pattern = r"^\| \x60"+re.escape(model.split("/")[1])+r"\x60(?: \(recommended\))? \| \$(\d+(?:\.\d+)?) / audio hour \|$"
-        elif model.startswith("x-ai/"):
+            price = _fish_list_price(model.split("/")[1], source)
+            if price is None:
+                raise MissingTranscriptionTariff("Missing or ambiguous file transcription rate")
+            return _micro(price)
+        if model.startswith("x-ai/"):
             pattern = r"^\| Speech to Text \| \$(\d+(?:\.\d+)?) / hr \(REST\), \$[\d.]+ / hr \(Streaming\) \|$"
         else:
             from scripts.pricing.providers.meta import _price_section
@@ -183,6 +208,7 @@ def _micro(amount: str) -> int:
 def gemini_file_prices(source: str) -> dict[str, int]:
     from scripts.pricing.speech import _gemini_html_standard_rows, _gemini_markdoc_standard_rows
 
+    source = standard_document(source)
     rows_fn = _gemini_markdoc_standard_rows if "{% table %}" in source else _gemini_html_standard_rows
     text, rows = rows_fn(source, "Gemini 3.5 Transcribe", "gemini-3.5-transcribe")
     if "per 1M tokens in USD" not in text:
@@ -242,7 +268,14 @@ def _source_prices(provider: str, before: dict[str, Any]) -> dict[str, Any]:
             pages[spec.pricing_source] = _fetch_text(spec.pricing_source)
         raw = pages[spec.pricing_source]
         if spec.token_billed:
-            token_prices = gemini_file_prices(raw) if provider == "google-ai-studio" else parse_token_prices(raw)
+            try:
+                token_prices = gemini_file_prices(raw) if provider == "google-ai-studio" else parse_token_prices(raw)
+            except UnbillableAudioTariff as exc:
+                # Its route is off sale for as long as this lasts (VOXTRAL_HOLD),
+                # so the committed price charges nobody. The provider's other
+                # models refresh.
+                print(f"  {model}: kept committed prices, off sale ({exc})")
+                continue
             for kind, price in token_prices.items():
                 previous = before["token_prices"][model][kind]
                 if price >= previous * 2 or price * 2 <= previous:
@@ -273,6 +306,9 @@ def _source_prices(provider: str, before: dict[str, Any]) -> dict[str, Any]:
 
 
 def refresh() -> int:
+    from scripts.pricing.speech import checked_at
+
+    now = datetime.now(UTC)
     before = json.loads(SNAPSHOT.read_text())
     if before.get("unit") != "microdollars":
         raise ValueError("Invalid transcription price unit")
@@ -283,6 +319,9 @@ def refresh() -> int:
         try:
             updates = _source_prices(provider, before)
         except Exception as exc:  # noqa: BLE001 - hold the entire source, never partially publish it
+            if hand_read(provider, exc, now.date()):
+                print(f"  {provider}: kept committed prices (the page refuses our runner; read by hand)")
+                continue
             reason = f"ValueError: {exc}" if isinstance(exc, ValueError) else safe_exception_summary(exc)
             held[provider] = f"refresh failed: {reason}"
             continue
@@ -305,7 +344,8 @@ def refresh() -> int:
         return 1
     # A successful partial run must not re-date the held tariffs as fresh.
     if not held:
-        after["checked_on"] = datetime.now(UTC).date().isoformat()
+        after["checked_on"] = now.date().isoformat()
+    after["source_checked_at"] = checked_at(before, providers, held, now)
     SNAPSHOT.write_text(json.dumps(after, indent=2, sort_keys=True) + "\n")
     return 0
 

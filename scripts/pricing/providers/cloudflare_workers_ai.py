@@ -260,6 +260,23 @@ def _price_amount(item: dict[str, Any]) -> int | None:
     return None
 
 
+# The price units of a text model, as Cloudflare writes them. Older rows left
+# "per M" out.
+_TOKEN_UNITS = {
+    f"{per}{tokens}": axis
+    for per in ("per m ", "")
+    for tokens, axis in (("input tokens", "input"), ("cached input tokens", "cached"), ("output tokens", "output"))
+}
+
+
+def _other_units(properties: dict[str, Any]) -> set[str]:
+    raw = properties.get("price") or properties.get("pricing")
+    if isinstance(raw, dict):
+        raw = raw.get("items") or raw.get("prices") or raw.get("value")
+    units = {str(item.get("unit") or item.get("name") or "").lower() for item in raw or [] if isinstance(item, dict)}
+    return units - _TOKEN_UNITS.keys()
+
+
 def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_chat: bool = False) -> ModelPrice | None:
     if table_chat and "price" in properties and "pricing" in properties:
         return None
@@ -268,9 +285,7 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_
         raw = raw.get("items") or raw.get("prices") or raw.get("value")
     if not isinstance(raw, list):
         return None
-    prompt: int | None = None
-    cached: int | None = None
-    completion: int | None = None
+    amounts: dict[str, int] = {}
     units: set[str] = set()
     for item in raw:
         if not isinstance(item, dict):
@@ -284,6 +299,12 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_
             units.add(unit)
         if input_only and unit not in {"per m input tokens", "per m output tokens"}:
             return None
+        axis = _TOKEN_UNITS.get(unit)
+        if axis is None:
+            # Another meter (per audio minute, step or tile), not the price of
+            # a million text tokens. Looking only for the words "input" and
+            # "output" let such an item replace the token price before it.
+            continue
         if item.get("currency", "USD") != "USD":
             return None
         amount = _price_amount(item)
@@ -291,16 +312,11 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_
             if table_chat:
                 return None
             continue
-        if "cached" in unit and "input" in unit:
-            cached = amount
-        elif "input" in unit:
-            if input_only and prompt is not None:
-                return None
-            prompt = amount
-        elif "output" in unit:
-            if input_only and completion is not None:
-                return None
-            completion = amount
+        if amounts.get(axis, amount) != amount or (input_only and axis in amounts):
+            # Two prices for the same tokens: neither is known to be ours.
+            return None
+        amounts[axis] = amount
+    prompt, cached, completion = (amounts.get(axis) for axis in ("input", "cached", "output"))
     if input_only:
         # Only reviewed native task adapters have this contract. Omission for an
         # ordinary chat model is NOT evidence that output is free.
@@ -401,6 +417,7 @@ def fetch() -> ProviderPricingResult:
         source_rows = []
     account_enabled = os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1"
     discovered = {model_id: dict(row) for model_id, row in _EARLY_ACCESS_MODELS.items()}
+    other_units: list[str] = []
     prices = dict(_EARLY_ACCESS_PRICES)
     table: dict[str, ModelPrice] | None = None
     for source in source_rows:
@@ -460,6 +477,8 @@ def fetch() -> ProviderPricingResult:
             )
         if price is not None:
             prices[model_id] = price
+            if units := _other_units(properties):
+                other_units.append(f"{model_id} ({', '.join(sorted(units))})")
 
     for model_id, row in discovered.items():
         if account_enabled and model_id in prices:
@@ -487,7 +506,10 @@ def fetch() -> ProviderPricingResult:
         prices=prices,
         source="api",
         fetched_url=url,
-        notes=[f"discovered {len(discovered)} Workers AI text-generation models"],
+        notes=[
+            f"discovered {len(discovered)} Workers AI text-generation models",
+            *([f"also priced in other units, not billed here: {'; '.join(sorted(other_units))}"] if other_units else []),
+        ],
     )
 
 

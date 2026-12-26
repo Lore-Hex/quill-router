@@ -64,6 +64,23 @@ def test_public_prices_need_private_inventory_and_verified_usage(monkeypatch, tm
         assert row["output_token_price_per_m"] == 112000
 
 
+@pytest.mark.parametrize("extra,price", [
+    # Another meter beside the token rates, as Cloudflare's phone model has:
+    # it must not replace the rate of a million tokens.
+    ([{"unit": "per audio input minute", "price": 0.0011}, {"unit": "per audio output minute", "price": 0.002}],
+     cf.ModelPrice(60_000, 240_000, prompt_cached_micro_per_m=6_000)),
+    ([{"unit": "per M output tokens", "price": 0.24}], cf.ModelPrice(60_000, 240_000, prompt_cached_micro_per_m=6_000)),
+    ([{"unit": "per M output tokens", "price": 0.0011}], None),
+])
+@pytest.mark.parametrize("first", [True, False])
+def test_only_token_units_price_tokens(extra, price, first):
+    items = [{"unit": "per M input tokens", "price": 0.06}, {"unit": "per M cached input tokens", "price": 0.006},
+             {"unit": "per M output tokens", "price": 0.24}]
+    properties = {"price": extra + items if first else items + extra}
+    assert cf._model_price(properties) == price
+    assert cf._other_units(properties) == {item["unit"] for item in extra if "audio" in item["unit"]}
+
+
 @pytest.mark.parametrize("item", [
     {"unit": "per K input tokens", "price": 1},
     {"unit": "per M input tokens", "price": 1, "currency": "EUR"},
