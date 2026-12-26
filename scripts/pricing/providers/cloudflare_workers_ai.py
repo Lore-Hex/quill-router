@@ -468,17 +468,20 @@ def fetch() -> ProviderPricingResult:
                 row["pricing_source"] = PRICE_TABLE
             else:
                 # Never mask malformed account pricing with scraped prices.
-                row["pricing_source"] = "Workers AI account API"
-                if last is not None and price != last:
+                if price is not None and price != last:
                     # From 2026-12-21 on the account API said $0.0011 for the
                     # phone model's output, and Cloudflare's pages say $0.24.
                     if table is None:
                         table = _table_chat_prices(fetch_html(PRICE_TABLE))
                     if table.get(native_id) != price:
+                        # One that is off sale has no price to keep, and no sale
+                        # starts at this one.
+                        kept = f"kept the price of {model_id}" if last is not None else f"kept {model_id} off sale"
+                        holds[model_id] = (f"{kept}: Cloudflare's account API quotes a price that its price table "
+                                           "does not confirm")
                         price = last
-                        row["pricing_source"] = PRICE_TABLE
-                        holds[model_id] = (f"kept the price of {model_id}: Cloudflare's account API quotes another "
-                                           "one, which its price table does not confirm")
+                if model_id not in holds:
+                    row["pricing_source"] = "Workers AI account API"
             native_health[model_id] = bool(
                 account_enabled and price and context and probe_openai_chat(
                     base_url=base_url + "/ai/v1", api_key=token, model=native_id,
@@ -489,9 +492,12 @@ def fetch() -> ProviderPricingResult:
         if price is not None:
             prices[model_id] = price
 
-    if holds and len(holds) * 2 >= len(prices):
+    quoted = prices.keys() - _EARLY_ACCESS_PRICES.keys()
+    kept_prices = holds.keys() & quoted
+    if kept_prices and len(kept_prices) * 2 >= len(quoted):
         # Not one odd quote: the account API is not what this reader knows.
-        raise RuntimeError(f"cloudflare-workers-ai: no usable quote for {len(holds)} of {len(prices)} priced models")
+        raise RuntimeError(
+            f"cloudflare-workers-ai: no usable quote for {len(kept_prices)} of {len(quoted)} priced models")
 
     for model_id, row in discovered.items():
         if account_enabled and model_id in prices:

@@ -823,11 +823,11 @@ def guard_manifest_prune(
     }
     retired_ids = {
         row["id"] for row in old_rows
-        if provider_slug and isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] in quarantined_ids
+        if provider_slug and isinstance(row, dict) and isinstance(row.get("id"), str)
         and provider_model_retired(provider_slug, row["id"], row.get("upstream_id"))
     }
     baseline_ids -= retired_ids
-    disabled = old_routable_ids - new_routable_ids - retired_ids
+    disabled = old_routable_ids - new_routable_ids - (retired_ids & quarantined_ids)
     emptied_manifest = bool(old_rows) and not new_rows
     mass_prune = bool(disabled) and len(disabled) * 2 >= len(baseline_ids)
     confirmed_quarantine = bool(disabled) and disabled <= (set(confirmed_disabled_ids) & quarantined_ids)

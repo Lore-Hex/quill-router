@@ -586,6 +586,11 @@ def test_guard_manifest_prune_leaves_retired_models_out(monkeypatch) -> None:  #
     # They are no routes, so they do not hide the loss of half of the others.
     lost = [*gone, old[2], {**old[3], "routable": False}]
     assert guard_manifest_prune(old, lost, provider_slug="inception") is old
+    # Nor while the provider still lists the retired ones, and their rows stay as they are.
+    assert guard_manifest_prune(old, [*retired, *lost[2:]], provider_slug="inception") is old
+    three = [*old, {"id": "inception/mercury-5"}]
+    one_lost = [*retired, *three[2:4], {**three[4], "routable": False}]
+    assert guard_manifest_prune(three, one_lost, provider_slug="inception") is one_lost
     monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", "2026-11-14T00:00:00Z")
     assert guard_manifest_prune(old, new, provider_slug="inception") is old
 
