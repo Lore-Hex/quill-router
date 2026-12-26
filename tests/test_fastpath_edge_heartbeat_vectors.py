@@ -176,6 +176,7 @@ REQUIRED_PURE_CASES: frozenset[str] = frozenset({
     "speech_snapshot_gemini_2_5_pro_tts_strips_price_tier_basis",
     "speech_snapshot_gemini_3_1_flash_tts_preview_strips_price_tier_basis",
     "speech_snapshot_unlisted_preview_tts_keeps_price_tier_basis",
+    "leased_not_streaming_refused",
 })
 
 REQUIRED_ROW_CASES: frozenset[str] = frozenset({
@@ -213,6 +214,9 @@ REQUIRED_ROW_CASES: frozenset[str] = frozenset({
     "settled_unreadable_null_idempotency_fingerprint",
     "settled_unreadable_missing_payload_idempotency_fingerprint",
     "settled_unreadable_extra_payload_idempotency_fingerprint",
+    "open_not_marked_leased_not_streaming",
+    "open_unreadable_leased_not_streaming_second_mark",
+    "settled_unreadable_leased_not_streaming_second_mark",
 })
 
 REQUIRED_PASS_CASES: frozenset[str] = frozenset({

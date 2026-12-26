@@ -40,6 +40,12 @@ def test_the_rows_that_python_takes_are_the_ones_that_the_auditor_is_held_to(vec
     assert payload["lease_mark"] == "settle,hb" and payload["heartbeat_seq"] == 0
     for field in ("heartbeat_at", "heartbeat_hash", "started_at", "selected_endpoint_id", "delivered_usage"):
         assert field not in payload
+    not_streaming = [case for case in json.loads(text) if case["name"] == "leased not streaming"]
+    assert len(not_streaming) == 1
+    assert not_streaming[0]["columns"]["lease_mark"] == "settle"
+    ns_payload = json.loads(not_streaming[0]["payload"])
+    assert ns_payload["stage_d_reason"] == "leased_not_streaming"
+    assert ns_payload["lease_mark"] == "settle" and ns_payload["heartbeat_seq"] == 0
 
 
 @pytest.mark.parametrize("beats", [{}, {

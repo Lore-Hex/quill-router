@@ -51,7 +51,7 @@ from trusted_router.spend_windows import (
     utcnow,
     window_floors,
 )
-from trusted_router.stage_d import parse_pricing_snapshot
+from trusted_router.stage_d import NOT_STREAMING_SNAPSHOT_REASON, parse_pricing_snapshot
 from trusted_router.storage_gcp_batch_dml import DmlStatement, execute_batch_dml
 from trusted_router.storage_gcp_counter_dml import (
     KEY_ACCEPTED,
@@ -1849,7 +1849,10 @@ def _finalize_reaped_reservation_atomic(
             return _ReapOneResult(SettleOutcome.ORPHAN_CLOSED)
 
         started_marker = authorization.started_at is not None
-        out_of_cohort = authorization.pricing_snapshot is None
+        out_of_cohort = (
+            authorization.pricing_snapshot is None
+            or authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+        )
         if authorization.fastpath_envelope is not None:
             # A leased authorization's hold belongs to its lease, never to the
             # reaper (docs/design/fast-admission-streams.md section 6.4). The

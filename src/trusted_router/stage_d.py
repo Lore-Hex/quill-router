@@ -26,6 +26,7 @@ ESTIMATED_USAGE_SNAPSHOT_REASON = "abliterate_estimated_usage"
 SPEECH_SNAPSHOT_REASON = "speech_token_usage"
 TRANSCRIPTION_SNAPSHOT_REASON = "transcription_token_usage"
 FETCH_SNAPSHOT_REASON = "fetch_request_fee"
+NOT_STREAMING_SNAPSHOT_REASON = "leased_not_streaming"
 TRANSCRIPTION_SNAPSHOT_ROUTES = frozenset({
     ("tinfoil", "mistralai/voxtral-small-24b"),
     ("google-ai-studio", "google/gemini-3.5-transcribe"),
@@ -51,7 +52,14 @@ def billing_pricing_snapshot(authorization: GatewayAuthorization) -> dict[str, A
     joining the heartbeat cohort. Never consult the mutable catalog for eligibility.
     """
     if (
-        authorization.stage_d_reason not in {"ok", ESTIMATED_USAGE_SNAPSHOT_REASON, SPEECH_SNAPSHOT_REASON, TRANSCRIPTION_SNAPSHOT_REASON, FETCH_SNAPSHOT_REASON}
+        authorization.stage_d_reason not in {
+            "ok",
+            NOT_STREAMING_SNAPSHOT_REASON,
+            ESTIMATED_USAGE_SNAPSHOT_REASON,
+            SPEECH_SNAPSHOT_REASON,
+            TRANSCRIPTION_SNAPSHOT_REASON,
+            FETCH_SNAPSHOT_REASON,
+        }
         or authorization.pricing_snapshot is None
         or authorization.usage_type != "Credits"
         or authorization.custom_model_id is not None

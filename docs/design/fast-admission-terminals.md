@@ -152,7 +152,8 @@ and its mark. Only a stream that froze its prices on its row is marked: a chat
 or responses stream that Stage D let in, priced from its tokens. Stage D lets in
 no messages stream yet (step 15). A request that does not stream freezes none
 for this, so it is not marked, and Python writes its records as before. Those
-follow once they freeze their prices too, which is a change of its own. A few
+follow once they freeze their prices too, which is step 17
+(`fast-admission-not-streaming.md`). A few
 other requests freeze prices for reasons of their own, speech, transcription and
 fetch among them, and are not marked either: each has a way of its own to price
 its settle, which that change is to take in. A stream with a receipt's fee is not
@@ -1701,6 +1702,7 @@ it (step 5).
 | 13 | Heartbeats reach the edge, which checks and prices them beside Python; the per-source request ceiling, applied by hand, is checked for heartbeats; the edge's heartbeat 5xx joins the billing alert and gate | Go on every node (the policy's heartbeat field), then router (the field), then deploy scripts, then the route (the unversioned heartbeat path) | the route, and the policy's heartbeat workspaces emptied |
 | | **Gate: match** | | |
 | 14 | Go answers heartbeats, the same way | router (the policy's workspaces) | the policy's workspaces, then the route |
+| 17 | Chat and responses requests that do not stream freeze their prices, are marked and are answered by the edge, and requests with an image get a ticket (`fast-admission-not-streaming.md`). It is turned on before 15 and does not wait for 12 to 14 | Go, then router (the policy's fields) | the percent, then the release |
 | 15 | `/v1/messages` (§7) | all | the capability |
 | 16 | Stage C's design | - | - |
 
@@ -2135,12 +2137,13 @@ gate read goes on for it:
 | 11 | the marked settles the edge would answer | passed through by the edge, which prices it beside Python | step 10 |
 | 12 | the marked rows it would give the second mark | not given it: Python writes its heartbeats to the row before it asks the owner | step 12's gate |
 | 14 | the second-marked heartbeats the edge would answer | passed through by the edge, which checks and prices it beside Python | step 13 |
+| 17 | the leased requests that do not stream which it would mark | their prices frozen and not marked: Python writes their rows, and the auditor compares | step 7 |
 
 Each step's hundredth is its own: a hash of the row's authorization id
 (not the lease's own, §3) with the step's number, which Python, the edge
 and the auditor compute alike, taken of what the step could change before
 the lease is asked anything.
-One hash for all four would pick the same authorizations each time, and
+One hash for all of them would pick the same authorizations each time, and
 those, unmarked since step 8, are none of what the later steps change: the
 later comparisons would run on nothing and find nothing. Every other step
 treats an authorization in one step's hundredth as any other.

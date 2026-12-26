@@ -424,3 +424,185 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 		}
 	}
 }
+
+// TestNotStreamingHoldEndsUncharged: a non-streaming hold that is never settled
+// ends uncharged by its owner (released at end of life), after the owner is
+// gone (zero-reaped by the auditor), and after the lease closed (read from its
+// durable record), never charging against the hold.
+func TestNotStreamingHoldEndsUncharged(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	db, err := emulator.Database(ctx, storetest.UniqueID("notstream"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	ps, log := fakePubSub(t)
+	a, b := listen(t), listen(t)
+	const far = time.Hour
+	var ahead atomic.Int64
+	bsClock := func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+	configured := func(ln net.Listener) Config {
+		cfg := config(ln)
+		cfg.Owner.StreamReap = owner.StreamReap{}
+		cfg.Store.LiveFor, cfg.Store.PublishDeadline, cfg.Store.Grace = far, far, 2*far
+		cfg.HandOff = far
+		cfg.Store.Window, cfg.Store.MaxLife = 24*far, far
+		cfg.Owner.HeartbeatEvery, cfg.Owner.AnswerWait = far, far
+		cfg.FrontDoor.OwnerWait, cfg.FrontDoor.PeerWait, cfg.FrontDoor.PublishWait, cfg.FrontDoor.PublishMax = far, far, far, far
+		cfg.FrontDoor.AppendWithin, cfg.FrontDoor.AnswerWithin = far, 5*far
+		cfg.Owner.TopUps.IdleAfter, cfg.Owner.TopUps.MaxLife = 24*far, 24*far
+		cfg.Owner.RenewEvery, cfg.Runtime.CommitEvery, cfg.Ticker.Every, cfg.Pending.Every = 200*time.Millisecond,
+			200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
+		return cfg
+	}
+	stops := map[net.Listener]func(){}
+	for _, ln := range []net.Listener{a, b} {
+		cfg := configured(ln)
+		cfg.Auditor = false
+		if ln == b {
+			cfg.ownerClock = bsClock
+		}
+		stops[ln] = start(t, cfg, Clients{Spanner: db, PubSub: ps})
+	}
+	member := configured(a)
+	member.Admission, member.Address, member.Listener = false, storetest.UniqueID("auditor"), nil
+	member.auditorClock = func() time.Time { return bsClock().Add(72 * far) }
+	s, err := store.New(db, member.Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := ownedBy(t, db, b, a, b)
+	gw := frontdoor.Gateway{Client: &http.Client{Timeout: far}, Base: "http://" + a.Addr().String()}
+
+	type hold struct {
+		name, sealed string
+		at           frontdoor.Envelope
+		outcome      string
+		snapSeq      *int64
+		digest       []byte
+	}
+	admitPlain := func(name string) *hold {
+		t.Helper()
+		x := &hold{name: name}
+		eventually(t, 2*time.Minute, "non-streaming admission by b", func() (bool, error) {
+			got, err := gw.Authorize(ctx, frontdoor.AuthorizeOf{
+				Workspace: ws, Request: name, Estimate: 40, Stream: false, Boot: []byte("boot"),
+			})
+			if err != nil || got.Status != frontdoor.Admitted {
+				return false, nil
+			}
+			x.sealed = got.Envelope
+			x.at, err = frontdoor.Open(key, got.Envelope)
+			return err == nil && x.at.Owner == b.Addr().String(), err
+		})
+		return x
+	}
+	settle := func(x *hold) frontdoor.TerminalAnswer {
+		t.Helper()
+		got, err := gw.Settle(ctx, frontdoor.SettleOf{
+			Envelope: x.sealed, Charge: 35, Full: []byte(`{"charge":35}`), Money: []byte(`{"cost":35}`),
+		})
+		if err != nil {
+			t.Fatalf("%s: late settle: %v", x.name, err)
+		}
+		return got
+	}
+
+	// 1. By its owner: released uncharged once end of life and grace elapse.
+	byOwner := admitPlain("by_owner")
+	byOwner.outcome = "released"
+	ahead.Add(int64(4 * far))
+	eventually(t, 2*time.Minute, "by_owner released by its owner", func() (bool, error) {
+		for _, m := range log.Messages() {
+			if r, err := record.Decode(m.Data); err == nil && r.Auth == byOwner.at.Auth && r.Kind == record.Release {
+				return r.Charge == 0, nil
+			}
+		}
+		return false, nil
+	})
+	if got := settle(byOwner); !reflect.DeepEqual(got, frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Release, Charge: 0}) {
+		t.Fatalf("by_owner: late settle %+v, want release at 0", got)
+	}
+
+	// 2. After the owner is gone: handed off and zero-reaped by the auditor at 0.
+	afterOwnerGone := admitPlain("after_owner_gone")
+	zeroSeq := int64(0)
+	afterOwnerGone.outcome = "reaped_snapshot"
+	afterOwnerGone.snapSeq = &zeroSeq
+	stops[b]()
+	stopAuditor := start(t, member, Clients{Spanner: db, PubSub: ps})
+	eventually(t, 2*time.Minute, "after_owner_gone zero-reaped", func() (bool, error) {
+		d, err := s.Disposition(ctx, afterOwnerGone.at.Auth)
+		return err == nil && d.Outcome == "reaped_snapshot" && d.Cost.Valid && d.Cost.Int64 == 0, err
+	})
+
+	holds := []*hold{byOwner, afterOwnerGone}
+	leases := map[string]bool{}
+	for _, x := range holds {
+		leases[x.at.Lease] = true
+	}
+	for lease := range leases {
+		eventually(t, 2*time.Minute, "lease closed and records written", func() (bool, error) {
+			row, err := db.Single().ReadRow(ctx, "tr_lease", spanner.Key{ws, lease}, []string{"state", "retire_at"})
+			if err != nil {
+				return false, err
+			}
+			var state string
+			var retire spanner.NullTime
+			err = row.Columns(&state, &retire)
+			return err == nil && state == "closed" && retire.Valid, err
+		})
+	}
+	for _, x := range holds {
+		if x.outcome == "reaped_snapshot" {
+			row, err := db.Single().ReadRow(ctx, "tr_lease_record", spanner.Key{x.at.Auth, "generation"}, []string{"body"})
+			if err != nil {
+				t.Fatalf("%s: read full record: %v", x.name, err)
+			}
+			var body []byte
+			if err := row.Columns(&body); err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(body)
+			x.digest = sum[:]
+		}
+	}
+
+	// 3. After the lease closed (both from winner and after lease row deletion from record).
+	checkDispositions := func(from string) {
+		t.Helper()
+		for _, x := range holds {
+			got, err := gw.Disposition(ctx, frontdoor.DispositionOf{Envelope: x.sealed})
+			want := frontdoor.DispositionAnswer{
+				Status: frontdoor.Settled, Outcome: x.outcome, Cost: 0, CostKnown: true,
+				SnapshotSeq: x.snapSeq, Digest: x.digest,
+			}
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("%s (%s): disposition = %+v %v, want %+v", x.name, from, got, err, want)
+			}
+			if d, err := s.Disposition(ctx, x.at.Auth); err != nil || d.From != from {
+				t.Errorf("%s (%s): store disposition from %q %v, want %q", x.name, from, d.From, err, from)
+			}
+		}
+	}
+	checkDispositions("winner")
+	stopAuditor()
+	for lease := range leases {
+		if _, err := db.Apply(ctx, []*spanner.Mutation{spanner.Delete("tr_lease", spanner.Key{ws, lease})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkDispositions("record")
+	for _, x := range holds {
+		want := frontdoor.TerminalAnswer{
+			Status: frontdoor.Settled, Outcome: x.outcome, Cost: 0, CostKnown: true,
+			SnapshotSeq: x.snapSeq, Digest: x.digest,
+		}
+		if got := settle(x); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: late settle after lease closed = %+v, want %+v", x.name, got, want)
+		}
+	}
+}

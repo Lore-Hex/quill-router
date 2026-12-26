@@ -486,7 +486,10 @@ func without(keys ...string) func(pyjson.Object) pyjson.Object {
 func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	rows := map[string]bool{"AuthorizationRow": true, "ReservationRow": true}
-	written := map[string]bool{"ScopeOf": true, "EndOfLifeText": true, "StageDOK": true, "FrozenEndpoints": true}
+	written := map[string]bool{
+		"ScopeOf": true, "EndOfLifeText": true, "StageDOK": true,
+		"StageDLeasedNotStreaming": true, "FrozenEndpoints": true,
+	}
 	root := filepath.Join("..", "..")
 	edgeDir := filepath.Join(root, "internal", "edge")
 	auditorDir := filepath.Join(root, "internal", "auditor")

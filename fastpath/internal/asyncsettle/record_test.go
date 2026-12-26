@@ -930,11 +930,15 @@ func runAuditorOnRecord(t *testing.T, row store.SettleRow, ask *Ask, full []byte
 				if sealed != ask.Settle.Envelope {
 					return auditor.SealedHold{}, false
 				}
+				var rowPayload struct {
+					StageDReason string `json:"stage_d_reason"`
+				}
+				_ = json.Unmarshal([]byte(row.Payload.StringVal), &rowPayload)
 				return auditor.SealedHold{
 					Auth:      leaseAuth,
 					Lease:     ref,
 					Estimate:  row.EstimatedMicrodollars,
-					Stream:    true,
+					Stream:    rowPayload.StageDReason == gwauth.StageDOK,
 					EndOfLife: ask.Settle.Row.EndOfLife,
 					Admission: ask.Settle.Row.Admission,
 				}, true
@@ -1736,6 +1740,10 @@ func TestComposeMarkedRowsV1Compatibility(t *testing.T) {
 			if col.Reservation != nil {
 				resID = *col.Reservation
 			}
+			var markedPayload struct {
+				StageDReason string `json:"stage_d_reason"`
+			}
+			_ = json.Unmarshal([]byte(payload), &markedPayload)
 			s := Settle{
 				AuthorizationID: col.ID,
 				GenerationID:    gwauth.GenerationID(col.ID),
@@ -1747,7 +1755,7 @@ func TestComposeMarkedRowsV1Compatibility(t *testing.T) {
 				Model:           col.Model,
 				Provider:        col.Provider,
 				RouteType:       "chat.completions",
-				Streamed:        true,
+				Streamed:        markedPayload.StageDReason == gwauth.StageDOK,
 				Usage: billingv1.NormalizedUsage{
 					UncachedInputTokens: 40,
 					TotalPromptTokens:   40,
@@ -1780,5 +1788,53 @@ func TestComposeMarkedRowsV1Compatibility(t *testing.T) {
 	}
 	if accepted < 70 || notMarked < 2 || notTickets < 2 {
 		t.Fatalf("unexpected split: accepted=%d notMarked=%d notTickets=%d", accepted, notMarked, notTickets)
+	}
+}
+
+func TestParseOpenMarkedRowLeasedNotStreaming(t *testing.T) {
+	cases := loadCheckedInSettleCases(t)
+	var base *settleCase
+	for i := range cases {
+		if cases[i].Name == "leased_not_streaming_chat" {
+			base = &cases[i]
+			break
+		}
+	}
+	if base == nil {
+		t.Fatal("missing leased_not_streaming_chat vector")
+	}
+	s := base.Settle.toSettle()
+	row := base.Row.toSettleRow(t)
+
+	// Valid leased_not_streaming row with mark "settle" is accepted.
+	ask, reason := Compose(&s, row, "Fixture Provider")
+	if ask == nil || reason != "" {
+		t.Fatalf("leased_not_streaming + settle: got ask=%v reason=%q, want accepted", ask, reason)
+	}
+
+	// leased_not_streaming with second mark "settle,hb" is ReasonNotAsWritten.
+	secondMark := row
+	secondMark.LeaseMark = spanner.NullString{StringVal: marks.SettlesAndHeartbeats, Valid: true}
+	secondMark.Payload = spanner.NullString{
+		StringVal: strings.Replace(row.Payload.StringVal, `"lease_mark":"settle"`, `"lease_mark":"settle,hb"`, 1),
+		Valid:     true,
+	}
+	if gotAsk, gotReason := Compose(&s, secondMark, "Fixture Provider"); gotAsk != nil || gotReason != ReasonNotAsWritten {
+		t.Fatalf("leased_not_streaming + settle,hb: got ask=%v reason=%q, want %q", gotAsk, gotReason, ReasonNotAsWritten)
+	}
+
+	// Plain not_streaming with mark "settle" stays refused as ReasonNotAsWritten.
+	plainNS := row
+	plainNS.Payload = spanner.NullString{
+		StringVal: strings.Replace(
+			row.Payload.StringVal,
+			`"stage_d_reason":"`+gwauth.StageDLeasedNotStreaming+`"`,
+			`"stage_d_reason":"not_streaming"`,
+			1,
+		),
+		Valid: true,
+	}
+	if gotAsk, gotReason := Compose(&s, plainNS, "Fixture Provider"); gotAsk != nil || gotReason != ReasonNotAsWritten {
+		t.Fatalf("not_streaming + settle: got ask=%v reason=%q, want %q", gotAsk, gotReason, ReasonNotAsWritten)
 	}
 }

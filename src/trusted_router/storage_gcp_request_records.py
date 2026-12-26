@@ -29,7 +29,11 @@ from pydantic import TypeAdapter, ValidationError
 
 from trusted_router.client_context import parse_gateway_request_id
 from trusted_router.partner_billing import NATIVE_BATCH_IDEMPOTENCY_PREFIX, partner_billing_mode
-from trusted_router.stage_d import billing_pricing_snapshot, frozen_pricing_text
+from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
+    billing_pricing_snapshot,
+    frozen_pricing_text,
+)
 from trusted_router.storage_codec import fits_a_row
 from trusted_router.storage_gcp_batch_dml import DmlStatement
 from trusted_router.storage_gcp_codec import json_body
@@ -453,8 +457,14 @@ def not_admitted_so(row: GatewayAuthorization) -> list[str]:
     except ValueError:
         partners = True
     held = {
-        "pricing_snapshot": row.stage_d_reason == "ok" and prices is not None
+        "pricing_snapshot": row.stage_d_reason in {"ok", NOT_STREAMING_SNAPSHOT_REASON}
+        and prices is not None
         and frozen_pricing_text(prices) == row.pricing_snapshot,
+        # A non-streaming hold never takes heartbeats or the second mark.
+        "lease_mark": not (
+            row.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+            and row.lease_mark == "settle,hb"
+        ),
         "stage_d_prompt_tokens": prompt is not None and prompt >= 0,
         "stage_d_max_output_tokens": output is not None and output > 0,
         "gateway_request_id": row.gateway_request_id is None

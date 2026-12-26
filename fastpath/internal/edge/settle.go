@@ -574,7 +574,9 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request, pass *passTr
 			e.forwardSettle(w, r, body, nil, pass)
 			return true
 		}
-		if parsed != nil && pol.AnswersSettles(parsed.WorkspaceID) {
+		// The edge answers streams alone. Any other settle is Python's, compared
+		// where its row has a mark (docs/design/fast-admission-not-streaming.md).
+		if parsed != nil && parsed.Streamed && pol.AnswersSettles(parsed.WorkspaceID) {
 			if !marks.HeldBack(parsed.AuthorizationID, marks.StepAnswers) {
 				won, end := s.answer(r.Context(), parsed, pol, snap, admitter)
 				if won != nil {

@@ -19,7 +19,12 @@ from trusted_router.routes.internal.gateway import (
     _stage_d_eligibility_reason,
 )
 from trusted_router.schemas import GatewayAuthorizeRequest
-from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
+from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
+    billing_pricing_snapshot,
+    canonical_pricing_snapshot,
+    endpoint_pricing_document,
+)
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
@@ -549,3 +554,159 @@ def test_stage_d_replay_is_always_ineligible_and_echoes_stored_nonce(
     assert enabled_replay["invocation_nonce"] == "original-invocation"
     assert "candidate_prices" not in enabled_replay
     assert "cap_micro" not in enabled_replay
+
+
+def test_billing_pricing_snapshot_takes_leased_not_streaming_like_ok() -> None:
+    assert NOT_STREAMING_SNAPSHOT_REASON == "leased_not_streaming"
+    _model, endpoint = _credit_candidate()
+    snapshot = canonical_pricing_snapshot(endpoint_pricing_document((endpoint,)))
+    base = GatewayAuthorization(
+        id="gwa-leased-ns",
+        workspace_id="workspace",
+        key_hash="key",
+        model_id=endpoint.model_id,
+        provider=endpoint.provider,
+        usage_type=UsageType.CREDITS,
+        estimated_microdollars=300,
+        endpoint_id=endpoint.id,
+        candidate_endpoint_ids=[endpoint.id],
+        candidate_model_ids=[endpoint.model_id],
+        pricing_snapshot=snapshot,
+        stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
+    )
+    ok_doc = billing_pricing_snapshot(replace(base, stage_d_reason="ok"))
+    ns_doc = billing_pricing_snapshot(base)
+    assert ok_doc is not None and ns_doc == ok_doc
+    for excluded in (
+        {"pricing_snapshot": None},
+        {"usage_type": UsageType.BYOK},
+        {"app_markup_basis_points": 500},
+        {"receipt_fee_basis_points": 1_200},
+        {"custom_model_markup_basis_points": 100},
+        {"custom_model_id": "custom-1"},
+        {"user_provided_model_id": "user-1"},
+        {"additional_cost_reservation_microdollars": 1},
+        {"video_pricing_snapshot": snapshot},
+        {"native_batch_eligible": True},
+        {"stage_d_reason": "not_streaming"},
+    ):
+        assert billing_pricing_snapshot(replace(base, **excluded)) is None, excluded
+
+
+def test_leased_not_streaming_authorize_answer_and_replay_match_not_streaming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, db = make_fake_store(request_record_write_mode="typed")
+    workspace = Workspace(id="stage-d-leased-ns", name="Leased NS", owner_user_id="user-1")
+    store._write_entity("workspace", workspace.id, workspace)
+    store._write_entity("credit", workspace.id, CreditAccount(workspace_id=workspace.id))
+    db.typed.setdefault(CREDIT_BALANCE_TABLE, {})[(workspace.id, 0)] = {
+        "workspace_id": workspace.id,
+        "shard": 0,
+        "total_credits": 1_000_000,
+        "total_usage": 0,
+        "reserved": 0,
+        "source_updated_at": None,
+        "updated_at": None,
+    }
+    _raw, key = store.api_keys.create(
+        workspace_id=workspace.id,
+        name="leased-ns",
+        creator_user_id=workspace.owner_user_id,
+        limit_microdollars=1_000_000,
+    )
+    configure_store(store)
+    monkeypatch.setattr(gateway, "verify_boot_auth", lambda **_kwargs: True)
+
+    model = MODELS["anthropic/claude-haiku-4.5"]
+    endpoint = effective_endpoint(MODEL_ENDPOINTS["anthropic/claude-haiku-4.5@anthropic/prepaid"])
+    snapshot = canonical_pricing_snapshot(endpoint_pricing_document((endpoint,)))
+    leased_ns = GatewayAuthorization(
+        id="gwa-leased-ns-answer",
+        workspace_id=workspace.id,
+        key_hash=key.hash,
+        model_id=model.id,
+        provider=endpoint.provider,
+        usage_type=UsageType.CREDITS,
+        estimated_microdollars=300,
+        endpoint_id=endpoint.id,
+        candidate_endpoint_ids=[endpoint.id],
+        candidate_model_ids=[model.id],
+        pricing_snapshot=snapshot,
+        heartbeat_seq=0,
+        stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
+    )
+    # The reason is the row's alone: the answer says the request's own.
+    reasons = ("not_streaming", "stage_d_disabled", "replayed")
+    for reason in reasons:
+        assert _gateway_stage_d_payload(leased_ns, reason_override=reason) == {
+            "stage_d": {"eligible": False, "reason": reason},
+        }
+
+    settings = Settings(
+        environment="test",
+        stage_d_eligibility_enabled=True,
+        stage_d_pilot_workspace_ids=workspace.id,
+    )
+    for reason in reasons:
+        data = gateway._gateway_authorize_response(
+            authorization=leased_ns,
+            workspace_id=workspace.id,
+            key_hash=key.hash,
+            model=model,
+            endpoint=endpoint,
+            requested_model_id=model.id,
+            model_usage_type=UsageType.CREDITS,
+            limit_usage_type=UsageType.CREDITS,
+            estimate=300,
+            credit_reservation_id="res-1",
+            byok_config=None,
+            region="us-central1",
+            settings=settings,
+            broadcast_destinations=[],
+            endpoint_candidates=[(model, endpoint)],
+            idempotent_replay=reason == "replayed",
+            custom_model=None,
+            stage_d_reason_override=reason,
+        )["data"]
+        assert data["stage_d"] == {"eligible": False, "reason": reason}
+        assert data["candidate_cost_reporting"] is False
+        assert "candidate_prices" not in data
+        assert "cap_micro" not in data
+
+    # A replay of a stored leased_not_streaming row matches a plain not_streaming replay.
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "headers": [(b"x-tr-boot-auth", b"kid=boot-ns,sig=x")],
+        }
+    )
+    body = GatewayAuthorizeRequest(
+        api_key_hash=key.hash,
+        idempotency_key="leased-ns-replay",
+        model="anthropic/claude-haiku-4.5",
+        estimated_input_tokens=100,
+        max_output_tokens=100,
+        stream=False,
+        route_type="chat.completions",
+    )
+    first = gateway._authorize_gateway_sync(request, body, settings)["data"]
+    plain_replay = gateway._authorize_gateway_sync(request, body, settings)["data"]
+    stored = db.gateway_authorizations[first["authorization_id"]]
+    stored_payload = json.loads(stored["payload"])
+    stored_payload["stage_d_reason"] = NOT_STREAMING_SNAPSHOT_REASON
+    stored_payload["pricing_snapshot"] = snapshot
+    stored_payload["heartbeat_seq"] = 0
+    stored["payload"] = json.dumps(stored_payload, sort_keys=True, separators=(",", ":"))
+    stored["pricing_snapshot"] = snapshot
+    stored["heartbeat_seq"] = 0
+
+    ns_replay = gateway._authorize_gateway_sync(request, body, settings)["data"]
+    # `timing` is what each call measured of itself.
+    assert {**ns_replay, "timing": None} == {**plain_replay, "timing": None}
+    assert ns_replay["stage_d"] == {"eligible": False, "reason": "replayed"}
+    assert ns_replay["candidate_cost_reporting"] is False
+    assert "candidate_prices" not in ns_replay
+    assert "cap_micro" not in ns_replay

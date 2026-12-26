@@ -19,6 +19,11 @@ import (
 // heartbeats it, and the row carries its pricing snapshot.
 const StageDOK = "ok"
 
+// StageDLeasedNotStreaming is the reason of a leased request that does not
+// stream and froze its candidates' prices on its row
+// (stage_d.NOT_STREAMING_SNAPSHOT_REASON).
+const StageDLeasedNotStreaming = "leased_not_streaming"
+
 // The pricing document's constants (stage_d.py).
 const (
 	pricingDocumentVersion = int64(1)
