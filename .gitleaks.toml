@@ -37,7 +37,7 @@ targetRules = ["jwt", "generic-api-key"]
 paths = [
   # Go fast-path parity vectors and signed snapshot/policy manifests.
   '''^fastpath/testdata/''',
-  # Async-settlement shadow vectors, written by tests/shadow_v2_fixture_generator.py.
+  # Async-settlement vectors.
   '''^tests/fixtures/async_settlement/''',
   # Speculation protocol vectors, written by tests/fixtures/speculation_v1/_generate.py.
   '''^tests/fixtures/speculation_v1/''',

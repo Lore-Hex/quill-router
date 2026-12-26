@@ -161,8 +161,7 @@
       "title": "qwen3.8-27b",
       "model_type": "chat",
       "input_modalities": [
-        "text",
-        "image"
+        "text"
       ],
       "output_modalities": [
         "text"
@@ -397,6 +396,6 @@
       "cached_input_token_price_per_m": 130000
     }
   ],
-  "generated_at": "2026-12-25T22:46:01Z",
+  "generated_at": "2026-12-26T00:54:57Z",
   "model_count": 13
 }

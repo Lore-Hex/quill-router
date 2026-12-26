@@ -132,3 +132,9 @@ def test_drift_cli_update_then_check(tmp_path, monkeypatch) -> None:
     broken = [_sample(status="error", error_status=500) for _ in range(10)]
     monkeypatch.setattr(cli, "_recent_samples", lambda limit: broken)
     assert cli.main(["--check"]) == 1
+
+
+def test_a_route_that_only_failed_has_no_median_first_token_time() -> None:
+    stats = aggregate([_sample(status="error", ttft=None, error_status=500)])["openai/openai/gpt-5.4-nano"]
+    assert stats.error_rate == 1.0
+    assert stats.p50_ttft_ms is None

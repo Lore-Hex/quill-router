@@ -37,9 +37,7 @@ def test_negotiation_regions_from_environment(monkeypatch, raw, region, allowed)
 @pytest.mark.parametrize('raw', [
     'US-central1', 'us_central1', 'us-central1/a', 'us central1', 'a' * 33, 'é',
 ])
-def test_negotiation_regions_reject_invalid_tokens_like_shadow(raw):
-    with pytest.raises(ValueError, match='invalid async settle shadow region set'):
-        settings(async_settle_shadow_regions=raw)
+def test_negotiation_regions_reject_invalid_tokens(raw):
     with pytest.raises(ValueError, match='invalid async settle negotiation region set'):
         settings(async_settle_negotiation_regions=raw)
 
@@ -51,8 +49,8 @@ def test_negotiation_regions_reject_invalid_tokens_like_shadow(raw):
     (' us-central1,us-west1,us-central1, ', 'us-east4', False),
     ('a' * 32, 'a' * 32, True),
 ])
-def test_negotiation_regions_parse_like_shadow(raw, region, allowed):
-    config = settings(async_settle_negotiation_regions=raw, async_settle_shadow_regions=raw)
+def test_negotiation_regions_parse(raw, region, allowed):
+    config = settings(async_settle_negotiation_regions=raw)
     assert config.async_settle_negotiation_region_allowed(region) is allowed
 
 

@@ -34,7 +34,7 @@ NAMESPACE_USER_MODEL = "user_model"
 # a literal byte string. Anyone who reads this file can still
 # reconstruct the same key (the HKDF inputs are public), but the bytes
 # don't appear verbatim in source. The real defense is the gate in
-# `_wrapping_key()` which refuses this path outside `local`/`test`
+# key_management.py, which refuses this path outside `local`/`test`
 # environments — production MUST set TR_BYOK_KMS_KEY_NAME (preferred)
 # or TR_BYOK_ENVELOPE_KEY_B64.
 def _derive_dev_wrapping_key() -> bytes:
@@ -213,17 +213,6 @@ def byok_cache_key(
         digest.update(part.encode("utf-8"))
         digest.update(b"\x00")
     return "byokcache:v1:" + digest.hexdigest()
-
-
-def _wrapping_key(settings: KeyWrapperSettings) -> bytes:
-    if settings.byok_envelope_key_b64:
-        key = _unb64(settings.byok_envelope_key_b64)
-        if len(key) != 32:
-            raise ValueError("TR_BYOK_ENVELOPE_KEY_B64 must decode to 32 bytes")
-        return key
-    if settings.environment.lower() in {"local", "test"}:
-        return _DEV_WRAPPING_KEY
-    raise ValueError("TR_BYOK_ENVELOPE_KEY_B64 is required outside local/test")
 
 
 def _wrap_dek(
