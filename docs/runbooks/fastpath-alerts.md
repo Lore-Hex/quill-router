@@ -71,7 +71,7 @@ policy opens an incident at `WARNING` and notifies no one:
   reference hundredth) disagreed with Python's or the front door's answer. See
   [Edge heartbeat differences (`heartbeat_differs`)](#edge-heartbeat-differences-heartbeat_differs).
 - **TR Fast path: no settle compared** and **TR Fast path: no heartbeat
-  compared**, when for about two hours Monitoring has had no point of a node's
+  compared**, when for about twelve hours Monitoring has had no point of a node's
   minute line that counts one compared, the same or not (metrics
   `logging.googleapis.com/user/fastpath_settle_compared` and
   `fastpath_heartbeat_compared`, absent): without a comparison there is no
@@ -602,13 +602,13 @@ stop").
 
 **TR Fast path: no settle compared** or **no heartbeat compared**. The edge
 counts a settle or a heartbeat that it compared as `same` or `differs` among the
-`ends` of its minute line, and for about two hours Monitoring has had no point of
+`ends` of its minute line, and for about twelve hours Monitoring has had no point of
 such a line. Read the lines of the route that the mail names (`heartbeats` in the place of
 `settles` for a heartbeat), one a minute from each node:
 
 ```bash
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: "' \
-  --project=quill-cloud-proxy --freshness=3h \
+  --project=quill-cloud-proxy --freshness=13h \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
 
@@ -619,7 +619,9 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 - Lines with `arrived=0`: the edge took none in to compare. See a settle line's
   `wires`, the route's weight in the live URL map and the backend's health.
 - Lines that arrive and end otherwise: their `ends` and `reasons` say why
-  (`fastpath/internal/edge/settle.go`, `heartbeat.go`).
+  (`fastpath/internal/edge/settle.go`, `heartbeat.go`). Where the edge answers
+  for a workspace itself, it compares a hundredth of that workspace's and the
+  rest end `answered`.
 
 No gate and no size is read as met over a time in which nothing was compared.
 
