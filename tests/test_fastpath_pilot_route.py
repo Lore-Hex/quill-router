@@ -6,6 +6,7 @@ records; everything else, and every answer but `admitted`, is today's path."""
 from __future__ import annotations
 
 import base64
+import dataclasses
 import datetime as dt
 import json
 from types import SimpleNamespace
@@ -1456,6 +1457,36 @@ def test_not_streaming_freezes_prices_on_leased_row_without_changing_answer(
     assert parse_pricing_snapshot(row.pricing_snapshot)["candidates"]
     assert row.heartbeat_seq == 0
     assert row.lease_mark == "settle"
+
+
+def test_not_streaming_freezes_the_price_of_the_admissions_own_moment(
+    door: _Door, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A price can depend on the hour or on a date: the row keeps the one of
+    the admission's time, not the catalog's plain one."""
+    from trusted_router.stage_d import parse_pricing_snapshot
+
+    store, _database, key = _seed_with_lease()
+    door.answers["/v1/authorize"] = ADMIT_WITH_LEASE
+    asked: dict[Any, int] = {}
+    plain = gateway.effective_endpoint
+
+    def of_the_hour(endpoint: Any, *, at: Any) -> Any:
+        priced = plain(endpoint, at=at)
+        price = priced.prompt_price_microdollars_per_million_tokens + 123_000
+        asked[at] = price
+        return dataclasses.replace(priced, prompt_price_microdollars_per_million_tokens=price)
+
+    monkeypatch.setattr(gateway, "effective_endpoint", of_the_hour)
+    data = gateway._authorize_gateway_sync(
+        _request(), _body(key.hash), _not_streaming_pilot(fastpath_not_streaming_percent=100),
+    )["data"]
+    row = store.get_gateway_authorization(data["authorization_id"])
+    assert row is not None and row.pricing_snapshot is not None
+    (candidate,) = parse_pricing_snapshot(row.pricing_snapshot)["candidates"]
+    ((at, price),) = asked.items()
+    assert candidate["rates"]["input_micro_per_million"] == price
+    assert dt.datetime.fromisoformat(row.created_at.replace("Z", "+00:00")) == at
 
 
 def test_not_streaming_preserves_stage_d_disabled_answer_and_still_freezes_row(

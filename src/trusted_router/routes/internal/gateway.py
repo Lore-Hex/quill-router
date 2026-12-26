@@ -2283,7 +2283,6 @@ def _authorize_gateway_sync_impl(
         fastpath_reservation_id = (
             fastpath_marks.new_reservation_id()
             if settings.fastpath_marks_settles_of(workspace.id)
-            or settings.fastpath_freezes_not_streaming_of(workspace.id)
             else None
         )
         try:
