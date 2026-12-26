@@ -720,6 +720,7 @@ class FrontDoorClient:
                 answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json, budget, unpublished)
             except Exception:  # noqa: BLE001 - a front door call must not fail the request
                 logger.exception("fastpath %s failed", path)
+                answer[0] = unpublished[-1] if unpublished else None
             finally:
                 # The permit comes back before the caller is woken: a
                 # caller that calls again at once (a heartbeat's resend) must

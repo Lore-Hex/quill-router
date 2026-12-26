@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import ipaddress
 import json
 import re
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from pathlib import Path
@@ -245,6 +246,28 @@ def test_the_first_cells_front_doors_are_asked_and_in_turn(cells: tuple[str, ...
         transport=httpx.MockTransport(admits), cells=[ipaddress.IPv4Network(cell) for cell in cells])
     assert [_authorize(client) for _ in range(5)] == [False, True, True, True, True]
     assert seen == asked
+
+
+BEAT_DIGEST = bytes(range(32))
+
+
+@pytest.mark.parametrize(("path", "ask"), [
+    ("/v1/settle", lambda client: client.settle(envelope="sealed", charge=1, full=b"{}", money={})),
+    ("/v1/refund", lambda client: client.refund(envelope="sealed", money={})),
+    ("/v1/heartbeat", lambda client: client.heartbeat(
+        envelope="sealed", seq=1, digest=BEAT_DIGEST, usage=0, running=0, basis=None)),
+    ("/v1/heartbeat", lambda client: client.check_heartbeat(envelope="sealed", seq=1, digest=BEAT_DIGEST, usage=0)),
+    ("/v1/disposition", lambda client: client.disposition(envelope="sealed")),
+], ids=["settle", "refund", "heartbeat", "check_heartbeat", "disposition"])
+def test_no_call_goes_to_a_cell_that_is_not_listed(path: str, ask: Callable[[fd.FrontDoorClient], Any]) -> None:
+    """Whatever the call, and with the cell on trial first among the members."""
+    # No front door's own answer to the call: what is asked is what matters here.
+    doors = {address: _Door(status_code=500, raw=b"no") for address in ("10.2.0.1:8080", "10.1.0.1:8080")}
+    client = _client(doors, cells=(HERE,))
+    with contextlib.suppress(fd.FrontDoorUnavailable):
+        ask(client)
+    assert {called for called, _body in doors["10.1.0.1:8080"].seen} == {path}
+    assert doors["10.2.0.1:8080"].seen == []
 
 
 def test_a_member_is_of_the_cell_that_the_nodes_take_it_for() -> None:
@@ -819,36 +842,63 @@ def test_a_settle_that_no_front_door_could_publish_is_failed(second: str) -> Non
         assert doors["10.0.0.3:8080"].seen == [], "a call has two tries"
 
 
-@pytest.mark.parametrize("second", ["late", "hangs"])
-def test_a_settle_that_no_other_front_door_answers_in_time_is_failed(
-    monkeypatch: pytest.MonkeyPatch, second: str,
+@pytest.mark.parametrize(("second", "status", "failures"), [
+    # In the last moment of the budget that the call began with, and the first after it.
+    ("on time", "won", 0), ("late", "failed", 3), ("hangs", "failed", 3),
+])
+def test_the_other_front_door_has_what_is_left_of_the_settles_budget(
+    monkeypatch: pytest.MonkeyPatch, second: str, status: str, failures: int,
 ) -> None:
-    """The second one's answer comes once the caller's budget is spent, or after
-    the caller has gone. What the first said is what the caller gets."""
+    """Its answer counts, for the caller and for its breaker, only if it comes
+    before the budget is spent that the first one had its part of. Otherwise what
+    the first said is what the caller gets."""
     clock, asked, entered, gate = [0.0], [], threading.Event(), threading.Event()
+    first_took, left = HANG_GUARD_SECONDS / 4, []
 
     def answered(request: httpx.Request) -> httpx.Response:
         asked.append(request.url.netloc.decode())
+        left.append(request.extensions["timeout"]["read"])
         if len(asked) == 1:
+            clock[0] = first_took
             return httpx.Response(200, json=UNPUBLISHED)
         entered.set()
         if second == "hangs":
             assert gate.wait(HANG_GUARD_SECONDS)
-        clock[0] = HANG_GUARD_SECONDS
+        clock[0] = HANG_GUARD_SECONDS - (first_took / 2 if second == "on time" else 0)
         return httpx.Response(200, json=SETTLE_WON)
 
     client = fd.FrontDoorClient(
         lambda _b: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=HANG_GUARD_SECONDS,
         clock=lambda: clock[0], transport=httpx.MockTransport(answered))
+    client._breakers["10.0.0.2:8080"] = fd._Breaker(failures=3)
     if second == "hangs":
         _gives_up_once(monkeypatch, entered)
     try:
-        assert _settle(client).status == fd.FAILED
+        assert _settle(client).status == status
         assert asked == ["10.0.0.1:8080", "10.0.0.2:8080"]
-        assert [client._breakers[address].failures for address in asked] == [1, 0]
+        assert left == [HANG_GUARD_SECONDS, HANG_GUARD_SECONDS - first_took]
     finally:
         gate.set()
+    # Once the worker has ended, and so has said what it had to say of either.
     _every_permit_comes_back(client)
+    assert [client._breakers[address].failures for address in asked] == [1, failures]
+
+
+def test_what_goes_wrong_with_the_other_front_door_leaves_the_first_ones_answer(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    doors = {"10.0.0.1:8080": _Door({"/v1/settle": UNPUBLISHED}), "10.0.0.2:8080": _Door({"/v1/settle": SETTLE_WON})}
+    client, read = _client(doors), fd._strict_json
+
+    def reads(content: bytes) -> Any:
+        if json.loads(content) == SETTLE_WON:
+            raise RecursionError
+        return read(content)
+
+    monkeypatch.setattr(fd, "_strict_json", reads)
+    assert _settle(client).status == fd.FAILED
+    assert [len(door.seen) for door in doors.values()] == [1, 1]
+    assert "fastpath /v1/settle failed" in caplog.text
 
 
 @pytest.mark.parametrize("said", [{}, {"Unpublished": False}], ids=["left out", "false"])

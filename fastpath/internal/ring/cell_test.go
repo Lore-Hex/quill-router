@@ -43,6 +43,7 @@ func TestACellSeesItsOwnMembersAlone(t *testing.T) {
 	if len(want) == 0 || len(want) == len(cases.Members) {
 		t.Fatalf("%d of the %d cases are within", len(want), len(cases.Members))
 	}
+	slices.Sort(want)
 	all, at, err := f.Members(ctx)
 	if err != nil {
 		t.Fatal(err)
