@@ -52,9 +52,12 @@ def test_choose_catalog_is_compact_endpoint_scoped_and_cached(client: TestClient
     assert response.headers["cache-control"] == (
         "public, max-age=15, s-maxage=300, stale-while-revalidate=86400"
     )
-    assert len(response.content) < 150_000
 
     payload = response.json()
+    # Compact per route, about 513 bytes in December 2026: a limit on the whole
+    # file fails for each provider we add, not for a route that grew.
+    routes = sum(len(model["endpoints"]) for model in payload["models"])
+    assert len(response.content) < 560 * routes
     from trusted_router.homepage import public_catalog_claim
 
     assert payload["catalog_breadth_label"] == public_catalog_claim()

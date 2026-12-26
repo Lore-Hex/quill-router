@@ -383,6 +383,25 @@ KEV_NATIVE = "Kev-4B"
 NEAR_SAGE2 = "levanto/sage2"
 # QCP #1335 (5979cd74): NEAR System One is deployed only on the GCP fleet.
 NEAR_SAGE2_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+SUBQ_SNAP_NATIVE = "subq-snap-1.3"
+SUBQ_SNAP_1_3 = f"subquadratic/{SUBQ_SNAP_NATIVE}"
+SUBQ_MODELS = {
+    "subq-savant-1.4": "subquadratic/subq-savant-1.4",
+    "subq-savant-1.5": "subquadratic/subq-savant-1.5",
+    SUBQ_SNAP_NATIVE: SUBQ_SNAP_1_3,
+}
+RIVER_MODELS = {
+    "GLM-5.3": "z-ai/glm-5.3",
+    "zai-org/GLM-5.3-Flash": "z-ai/glm-5.3-flash",
+    "Qwen/Qwen3.8-27B-FP8": "qwen/qwen3.8-27b",
+    "Qwen/Qwen4-35B-A3B-FP8": "qwen/qwen4-35b-a3b",
+    "deepseek-ai/DeepSeek-V4.1-Flash": "deepseek/deepseek-v4.1-flash",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": DEEPSEEK_FLASH_1214,
+    "moonshotai/Kimi-K3": "moonshotai/kimi-k3",
+    "moonshotai/Kimi-K3.1-Pro": "moonshotai/kimi-k3.1-pro",
+    "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4": "nvidia/nemotron-3.5-super-vl",
+}
 FIREWORKS_NATIVE_PROTOCOLS = {
     "qwen/qwen3-embedding-8b": ("accounts/fireworks/models/qwen3-embedding-8b", "embeddings"),
     "fireworks/qwen3-reranker-8b": ("accounts/fireworks/models/qwen3-reranker-8b", "rerank"),
@@ -400,6 +419,7 @@ SYSTEM_ONE_ROUTES = {
     **{mid: ("tinfoil", mid.removeprefix("tinfoil/")) for mid in TINFOIL_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
     NEAR_SAGE2: ("near-ai", NEAR_SAGE2),
+    SUBQ_SNAP_1_3: ("subquadratic", SUBQ_SNAP_NATIVE),
 }
 COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "command-r-plus-08-2024"})
 DEEPINFRA_TTS_NATIVE = {
@@ -529,7 +549,8 @@ _PHALA_GLM_DISPATCH = frozenset({
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
     for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research",
-                 "hetzner", "lithosai", "onton", "stealth", "general-reasoning")
+                 "hetzner", "lithosai", "onton", "stealth", "general-reasoning",
+                 "river", "subquadratic")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
@@ -645,6 +666,10 @@ def provider_model_operator_held(
             return True
     if provider_slug == "general-reasoning":
         return model_id != RELIC_MODEL or native_id != RELIC_NATIVE
+    if provider_slug == "river":
+        return RIVER_MODELS.get(native_id) != model_id
+    if provider_slug == "subquadratic":
+        return SUBQ_MODELS.get(native_id) != model_id
     if provider_slug == "stealth":
         return model_id != STEALTH_ELIZA_QUARK or native_id != STEALTH_ELIZA_QUARK
     if provider_slug == "onton":

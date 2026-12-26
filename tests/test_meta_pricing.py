@@ -88,6 +88,40 @@ def test_model_pricing_changes_fail_closed(old: str, new: str) -> None:
         meta._parse_prices(model_pricing_html().replace(old, new))
 
 
+def standard_only_html() -> str:
+    """The page since Contributor mode left the Model API (December 2026)."""
+    return """<h2>Pricing modes</h2><h3>Contributor mode is no longer available on Model API</h3>
+    <p>muse-spark-1.3-contributor was removed.</p><h2>Model pricing</h2>
+    <h3>Muse Wonder</h3><p>muse-wonder-1.0</p>
+    <table><tr><th>Usage</th><th>Standard mode (per 1M tokens)</th></tr>
+    <tr><td>Cached input</td><td>$0.20</td></tr>
+    <tr><td>Input</td><td>$4.00</td></tr><tr><td>Output</td><td>$20.00</td></tr></table>
+    <h3>Muse Spark</h3><p>muse-spark-1.3, muse-spark-1.2, muse-spark-1.1</p>
+    <table><tr><th>Usage</th><th>Standard mode (per 1M tokens)</th></tr>
+    <tr><td>Cached input</td><td>$0.15</td></tr>
+    <tr><td>Input</td><td>$1.25</td></tr><tr><td>Output</td><td>$4.25</td></tr></table>"""
+
+
+def test_tables_without_the_contributor_column_keep_the_standard_rates() -> None:
+    prices = meta._parse_prices(standard_only_html())
+    assert prices.pop("meta/muse-wonder").tiers == [meta.PriceTier(None, 4_000_000, 20_000_000, 200_000)]
+    assert prices == meta._parse_prices(pricing_html())
+
+
+@pytest.mark.parametrize("column", [
+    "Contributor mode (per 1M tokens)", "Batch mode (per 1M tokens)", "Standard mode (per token)",
+])
+def test_a_lone_column_that_is_not_the_standard_rate_fails_closed(column: str) -> None:
+    with pytest.raises(RuntimeError):
+        meta._parse_prices(standard_only_html().replace("Standard mode (per 1M tokens)", column))
+
+
+def test_an_unknown_second_column_fails_closed() -> None:
+    html = model_pricing_html().replace("Contributor mode (per 1M tokens)", "Batch mode (per 1M tokens)")
+    with pytest.raises(RuntimeError):
+        meta._parse_prices(html)
+
+
 def test_duplicate_model_pricing_fails_closed() -> None:
     with pytest.raises(RuntimeError):
         meta._parse_prices(model_pricing_html() * 2)

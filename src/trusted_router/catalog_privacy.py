@@ -181,9 +181,10 @@ def _endpoint_privacy_override(
         endpoint.provider, endpoint.model_id, endpoint.upstream_id, endpoint.usage_type,
     )
     if retention is not None and not retention.permits_strict_zdr:
+        no_store = retention.permits_no_store
         return ModelProviderPrivacyOverride(
-            privacy_tier=PRIVACY_TIER_STANDARD,
-            stores_content=True,
+            privacy_tier=PRIVACY_TIER_NO_STORE if no_store else PRIVACY_TIER_STANDARD,
+            stores_content=not no_store,
             provider_zero_data_retention=False,
             provider_policy=retention.detail,
             provider_policy_url=retention.source_url,
