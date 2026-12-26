@@ -39,8 +39,10 @@ policy opens an incident at `WARNING` and notifies no one:
   on its leases' ordered records while the others go on, or every member
   stuck.
 - **TR Fast path: auditor acknowledges nothing**, when messages wait on
-  the auditor's subscription for five minutes and not one is acknowledged
-  in that time: the whole subscription has stopped.
+  the auditor's subscription at every reading of the last five minutes and
+  not one is acknowledged in that time: the whole subscription has stopped.
+  After a gap in the metric one reading is enough, so look at the
+  subscription's age before anything else.
 - **TR Fast path: fleet_audit_stale, no summary**, when no node has
   written the fleet audit's line (each pass's start, its progress every 30
   minutes, its summary) for 90 minutes (a log-based
@@ -1023,13 +1025,25 @@ nodes run.
 1. Read the lease. The alert has its id alone, and this finds the rest:
 
    ```bash
-   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low --timeout=15s --sql="SELECT workspace_id, state, gap_seq, applied_seq, boundary_seq, granted_at, CURRENT_TIMESTAMP() AS now FROM tr_lease@{FORCE_INDEX=tr_lease_by_id} WHERE lease_id='LEASE'"
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low --timeout=15s --sql="SELECT workspace_id, region, state, gap_seq, applied_seq, boundary_seq, granted_at, CURRENT_TIMESTAMP() AS now FROM tr_lease@{FORCE_INDEX=tr_lease_by_id} WHERE lease_id='LEASE'"
    ```
 
    If it was granted 25 days ago or more, make the reads of step 5 now, before
    anything else, with FROM the grant and TO now, and keep all that they print:
    its first days are the next that the logs drop. Step 5 then needs only the
    time since.
+
+   Each region has a settle log and an archive of its own. Give step 5's shell
+   the lease's `region` and the names that go with it:
+
+   ```bash
+   REGION=us-central1
+   case "$REGION" in
+     us-central1) TOPIC=settle-log ARCHIVE=settle-log-archive BUCKET=tr-fastpath-archive-settle-log-quill-cloud-proxy ;;
+     us-east4) TOPIC=settle-log-us-east4 ARCHIVE=settle-log-archive-us-east4 BUCKET=tr-fp-settle-log-us-east4-quill-cloud-proxy ;;
+     *) echo "no names for $REGION: stop"; unset TOPIC ARCHIVE BUCKET ;;
+   esac
+   ```
 2. Turn the workspace off, and wait until `fastpathctl -database "$DB" status
    WORKSPACE` counts no open lease. It names none, so wait for all of them. The
    ticker drains a lease some minutes after its expiry. An owner that still
@@ -1046,17 +1060,18 @@ nodes run.
    that it prints. Establish both before you type `yes`. FROM is the grant that
    it printed, and TO the sample.
    - **Nobody changed the settle log's topic or its archive subscription.** Its
-     settings are still those of `infra/fastpath.tf`. The first command prints
+     settings are still those of `infra/fastpath.tf` (us-east4's are in
+     `infra/fastpath_second_region.tf`). The first command prints
      the bucket, `maxDuration: 60s`, a retention of 31 days (2678400s), `ACTIVE`
      and the topic, and neither prints a filter, a transform, a schema or a
      dead-letter policy:
 
      ```bash
-     gcloud pubsub subscriptions describe settle-log-archive --project=quill-cloud-proxy --format='yaml(state,topic,messageRetentionDuration,filter,messageTransforms,deadLetterPolicy,cloudStorageConfig)'
+     gcloud pubsub subscriptions describe "${ARCHIVE:?}" --project=quill-cloud-proxy --format='yaml(state,topic,messageRetentionDuration,filter,messageTransforms,deadLetterPolicy,cloudStorageConfig)'
      ```
 
      ```bash
-     gcloud pubsub topics describe settle-log --project=quill-cloud-proxy --format='yaml(messageTransforms,schemaSettings)'
+     gcloud pubsub topics describe "${TOPIC:?}" --project=quill-cloud-proxy --format='yaml(messageTransforms,schemaSettings)'
      ```
 
      Two records that do not depend on each other have each change and each seek:
@@ -1068,23 +1083,23 @@ nodes run.
      it prints a time after the first one's:
 
      ```bash
-     gcloud pubsub topics get-iam-policy settle-log --project=quill-cloud-proxy
+     gcloud pubsub topics get-iam-policy "${TOPIC:?}" --project=quill-cloud-proxy
      ```
 
      ```bash
-     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log"' --project=quill-cloud-proxy --freshness=1h --limit=1 --format='value(timestamp,protoPayload.methodName)'
+     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName="projects/quill-cloud-proxy/topics/'"${TOPIC:?}"'"' --project=quill-cloud-proxy --freshness=1h --limit=1 --format='value(timestamp,protoPayload.methodName)'
      ```
 
      Wait ten minutes more. Then the logs must print nothing:
 
      ```bash
-     gcloud logging read 'logName:"cloudaudit.googleapis.com" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log" AND NOT protoPayload.methodName:("Get" OR "List" OR "IamPolicy") AND timestamp>="FROM" AND timestamp<="TO"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
+     gcloud logging read 'logName:"cloudaudit.googleapis.com" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName=("projects/quill-cloud-proxy/topics/'"${TOPIC:?}"'" OR "projects/quill-cloud-proxy/subscriptions/'"${ARCHIVE:?}"'") AND NOT protoPayload.methodName:("Get" OR "List" OR "IamPolicy") AND timestamp>="FROM" AND timestamp<="TO"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
      ```
 
      and the metrics nothing but their three names:
 
      ```bash
-     for M in 'subscription/seek_request_count subscription_id="settle-log-archive"' 'subscription/config_updates_count subscription_id="settle-log-archive"' 'topic/config_updates_count topic_id="settle-log"'; do
+     for M in "subscription/seek_request_count subscription_id=\"${ARCHIVE:?}\"" "subscription/config_updates_count subscription_id=\"${ARCHIVE:?}\"" "topic/config_updates_count topic_id=\"${TOPIC:?}\""; do
        echo "${M%% *}:"
        curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
          --data-urlencode "filter=metric.type=\"pubsub.googleapis.com/${M%% *}\" AND resource.labels.${M#* }" \
@@ -1099,19 +1114,19 @@ nodes run.
      Logging, Cloud Monitoring or Pub/Sub that is not over: an empty answer proves
      nothing then. Run the refill again when it is.
    - **Nobody deleted or replaced an object of the archive.** The bucket refuses
-     both for an object's first 35 days (`retention_policy` in
-     `infra/fastpath.tf`), so what is left to ask is whether it did so for all of
+     both for an object's first 35 days (`retention_policy` in the
+     same file), so what is left to ask is whether it did so for all of
      that time. The first of these gives the rule and since when it holds, which
      has to be 35 days (3024000 seconds) and before the grant, and no
      `versioning_enabled`, with which a delete would go through and leave an old
      version. The second prints nothing if nobody changed the bucket since:
 
      ```bash
-     gcloud storage buckets describe gs://tr-fastpath-archive-settle-log-quill-cloud-proxy --format='yaml(retention_policy,versioning_enabled)'
+     gcloud storage buckets describe "gs://${BUCKET:?}" --format='yaml(retention_policy,versioning_enabled)'
      ```
 
      ```bash
-     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Factivity" AND protoPayload.methodName:("storage.buckets.update" OR "storage.buckets.delete" OR "storage.buckets.create") AND protoPayload.resourceName:"tr-fastpath-archive-settle-log" AND timestamp>="FROM"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
+     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Factivity" AND protoPayload.methodName:("storage.buckets.update" OR "storage.buckets.delete" OR "storage.buckets.create") AND protoPayload.resourceName="projects/_/buckets/'"${BUCKET:?}"'" AND timestamp>="FROM"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
      ```
 
    If you cannot establish either, type anything else. Nothing is written, and
@@ -1145,7 +1160,11 @@ nodes run.
 
 ## Subscription lag
 
-The incident's resource names the subscription:
+The incident's resource names the subscription. One of us-east4 has the same
+name with `-us-east4` at its end, and so do its topics. Its archives are the
+buckets `tr-fp-settle-log-us-east4-quill-cloud-proxy` and
+`tr-fp-records-us-east4-quill-cloud-proxy`. In the commands of this section and
+of the next two, put those names for such an incident.
 
 - `stager`: full records are not being staged, which can delay pending work
   for packs with a `settle` or `reap` winner waiting on a staged body
@@ -1853,7 +1872,8 @@ curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
 ```
 
 Four lines, one per subscription, show the filter selects them all (seen
-2026-10-16, each at zero).
+2026-10-16, each at zero). us-east4's four, with `-us-east4` at the end of each
+name, are asked the same way.
 
 Verifying the deployed 31-day retentions (`records`, `stager`,
 `records-archive`) and the deployed one-hour and seven-day alert policies in

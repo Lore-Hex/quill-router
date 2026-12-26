@@ -390,8 +390,9 @@ resource "google_monitoring_alert_policy" "fastpath_auditor_no_acks" {
   combiner     = "OR"
   severity     = "ERROR"
 
-  # Messages waiting on the auditor subscription the whole of five minutes
-  # while not one was acknowledged: the subscription has stopped, not slowed.
+  # Messages waiting at every reading of the last five minutes and not one
+  # acknowledged: the subscription has stopped, not slowed. After a gap in the
+  # metric one reading is enough, so a page can come early.
   # The ack count can be absent rather than zero when nothing is acked, so
   # the query keeps the waiting series unless a nonzero ack rate matches
   # it, which a threshold condition cannot say. It is a policy of its own,

@@ -1,7 +1,7 @@
 # The fast path when a region is lost
 
-Status: the nodes, the settle log and the archives are in us-central1 alone, and
-nothing of part two runs. Section 9 lists the steps; the code of its step 5 comes
+Status: the nodes are in us-central1 alone, and nothing of part two runs. An empty
+settle log and empty archives for us-east4 are in `infra/fastpath_second_region.tf`. Section 9 lists the steps; the code of its step 5 comes
 in pieces that change nothing for one region.
 
 This builds on section 4 of

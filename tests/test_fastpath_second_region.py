@@ -3,6 +3,7 @@ subscriptions, archives and release bucket are the first region's
 (infra/fastpath.tf) but for the region and the names, which are the code's."""
 
 import re
+import subprocess
 from pathlib import Path
 
 from tests.test_fastpath_p1 import _active_terraform
@@ -11,37 +12,86 @@ ROOT = Path(__file__).resolve().parents[1]
 FIRST = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
 SECOND = _active_terraform((ROOT / "infra" / "fastpath_second_region.tf").read_text(encoding="utf-8"))
 RULE = (ROOT / "fastpath" / "internal" / "settlelog" / "settlelog.go").read_text(encoding="utf-8")
+RUNBOOK = (ROOT / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
 PROJECT = "quill-cloud-proxy"
+BLOCK = re.compile(r"^(\S[^\n]*?) *\{\n(.*?)^\}$", re.M | re.S)
+
+# Every block of the second region's file, and the lines in which it is not
+# like the first region's: what it is called, what it is of, and how many.
+TOPICS, READERS = "google_pubsub_topic.fastpath_second", "google_pubsub_subscription.fastpath_second"
+ARCHIVES, RELEASES = "google_storage_bucket.fastpath_second_archive", "google_storage_bucket.fastpath_second_releases"
+GRANT, OF_TOPIC, OF_READER = ("google_storage_bucket_iam_member", "google_pubsub_topic_iam_member",
+                             "google_pubsub_subscription_iam_member")
+OWN = {
+    "google_pubsub_topic.fastpath_second": [
+        'for_each = { "settle-log" = "604800s" "records" = "2678400s" }',
+        'name = "${each.key}-${local.fastpath_second_region}"'],
+    "google_pubsub_subscription.fastpath_second": [
+        'for_each = { "auditor" = { topic = "settle-log", ordered = true } "stager" = { topic = "records", ordered = false } }',
+        'name = "${each.key}-${local.fastpath_second_region}"', f"topic = {TOPICS}[each.value.topic].id"],
+    "google_storage_bucket.fastpath_second_archive": [
+        f"for_each = {TOPICS}", 'name = "tr-fp-${each.value.name}-${local.gcp_project_id}"'],
+    f"{GRANT}.fastpath_second_archive_writer": [f"for_each = {ARCHIVES}", "bucket = each.value.name"],
+    f"{GRANT}.fastpath_second_archive_bucket_reader": [f"for_each = {ARCHIVES}", "bucket = each.value.name"],
+    f"{GRANT}.fastpath_second_settle_log_archive_reader": [f'bucket = {ARCHIVES}["settle-log"].name'],
+    "google_pubsub_subscription.fastpath_second_archive": [
+        f"for_each = {TOPICS}", 'name = "${each.key}-archive-${local.fastpath_second_region}"', "topic = each.value.id",
+        f"bucket = {ARCHIVES}[each.key].name",
+        # Google makes the subscription only once its own account can write there.
+        f"depends_on = [ {GRANT}.fastpath_second_archive_writer, {GRANT}.fastpath_second_archive_bucket_reader, ]"],
+    f"{OF_TOPIC}.fastpath_second_publisher": [f"for_each = {TOPICS}", "topic = each.value.name"],
+    f"{OF_READER}.fastpath_second_subscriber": [f"for_each = {READERS}", "subscription = each.value.name"],
+    f"{OF_READER}.fastpath_second_subscription_viewer": [f"for_each = {READERS}", "subscription = each.value.name"],
+    "google_storage_bucket.fastpath_second_releases": [
+        'name = "tr-fp-releases-${local.fastpath_second_region}-${local.gcp_project_id}"'],
+    f"{GRANT}.fastpath_second_releases_writer": [f"bucket = {RELEASES}.name"],
+    f"{GRANT}.fastpath_second_releases_reader": [f"bucket = {RELEASES}.name"],
+}
 
 
-def _block(tf: str, kind: str, name: str) -> str:
-    start = tf.index(f'resource "{kind}" "{name}" {{\n')
-    return tf[start:tf.index("\n}\n", start)]
+def _split(tf: str, resource: str) -> tuple[list[str], list[str]]:
+    """A resource's own lines, as OWN has them, and all its others."""
+    kind, name = resource.split(".")
+    (body,) = [body for header, body in BLOCK.findall(tf) if header == f'resource "{kind}" "{name}"']
+    # A list or map over several lines is one setting.
+    body = re.sub(r"^  \w+ = (?:\{\n.*?^  \}|\[\n.*?^  \])$", lambda m: " ".join(m[0].split()), body, flags=re.M | re.S)
+    lines = [" ".join(line.split()) for line in body.splitlines() if line.strip()]
+    own = [line for line in lines if re.match(r"(for_each|name|topic|bucket|subscription|depends_on) = ", line)
+           and line != "for_each = each.key == \"settle-log\" ? [1] : []"]  # The retention rule's, inside.
+    return own, [line for line in lines if line not in own]
 
 
-def _said(tf: str, kind: str, name: str, **values: str) -> list[str]:
-    """What a resource's block says, one setting a line, but for its name and
-    what it is of, with each.* and the region's local given their values."""
-    block = _block(tf, kind, name)
-    block = re.sub(r"^  for_each = (\{\n.*?^  \}|.*?)\n", "", block, flags=re.M | re.S)
-    lines = [re.sub(r"\s+", " ", line).strip() for line in block.splitlines()[1:]]
+def _said(tf: str, resource: str, **values: str) -> list[str]:
+    """What a resource says besides, each.* and the second region's local given their values."""
+    lines = _split(tf, resource)[1]
     for expression, value in {"local.fastpath_second_region": "local.fastpath_region", **values}.items():
         lines = [line.replace(expression, value) for line in lines]
-    return [line for line in lines if line and not re.match(r"(name|topic|bucket|subscription|depends_on) = ", line)]
+    return lines
 
 
-def _name(kind: str, resource: str, **values: str) -> str:
-    (name,) = re.findall(r'^  name +(?:= )"(.+)"$', _block(SECOND, kind, resource), re.M)
+def _name(resource: str, **values: str) -> str:
+    (name,) = [line for line in OWN[resource] if line.startswith("name = ")]
+    name = name.removeprefix('name = "').removesuffix('"')
     for expression, value in {"local.fastpath_second_region": "us-east4", "local.gcp_project_id": PROJECT, **values}.items():
         name = name.replace("${" + expression + "}", value)
     assert "$" not in name, name
     return name
 
 
+def test_the_file_holds_these_resources_and_nothing_else() -> None:
+    assert not BLOCK.sub("", SECOND).strip()
+    headers = [header for header, _ in BLOCK.findall(SECOND)]
+    assert sorted(headers) == sorted(["locals", *('resource "{}" "{}"'.format(*name.split(".")) for name in OWN)])
+    assert [" ".join(body.split()) for header, body in BLOCK.findall(SECOND) if header == "locals"] == [
+        'fastpath_second_region = "us-east4"']
+    # The first region is named nowhere: _said takes one region's local for the other's.
+    assert "local.fastpath_region" not in SECOND and "us-central1" not in SECOND
+    assert {name: _split(SECOND, name)[0] for name in OWN} == OWN
+
+
 def test_the_names_are_the_ones_that_the_code_gives_the_region() -> None:
-    assert re.search(r'^  fastpath_second_region = "us-east4"$', SECOND, re.M)
-    topic = {key: _name("google_pubsub_topic", "fastpath_second", **{"each.key": key}) for key in ("settle-log", "records")}
-    reader = {key: _name("google_pubsub_subscription", "fastpath_second", **{"each.key": key}) for key in ("auditor", "stager")}
+    topic = {key: _name(TOPICS, **{"each.key": key}) for key in ("settle-log", "records")}
+    reader = {key: _name(READERS, **{"each.key": key}) for key in ("auditor", "stager")}
     # settlelog.Names and settlelog.Archive, for a region that is not the first.
     assert 'return []string{"settle-log" + end, "records" + end}, []string{"auditor" + end, "stager" + end}\n' in RULE
     assert topic == {"settle-log": "settle-log-us-east4", "records": "records-us-east4"}
@@ -49,82 +99,70 @@ def test_the_names_are_the_ones_that_the_code_gives_the_region() -> None:
     assert ('return "settle-log-archive" + nameEnd(region), "tr-fp-settle-log" + nameEnd(region) + "-" + project\n'
             in RULE) and '\treturn "-" + region\n' in RULE
     for key, name in topic.items():
-        archive = _name("google_pubsub_subscription", "fastpath_second_archive", **{"each.key": key})
-        assert archive == f"{key}-archive-us-east4"
-        bucket = _name("google_storage_bucket", "fastpath_second_archive", **{"each.value.name": name})
+        assert _name("google_pubsub_subscription.fastpath_second_archive", **{"each.key": key}) == f"{key}-archive-us-east4"
+        bucket = _name(ARCHIVES, **{"each.value.name": name})
         assert bucket == f"tr-fp-{key}-us-east4-{PROJECT}" and len(bucket) <= 63
-    assert _name("google_storage_bucket", "fastpath_second_releases") == f"tr-fp-releases-us-east4-{PROJECT}"
-
-
-def test_each_subscription_is_of_its_own_topic() -> None:
-    readers = _block(SECOND, "google_pubsub_subscription", "fastpath_second")
-    assert re.findall(r'^    "(\w+)" += \{ topic = "([\w-]+)", ordered = (\w+) \}$', readers, re.M) == [
-        ("auditor", "settle-log", "true"), ("stager", "records", "false")]
-    assert "google_pubsub_topic.fastpath_second[each.value.topic].id" in readers
-    archive = _block(SECOND, "google_pubsub_subscription", "fastpath_second_archive")
-    assert re.search(r"^  for_each = google_pubsub_topic\.fastpath_second$", archive, re.M)
-    assert re.search(r"^  topic += each\.value\.id$", archive, re.M)
-    assert re.search(r"^    bucket += google_storage_bucket\.fastpath_second_archive\[each\.key\]\.name$", archive, re.M)
-    assert re.search(r"^  for_each = google_pubsub_topic\.fastpath_second$",
-                     _block(SECOND, "google_storage_bucket", "fastpath_second_archive"), re.M)
-    # Google makes the subscription only once its own account can write there.
-    assert re.search(r"^  depends_on = \[google_storage_bucket_iam_member\.fastpath_second_archive_writer\]$", archive, re.M)
+    assert _name(RELEASES) == f"tr-fp-releases-us-east4-{PROJECT}"
 
 
 def test_each_resource_is_the_first_regions_but_for_the_region() -> None:
-    topics = dict(re.findall(r'^    "([\w-]+)" += "(\d+s)"$', _block(SECOND, "google_pubsub_topic", "fastpath_second"), re.M))
-    assert set(topics) == {"settle-log", "records"}
-    for key, first in (("settle-log", "fastpath_settle_log"), ("records", "fastpath_records")):
-        assert _said(SECOND, "google_pubsub_topic", "fastpath_second", **{"each.value": f'"{topics[key]}"'}) == (
-            _said(FIRST, "google_pubsub_topic", first))
-    # Not said for the first region's stager, whose topic has no order.
-    second = _said(SECOND, "google_pubsub_subscription", "fastpath_second", **{"each.value.ordered": "true"})
-    assert second == _said(FIRST, "google_pubsub_subscription", "fastpath_auditor")
-    assert [line for line in second if "ordering" not in line] == (
-        _said(FIRST, "google_pubsub_subscription", "fastpath_stager"))
-    assert _said(SECOND, "google_pubsub_subscription", "fastpath_second_archive") == (
-        _said(FIRST, "google_pubsub_subscription", "fastpath_archive", **{"each.value.retention": '"2678400s"'}))
-    assert set(re.findall(r'retention = "(\d+s)"', _block(FIRST, "google_pubsub_subscription", "fastpath_archive"))) == {
+    for retention, first in (("604800s", "fastpath_settle_log"), ("2678400s", "fastpath_records")):
+        assert _said(SECOND, TOPICS, **{"each.value": f'"{retention}"'}) == _said(FIRST, f"google_pubsub_topic.{first}")
+    for ordered, first in (("true", "fastpath_auditor"), ("false", "fastpath_stager")):
+        second = _said(SECOND, READERS, **{"each.value.ordered": ordered})
+        # Not said for the first region's stager, whose topic has no order.
+        assert [line for line in second if line != "enable_message_ordering = false"] == (
+            _said(FIRST, f"google_pubsub_subscription.{first}"))
+    assert _said(SECOND, "google_pubsub_subscription.fastpath_second_archive") == (
+        _said(FIRST, "google_pubsub_subscription.fastpath_archive", **{"each.value.retention": '"2678400s"'}))
+    assert set(re.findall(r'retention = "(\d+s)"', " ".join(_split(FIRST, "google_pubsub_subscription.fastpath_archive")[0]))) == {
         "2678400s"}
-    assert _said(SECOND, "google_storage_bucket", "fastpath_second_archive") == (
-        _said(FIRST, "google_storage_bucket", "fastpath_archive"))
-    assert _said(SECOND, "google_storage_bucket", "fastpath_second_releases") == (
-        _said(FIRST, "google_storage_bucket", "fastpath_releases"))
+    assert _said(SECOND, ARCHIVES) == _said(FIRST, "google_storage_bucket.fastpath_archive")
+    assert _said(SECOND, RELEASES) == _said(FIRST, "google_storage_bucket.fastpath_releases")
 
 
 def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
-    grants = {
-        ("google_storage_bucket_iam_member", "archive_writer"): ("bucket", "each.value.name"),
-        ("google_storage_bucket_iam_member", "settle_log_archive_reader"): (
-            "bucket", 'google_storage_bucket.fastpath_second_archive["settle-log"].name'),
-        ("google_storage_bucket_iam_member", "releases_writer"): ("bucket", "google_storage_bucket.fastpath_second_releases.name"),
-        ("google_storage_bucket_iam_member", "releases_reader"): ("bucket", "google_storage_bucket.fastpath_second_releases.name"),
-        ("google_pubsub_topic_iam_member", "publisher"): ("topic", "each.value.name"),
-        ("google_pubsub_subscription_iam_member", "subscriber"): ("subscription", "each.value.name"),
-        ("google_pubsub_subscription_iam_member", "subscription_viewer"): ("subscription", "each.value.name"),
-    }
-    first_name = {name: f"fastpath_node_{name}" for name in ("publisher", "subscriber", "subscription_viewer")}
-    # And nothing else is in the file: no node, and no gateway.
-    assert sorted(re.findall(r'^resource "(\w+)" "(\w+)"', SECOND, re.M)) == sorted([
-        *((kind, f"fastpath_second_{name}") for kind, name in grants),
-        ("google_pubsub_topic", "fastpath_second"),
-        ("google_pubsub_subscription", "fastpath_second"), ("google_pubsub_subscription", "fastpath_second_archive"),
-        ("google_storage_bucket", "fastpath_second_archive"), ("google_storage_bucket", "fastpath_second_releases"),
-    ])
-    for (kind, name), (of, value) in grants.items():
-        assert _said(SECOND, kind, f"fastpath_second_{name}") == _said(FIRST, kind, first_name.get(name, f"fastpath_{name}"))
-        assert re.search(rf"^  {of} += {re.escape(value)}$", _block(SECOND, kind, f"fastpath_second_{name}"), re.M), name
-    # One each, or one for each of what it is of.
-    each = {name: re.findall(r"^  (?:for_each|count) += (.+)$", _block(SECOND, kind, f"fastpath_second_{name}"), re.M)
-            for kind, name in grants}
-    assert {name: found for name, found in each.items() if found} == {
-        "archive_writer": ["google_storage_bucket.fastpath_second_archive"],
-        "publisher": ["google_pubsub_topic.fastpath_second"],
-        "subscriber": ["google_pubsub_subscription.fastpath_second"],
-        "subscription_viewer": ["google_pubsub_subscription.fastpath_second"],
-    }
+    for grant, first in {
+        f"{GRANT}.fastpath_second_settle_log_archive_reader": f"{GRANT}.fastpath_settle_log_archive_reader",
+        f"{GRANT}.fastpath_second_releases_writer": f"{GRANT}.fastpath_releases_writer",
+        f"{GRANT}.fastpath_second_releases_reader": f"{GRANT}.fastpath_releases_reader",
+        f"{OF_TOPIC}.fastpath_second_publisher": f"{OF_TOPIC}.fastpath_node_publisher",
+        f"{OF_READER}.fastpath_second_subscriber": f"{OF_READER}.fastpath_node_subscriber",
+        f"{OF_READER}.fastpath_second_subscription_viewer": f"{OF_READER}.fastpath_node_subscription_viewer",
+    }.items():
+        assert _said(SECOND, grant) == _said(FIRST, first), grant
+    # Pub/Sub's own account adds files, and deletes none. The first region's could.
+    for grant, role in (("writer", "objectCreator"), ("bucket_reader", "legacyBucketReader")):
+        assert _said(SECOND, f"{GRANT}.fastpath_second_archive_{grant}") == [
+            f'role = "roles/storage.{role}"', "member = local.fastpath_pubsub_agent"]
     # A node with its region's range does not start unless it may ask what each of the two reads (settlelog.Reads).
-    viewer, subscriber = (_block(FIRST, "google_pubsub_subscription_iam_member", f"fastpath_node_{name}").split("{\n", 1)[1]
-                          for name in ("subscription_viewer", "subscriber"))
-    assert viewer.count("roles/pubsub.viewer") == 1
-    assert viewer.replace("roles/pubsub.viewer", "roles/pubsub.subscriber") == subscriber
+    viewer, subscriber = (_split(FIRST, f"{OF_READER}.fastpath_node_{name}") for name in ("subscription_viewer", "subscriber"))
+    assert viewer[0] == subscriber[0]
+    assert [line.replace("roles/pubsub.viewer", "roles/pubsub.subscriber") for line in viewer[1]] == subscriber[1]
+    assert 'role = "roles/pubsub.viewer"' in viewer[1]
+
+
+def test_a_refill_is_checked_against_its_own_regions_archive() -> None:
+    """docs/runbooks/fastpath-alerts.md: what step 5 reads is named by the
+    lease's region, and each name is a whole one: the first region's is the
+    beginning of the second's."""
+    section = RUNBOOK.split("\n## Refilling a lease that stopped at a gap\n")[1].split("\n## ")[0]
+    blocks = [re.sub(r"^ +", "", block, flags=re.M) for block in re.findall(r"```bash\n(.*?)```", section, re.S)]
+    (names,) = [block for block in blocks if block.startswith("REGION=")]
+    for region, expected in {
+        "us-central1": f"settle-log settle-log-archive tr-fastpath-archive-settle-log-{PROJECT}",
+        "us-east4": " ".join((_name(TOPICS, **{"each.key": "settle-log"}),
+                              _name("google_pubsub_subscription.fastpath_second_archive", **{"each.key": "settle-log"}),
+                              _name(ARCHIVES, **{"each.value.name": "settle-log-us-east4"}))),
+        "us-west1": "no names for us-west1: stop",
+    }.items():
+        script = names.replace("REGION=us-central1", f"REGION={region}") + 'echo $TOPIC $ARCHIVE $BUCKET\n'
+        shown = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout  # noqa: S603, S607
+        assert shown.strip() == expected
+    (find,) = [block for block in blocks if "FROM tr_lease@" in block]
+    assert "SELECT workspace_id, region, " in find
+    reads = [block for block in blocks if re.search("pubsub|storage", block) and block is not names]
+    assert len(reads) == 8
+    for read in reads:
+        assert "settle-log" not in read and re.search(r"\$\{(TOPIC|ARCHIVE|BUCKET):\?\}", read), read
+        assert "resourceName:" not in read, read
