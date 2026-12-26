@@ -21,6 +21,7 @@ from trusted_router.provider_contracts import (
     TINFOIL_DECISIONS,
     baseten_systemone_model_reviewed,
     decision_models_id,
+    decision_models_sells_text_alone,
 )
 
 # Every provider whose live scraper can fall back to a committed manifest is
@@ -184,9 +185,8 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
         and (
             (model_id.partition("/")[0] in DECISION_MODELS_PROVIDERS
                 and model_id == decision_models_id(model_id.partition("/")[0], row.get("upstream_id"))
-                # The gateway takes an image for s1-vision alone.
-                and (row.get("routable") is False or row.get("input_modalities") == ["text"]
-                     or row.get("upstream_id") == "s1-vision"))
+                and (row.get("routable") is False or (
+                    row.get("input_modalities") == ["text"] and decision_models_sells_text_alone(row["upstream_id"]))))
             or rune
             or (model_id == NEAR_SAGE2 and row.get("upstream_id") == NEAR_SAGE2
                 and row.get("input_modalities") == ["text"] and row.get("output_modalities") == ["decision"]

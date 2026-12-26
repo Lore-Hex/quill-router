@@ -839,6 +839,16 @@ def decision_models_id(provider_slug: str, native_id: object) -> str | None:
     return f"{provider_slug}/{name}" if re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", name) else None
 
 
+def decision_models_sells_text_alone(native_id: str) -> bool:
+    """Whether we may sell this model of Decision Models, without its images.
+
+    A request with an image costs several times more there, and we do not bill
+    for that. The gateway refuses an image for every model but s1-vision, and a
+    vision model without images is not worth its price.
+    """
+    return "vision" not in native_id.lower()
+
+
 def explicit_gateway_regions(provider_slug: str, model_id: str) -> frozenset[str] | None:
     """The gateway regions this route is limited to, or None if it has no such limit."""
     regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(

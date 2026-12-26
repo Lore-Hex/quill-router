@@ -885,11 +885,12 @@ def reconcile_manifest_tombstones(
         # boundary. Treating it as sticky kept reviewed IDs dark after their
         # System One canary passed.
         BASETEN_SYSTEMONE_HOLD_REASON,
-        # Also code-owned: their reader held every Decision Models ID outside
-        # s1- until 2026-12-26. No reader sets it now, so rows that still carry
-        # it are judged by price and test request like any other.
-        "decision-model-namespace-unsupported",
     }
+    # Decision Models' reader held every ID outside s1- until 2026-12-26. No
+    # reader sets this now, so a model that is still offered is judged by price
+    # and test request like any other. One that is gone keeps the reason: it was
+    # never sold, and must not count as a lost route in guard_manifest_prune.
+    retired_hold_reasons = {"decision-model-namespace-unsupported"}
     today = missing_date or datetime.now(UTC).date().isoformat()
     existing_ids = {
         row["id"]
@@ -935,7 +936,7 @@ def reconcile_manifest_tombstones(
                 row.pop("missing_since", None)
                 if present_operator_hold:
                     row.pop("unresolved_since", None)
-                elif old_operator_hold:
+                elif old_operator_hold and old_reason not in retired_hold_reasons:
                     row["routable"] = False
                     row["routable_reason"] = old_reason
                 elif (

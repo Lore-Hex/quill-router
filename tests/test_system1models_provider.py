@@ -196,9 +196,9 @@ def test_dotted_version_ids_do_not_freeze_the_catalog(tier):
         ("Reax-1.2", "reax-1.2"),
     ],
 )
-def test_a_hugging_face_name_is_sold_under_an_id_with_one_slash(tier, native, name):
+def test_a_hugging_face_name_is_sold_under_an_id_with_one_slash(tier, native, name, tmp_path):
     slug = "decisionmodelsio-eu" if tier == "eu" else "decisionmodelsio"
-    prices, rows = System1Catalog(tier).discover(catalog("s1-fast", native))
+    prices, rows = unpublished(tier, tmp_path).discover(catalog("s1-fast", native))
     row = rows[f"{slug}/{name}"]
     assert set(prices) == set(rows) == {f"{slug}/s1-fast", f"{slug}/{name}"}
     # The provider is asked for its own spelling, ours is only the address.
@@ -207,14 +207,51 @@ def test_a_hugging_face_name_is_sold_under_an_id_with_one_slash(tier, native, na
 
 
 @pytest.mark.parametrize("plain_first", [True, False])
-def test_two_models_with_one_name_here_leave_it_to_the_plain_one(plain_first, caplog):
+def test_a_new_name_that_two_models_could_have_goes_to_the_plain_one(plain_first, tmp_path, caplog):
+    adapter = unpublished("eu", tmp_path)
     natives = ["lab-decision-4b", "Lab/Decision-4B"][:: 1 if plain_first else -1]
-    _, rows = System1Catalog("eu").discover(catalog("s1-fast", *natives))
+    _, rows = adapter.discover(catalog("s1-fast", *natives))
     assert rows["decisionmodelsio-eu/lab-decision-4b"]["upstream_id"] == "lab-decision-4b"
-    assert "'Lab/Decision-4B' has the same name here as another one" in caplog.text
+    assert "the name decisionmodelsio-eu/lab-decision-4b is not free for 'Lab/Decision-4B'" in caplog.text
     # With no plain one there is nothing to choose by, so neither is sold.
-    _, rows = System1Catalog("eu").discover(catalog("s1-fast", "Lab/Decision-4B", "lab/decision_4b"))
+    _, rows = adapter.discover(catalog("s1-fast", "Lab/Decision-4B", "lab/decision_4b"))
     assert set(rows) == {"decisionmodelsio-eu/s1-fast"}
+    # A model that is not offered does not stand in the way of one that is.
+    payload = catalog("s1-fast", *natives)
+    next(row for row in payload["data"] if row["id"] == "lab-decision-4b")["status"] = "retired"
+    _, rows = adapter.discover(payload)
+    assert rows["decisionmodelsio-eu/lab-decision-4b"]["upstream_id"] == "Lab/Decision-4B"
+
+
+def test_a_listed_model_keeps_its_name_and_its_customers(monkeypatch, tmp_path):
+    from scripts.pricing.providers import _system1models
+
+    adapter = unpublished("eu", tmp_path)
+    monkeypatch.setenv(adapter.key_env, "test")
+    monkeypatch.setattr(adapter, "probe", lambda *_a: True)
+    name = "decisionmodelsio-eu/lab-decision-4b"
+
+    def refresh_with(payload: dict) -> dict:
+        monkeypatch.setattr(_system1models, "fetch_json", lambda *_a: payload)
+        adapter.write_provider_manifest(adapter.fetch())
+        rows = json.loads(adapter.manifest_path.read_text())["models"]
+        return next(row for row in rows if row["id"] == name)
+
+    others = ("s1-fast", "s1-pro")
+    assert refresh_with(catalog(*others, "Lab/Decision-4B"))["upstream_id"] == "Lab/Decision-4B"
+    # A plain twin appears, and the listed one has a new price.
+    payload = catalog(*others, "lab-decision-4b", "Lab/Decision-4B", "lab/decision_4b")
+    payload["data"][3]["prices"]["USD"]["eu"] = "0.05"
+    row = refresh_with(payload)
+    assert (row["upstream_id"], row["input_token_price_per_m"]) == ("Lab/Decision-4B", 50_000)
+    # Spelled anew only, it is another model: the listed one is delisted first.
+    payload = catalog(*others, "lab/decision-4b")
+    row = refresh_with(payload)
+    assert (row["upstream_id"], row["routable"]) == ("Lab/Decision-4B", True) and row["missing_since"]
+    row = refresh_with(payload)
+    assert (row["upstream_id"], row["routable_reason"]) == ("Lab/Decision-4B", "delisted-upstream")
+    row = refresh_with(payload)
+    assert (row["upstream_id"], row["routable"]) == ("lab/decision-4b", True)
 
 
 @pytest.mark.parametrize(
@@ -649,10 +686,10 @@ def test_the_listing_describes_what_is_sold_here():
     reax, fast, pinned, alias = payload["data"]
     reax.update(
         description="Text and images; up to 3 questions; 200 free requests; USD 0.285",
-        attribution="reax-1.5\n (decisionmodels/REAX-1.5).", max_options=64, tee=True,
+        attribution="reax-1.5\n (decisionmodels/\u202eREAX-1.5\x1b).", max_options=64, tee=True,
     )
     fast.update(attribution="x" * 1_000, retires_at="soon", version_of=7, max_options=True)
-    pinned.update(version_of="s1-pro", retires_at="2027-01-28", successor="s1-pro")
+    pinned.update(version_of="s1-pro", retires_at="2027-01-28", successor="s1-pro", max_options=10**2000)
     alias.update(kind="alias")
     _, rows = System1Catalog("eu").discover(payload)
     about = {
@@ -661,7 +698,7 @@ def test_the_listing_describes_what_is_sold_here():
     }
     assert about["reax-1.5"] == (
         "Decision Models states that it runs only on attested hardware (a TEE). TrustedRouter has "
-        "not verified that. reax-1.5 (decisionmodels/REAX-1.5)."
+        "not verified that. Attribution given by the provider: reax-1.5 (decisionmodels/REAX-1.5)."
     )
     assert about["s1-pro-3"] == (
         "A pinned version of decisionmodelsio-eu/s1-pro. Decision Models retires it on 2027-01-28 "
@@ -673,6 +710,7 @@ def test_the_listing_describes_what_is_sold_here():
     limits = {row["upstream_id"]: row["documentation"]["input_format"] for row in rows.values()}
     assert "question with at most 64 options. " in limits["reax-1.5"]
     assert "choice or score question. " in limits["s1-fast"]
+    assert "question with at most 255 options. " in limits["s1-pro-3"]  # our own limit
     assert all("Text only." in text for text in limits.values())
 
 
@@ -728,16 +766,23 @@ def test_a_held_model_that_left_the_catalog_is_not_sold(monkeypatch, tmp_path):
     monkeypatch.setattr(adapter, "probe", lambda *_a: True)
     monkeypatch.setattr(_system1models, "fetch_json", lambda *_a: catalog("s1-fast", "s1-pro", "bison-1-v1.0"))
     adapter.write_provider_manifest(adapter.fetch())
-    raw = json.loads(adapter.manifest_path.read_text())
     hold = "decision-model-namespace-unsupported"
-    (gone,) = (row for row in raw["models"] if row["upstream_id"] == "bison-1-v1.0")
+
+    def bison(raw: dict) -> dict:
+        return next(row for row in raw["models"] if row["upstream_id"] == "bison-1-v1.0")
+
+    raw = json.loads(adapter.manifest_path.read_text())
+    gone = bison(raw)
     gone.update(routable=False, routable_reason=hold, decision_contract_hold=hold)
     adapter.manifest_path.write_text(json.dumps(raw))
     monkeypatch.setattr(_system1models, "fetch_json", lambda *_a: catalog("s1-fast", "s1-pro"))
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
-    # Its first refresh without the model only marks it missing, the second delists it.
-    for _ in range(2):
+    for _ in range(3):
         adapter.write_provider_manifest(adapter.fetch())
+        # It was never sold, so it is no lost route: counted as one, it would let
+        # more routes vanish at once before the guard against that steps in.
+        gone = bison(json.loads(adapter.manifest_path.read_text()))
+        assert (gone["routable"], gone["routable_reason"]) == (False, hold) and gone["missing_since"]
         models, _endpoints = catalog_ingest._supplemental_provider_models_and_endpoints()
         assert set(models) == {"decisionmodelsio-eu/s1-fast", "decisionmodelsio-eu/s1-pro"}
 
@@ -752,6 +797,8 @@ def test_a_held_model_that_left_the_catalog_is_not_sold(monkeypatch, tmp_path):
         {"id": "decisionmodelsio-eu/reax-1.6"},
         {"id": "decisionmodels/reax-1.5"},
         {"decision_contract_hold": "decision-model-namespace-unsupported"},
+        {"id": "decisionmodelsio-eu/s1-vision", "upstream_id": "s1-vision"},
+        {"id": "decisionmodelsio-eu/s1-vision", "upstream_id": "s1-vision", "input_modalities": ["text", "image"]},
     ],
 )
 def test_a_row_that_does_not_match_its_model_cannot_be_sold(change):
@@ -765,8 +812,11 @@ def test_a_row_that_does_not_match_its_model_cannot_be_sold(change):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("region,status", [("us-central1", 200), ("europe-west4", 200), ("aws-eu-west-1", 400)])
-async def test_reax_is_authorized_only_where_the_gateway_knows_it(monkeypatch, region, status):
+@pytest.mark.parametrize("alias", ["decisionmodelsio-eu/reax-1.5", "system1models-eu/reax-1.5"])
+@pytest.mark.parametrize(
+    "region,status", [("us-central1", 200), ("europe-west4", 200), ("aws-eu-west-1", 400), (None, 400)]
+)
+async def test_reax_is_authorized_only_where_the_gateway_knows_it(monkeypatch, region, status, alias):
     from tests.fixture_routes import serve_on_fixture_route
     from tests.test_decide_models import _authorize
     from trusted_router.catalog_data import Model
@@ -781,8 +831,8 @@ async def test_reax_is_authorized_only_where_the_gateway_knows_it(monkeypatch, r
         ),
     )
     response = await _authorize({
-        "model": model_id, "route_type": "decide", "estimated_input_tokens": 100,
-        "max_output_tokens": 1, "region": region,
+        "model": alias, "route_type": "decide", "estimated_input_tokens": 100,
+        "max_output_tokens": 1, **({"region": region} if region else {}),
     })
     assert response.status_code == status, response.text
     if status == 200:
@@ -790,11 +840,58 @@ async def test_reax_is_authorized_only_where_the_gateway_knows_it(monkeypatch, r
         assert payload["provider"] == slug and payload["upstream_model"] == "reax-1.5"
 
 
-def test_unsupported_vision_remains_visible_but_not_routable():
-    payload = catalog("s1-future-vision")
-    payload["data"][0]["modalities"] = ["text", "image"]
-    _, rows = System1Catalog("eu").discover(payload)
-    assert rows["decisionmodelsio-eu/s1-future-vision"]["routable_reason"] == "decision-image-contract-unsupported"
+@pytest.mark.parametrize(
+    "model,limited",
+    [("s1-fast", False), ("s1-fast-tee", False), ("reax-1.5", True), ("lab-decision-4b", True), ("s10-fast", True)],
+)
+@pytest.mark.parametrize("slug", ["decisionmodelsio", "decisionmodelsio-eu"])
+def test_every_check_limits_the_same_models_to_the_gateways_that_know_them(monkeypatch, slug, model, limited):
+    from tests.fixture_routes import serve_on_fixture_route
+    from tests.gateway_origin_contract import reviewed_regions
+    from trusted_router.catalog_deployment import apply_gateway_admission_holds
+    from trusted_router.provider_contracts import explicit_gateway_regions
+    from trusted_router.routing_snapshot import _gateway_regions
+
+    gcp = {"us-central1", "us-east4", "us-west1", "europe-west4"}
+    model_id = f"{slug}/{model}"
+    route = serve_on_fixture_route(monkeypatch, model_id, slug, author=slug, upstream_id=model)
+    assert explicit_gateway_regions(slug, model_id) == reviewed_regions(slug, model_id) == (gcp if limited else None)
+    # The compiled fast path reads this one.
+    regions = _gateway_regions(route)
+    assert regions.requires_explicit_origin is limited
+    assert (set(regions.only) if regions.only is not None else None) == (gcp if limited else None)
+    # And this decides what each cloud's own catalog lists.
+    monkeypatch.setenv("TR_ENVIRONMENT", "production")
+    monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
+    for region in (*sorted(gcp), "southamerica-east1", "eu-west-1", "uaenorth"):
+        monkeypatch.setenv("TR_SERVING_REGION", region)
+        endpoints = {route.id: route}
+        apply_gateway_admission_holds({}, endpoints)
+        assert bool(endpoints) is (not limited or region not in {"eu-west-1", "uaenorth"}), region
+
+
+@pytest.mark.parametrize("modalities", [["text"], ["text", "image"]])
+@pytest.mark.parametrize("native", ["s1-future-vision", "s1-vision", "Lab/Vision-4B"])
+def test_unsupported_vision_remains_visible_but_not_routable(native, modalities, tmp_path):
+    payload = catalog(native)
+    payload["data"][0]["modalities"] = modalities
+    (row,) = unpublished("eu", tmp_path).discover(payload)[1].values()
+    assert row["routable"] is False and row["routable_reason"] == "decision-image-contract-unsupported"
+
+
+def test_a_chat_row_of_this_provider_is_never_sold(monkeypatch, tmp_path):
+    from trusted_router import catalog_ingest
+
+    (tmp_path / "decisionmodelsio-eu.json").write_text(json.dumps({
+        "provider": "decisionmodelsio-eu", "generated_at": "2099-01-01T00:00:00Z",
+        "price_scale": "microdollars_per_million",
+        "models": [{
+            "id": "decisionmodelsio-eu/s1-fast", "upstream_id": "s1-fast", "endpoints": ["chat/completions"],
+            "input_token_price_per_m": 41_000, "output_token_price_per_m": 1_000, "routable": True, **kind,
+        } for kind in ({}, {"model_type": "chat"})],
+    }))
+    monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
+    assert catalog_ingest._supplemental_provider_models_and_endpoints() == ({}, {})
 
 
 @pytest.mark.parametrize("hold", [[], {}, True, "unknown", "decision-image-pricing-unsupported"])
@@ -1188,6 +1285,7 @@ def test_rebrand_preserves_keys_prices_and_residency(tier):
     from scripts.pricing.providers._system1models import URL
     from trusted_router.catalog_data import PROVIDERS
     from trusted_router.provider_branding import provider_homepage_url
+    from trusted_router.provider_contracts import decision_models_id
     from trusted_router.provider_locations import PROVIDER_INFERENCE_LOCATIONS
 
     adapter = System1Catalog(tier)
@@ -1202,7 +1300,7 @@ def test_rebrand_preserves_keys_prices_and_residency(tier):
     manifest = json.loads(adapter.manifest_path.read_text())
     assert manifest["provider"] == slug
     for row in manifest["models"]:
-        assert row["id"] == f"{slug}/{row['upstream_id']}"
+        assert row["id"] == decision_models_id(slug, row["upstream_id"])
         assert row["display_name"].startswith("Decision Models ")
         assert row["output_token_price_per_m"] == 0
 

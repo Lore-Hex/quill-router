@@ -1548,6 +1548,9 @@ def _supplemental_provider_models_and_endpoints(
                 model_id.startswith(BASETEN_SYSTEMONE_PREFIX) or upstream_id.startswith(BASETEN_SYSTEMONE_PREFIX)
             ):
                 continue
+            # Decision Models serves nothing else.
+            if provider_slug in DECISION_MODELS_PROVIDERS and not decision:
+                continue
             if decision and (
                 not (
                     (provider_slug in DECISION_MODELS_PROVIDERS and model_id == decision_models_id(provider_slug, upstream_id))

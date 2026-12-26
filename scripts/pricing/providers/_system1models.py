@@ -7,7 +7,6 @@ import logging
 import os
 import re
 import time
-from collections import Counter
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -23,7 +22,7 @@ from scripts.pricing.manifest import (
 )
 from trusted_router import refreshed_data
 from trusted_router.provider_contract import PROVIDER_MODEL_DOCUMENTATION_MAX_LENGTHS
-from trusted_router.provider_contracts import decision_models_id
+from trusted_router.provider_contracts import decision_models_id, decision_models_sells_text_alone
 
 BASE_URL = "https://api.decisionmodels.io/v1"
 URL = f"{BASE_URL}/models"
@@ -38,6 +37,7 @@ ACCOUNTS_CREATED_BY = datetime(2026, 10, 12, tzinfo=UTC)
 # Those on attested hardware have few machines and no fallback, so one busy
 # moment must not take a model off sale until the next refresh.
 BUSY_STATUSES = {429, 503}
+MAX_OPTIONS = 255  # Our own limit for a choice question.
 BUSY_PAUSES_SECONDS = (5, 15)
 _sleep = time.sleep
 
@@ -160,8 +160,11 @@ def _about(slug: str, item: dict[str, Any], native: str) -> str:
             + (f" and names {successor} as its successor." if successor else ".")
         )
     attribution = item.get("attribution")
-    if isinstance(attribution, str) and attribution.strip():
-        sentences.append(" ".join(attribution.split()))
+    if isinstance(attribution, str):
+        # Their words on a public page: no control or text-direction characters.
+        shown = "".join(char for char in " ".join(attribution.split()) if char.isprintable())
+        if shown:
+            sentences.append(f"Attribution given by the provider: {shown}")
     about = ""
     for sentence in sentences:
         # A longer text would cost the model its whole documentation.
@@ -184,17 +187,29 @@ class System1Catalog:
     def canonical_model_id(self, native_id: str) -> str | None:
         return decision_models_id(self.slug, native_id)
 
-    def committed_model_ids(self) -> set[str]:
-        """Every model ID in the committed manifest, routable or held.
+    def _offered(self, item: dict[str, Any]) -> bool:
+        availability = item.get("tier_availability")
+        return (
+            item.get("status") == "available"
+            and isinstance(availability, dict)
+            and availability.get(self.tier) is True
+        )
 
-        An unreadable manifest raises: when in doubt, the model counts as
-        published and the refresh fails closed.
+    def committed_models(self) -> dict[str, str]:
+        """The provider's ID behind each of ours in the committed manifest.
+
+        Routable or held, but not delisted. An unreadable manifest raises:
+        when in doubt, the model counts as published and the refresh fails closed.
         """
         if not self.manifest_path.exists():
-            return set()
+            return {}
         try:
             models = json.loads(self.manifest_path.read_text())["models"]
-            return {row["id"] for row in models}
+            return {
+                row["id"]: row.get("upstream_id") or row["id"].partition("/")[2]
+                for row in models
+                if row.get("routable_reason") != "delisted-upstream"
+            }
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise RuntimeError(f"{self.slug}: committed manifest is unreadable") from exc
 
@@ -205,13 +220,7 @@ class System1Catalog:
         rows: dict[str, dict[str, Any]] = {}
         seen: set[str] = set()
         today = today or datetime.now(UTC).date()
-        committed: set[str] | None = None
-
-        def committed_model_ids() -> set[str]:
-            nonlocal committed
-            if committed is None:
-                committed = self.committed_model_ids()
-            return committed
+        committed = self.committed_models()
 
         def skip_unreadable(model_id: str, problem: str) -> None:
             """Leave out one model we cannot read, unless we publish it.
@@ -221,12 +230,29 @@ class System1Catalog:
             others for days. A model we do publish must not just vanish (see
             the free launch below), so that one still holds the provider.
             """
-            if model_id in committed_model_ids():
+            if model_id in committed:
                 raise RuntimeError(f"{self.slug}: {problem}")
             logger.warning("%s: skipping one model: %s", self.slug, problem)
 
-        natives = [item.get("id") for item in payload["data"] if isinstance(item, dict)]
-        names = Counter(self.canonical_model_id(native) for native in natives if isinstance(native, str))
+        def owner(model_id: str) -> str | None:
+            """Which of the provider's models has this name of ours, if several could.
+
+            The one we already list keeps it, so that no customer is moved to
+            another model or price by a new spelling. Then the one spelled like
+            ours, then the only one offered.
+            """
+            offered = [
+                item["id"] for item in payload["data"]
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+                and self._offered(item) and self.canonical_model_id(item["id"]) == model_id
+            ]
+            plain = model_id.partition("/")[2]
+            if model_id in committed:
+                return committed[model_id]
+            if plain in offered:
+                return plain
+            return offered[0] if len(offered) == 1 else None
+
         for item in payload["data"]:
             native = item.get("id") if isinstance(item, dict) else None
             if not isinstance(native, str) or native in seen:
@@ -239,18 +265,16 @@ class System1Catalog:
                     "%s: skipping one model: unsupported model ID %.120r", self.slug, native
                 )
                 continue
-            if names[model_id] > 1 and model_id != f"{self.slug}/{native}":
-                # "Author/Model" beside "author-model": the plain ID keeps the name.
+            if not isinstance(item.get("tier_availability"), dict):
+                if committed.get(model_id, native) == native:
+                    skip_unreadable(model_id, f"{native} has no regional availability declaration")
+                continue
+            if not self._offered(item):
+                continue
+            if owner(model_id) != native:
                 logger.warning(
-                    "%s: skipping one model: %.120r has the same name here as another one",
-                    self.slug, native,
+                    "%s: skipping one model: the name %s is not free for %.120r", self.slug, model_id, native
                 )
-                continue
-            availability = item.get("tier_availability")
-            if not isinstance(availability, dict):
-                skip_unreadable(model_id, f"{native} has no regional availability declaration")
-                continue
-            if item.get("status") != "available" or availability.get(self.tier) is not True:
                 continue
             rates = item.get("prices")
             try:
@@ -286,7 +310,7 @@ class System1Catalog:
                 # old paid route (and the mass-prune guard would keep doing
                 # so), so hold the whole provider and let route freshness
                 # expire it. Only a model we have never published is skipped.
-                if model_id in committed_model_ids():
+                if model_id in committed:
                     raise RuntimeError(
                         f"{self.slug}: published model {native} now has a free launch tariff"
                     )
@@ -308,20 +332,21 @@ class System1Catalog:
             if legacy_pro:
                 amount = {"eu": 40_000, "global": 38_000}[self.tier]
             prices[model_id] = ModelPrice(amount, 0)
-            if "vision" not in native.lower():
-                # Sold for text alone: the listing offers no image and carries
-                # no image price, and the gateway refuses an image. A vision
-                # model without images is not worth its price, so that waits.
+            text_alone = decision_models_sells_text_alone(native)
+            if text_alone:
                 modalities, image_amount = ["text"], None
             hold = None
             if item.get("fixed_questions") is not None:
                 hold = "decision-fixed-questions-unsupported"
             elif image_amount is not None:
                 hold = "decision-image-pricing-unsupported"
-            elif "image" in modalities and native != "s1-vision":
+            elif not text_alone:
                 hold = "decision-image-contract-unsupported"
             options = item.get("max_options")
-            limit = f" with at most {options} options" if type(options) is int and options > 0 else ""
+            limit = (
+                f" with at most {min(options, MAX_OPTIONS)} options"
+                if type(options) is int and options > 0 else ""
+            )
             example = {
                 "model": model_id,
                 "state": "Mia owns a red bicycle.",
