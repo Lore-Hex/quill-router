@@ -1028,22 +1028,22 @@ nodes run.
    gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low --timeout=15s --sql="SELECT workspace_id, region, state, gap_seq, applied_seq, boundary_seq, granted_at, CURRENT_TIMESTAMP() AS now FROM tr_lease@{FORCE_INDEX=tr_lease_by_id} WHERE lease_id='LEASE'"
    ```
 
+   Each region has a settle log and an archive of its own, and the refill reads
+   the one of the lease's `region`. Put that region in place of REGION, in the
+   shell that makes the reads of step 5:
+
+   ```bash
+   case REGION in
+     us-central1) TOPIC=settle-log ARCHIVE=settle-log-archive BUCKET=tr-fastpath-archive-settle-log-quill-cloud-proxy ;;
+     us-east4) TOPIC=settle-log-us-east4 ARCHIVE=settle-log-archive-us-east4 BUCKET=tr-fp-settle-log-us-east4-quill-cloud-proxy ;;
+     *) unset TOPIC ARCHIVE BUCKET; echo "not a region with an archive: stop" ;;
+   esac
+   ```
+
    If it was granted 25 days ago or more, make the reads of step 5 now, before
    anything else, with FROM the grant and TO now, and keep all that they print:
    its first days are the next that the logs drop. Step 5 then needs only the
    time since.
-
-   Each region has a settle log and an archive of its own. Give step 5's shell
-   the lease's `region` and the names that go with it:
-
-   ```bash
-   REGION=us-central1
-   case "$REGION" in
-     us-central1) TOPIC=settle-log ARCHIVE=settle-log-archive BUCKET=tr-fastpath-archive-settle-log-quill-cloud-proxy ;;
-     us-east4) TOPIC=settle-log-us-east4 ARCHIVE=settle-log-archive-us-east4 BUCKET=tr-fp-settle-log-us-east4-quill-cloud-proxy ;;
-     *) echo "no names for $REGION: stop"; unset TOPIC ARCHIVE BUCKET ;;
-   esac
-   ```
 2. Turn the workspace off, and wait until `fastpathctl -database "$DB" status
    WORKSPACE` counts no open lease. It names none, so wait for all of them. The
    ticker drains a lease some minutes after its expiry. An owner that still

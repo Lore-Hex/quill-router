@@ -2,9 +2,12 @@
 subscriptions, archives and release bucket are the first region's
 (infra/fastpath.tf) but for the region and the names, which are the code's."""
 
+import os
 import re
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from tests.test_fastpath_p1 import _active_terraform
 
@@ -142,27 +145,61 @@ def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
     assert 'role = "roles/pubsub.viewer"' in viewer[1]
 
 
-def test_a_refill_is_checked_against_its_own_regions_archive() -> None:
-    """docs/runbooks/fastpath-alerts.md: what step 5 reads is named by the
-    lease's region, and each name is a whole one: the first region's is the
-    beginning of the second's."""
+# Each says what it was asked, a call a line. No answer, so no read goes on.
+STUB = """#!/usr/bin/env bash
+[ "$2" = print-access-token ] && exit
+{ printf '%s ' "${0##*/}" "$@"; echo; } >>"$ASKED"
+"""
+
+
+@pytest.mark.parametrize("region", ["us-central1", "us-east4"])
+def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, region: str) -> None:
+    """docs/runbooks/fastpath-alerts.md: every read of step 5 asks for the
+    resources of the lease's region, by their whole names: the first region's
+    name is the beginning of the second's."""
     section = RUNBOOK.split("\n## Refilling a lease that stopped at a gap\n")[1].split("\n## ")[0]
     blocks = [re.sub(r"^ +", "", block, flags=re.M) for block in re.findall(r"```bash\n(.*?)```", section, re.S)]
-    (names,) = [block for block in blocks if block.startswith("REGION=")]
-    for region, expected in {
-        "us-central1": f"settle-log settle-log-archive tr-fastpath-archive-settle-log-{PROJECT}",
-        "us-east4": " ".join((_name(TOPICS, **{"each.key": "settle-log"}),
-                              _name("google_pubsub_subscription.fastpath_second_archive", **{"each.key": "settle-log"}),
-                              _name(ARCHIVES, **{"each.value.name": "settle-log-us-east4"}))),
-        "us-west1": "no names for us-west1: stop",
-    }.items():
-        script = names.replace("REGION=us-central1", f"REGION={region}") + 'echo $TOPIC $ARCHIVE $BUCKET\n'
-        shown = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout  # noqa: S603, S607
-        assert shown.strip() == expected
-    (find,) = [block for block in blocks if "FROM tr_lease@" in block]
-    assert "SELECT workspace_id, region, " in find
-    reads = [block for block in blocks if re.search("pubsub|storage", block) and block is not names]
-    assert len(reads) == 8
+    lease, names, _, *reads = blocks
+    assert "SELECT workspace_id, region, " in lease and names.startswith("case REGION in\n")
+    for tool in ("gcloud", "curl"):
+        (tmp_path / tool).write_text(STUB, encoding="utf-8")
+        (tmp_path / tool).chmod(0o755)
+    asked = tmp_path / "asked"
+
+    def run(script: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,  # noqa: S603, S607
+                              env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "ASKED": str(asked), "ARCHIVE": "left over"})
+
+    # As it stands, and for a region with no names, no read of step 5 goes out.
+    for unnamed in (names, names.replace("REGION", "us-west1")):
+        assert "stop" in run(unnamed).stdout
+        assert all(run(f"{unnamed}\n{read}").returncode for read in reads)
+        run(unnamed + "\n".join(reads))
+    assert not asked.exists()
+
+    topic, archive, bucket = {
+        "us-central1": ("settle-log", "settle-log-archive", f"tr-fastpath-archive-settle-log-{PROJECT}"),
+        "us-east4": (_name(TOPICS, **{"each.key": "settle-log"}),
+                     _name("google_pubsub_subscription.fastpath_second_archive", **{"each.key": "settle-log"}),
+                     _name(ARCHIVES, **{"each.value.name": "settle-log-us-east4"})),
+    }[region]
     for read in reads:
-        assert "settle-log" not in read and re.search(r"\$\{(TOPIC|ARCHIVE|BUCKET):\?\}", read), read
-        assert "resourceName:" not in read, read
+        run(names.replace("REGION", region) + read)
+    metric = 'metric.type="pubsub.googleapis.com/{}" AND resource.labels.{}="{}" '
+    wanted = [
+        f"pubsub subscriptions describe {archive} ",
+        f"pubsub topics describe {topic} ",
+        f"pubsub topics get-iam-policy {topic} ",
+        f'%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName="projects/{PROJECT}/topics/{topic}" ',
+        f'protoPayload.resourceName=("projects/{PROJECT}/topics/{topic}" OR "projects/{PROJECT}/subscriptions/{archive}") AND NOT ',
+        metric.format("subscription/seek_request_count", "subscription_id", archive),
+        metric.format("subscription/config_updates_count", "subscription_id", archive),
+        metric.format("topic/config_updates_count", "topic_id", topic),
+        f"storage buckets describe gs://{bucket} ",
+        f'"storage.buckets.create") AND protoPayload.resourceName="projects/_/buckets/{bucket}" AND ',
+    ]
+    calls = asked.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == len(wanted)
+    for call, part in zip(calls, wanted, strict=True):
+        assert part in call, call
+        assert call.count("settle-log") == part.count("settle-log"), call

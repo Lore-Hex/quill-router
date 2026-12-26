@@ -84,6 +84,28 @@ def _condition(policy: str) -> list[str]:
     return lines[1:]
 
 
+def _lag_condition(subscriptions: str, threshold: int, duration: str) -> list[str]:
+    """Any one of the local's subscriptions, by itself, with a message older than the threshold."""
+    return f"""
+condition_threshold {{
+  filter = join(" AND ", [
+    "resource.type = \\"pubsub_subscription\\"",
+    "metric.type = \\"pubsub.googleapis.com/subscription/oldest_unacked_message_age\\"",
+    "resource.labels.subscription_id = one_of(${{join(", ", [for name in local.{subscriptions} : "\\"${{name}}\\""])}})",
+  ])
+  comparison = "COMPARISON_GT"
+  threshold_value = {threshold}
+  duration = "{duration}"
+  aggregations {{
+    alignment_period = "60s"
+    per_series_aligner = "ALIGN_MAX"
+  }}
+  trigger {{
+    count = 1
+  }}
+}}""".splitlines()[1:]
+
+
 def _policy_display_name(policy: str) -> str:
     (value,) = re.findall(rf'^  display_name\s+=\s+"([^"]+)"{_TRAILING}$', policy, re.M)
     return value
@@ -319,24 +341,7 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
     lag = _resource(tf, "google_monitoring_alert_policy", "fastpath_auditor_lag")
     no_acks = _resource(tf, "google_monitoring_alert_policy", "fastpath_auditor_no_acks")
     # Whole: another clause, or one series made of two, would leave a region out.
-    assert _condition(lag) == """
-        condition_threshold {
-          filter = join(" AND ", [
-            "resource.type = \\"pubsub_subscription\\"",
-            "metric.type = \\"pubsub.googleapis.com/subscription/oldest_unacked_message_age\\"",
-            "resource.labels.subscription_id = one_of(${join(", ", [for name in local.fastpath_auditor_subscriptions : "\\"${name}\\""])})",
-          ])
-          comparison = "COMPARISON_GT"
-          threshold_value = 120
-          duration = "60s"
-          aggregations {
-            alignment_period = "60s"
-            per_series_aligner = "ALIGN_MAX"
-          }
-          trigger {
-            count = 1
-          }
-        }""".replace("\n        ", "\n").split("\n")[1:]
+    assert _condition(lag) == _lag_condition("fastpath_auditor_subscriptions", 120, "60s")
     # Past the commit watchdog's minute (auditor.CommitStall), after which
     # a wedged member's records go to the others, and well under the
     # ten minutes the archives need.
@@ -359,7 +364,7 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
         "}",
     ]
     for policy in (lag, no_acks):
-        assert not re.search(r"^ *(enabled|for_each) *=|^  count *=|^ *dynamic ", policy, re.M)  # On, and one.
+        assert not re.search(r"^ *enabled *= *(?!true$)|^  (for_each|count) *=|^ *dynamic ", policy, re.M)  # On, and one.
         assert 'severity     = "ERROR"' in policy
         assert "notification_channels = local.fastpath_alert_channels" in policy
         assert "docs/runbooks/fastpath-alerts.md" in policy
@@ -434,10 +439,6 @@ def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
         'google_pubsub_subscription.fastpath_second_archive["records"].name',
     ]
     assert not re.search(r'fastpath_archive\["[^"]+"\]\.id\b', tf)
-    expected_filter = (
-        '"resource.labels.subscription_id = one_of(${join(", ", '
-        '[for name in local.fastpath_record_lag_subscriptions : "\\"${name}\\""])})"'
-    )
     for name, expected_threshold, expected_severity, expected_auto_close in (
         ("fastpath_record_lag_one_hour", 3600, "ERROR", 86400),
         ("fastpath_record_lag_seven_days", 604800, "CRITICAL", 604800),
@@ -449,22 +450,11 @@ def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
         assert not re.search(r'\bdynamic\s+"', policy), name
         assert re.findall(r"\benabled\s*=\s*(\S+)", policy) == ["true"], name
         assert re.search(rf"^  enabled\s*=\s*true{_TRAILING}$", policy, re.M), name
-        assert policy.count("conditions {") == 1
-        assert policy.count("condition_threshold {") == 1
-        assert "condition_absent" not in policy
-        assert "condition_prometheus_query_language" not in policy
-        assert '"resource.type = \\"pubsub_subscription\\""' in policy
-        assert '"metric.type = \\"pubsub.googleapis.com/subscription/oldest_unacked_message_age\\""' in policy
-        assert expected_filter in policy
+        assert _condition(policy) == _lag_condition("fastpath_record_lag_subscriptions", expected_threshold, "300s")
         assert "fastpath_lag_subscriptions" not in policy
         assert "fastpath_auditor" not in policy
         assert "settle-log" not in policy
-        assert re.search(r'^\s+comparison\s+= "COMPARISON_GT"$', policy, re.M)
-        assert _threshold(policy) == expected_threshold
         assert re.search(rf'^  severity\s+= "{expected_severity}"$', policy, re.M)
-        assert re.search(r'^\s+alignment_period\s+= "60s"$', policy, re.M)
-        assert re.search(r'^\s+per_series_aligner\s+= "ALIGN_MAX"$', policy, re.M)
-        assert re.search(r"trigger \{\n\s+count = 1\n\s+\}", policy)
         (duration,) = re.findall(r'^\s+duration\s+= "(\d+)s"$', policy, re.M)
         assert 60 <= int(duration) == 300 < 86400
         (auto_close,) = re.findall(r'^\s+auto_close\s+= "(\d+)s"$', policy, re.M)
@@ -516,13 +506,9 @@ def test_the_ten_minute_lag_policy_keeps_its_subscriptions_and_threshold() -> No
     # Three subscriptions of each region: its stager plus the two archive keys.
     assert sorted(_archive_retentions(fastpath)) == ["records", "settle-log"]
     lag = _resource(tf, "google_monitoring_alert_policy", "fastpath_subscription_lag")
-    assert (
-        '"resource.labels.subscription_id = one_of(${join(", ", '
-        '[for name in local.fastpath_lag_subscriptions : "\\"${name}\\""])})"'
-    ) in lag
-    assert _threshold(lag) == 600
+    assert _condition(lag) == _lag_condition("fastpath_lag_subscriptions", 600, "300s")
+    assert not re.search(r"^ *enabled *= *(?!true$)|^  (for_each|count) *=|^ *dynamic ", lag, re.M)  # On, and one.
     assert re.search(r'^  severity\s+= "ERROR"$', lag, re.M)
-    assert re.search(r'^\s+duration\s+= "300s"$', lag, re.M)
     assert re.search(r'^\s+auto_close\s+= "1800s"$', lag, re.M)
     assert "notification_channels = local.fastpath_alert_channels" in lag
 

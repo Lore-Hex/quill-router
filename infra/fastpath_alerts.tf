@@ -414,7 +414,7 @@ resource "google_monitoring_alert_policy" "fastpath_auditor_no_acks" {
   }
 
   documentation {
-    content   = "The fast path auditor has acknowledged nothing for five minutes while messages wait on its subscription. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "The fast path auditor has acknowledged nothing for five minutes while messages wait on its subscription. After a gap in the metric one reading is enough, so look at the subscription's oldest message first. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 
