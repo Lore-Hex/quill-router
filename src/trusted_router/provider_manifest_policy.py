@@ -99,6 +99,11 @@ ROW_ONLY_PRICE_DEADLINES = {
     "siliconflow": frozenset({KEV_DECISION}),
     "deepseek": frozenset({DEEPSEEK_FLASH_1214}),
 }
+# A sale of these providers ends by itself: their reader takes the end and the
+# price that follows from the provider's own page, and the price change has its
+# approval. Every other end date needs a person first (a review date of ours, a
+# promotion whose next price is not approved), so it is reported ahead of time.
+SELF_RENEWING_SALE_ENDS = frozenset({"subquadratic"})
 PROVIDER_MANIFEST_MAX_AGE_DAYS = 14
 EXPIRED_PROVIDER_MANIFEST = datetime.min.replace(tzinfo=UTC)
 # SubQ's 50% off launch sale runs until 2026-12-27 23:59 PST (UTC-8).

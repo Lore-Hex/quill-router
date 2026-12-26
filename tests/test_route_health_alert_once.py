@@ -115,8 +115,20 @@ def _client(monkeypatch: pytest.MonkeyPatch, evaluations: list[Any] | None = Non
     monkeypatch.setattr(synthetic_routes, "evaluate_route_health", evaluate)
     monkeypatch.setattr(synthetic_routes, "_route_holds", lambda: (_held_evidence(), frozenset(), {}))
     monkeypatch.setattr(synthetic_routes, "report_catalog_freshness", lambda: None)
+    monkeypatch.setattr(synthetic_routes, "report_stuck_price_lists", lambda: None)
     monkeypatch.setattr(route_health, "dt", types.SimpleNamespace(**{**vars(dt), "datetime": _AtNow}))
     return TestClient(create_app(_benchmark_ingest_settings(), init_observability=False))
+
+
+def test_every_sweep_checks_expiry_and_stuck_price_lists(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.routes.internal import synthetic as synthetic_routes
+
+    client = _client(monkeypatch)
+    checked: list[str] = []
+    for name in ("report_catalog_freshness", "report_stuck_price_lists"):
+        monkeypatch.setattr(synthetic_routes, name, lambda name=name: checked.append(name))
+    assert client.post("/v1/internal/synthetic/route-health", headers=HEADERS).status_code == 200
+    assert checked == ["report_catalog_freshness", "report_stuck_price_lists"]
 
 
 def test_two_callers_in_one_sweep_emit_each_alert_once(

@@ -282,14 +282,26 @@ def provider_manifest_deadlines() -> dict[str, datetime]:
     return deadlines
 
 
+# Where a provider's prices are not in the one file named after it.
+_PRICE_LIST_FILES = {"scaledown": ("scaledown", "scaledown_toolcall"), "stealth": ("onton",)}
+
+
 def provider_manifest_refreshed_at(provider_slug: str) -> datetime | None:
-    """When a live refresh last wrote this provider's bundled price list, if known."""
-    try:
-        raw = json.loads((_PROVIDER_MODELS_DIR / f"{provider_slug}.json").read_text(encoding="utf-8"))
-        refreshed = datetime.fromisoformat(raw["generated_at"].replace("Z", "+00:00"))
-    except (AttributeError, KeyError, OSError, TypeError, ValueError):
-        return None
-    return refreshed.astimezone(UTC) if refreshed.tzinfo is not None else None
+    """When a live refresh last renewed this provider's bundled price list, if known.
+
+    The oldest of its files counts: each one is refreshed by itself.
+    """
+    renewed = []
+    for name in _PRICE_LIST_FILES.get(provider_slug, (provider_slug,)):
+        try:
+            raw = json.loads((_PROVIDER_MODELS_DIR / f"{name}.json").read_text(encoding="utf-8"))
+            at = datetime.fromisoformat(raw["generated_at"].replace("Z", "+00:00"))
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            return None
+        if at.tzinfo is None:
+            return None
+        renewed.append(at.astimezone(UTC))
+    return min(renewed)
 
 
 def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:

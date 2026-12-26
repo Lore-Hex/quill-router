@@ -53,6 +53,7 @@ from trusted_router.synthetic.route_health import (
     report_route_health,
     report_route_health_unevaluable,
     report_route_holds,
+    report_stuck_price_lists,
     report_video_generation_failures,
     split_held_flags,
     trial_hold_flags,
@@ -663,6 +664,7 @@ def register(router: APIRouter) -> None:
             # is claimed per fingerprint and hour in this deployment's store,
             # so each is emitted once per sweep by whichever reaches it first.
             await run_in_threadpool(_report_once, report_catalog_freshness)
+            await run_in_threadpool(_report_once, report_stuck_price_lists)
             try:
                 flags = await run_in_threadpool(evaluate_route_health, STORE)
             except Exception as exc:

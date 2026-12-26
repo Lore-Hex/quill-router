@@ -27,6 +27,19 @@ the requested model ID, visible text, and consistent metered token counts.
   schedules recomputation because main moved does not count. A no-change run
   counts because it validated the current catalog. This measures publication,
   not deployment health, which remains covered by the release checks.
+* **One provider's prices stuck:** a refresh that cannot read one provider's
+  prices, or that holds a price rise for review, keeps that provider's old
+  prices and still succeeds, so none of the signals here see it. Once a day, at
+  14:00 UTC, the route-health sweep of the running service names every price
+  list with a route on sale that no refresh has renewed for 24 hours
+  (`price-lists-stuck`, `report_stuck_price_lists`). The issue "Provider prices
+  held for review" says why each one is held. A provider that is off sale on
+  purpose has no route, so it is not named.
+* **A price that is about to end:** `catalog-freshness` warns 48 hours before a
+  provider's routes go off sale. It stays quiet for a sale whose reader takes
+  the end and the next price from the provider's page
+  (`SELF_RENEWING_SALE_ENDS`), until the routes are still off sale twelve hours
+  after the end.
 * **Dropped schedule, self-healed:** GitHub drops scheduled runs (the hourly
   `:37` cron started only twice on 2026-11-18, and the last validated refresh
   that day was 15:52Z until a manual dispatch). When no `refresh-prices.yml`
