@@ -636,24 +636,19 @@ def test_leased_not_streaming_authorize_answer_and_replay_match_not_streaming(
         heartbeat_seq=0,
         stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
     )
-    for override in (None, NOT_STREAMING_SNAPSHOT_REASON):
-        assert _gateway_stage_d_payload(leased_ns, reason_override=override) == {
-            "stage_d": {"eligible": False, "reason": "not_streaming"},
+    # The reason is the row's alone: the answer says the request's own.
+    reasons = ("not_streaming", "stage_d_disabled", "replayed")
+    for reason in reasons:
+        assert _gateway_stage_d_payload(leased_ns, reason_override=reason) == {
+            "stage_d": {"eligible": False, "reason": reason},
         }
-    assert _gateway_stage_d_payload(leased_ns, reason_override="replayed") == {
-        "stage_d": {"eligible": False, "reason": "replayed"},
-    }
 
     settings = Settings(
         environment="test",
         stage_d_eligibility_enabled=True,
         stage_d_pilot_workspace_ids=workspace.id,
     )
-    for replay, override, expected_reason in (
-        (False, None, "not_streaming"),
-        (False, NOT_STREAMING_SNAPSHOT_REASON, "not_streaming"),
-        (True, "replayed", "replayed"),
-    ):
+    for reason in reasons:
         data = gateway._gateway_authorize_response(
             authorization=leased_ns,
             workspace_id=workspace.id,
@@ -670,11 +665,11 @@ def test_leased_not_streaming_authorize_answer_and_replay_match_not_streaming(
             settings=settings,
             broadcast_destinations=[],
             endpoint_candidates=[(model, endpoint)],
-            idempotent_replay=replay,
+            idempotent_replay=reason == "replayed",
             custom_model=None,
-            stage_d_reason_override=override,
+            stage_d_reason_override=reason,
         )["data"]
-        assert data["stage_d"] == {"eligible": False, "reason": expected_reason}
+        assert data["stage_d"] == {"eligible": False, "reason": reason}
         assert data["candidate_cost_reporting"] is False
         assert "candidate_prices" not in data
         assert "cap_micro" not in data

@@ -599,7 +599,8 @@ def test_mutated_recorded_answer_fails_go_tests(
     # TestComposeVectors for async, sync, and retired-endpoint cases, and must
     # also fail answering mode in TestSettleVectors for async cases.
     batch_endpoint: list[dict[str, Any]] = []
-    for target_name in ("boundary:hold:at", "word:mode:sync", "boundary:endpoint:retired"):
+    # The first streams: answering mode answers no other, and names the endpoint only there.
+    for target_name in ("word:stream:t:chat", "word:mode:sync", "boundary:endpoint:retired"):
         mut = copy.deepcopy(by_name[target_name])
         fd = json.loads(mut["expect"]["ask"]["frontdoor_body"])
         fd["Endpoint"] = "different-endpoint"
@@ -621,11 +622,10 @@ def test_mutated_recorded_answer_fails_go_tests(
     assert mut_not_taken["settle"]["charge"] == 75
     mut_not_taken["settle"]["charge"] = 76
 
-    mut_hold_over = copy.deepcopy(by_name["boundary:hold:over"])
-    fd_over = json.loads(mut_hold_over["expect"]["ask"]["frontdoor_body"])
-    assert fd_over["Charge"] == 75 and mut_hold_over["row"]["estimated_microdollars"] == 74
-    fd_over["Charge"] = 74
-    mut_hold_over["expect"]["ask"]["frontdoor_body"] = json.dumps(fd_over, separators=(",", ":"))
+    mut_charge = copy.deepcopy(by_name["word:stream:t:responses"])
+    fd_charge = json.loads(mut_charge["expect"]["ask"]["frontdoor_body"])
+    fd_charge["Charge"] -= 1
+    mut_charge["expect"]["ask"]["frontdoor_body"] = json.dumps(fd_charge, separators=(",", ":"))
 
     mut_decide_off_reason = copy.deepcopy(by_name["counted_refused:exclusion:decide_route_disabled"])
     assert mut_decide_off_reason["expect"]["refusal"]["reason"] == "decide_off"
@@ -634,7 +634,7 @@ def test_mutated_recorded_answer_fails_go_tests(
     batch4_vecs = [
         batch_endpoint[0],
         mut_not_taken,
-        mut_hold_over,
+        mut_charge,
         mut_ep127_charge,
         mut_model127_no_settle,
         mut_decide_off_reason,

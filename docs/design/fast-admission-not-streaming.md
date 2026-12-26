@@ -44,10 +44,12 @@ the heartbeats' switches, which have nothing to do with this.
 
 **The mark.** `settle`, and never the second one: there are no heartbeats.
 
-**The answer to authorize** stays as it is, byte for byte: `stage_d` says
-`{"eligible": false, "reason": "not_streaming"}`, `candidate_cost_reporting` is
-false, and there are no `candidate_prices` or `cap_micro`. So no gateway has to
-know, and a gateway that is older or newer behaves as before.
+**The answer to authorize** stays as it is, byte for byte. `stage_d` is not
+eligible, for the reason it says today: `not_streaming`, or that of a gate that
+Stage D asks before it, as `stage_d_disabled` for a key with a strict budget.
+The new reason is the row's alone. `candidate_cost_reporting` is false, and there
+are no `candidate_prices` or `cap_micro`. So no gateway has to know, and a gateway
+that is older or newer behaves as before.
 
 **A heartbeat** for such a row is refused, `out_of_cohort`. Today Python takes one
 for any row with frozen prices when the call says that it streams
@@ -57,15 +59,18 @@ a row that nobody expects one on. The reaper gets the same condition.
 **Who is let in.** One rule, the same in Python and at the edge: leased; route
 `chat.completions` or `responses`; does not stream; every candidate paid with
 credits at standard prices; no receipt fee, markup, extra cost, partner or batch
-price, and no `priority` or `auto` tier; an accepted boot. Of these only "leased"
-and "does not stream" are new. A key with a strict budget and no limit is let in
-too, whatever the switch for its streams says.
+price; no `service_tier`, which no leased request has; an accepted boot; and no
+frozen prices of another kind. Of these only "leased" and "does not stream" are new.
+Neither side asks Stage D's own switches, so a key with a strict budget and no limit
+is let in too, whatever the switch for its streams says.
 
 **Images.** `input_modalities` with nothing but `text` and `image` no longer keeps
 a ticket from a request. Audio, video and `null` do, as today.
 
 **What stays out**: `/v1/messages` (step 15), decide, embeddings, speech,
-transcription, fetch, video, and streams of strict keys.
+transcription, fetch, video, and streams of strict keys. Abliterate's estimated usage
+and Featherless's quote stay out too: each has frozen prices and a reason of its own,
+which the settle and the answer to authorize go by.
 
 ## 3. What a customer can notice
 
@@ -105,9 +110,12 @@ Readers first. The first change can read such a row and writes none:
 `billing_pricing_snapshot`, `not_admitted_so`, the heartbeat's and the reaper's
 condition, `parseOpenMarkedRow`, `frozen` and `holdCandidates` of the auditor. In
 it `lease_mark` and `Staged.Finish` ask whether the row is a stream's before they
-mark it as one.
-Without that, a row that only has frozen prices would be marked at once, since
-every workspace is, and with the second mark from step 12 on.
+mark it as one, and the edge (`edge/settle.go`) whether the ticket is a stream's
+before it answers.
+Without the first, a row that only has frozen prices would be marked at once, since
+every workspace is, and with the second mark from step 12 on. Without the other, a
+node of this release would answer such a settle where step 11 has it answer, with no
+setting that stops it.
 
 The writers follow in the next change, off, with the settings and the policy's three
 members. A node refuses a policy with a member that it does not know, so no setting
@@ -146,9 +154,14 @@ overdue page whichever kind of request it was.
 ## 7. The way back
 
 Each setting back to what it was, and a deploy. A mark does not change, so requests
-that are under way keep theirs and are settled by it; the release that reads them
-stays until the last lease with one has closed. The nodes are not rolled back
-below that release before then.
+that are under way keep theirs and are settled by it.
+
+A release from before the first change can not read such a row, settled or not. A row
+is read for as long as it is there, thirty days from its settle: by the customer's
+billing and settlement pages, the gateway's recovery, and a retry that comes late. The
+auditor writes and compares a lease's records after the lease has closed. So neither
+the routers nor the nodes go back below the first change until thirty days after the
+last such row has ended.
 
 ## 8. Tests
 

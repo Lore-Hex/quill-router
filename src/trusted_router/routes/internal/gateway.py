@@ -4075,10 +4075,6 @@ def _gateway_stage_d_payload(
     )
     snapshot = authorization.pricing_snapshot
     reason = reason_override or authorization.stage_d_reason or "settlement_backend"
-    if reason == NOT_STREAMING_SNAPSHOT_REASON:
-        # Its frozen prices are for the settle: the gateway is told what it is
-        # told of any request that does not stream.
-        reason = "not_streaming"
     if snapshot is None or reason != "ok":
         return {"stage_d": {"eligible": False, "reason": reason}, **billing_fields}
     document = parse_pricing_snapshot(snapshot)
