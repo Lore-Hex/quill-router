@@ -72,7 +72,8 @@ AGENT_KEY_SCOPES = [SCOPE_INFERENCE]
 # One model with one low price. A router model such as trustedrouter/cheap is estimated at its
 # dearest route, which is too much for this key with an ordinary coding prompt.
 AGENT_STARTER_MODEL = "anthropic/claude-haiku-5.5"
-AGENT_SIGNUP_COMMAND = "npx -y @lore-hex/trusted-router@latest login"
+# Keep @latest: without it npx runs the command of an older SDK in the project, which has no login.
+AGENT_SIGNUP_COMMAND = "npx -y trustedrouter@latest login"
 AGENT_LOAD_KEY_COMMAND = """export TRUSTEDROUTER_API_KEY="$(sed -n 's/^TRUSTEDROUTER_API_KEY=//p' .env .env.local 2>/dev/null | tail -n 1)\""""
 RESET_INTERVALS = {"daily", "weekly", "monthly"}
 OAUTH_FUNDING_AMOUNTS = {"5", "20", "100"}
