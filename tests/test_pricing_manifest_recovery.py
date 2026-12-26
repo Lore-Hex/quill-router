@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +11,11 @@ import pytest
 
 from scripts.pricing import refresh
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
-from scripts.pricing.manifest import models_requiring_canary
+from scripts.pricing.manifest import (
+    CANARY_FAILURES_FIELD,
+    models_requiring_canary,
+    routable_models_to_recheck,
+)
 
 
 def test_returning_delisted_routes_are_rechecked_without_overriding_operator_holds(
@@ -41,6 +46,87 @@ def test_newly_priced_awaiting_price_route_is_canaried_before_activation(
         {"id": "healthy", "routable": True},
     ]}))
     assert models_requiring_canary(manifest, {"unpriced", "healthy"}) == {"unpriced"}
+
+
+_LIVE = {"id": "x/live", "upstream_id": "live", "input_token_price_per_m": 1, "output_token_price_per_m": 2}
+_FAILED = {"routable": False, "routable_reason": "provider-canary-failed"}
+
+
+def _refresh_row(path: Path, monkeypatch: pytest.MonkeyPatch, after: dict, **result: object) -> tuple[dict, list[str]]:
+    """One refresh in which the provider's writer leaves AFTER; the published row and the refresh's notes."""
+
+    def hook(_result: ProviderPricingResult) -> list[str]:
+        rows = [row for row in json.loads(path.read_text())["models"] if row["id"] != after["id"]]
+        path.write_text(json.dumps({"models": [*rows, after]}))
+        return []
+
+    module = SimpleNamespace(MANIFEST_PATH=path, write_provider_manifest=hook)
+    monkeypatch.setattr(refresh, "_import_provider", lambda _slug: module)
+    fresh = ProviderPricingResult(slug="fake", source="api", prices={}, **result)  # type: ignore[arg-type]
+    notes, failures = refresh._write_provider_manifests({"fake": fresh})
+    assert failures == []
+    return next(row for row in json.loads(path.read_text())["models"] if row["id"] == after["id"]), notes
+
+
+def _manifest(tmp_path: Path, row: dict) -> Path:
+    path = tmp_path / "fake.json"
+    others = [{"id": f"x/other-{index}", "upstream_id": str(index)} for index in range(3)]
+    path.write_text(json.dumps({"models": [*others, row]}))
+    return path
+
+
+@pytest.mark.parametrize("live", [_LIVE, {**_LIVE, "routable": True}])
+def test_a_live_route_leaves_sale_only_at_its_third_failed_test_in_a_row(tmp_path, monkeypatch, live) -> None:
+    path = _manifest(tmp_path, live)
+    failed = {**live, **_FAILED}
+    # One pass in between starts the count over.
+    for outcome, expected in [
+        (failed, {**live, CANARY_FAILURES_FIELD: 1}), (failed, {**live, CANARY_FAILURES_FIELD: 2}),
+        (live, live),
+        (failed, {**live, CANARY_FAILURES_FIELD: 1}), (failed, {**live, CANARY_FAILURES_FIELD: 2}),
+        (failed, failed),
+    ]:
+        row, notes = _refresh_row(path, monkeypatch, outcome)
+        assert row == expected
+        count = expected.get(CANARY_FAILURES_FIELD)
+        assert notes == ([f"fake: x/live failed its test {count} time(s) in a row; it leaves sale at 3"] if count else [])
+    # Once off sale it needs a pass, which brings it back with a clean record.
+    assert _refresh_row(path, monkeypatch, failed)[0] == failed
+    assert _refresh_row(path, monkeypatch, live)[0] == live
+
+
+@pytest.mark.parametrize("before, after, result", [
+    ({**_LIVE, **_FAILED}, {}, {}),
+    ({**_LIVE, "id": "x/not-listed-yet"}, {}, {}),
+    ({**_LIVE, "routable": False, "routable_reason": "delisted-upstream"}, {}, {}),
+    (_LIVE, {"upstream_id": "another-model"}, {}),
+    (_LIVE, {"retirement_at": "2026-12-27T00:00:00Z"}, {}),
+    (_LIVE, {"output_token_price_per_m": None}, {}),
+    (_LIVE, {"routable_reason": "provider-access-unavailable"}, {}),
+    (_LIVE, {}, {"broken_promises": frozenset({"x/live"})}),
+], ids=["held", "new", "returning", "other-model", "new-retirement", "unpriced", "other-reason", "broken-promise"])
+def test_only_a_proven_unchanged_route_gets_more_than_one_test(tmp_path, monkeypatch, before, after, result) -> None:
+    path = _manifest(tmp_path, before)
+    failed = {field: value for field, value in {**_LIVE, **_FAILED, **after}.items() if value is not None}
+    assert _refresh_row(path, monkeypatch, failed, **result) == (failed, [])
+
+
+def test_a_refused_refresh_neither_counts_nor_forgets_a_failure(tmp_path, monkeypatch) -> None:
+    row = {**_LIVE, CANARY_FAILURES_FIELD: 2}
+    path = _manifest(tmp_path, row)
+    assert _refresh_row(path, monkeypatch, row) == (row, [])
+
+
+def test_a_live_route_with_a_failure_on_record_is_tested_in_every_refresh(tmp_path) -> None:
+    rows = [{"id": f"x/model-{index}"} for index in range(9)]
+    rows[4][CANARY_FAILURES_FIELD] = 1  # type: ignore[assignment]
+    rows[5] |= {CANARY_FAILURES_FIELD: 1, **_FAILED}  # type: ignore[operator]
+    path = tmp_path / "models.json"
+    path.write_text(json.dumps({"models": rows}))
+    tested = [routable_models_to_recheck(path, {str(row["id"]) for row in rows}, limit=2,
+                                         now=datetime(2026, 12, 26, hour, tzinfo=UTC)) for hour in range(4)]
+    assert all("x/model-4" in models and "x/model-5" not in models and len(models) <= 3 for models in tested)
+    assert len(frozenset().union(*tested)) == 8
 
 
 @pytest.mark.parametrize("existing", [False, True])

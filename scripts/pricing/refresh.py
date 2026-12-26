@@ -64,7 +64,13 @@ from scripts.pricing.base import (
     safe_exception_message,
     safe_exception_summary,
 )
-from scripts.pricing.manifest import keep_lost_tiers, require_kept_tiers
+from scripts.pricing.manifest import (
+    CANARY_FAILED_REASON,
+    CANARY_FAILURES_BEFORE_HOLD,
+    keep_lost_tiers,
+    keep_routes_until_repeated_failure,
+    require_kept_tiers,
+)
 from scripts.pricing.quarantine import (
     MAX_RECHECKS,
     PROBE_TIMEOUT_SECONDS,
@@ -1637,7 +1643,13 @@ def _write_provider_manifests(
             after_rows = after_raw.get("models") if isinstance(after_raw, dict) else None
             if not isinstance(after_rows, list) or not after_rows:
                 raise ValueError("manifest writer produced no model rows")
+            kept: dict[str, int] = {}
             if before_rows is not None:
+                written = json.dumps(after_rows)
+                kept = keep_routes_until_repeated_failure(before_rows, after_rows, hold_now=result.broken_promises)
+                if json.dumps(after_rows) != written:
+                    manifest_path.write_text(
+                        json.dumps(after_raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                 confirm = getattr(module, "confirmed_manifest_quarantines", None)
                 confirmed_ids = (
                     confirm(result, before_rows, after_rows)
@@ -1657,6 +1669,11 @@ def _write_provider_manifests(
                 require_kept_tiers(before_rows, after_rows, by_hand=by_hand)
             if raw_notes is not None:
                 notes.extend(str(note) for note in raw_notes)
+            for model_id, failures_in_a_row in kept.items():
+                if result.price_holds.get(model_id) == CANARY_FAILED_REASON:
+                    del result.price_holds[model_id]  # It is not held after all.
+                notes.append(f"{slug}: {model_id} failed its test {failures_in_a_row} time(s) in a row; "
+                             f"it leaves sale at {CANARY_FAILURES_BEFORE_HOLD}")
         except Exception as exc:
             # A hook may fail after a partial write. Roll back before using the
             # same last-known-good recovery path as a provider fetch failure.

@@ -841,6 +841,12 @@ def test_canary_requires_matching_tier_model_and_billable_usage(monkeypatch, cap
     assert caplog.messages == (
         [f"{adapter.slug}: test request to s1-fast failed: {reason}"] if reason else []
     )
+    # Only an answer from elsewhere takes a live route off sale after one test.
+    elsewhere = change in {"header", "tier", "model"}
+    assert adapter.broken_promises == ({"s1-fast"} if elsewhere else set())
+    monkeypatch.setenv(adapter.key_env, f"test-{tier}")
+    monkeypatch.setattr(_system1models, "fetch_json", lambda *_a: catalog("s1-fast"))
+    assert adapter.fetch().broken_promises == ({f"{adapter.slug}/s1-fast"} if elsewhere else frozenset())
 
 
 @pytest.mark.parametrize(

@@ -129,6 +129,8 @@ class System1Catalog:
         self.manifest_path = refreshed_data.PROVIDER_MODELS / f"{self.slug}.json"
         self.upstream_id_map: dict[str, str] = {}
         self.rows: dict[str, dict[str, Any]] = {}
+        # Upstream IDs that answered as another region, tier or model than asked.
+        self.broken_promises: set[str] = set()
 
     def canonical_model_id(self, native_id: str) -> str | None:
         # Dotted versions are native IDs too (reax-1.2, reax-1.3 from 2026-11):
@@ -356,6 +358,8 @@ class System1Catalog:
         wrong = [name for name, right in checks.items() if not right]
         if wrong:
             self._log_failed_probe(row, "unexpected " + ", ".join(wrong))
+        if not {"region header", "model name", "tier"}.isdisjoint(wrong):
+            self.broken_promises.add(row["upstream_id"])
         return not wrong
 
     def _log_failed_probe(self, row: dict[str, Any], reason: str) -> None:
@@ -363,6 +367,7 @@ class System1Catalog:
 
     def fetch(self) -> ProviderPricingResult:
         self.rows = {}
+        self.broken_promises.clear()
         self.upstream_id_map.clear()
         key = os.environ.get(self.key_env, "").strip()
         if not key:
@@ -381,6 +386,8 @@ class System1Catalog:
             source="api",
             fetched_url=URL,
             include_in_price_index=False,
+            broken_promises=frozenset(
+                model for model, row in rows.items() if row["upstream_id"] in self.broken_promises),
         )
 
     def write_provider_manifest(self, result: ProviderPricingResult) -> list[str]:

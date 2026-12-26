@@ -24,6 +24,14 @@ from trusted_router.provider_manifest_policy import (
     request_billed_transcription_price_is_valid,
 )
 
+# A live route leaves sale only after this many refreshes in a row in which its
+# test request failed. Providers have slow moments all the time: of 80 NVIDIA
+# routes one failed test took off sale in eight days, half passed the next hour.
+CANARY_FAILURES_BEFORE_HOLD = 3
+CANARY_FAILED_REASON = "provider-canary-failed"
+# How many refreshes in a row a live row has failed so far; absent when none.
+CANARY_FAILURES_FIELD = "canary_failures"
+
 
 def guard_fixed_output_prices(
     manifest_path: Path,
@@ -461,6 +469,56 @@ def _apply_operator_holds(
     return changes
 
 
+def _canary_failures(row: dict[str, Any]) -> int:
+    count = row.get(CANARY_FAILURES_FIELD)
+    return count if type(count) is int and count > 0 else 0
+
+
+def keep_routes_until_repeated_failure(
+    before: list[Any], after: list[Any], *, hold_now: Collection[str] = (),
+) -> dict[str, int]:
+    """Undo in ``after`` each hold that rests on fewer than
+    CANARY_FAILURES_BEFORE_HOLD failed tests in a row. Returns the models kept
+    on sale this way, each with its failures so far.
+
+    ``before`` is the committed manifest and ``after`` what this refresh wrote.
+    Only a route that was live can be kept: a new, returning or held one still
+    has to pass a test first. So does one whose upstream model, retirement or
+    price fields changed, because the tests it passed were of another offer.
+    ``hold_now`` names the models whose test showed a broken promise, such as an
+    answer from the wrong region: those are held at once.
+
+    A live row that did not fail starts over. Every provider that tests live
+    routes tests the ones with a failure on record in each refresh
+    (routable_models_to_recheck), so no route starts over untested.
+    """
+    if after == before:
+        return {}  # The writer refused this refresh and kept the old rows.
+    live = {
+        row["id"]: row for row in before
+        if isinstance(row, dict) and isinstance(row.get("id"), str) and row.get("routable") is not False
+    }
+    kept = {}
+    for row in after:
+        if not isinstance(row, dict):
+            continue
+        row.pop(CANARY_FAILURES_FIELD, None)
+        old = live.get(row.get("id"))
+        if old is None or row.get("routable") is not False or row.get("routable_reason") != CANARY_FAILED_REASON:
+            continue
+        failures = _canary_failures(old) + 1
+        same_offer = all(old.get(field) == row.get(field) for field in ("upstream_id", "retirement_at")) and not any(
+            "price" in field and field not in row for field in old)
+        if failures >= CANARY_FAILURES_BEFORE_HOLD or not same_offer or row["id"] in hold_now:
+            continue
+        for field in ("routable", "routable_reason"):
+            row.pop(field, None)
+            if field in old:
+                row[field] = old[field]
+        row[CANARY_FAILURES_FIELD] = kept[row["id"]] = failures
+    return kept
+
+
 def models_requiring_canary(
     manifest_path: Path,
     discovered_model_ids: Collection[str],
@@ -526,10 +584,13 @@ def routable_models_to_recheck(
     ``models_requiring_canary`` never rechecks a route that already passed,
     so a route that passes once stays routable until an operator acts. A
     provider whose live routes are flaky opts in by also canarying this set;
-    a failure then holds the route with the ordinary canary-failed reason and
-    the next passing canary lifts it. When more routes are live than
-    ``limit``, the window rotates each hour over a stable hash order, so every
-    live route is rechecked within ``ceil(live / limit)`` hourly refreshes.
+    CANARY_FAILURES_BEFORE_HOLD failures in a row then hold the route with the
+    ordinary canary-failed reason and the next passing canary lifts it. When
+    more routes are live than ``limit``, the window rotates each hour over a
+    stable hash order, so every live route is rechecked within
+    ``ceil(live / limit)`` hourly refreshes. A live route with a failure on
+    record is checked in every refresh, whatever the window and the limit, so
+    its failures are counted in a row.
     """
 
     if limit <= 0 or not manifest_path.exists():
@@ -555,9 +616,10 @@ def routable_models_to_recheck(
     )
     if len(live) <= limit:
         return frozenset(live)
+    failing = {row["id"] for row in rows if isinstance(row, dict) and row.get("id") in live and _canary_failures(row)}
     hour = int((now or datetime.now(UTC)).timestamp() // 3600)
     start = (hour * limit) % len(live)
-    return frozenset((live + live)[start : start + limit])
+    return frozenset((live + live)[start : start + limit]) | failing
 
 
 def apply_canary_results(
