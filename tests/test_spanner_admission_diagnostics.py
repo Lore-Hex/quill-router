@@ -12,10 +12,10 @@ from trusted_router import storage_gcp_io as io
 
 
 @pytest.fixture
-def clock(monkeypatch, shadow_deadline_clock):
-    monkeypatch.setattr(admission, 'time', shadow_deadline_clock, raising=False)
+def clock(monkeypatch, deadline_clock):
+    monkeypatch.setattr(admission, 'time', deadline_clock, raising=False)
     monkeypatch.setattr(admission, '_read_failure_logs', {}, raising=False)
-    return shadow_deadline_clock
+    return deadline_clock
 
 
 def read(db, operation):

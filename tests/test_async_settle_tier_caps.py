@@ -1,8 +1,7 @@
 """Tier 1 admission: one threshold function and the same answer at every site.
 
-Production admission (the cache at authorize and at settle), the denial
-reason, and both shadow predictions each take the threshold from
-``admission_cap``. Expected values here are written out by hand.
+Production admission (the cache at authorize and at settle) and the denial
+reason each take the threshold from ``admission_cap``. Expected values here are written out by hand.
 """
 # ruff: noqa: F811 - shared env fixture
 from __future__ import annotations
@@ -14,9 +13,6 @@ from types import SimpleNamespace
 import pytest
 
 from tests.test_async_settle_handler import NOW, call, env, prepare  # noqa: F401 - fixture
-from tests.test_async_settle_shadow_admission import health as v1_health
-from tests.test_async_settle_shadow_observation import NOW_US, installed
-from tests.test_async_settle_shadow_observation import health as v2_health
 from tests.test_async_settle_ticket import authorization, endpoint
 from trusted_router import async_settle_timing as timing
 from trusted_router.billing_snapshot import Eligibility
@@ -28,7 +24,6 @@ from trusted_router.services.async_settle import (
     projection,
 )
 from trusted_router.services.async_settle_handler import admission_reason
-from trusted_router.services.async_settle_shadow_admission import Observer
 
 TIER_ONE = 100_000  # $0.10 in microdollars
 PRODUCTION_OVERRIDE = 5_000_000  # the deployed pilot override, $5
@@ -50,22 +45,6 @@ def cache_for(value: Admission) -> AdmissionCache:
     cache = AdmissionCache(lambda _: value, clock=lambda: 10.0)
     cache.health = DrainHealth(10.0, 0)
     return cache
-
-
-def v1_observer(value: Admission, override: int) -> Observer:
-    observer = Observer(frozenset({'ws'}), lambda _: value, lambda: v1_health(), cap=override,
-                        clock=lambda: 10., wall=lambda: 10.)
-    observer.install_workspace('ws', 10., value)
-    observer.install_health(10., v1_health())
-    return observer
-
-
-def v2_observer(value: Admission, override: int) -> Observer:
-    observer = Observer(frozenset({'ws'}), lambda _: value, lambda: None, cap=override,
-                        policy='shadow-v2', clock=lambda: 10., wall=lambda: NOW_US/1e6)
-    observer.install_workspace('ws', 10., value)
-    observer.install_health(10., installed(v2_health()))
-    return observer
 
 
 @pytest.mark.parametrize('tier', [True, False, None, '1', 1.0, -1, 0, 4])
@@ -93,14 +72,6 @@ def test_every_site_applies_the_same_threshold(tier, override, delta):
     # The reason is diagnostic; at the threshold itself it must not name the cap.
     assert reason == {'ineligible_tier': 'not_eligible', 'cap_exceeded': 'cap_exceeded',
                       'eligible': 'admission_stale'}[expected]
-
-    for observer in (v1_observer(value, override), v2_observer(value, override)):
-        answer = observer.peek('ws')
-        assert answer['reason'] == expected, observer.policy
-        assert answer['prediction'] == ('yes' if admitted else 'no')
-        assert answer['tier'] == tier and answer['pending_micro'] == amount
-        # A tier that is not admitted keeps reporting the configured override.
-        assert answer['cap_micro'] == (threshold if threshold is not None else override or None)
 
 
 @pytest.mark.parametrize('pending,queued,admitted', [

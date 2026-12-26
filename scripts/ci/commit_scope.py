@@ -146,16 +146,12 @@ later push until a run passes it again, and its red holds every deploy.
   red on the next change that runs it, or at the cutover.
 
   run_heavy (test-heavy). The test files in HEAVY_TESTS (scripts/ci/
-  heavy_tests.txt: the slowest of the async settle family, 28% of the default
-  suite's recorded weight) left the
-  `test` shards, which leave them out (shard_files.py --without-heavy);
+  heavy_tests.txt: the async settle proof oracle) left the `test` shards,
+  which leave them out (shard_files.py --without-heavy);
   test-heavy runs them, with coverage, in HEAVY_SHARDS shards, whenever a
   change can reach them:
     - all of src/ (HEAVY_INPUTS), catalog data included: their imports alone
-      reach most of the application (the evidence file starts
-      trusted_router.main in a subprocess), one of them parses every .py
-      file under src/, and others start `python -c` and `python -m pytest`
-      and read src/ files from git history;
+      reach most of the application;
     - heavy_closure(): from HEAVY_TESTS and tests/conftest.py (every test
       runs under it, and its fixtures run inside theirs), every module
       imported anywhere in a file, named as a string or imported by code in
@@ -298,7 +294,6 @@ FASTPATH_INPUTS: tuple[str, ...] = (
 # loads for every test.
 ORACLE_TESTS: tuple[str, ...] = (
     "tests/test_async_settle_proof_oracle.py",
-    "tests/test_async_settle_shadow_v2_gate_window.py",
 )
 TEST_HARNESS: tuple[str, ...] = ("tests/conftest.py",)
 ORACLE_INPUTS: tuple[str, ...] = ("src/**", ".test_durations", ".test_durations-oracle")
@@ -721,7 +716,7 @@ HEAVY_TESTS: tuple[str, ...] = tuple(
     if line.strip() and not line.lstrip().startswith("#"))
 # The heavy lane's shards (ci.yml's test-heavy matrix; test_ci_workflow
 # holds the two together).
-HEAVY_SHARDS = 8
+HEAVY_SHARDS = 1
 # The post-cutover suite's shards when it runs whole; a selection of its files
 # runs in as many as its weight needs (shard_files.shards_for).
 POST_CUTOVER_SHARDS = 44

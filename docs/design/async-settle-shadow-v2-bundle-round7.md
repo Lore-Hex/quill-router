@@ -1,5 +1,9 @@
 # C2 round 7 working record
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 This remains a local, dormant package. No release result is claimed.
 
 The production example uses actual package outputs for transport, pre-enable,

@@ -1045,49 +1045,11 @@ ENV_VARS=(
   "TR_SPEND_LEASE_ACCEPTED_GCP_IMAGE_DIGESTS="
   # Runbook step 8: the staged pins below govern admission and protection.
   # Keep these literals authoritative; never inherit them from an old revision.
-  # Shadow paused: v1 polls fleet-v1 while its publisher is disabled, so it
-  # cannot qualify evidence and generates cross-region read-deadline alerts.
-  # Re-enable only after independent shadow health and cohort prerequisites
-  # pass; start a new evidence window. Do not enable fast drain to seed health.
-  # See docs/incidents/2026-10-13-shadow-missing-health-alerts.md.
-  # October 24: canary 3 hit its API-failure stop gate (docs/incidents/
-  # 2026-10-24-shadow-canary-api-failures.md). The repairs it required landed
-  # afterwards: the publisher's microsecond-safe observation bound, renewal
-  # after failed cycles and spread takeover (#2054), the fleet-wide runtime stop
-  # marker, operator CLI and in-process API-failure breaker (#2053), and the
-  # permit-row allocation backoff (#2058). Shadow v2 canary 4: the v2 policy,
-  # the probe workspace and the primary health region, with the runtime
-  # expiry below as the canary's stop. Gates for the canary hour, measured from
-  # the moment the health region serves these pins: publications >= 80% after a
-  # 5-minute warm-up, unknown <= 5%, readers installed >= 80% per region,
-  # Spanner sessions bounded, no API-failure or session incident; otherwise opt
-  # out by emptying the policy, workspaces, health-region and expiry lines
-  # together (keep the bucket and regions; regions need not be emptied to
-  # disable shadow). Historical canary gates kept money and fast drain off;
-  # the staged protection/admission pins below now govern pilot enablement.
-  # October 28: scope shadow to us-central1, us-east4 and europe-west4 after
-  # client deadlines in southamerica-east1 falsely tripped the fleet stop
-  # while Spanner was healthy. Add the operator's pilot workspace to exercise
-  # real-traffic cached-input and reasoning-token billing shapes in shadow.
-  # October 29: canary 4 hit its API-failure stop gate twice (05:11Z, 06:28Z):
-  # every follower claims the one publish row at each takeover (spread 1,
-  # #2119), and lock waits past the 500 ms cycle became client cancellations.
-  # Opt out per the gate above; keep the bucket and regions. Re-enable only
-  # with a reviewed contention repair and another bounded canary. See
-  # docs/incidents/2026-10-29-shadow-canary-4-takeover-contention.md.
-  "TR_ASYNC_SETTLE_SHADOW_ATTACHMENT_BUCKET=tr-async-settle-shadow-attachments-quill-cloud-proxy"
+  # Reserved, always empty: the settlement shadow that read these two was
+  # removed on 2026-12-25, but both are members of the signed edge policy that
+  # every serving node reads strictly.
   "TR_ASYNC_SETTLE_SHADOW_POLICY="
-  "TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION="
-  "TR_ASYNC_SETTLE_SHADOW_REGIONS=us-central1,us-east4,europe-west4"
   "TR_ASYNC_SETTLE_SHADOW_WORKSPACES="
-  # Runtime stop for any shadow canary: an ISO-8601 UTC instant at most 14 days
-  # ahead of start-up (e.g. 2026-10-24T15:00:00Z). Every request and owner tick
-  # checks it, so the canary turns itself off without a deploy. Deployed
-  # environments treat an empty or invalid value as expired: v2 pins without a
-  # valid one do nothing. It gates shadow v2 only; v1 still installs whenever
-  # the workspaces are set and the policy is empty. The activation tool's
-  # release shadow-opt-in requires --expires-at and opt-out clears it.
-  "TR_ASYNC_SETTLE_SHADOW_EXPIRES_AT="
   # R3: turned on for the customer pilot, after the probe drain measurement,
   # single crash trial and rollback rehearsal; every workspace since
   # 2026-11-10 (below). Apply on R1 protection, retain worker drain.
