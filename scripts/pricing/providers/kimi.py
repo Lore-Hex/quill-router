@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Any
 
@@ -25,7 +26,6 @@ from scripts.pricing.base import (
     log,
     parser_path,
     reconcile_manifest_tombstones,
-    runtime_required_models,
     validate,
 )
 from scripts.pricing.base import (
@@ -177,14 +177,32 @@ def _live_model_rows() -> dict[str, dict[str, Any]]:
     return rows
 
 
-def _required_price_ids(live_rows: dict[str, dict[str, Any]]) -> frozenset[str]:
-    # A missing price is not an API delisting, even for a previously known ID.
-    # Keep last-known-good data through provider recovery instead of tombstoning it.
+def _sold_model_ids() -> frozenset[str]:
+    """The models the committed manifest offers for sale."""
+    if not MANIFEST_PATH.exists():
+        return frozenset()
+    rows = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")).get("models")
+    if not isinstance(rows, list):
+        raise RuntimeError("kimi manifest has no models list")
     return frozenset(
-        model_id
-        for model_id in live_rows
-        if model_id != "moonshotai/moonshot-v1-auto"
+        row["id"] for row in rows
+        if isinstance(row, dict) and isinstance(row.get("id"), str) and row.get("routable") is not False
     )
+
+
+def _required_price_ids(live_rows: dict[str, dict[str, Any]]) -> frozenset[str]:
+    # A missing price is not an API delisting. Keep last-known-good data for a
+    # model that is on sale instead of tombstoning it. A model that never had a
+    # price is only left out (_unpriced_ids): Moonshot listed kimi-k3.2-flash in
+    # 2026-12 while its price page said to ask sales, and requiring a price for
+    # it kept every other Kimi price from being renewed. For the same reason
+    # OpenRouter's launch list (runtime_required_models) asks for nothing here:
+    # Moonshot's own list already names every model of this account.
+    return frozenset(live_rows) & (_sold_model_ids() | frozenset(EXPECTED_MODELS))
+
+
+def _unpriced_ids(live_rows: dict[str, dict[str, Any]], prices: Collection[str]) -> list[str]:
+    return sorted(set(live_rows) - set(prices) - {"moonshotai/moonshot-v1-auto"})
 
 
 def fetch() -> ProviderPricingResult:
@@ -194,7 +212,7 @@ def fetch() -> ProviderPricingResult:
     _DISCOVERED_MANIFEST_ROWS = {}
 
     live_rows = _live_model_rows()
-    required_price_ids = _required_price_ids(live_rows) | runtime_required_models(SLUG)
+    required_price_ids = _required_price_ids(live_rows)
 
     html = _combined_html()
     if not html:
@@ -224,11 +242,13 @@ def fetch() -> ProviderPricingResult:
     )
     if errors:
         raise RuntimeError(f"{SLUG}: validation failed: {errors}")
+    unpriced = _unpriced_ids(live_rows, prices)
     return ProviderPricingResult(
         slug=SLUG,
         prices=prices,
         source="multi_page_md+api",
         fetched_url=URL,
+        notes=[f"left out, no published price: {', '.join(unpriced)}"] if unpriced else [],
     )
 
 

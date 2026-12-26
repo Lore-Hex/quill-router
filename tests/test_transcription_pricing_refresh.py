@@ -1,11 +1,12 @@
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 import requests
 
 from scripts.pricing import transcription
+from scripts.pricing.hand_read import READ_AGAIN_BY
 from trusted_router.media_discovery import media_discovery
 from trusted_router.pricing import customer_fixed_price_microdollars
 
@@ -259,6 +260,116 @@ def test_fx_failure_holds_only_euro_source_and_redacts_transport_error(sources, 
     output = capsys.readouterr().out
     assert "privatemode" in output
     assert "secret-in-transport-url" not in output
+
+
+FISH_PAGE = (Path(__file__).parent / "fixtures/pricing/fish_transcription_2026-12-26.md").read_text()
+GEMINI_PAGE = (Path(__file__).parent / "fixtures/pricing/gemini_aistudio_page_2026-12-26.html").read_text()
+
+
+def test_todays_pages_of_fish_audio_and_google_give_the_committed_prices(sources, capsys):
+    path, pages, _ = sources
+    previous = json.loads(path.read_text())
+    pages[url("fish-audio/transcribe-2-pro")] = FISH_PAGE
+    pages[url("google/gemini-3.5-transcribe")] = GEMINI_PAGE
+    assert transcription.refresh() == 0
+    after = json.loads(path.read_text())
+    for section in ("hour_prices", "hour_promotion"):
+        assert after[section] == previous[section]
+    assert after["token_prices"]["google/gemini-3.5-transcribe"] == previous["token_prices"]["google/gemini-3.5-transcribe"]
+    assert "Held for price review" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("old, new", [
+    # Another dated price than the launch price that we know of.
+    (r"| `transcribe-1-pro` | \$0.36 / audio hour | \$0.36", r"| `transcribe-1-pro` | \$0.36 / audio hour | \$0.40"),
+    (r"\$0.06 / audio hour (launch price)", r"\$0.08 / audio hour (launch price)"),
+    (r"\$0.06 / audio hour (launch price)", r"\$0.06 / audio hour"),
+    ("Price from January 1, 2027 (USD)", "Price from March 1, 2027 (USD)"),
+    (r"\$0.16 / audio hour |", r"\$0.16 / session hour |"),
+    # A launch price of the other model, for which we have no promotion.
+    (r"| `transcribe-1-pro` | \$0.36 / audio hour | \$0.36 / audio hour |",
+     r"| `transcribe-1-pro` | \$0.10 / audio hour (launch price) | \$0.36 / audio hour |"
+     "\n\n`transcribe-1-pro` is billed at a launch promotion price of $0.10 / audio hour."),
+    # The table ends the launch price, and the sentence below it does not.
+    (r"\$0.06 / audio hour (launch price)", r"\$0.16 / audio hour"),
+])
+def test_a_changed_fish_audio_table_holds_its_prices(sources, capsys, old, new):
+    path, pages, _ = sources
+    previous = json.loads(path.read_text())
+    assert old in FISH_PAGE
+    pages[url("fish-audio/transcribe-2-pro")] = FISH_PAGE.replace(old, new)
+    assert transcription.refresh() == 0
+    after = json.loads(path.read_text())
+    assert {model: price for model, price in after["hour_prices"].items() if model.startswith("fish-audio/")} == {
+        model: price for model, price in previous["hour_prices"].items() if model.startswith("fish-audio/")
+    }
+    assert "  fish-audio: refresh failed: " in capsys.readouterr().out
+
+
+def test_a_request_price_on_voxtral_leaves_the_providers_other_models_refreshing(sources, capsys):
+    # Tinfoil since December 2026: tokens and a price for each request. Our
+    # billing cannot express both, so the model's route is off sale
+    # (VOXTRAL_HOLD) and its committed price charges nobody.
+    path, pages, _ = sources
+    previous = json.loads(path.read_text())
+    source = url("mistralai/voxtral-small-24b")
+    rows = json.loads(pages[source])
+    rows[1]["pricing"]["requestPrice"] = 0.001
+    pages[source] = json.dumps(rows)
+    assert transcription.refresh() == 0
+    after = json.loads(path.read_text())
+    assert after["token_prices"]["mistralai/voxtral-small-24b"] == previous["token_prices"]["mistralai/voxtral-small-24b"]
+    assert after["request_prices"]["openai/whisper-large-v3-turbo"] == 11000
+    output = capsys.readouterr().out
+    assert "  mistralai/voxtral-small-24b: kept committed prices, off sale" in output
+    assert "Held for price review" not in output
+
+
+@pytest.mark.parametrize("change", [
+    {"requestPrice": None}, {"requestPrice": 0.001, "inputTokenPricePer1M": 0},
+    {"requestPrice": -0.001}, {"requestPrice": float("nan")}, {"requestPrice": float("inf")},
+])
+def test_an_unreadable_voxtral_price_still_holds_the_provider(sources, capsys, change):
+    path, pages, _ = sources
+    source = url("mistralai/voxtral-small-24b")
+    rows = json.loads(pages[source])
+    rows[1]["pricing"].update(change)
+    pages[source] = json.dumps(rows)
+    assert transcription.refresh() == 0
+    assert "  tinfoil: refresh failed: " in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("days", "held"), [(-1, False), (0, True)])
+def test_a_refused_elevenlabs_page_keeps_the_prices_a_person_read_until_the_day_it_is_due(
+    sources, monkeypatch, capsys, days, held,
+):
+    path, pages, _ = sources
+    previous = json.loads(path.read_text())
+    refused = requests.Response()
+    refused.status_code = 403
+    pages[url("elevenlabs/scribe-v2")] = requests.HTTPError(response=refused)
+    now = datetime.combine(READ_AGAIN_BY["elevenlabs"], datetime.min.time(), tzinfo=UTC) + timedelta(days=days)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(transcription, "datetime", Clock)
+    # Fish Audio's page of that day no longer has its launch price.
+    pages[url("fish-audio/transcribe-2-pro")] = (
+        "| `transcribe-2-pro` (recommended) | $0.16 / audio hour |\n| `transcribe-1-pro` | $0.36 / audio hour |"
+    )
+    assert transcription.refresh() == 0
+    after = json.loads(path.read_text())
+    assert after["minute_prices"]["elevenlabs/scribe-v2"] == previous["minute_prices"]["elevenlabs/scribe-v2"]
+    providers = {spec.provider for spec in transcription.TRANSCRIPTION_MODELS.values()}
+    assert after["source_checked_at"] == {
+        provider: "2026-10-20T00:00:00+00:00" if held and provider == "elevenlabs" else now.isoformat()
+        for provider in providers
+    }
+    assert after["checked_on"] == (previous["checked_on"] if held else now.date().isoformat())
+    assert ("  elevenlabs: refresh failed: " in capsys.readouterr().out) is held
 
 
 @pytest.mark.parametrize("majority", [False, True])

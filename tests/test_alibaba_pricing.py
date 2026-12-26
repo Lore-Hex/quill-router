@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -315,7 +316,7 @@ OMNI_PRICE = """<Tab title="Germany (Frankfurt)">
 
 
 FLASH_PRICE = """### DeepSeek
-Peak hours are 08:00 to 22:00 UTC+8, and off-peak hours are from 22:00 UTC+8 to 08:00 the next day.
+Some models are billed by peak and off-peak pricing: Peak hours are 9:00\u201312:00 and 14:00\u201318:00, Monday to Friday (UTC+8); all other times are off-peak hours. Weekends (including makeup workdays) and Chinese public holidays are off-peak all day.
 <Tab title="Germany (Frankfurt)">
 <table><tr><th>Model ID</th><th>Service Deployment Scope</th>
 <th>Input unit price (per million tokens)</th><th>Output unit price (per million tokens)</th></tr>
@@ -327,18 +328,29 @@ FLASH_CACHE = r"""- Models other than qwen, deepseek-v4.1-flash-1214: cache disc
 
 
 @pytest.mark.parametrize(("at", "period", "retail"), [
-    ("2026-12-18T23:59:59Z", "off_peak", (148755, 596075, 10000)),
-    ("2026-12-19T00:00:00Z", "peak", (298565, 1193205, 10000)),
-    ("2026-12-19T13:59:59Z", "peak", (298565, 1193205, 10000)),
-    ("2026-12-19T14:00:00Z", "off_peak", (148755, 596075, 10000)),
+    # Friday 2026-12-18 in Beijing: each edge of both windows.
+    ("2026-12-18T00:59:59Z", "off_peak", (148755, 596075, 10000)),
+    ("2026-12-18T01:00:00Z", "peak", (298565, 1193205, 10000)),
+    ("2026-12-18T03:59:59Z", "peak", (298565, 1193205, 10000)),
+    ("2026-12-18T04:00:00Z", "off_peak", (148755, 596075, 10000)),
+    ("2026-12-18T05:59:59Z", "off_peak", (148755, 596075, 10000)),
+    ("2026-12-18T06:00:00Z", "peak", (298565, 1193205, 10000)),
+    ("2026-12-18T09:59:59Z", "peak", (298565, 1193205, 10000)),
+    ("2026-12-18T10:00:00Z", "off_peak", (148755, 596075, 10000)),
+    # Saturday and Sunday, and Monday from its first window on.
+    ("2026-12-19T01:00:00Z", "off_peak", (148755, 596075, 10000)),
+    ("2026-12-20T06:00:00Z", "off_peak", (148755, 596075, 10000)),
+    ("2026-12-21T01:00:00Z", "peak", (298565, 1193205, 10000)),
 ])
-def test_frankfurt_daily_tariff_including_weekends(at, period, retail):
+def test_frankfurt_weekday_tariff_and_weekends_off_peak(at, period, retail):
     route = ModelEndpoint(id=DEEPSEEK_FLASH_1214 + "@alibaba/prepaid", model_id=DEEPSEEK_FLASH_1214,
                           provider="alibaba", usage_type="prepaid")
     schedule = provider_lifecycle.provider_pricing_schedule("alibaba", route.model_id, at=at)
     assert schedule == {
         "kind": "time_of_day", "timezone": "Asia/Shanghai", "current_period": period,
-        "peak_windows": [{"start": "08:00", "end": "22:00"}], "rate_locked_at": "authorization",
+        "peak_windows": [{"start": "09:00", "end": "12:00"}, {"start": "14:00", "end": "18:00"}],
+        "weekend_off_peak": {"timezone": "Asia/Shanghai", "days": ["Saturday", "Sunday"]},
+        "rate_locked_at": "authorization",
     }
     priced = effective_endpoint(route, at=at)
     tier, = priced.price_tiers
@@ -348,7 +360,34 @@ def test_frankfurt_daily_tariff_including_weekends(at, period, retail):
     assert provider_lifecycle.provider_price_microdollars("alibaba", "deepseek/deepseek-v4.1-flash", at=at) is None
 
 
-@pytest.mark.parametrize("change", ["08:00", "Germany", "Global", "million", "1214", "0.283", "0.565", "0.006", "0.003"])
+@pytest.mark.parametrize("provider", ["alibaba", "tencent"])
+def test_the_pricing_page_gives_the_beijing_hours(provider, client, monkeypatch):
+    from bs4 import BeautifulSoup
+
+    from tests import catalog_vehicles
+    from trusted_router import catalog
+
+    model_id = DEEPSEEK_FLASH_1214 if provider == "alibaba" else "deepseek/deepseek-v4.1-flash"
+    # Before Tencent retires this model (2027-01-21).
+    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: datetime(2026, 12, 26, tzinfo=UTC))
+    template = next(e for e in catalog_vehicles.registry_endpoints().values()
+                    if e.provider == provider and e.usage_type == "Credits")
+    route = replace(template, id=f"{model_id}@{provider}/prepaid", model_id=model_id, catalog_valid_until=None)
+    base = next(iter(catalog.MODELS.values()))
+    monkeypatch.setitem(catalog.MODELS, model_id, replace(base, id=model_id, name="DeepSeek Flash"))
+    monkeypatch.setitem(catalog.MODEL_ENDPOINTS, route.id, route)
+    page = client.get(f"/models/{model_id}/pricing")
+    assert page.status_code == 200
+    (row,) = [" ".join(tr.get_text(" ", strip=True).split())
+              for tr in BeautifulSoup(page.text, "html.parser").select("table[data-reference-table] tbody tr")
+              if tr.select_one(f'a[href="/providers/{provider}"]')]
+    assert row.endswith(
+        "authorization-time pricing. Weekday peak windows are 09:00\u201312:00 Beijing time and "
+        "14:00\u201318:00 Beijing time. Weekends are off-peak all day in Beijing time."
+    ), row
+
+
+@pytest.mark.parametrize("change", ["9:00", "14:00", "Friday", "Weekends", "holidays", "Germany", "Global", "million", "1214", "0.283", "0.565", "0.006", "0.003"])
 def test_frankfurt_rejects_tariff_drift(change):
     with pytest.raises(ValueError):
         alibaba._flash_tariff(FLASH_PRICE.replace(change, "?"), FLASH_CACHE.replace(change, "?"))

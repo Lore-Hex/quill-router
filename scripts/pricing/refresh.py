@@ -1663,7 +1663,7 @@ def _write_provider_manifests(
                 guarded = guard_manifest_prune(
                     before_rows,
                     after_rows,
-                    provider_slug=slug,
+                    provider_slug=manifest_path.stem,
                     allow_confirmed_delistings=bool(
                         getattr(module, "ALLOW_CONFIRMED_MASS_DELISTINGS", False)
                     ),
