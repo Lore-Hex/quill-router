@@ -136,8 +136,11 @@ CELLS = "TR_FASTPATH_CELLS"
 TWO_CELLS = "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20"
 
 
-def test_the_worker_asks_the_cells_that_the_routers_ask():
-    """Its own region's first, whichever way the router's own go."""
+def test_the_worker_asks_the_cells_that_the_routers_ask(monkeypatch):
+    """Its own region's first, whichever way the router's own go. No setting of
+    the plan names that region: the worker runs where routers are first made."""
+    monkeypatch.delenv("TR_SERVING_REGION", raising=False)
+    monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
     assert tuple(CONFIG["OPTIONAL_COPIED_CELLS"]) == (CELLS,)
     both = ["10.128.0.0/20", "10.150.0.0/20"]
     many = [f"region-{i}=10.{i}.0.0/20" for i in range(1, 12)]

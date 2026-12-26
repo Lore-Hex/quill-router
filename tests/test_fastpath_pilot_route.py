@@ -34,6 +34,7 @@ def _pilot(**overrides: Any) -> Settings:
     options: dict[str, Any] = {
         "environment": "test",
         "service_surface": "internal",
+        "serving_region": "us-central1",
         "fastpath_pilot_enabled": True,
         "fastpath_pilot_workspaces": WORKSPACE,
         "settle_outbox_enabled": True,

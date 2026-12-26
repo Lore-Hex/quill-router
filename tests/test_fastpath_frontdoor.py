@@ -224,18 +224,38 @@ def _cells_doors() -> dict[str, _Door]:
 
 
 @pytest.mark.parametrize(("cells", "asked"), [
-    ((HERE, THERE), [2, 2, 0, 0]),
-    ((THERE, HERE), [0, 0, 2, 2]),
+    ((HERE, THERE), ["10.1.0.1", "10.1.0.2", "10.1.0.1", "10.1.0.2"]),
+    ((THERE, HERE), ["10.2.0.1", "10.2.0.2", "10.2.0.1", "10.2.0.2"]),
     # A cell on trial is asked nothing, though its members serve.
-    ((HERE,), [2, 2, 0, 0]),
+    ((HERE,), ["10.1.0.1", "10.1.0.2", "10.1.0.1", "10.1.0.2"]),
     # No list is one cell.
-    ((), [1, 1, 1, 1]),
+    ((), ["10.1.0.1", "10.1.0.2", "10.2.0.1", "10.2.0.2"]),
 ])
-def test_the_first_cells_front_doors_are_asked_and_in_turn(cells: tuple[str, ...], asked: list[int]) -> None:
-    doors = _cells_doors()
-    client = _client(doors, cells=cells)
-    assert all(_authorize(client) for _ in range(4))
-    assert [len(door.seen) for door in doors.values()] == asked
+def test_the_first_cells_front_doors_are_asked_and_in_turn(cells: tuple[str, ...], asked: list[str]) -> None:
+    """A read of the members that finds none to ask takes no turn."""
+    serving: list[tuple[str, ...]] = [("10.3.0.1:8080",) if cells else (), *[tuple(_cells_doors())] * 4]
+    seen: list[str] = []
+
+    def admits(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.host)
+        return httpx.Response(200, json=ADMIT)
+
+    client = fd.FrontDoorClient(
+        lambda _budget: serving.pop(0), timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: 0.0,
+        transport=httpx.MockTransport(admits), cells=[ipaddress.IPv4Network(cell) for cell in cells])
+    assert [_authorize(client) for _ in range(5)] == [False, True, True, True, True]
+    assert seen == asked
+
+
+def test_a_member_is_of_the_cell_that_the_nodes_take_it_for() -> None:
+    """fastpath/internal/ring/cell_test.go: the same addresses, and the same are in the range."""
+    source = (Path(__file__).resolve().parents[1] / "fastpath" / "internal" / "ring" / "cell_test.go").read_text(encoding="utf-8")
+    (listed,) = re.findall(r"for _, address := range \[\]string\{(.*?)\} \{", source, re.S)
+    (found,) = re.findall(r"want := \[\]string\{(.*?)\};", source)
+    (cell,) = re.findall(r'Range: netip\.MustParsePrefix\("(.*?)"\)', source)
+    addresses = re.findall(r'"(.*?)"', listed)
+    assert len(addresses) == 15
+    assert [address for address in addresses if fd._is_in(address, ipaddress.IPv4Network(cell))] == re.findall(r'"(.*?)"', found)
 
 
 def test_a_cell_with_no_front_door_left_is_followed_by_the_next() -> None:
@@ -750,18 +770,36 @@ def _settle(client: fd.FrontDoorClient) -> fd.Terminal:
     return client.settle(envelope="sealed", charge=55, full=b"{}", money={})
 
 
-def test_a_settle_that_one_front_door_could_not_publish_goes_to_the_next() -> None:
+@pytest.mark.parametrize("answer", [
+    SETTLE_WON, {"Status": "recorded"}, {"Status": "failed"},
+    {"Status": "settled", "Outcome": "refunded"},
+], ids=lambda answer: str(answer["Status"]))
+def test_a_settle_that_one_front_door_could_not_publish_goes_to_the_next(answer: dict[str, Any]) -> None:
     """The same settle, and the failure is the first one's: past the threshold it
-    is not asked."""
-    lost, good = _Door({"/v1/settle": UNPUBLISHED}), _Door({"/v1/settle": SETTLE_WON})
+    is not asked. What the next one answers is the answer, whatever it is."""
+    lost, good = _Door({"/v1/settle": UNPUBLISHED}), _Door({"/v1/settle": answer})
     client = _client({"10.0.0.1:8080": lost, "10.0.0.2:8080": good})
     first = _settle(client)
-    assert (first.status, first.charge) == (fd.WON, 55)
+    assert (first.status, first.charge, first.outcome) == (answer["Status"], answer.get("Charge", 0), answer.get("Outcome", ""))
     assert lost.seen == good.seen != []
     assert client._breakers["10.0.0.1:8080"].failures == 1 and client._breakers["10.0.0.2:8080"].failures == 0
     for _ in range(4 * fd.BREAKER_THRESHOLD):
-        assert _settle(client).status == fd.WON
+        assert _settle(client).status == answer["Status"]
     assert len(lost.seen) == fd.BREAKER_THRESHOLD
+
+
+@pytest.mark.parametrize(("path", "answer"), [
+    ("/v1/settle", {**SETTLE_WON, "Unpublished": True}),
+    ("/v1/settle", {"Status": "failed", "Charge": 5, "Unpublished": True}),
+    ("/v1/refund", UNPUBLISHED),
+    ("/v1/authorize", {**ADMIT, "Unpublished": True}),
+])
+def test_only_a_settle_that_failed_is_sent_on_for_not_being_published(path: str, answer: dict[str, Any]) -> None:
+    """A second front door could admit a second hold, or book what the first has."""
+    first, other = _Door({path: answer}), _Door({path: answer})
+    client = _client({"10.0.0.1:8080": first, "10.0.0.2:8080": other})
+    assert client._call(path, {}) == answer
+    assert len(first.seen) == 1 and other.seen == []
 
 
 @pytest.mark.parametrize("second", ["unpublished", "down", "refused", "none", "third"])
@@ -777,6 +815,8 @@ def test_a_settle_that_no_front_door_could_publish_is_failed(second: str) -> Non
     client = _client(doors, down={"10.0.0.2:8080"} if second == "down" else frozenset())
     assert _settle(client).status == fd.FAILED
     assert len(doors["10.0.0.1:8080"].seen) == 1
+    # Each that was asked and could not is a failure of its own.
+    assert [client._breakers[address].failures for address in sorted(client._breakers)] == [1] * min(2, len(doors))
     if second == "third":
         assert doors["10.0.0.3:8080"].seen == [], "a call has two tries"
 

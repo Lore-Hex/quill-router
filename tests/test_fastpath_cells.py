@@ -39,6 +39,13 @@ def test_its_own_regions_cell_is_asked_first(cells: str, region: str, asked: lis
     assert settings.fastpath_pilot_region_ids == {"us-central1", "us-east4"}
 
 
+def test_a_cell_of_a_region_outside_the_pilot_admits_nothing() -> None:
+    """It is asked what a lease of its region decided, and no more."""
+    settings = _settings(fastpath_cells=f"{HERE},{THERE}", serving_region="us-east4", fastpath_pilot_regions="us-central1")
+    assert [str(cell) for cell in settings.fastpath_cells_to_ask] == ["10.150.0.0/20", "10.128.0.0/20"]
+    assert settings.fastpath_admission_region_ids == {"us-central1"}
+
+
 @pytest.mark.parametrize("cells", [
     "us-central1", "us-central1=", "=10.128.0.0/20", "us-central1=10.128.0.0", "us-central1=10.128.0.1/20",
     "us-central1=10.128.0.0/33", "us-central1=10.128.0.0/020", "us-central1=10.128.0.0/255.255.240.0",

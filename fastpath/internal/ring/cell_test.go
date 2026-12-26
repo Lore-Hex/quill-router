@@ -15,7 +15,8 @@ func TestACellSeesItsOwnMembersAlone(t *testing.T) {
 	f := newFake()
 	ctx := context.Background()
 	for _, address := range []string{"10.128.0.2:8080", "10.128.15.255:8080", "10.128.16.0:8080", "10.142.0.2:8080",
-		"[::ffff:10.128.0.7]:8080", "[::ffff:10.142.0.7]:8080", "auditor-1", "10.128.0.9"} {
+		"[::ffff:10.128.0.7]:8080", "[::ffff:10.142.0.7]:8080", "auditor-1", "10.128.0.9", "10.128.0.9:", "10.128.0.9:http",
+		"10.128.0.9:65536", "10.128.0.9:+80", "[10.128.0.9]:8080", "::ffff:10.128.0.9:8080", "[fd00::9]:8080"} {
 		if _, _, err := f.Join(ctx, address, []string{OwnerRole, AuditorRole}); err != nil {
 			t.Fatal(err)
 		}

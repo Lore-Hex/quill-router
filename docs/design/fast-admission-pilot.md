@@ -188,7 +188,8 @@ widening's WS2, 2026-11-09) replaces the
 set with every workspace but `TR_FASTPATH_PILOT_EXCLUDE`
 (`scripts/deploy/fastpath_lists.sh`, at most 64), the set then empty
 (`docs/design/fast-admission-widening.md` §§1, 9 and 11, PR 5). In that
-mode each control plane in a pilot region keeps a copy of the switch's
+mode each control plane in a pilot region (one with a cell in
+`TR_FASTPATH_CELLS`, if that names any) keeps a copy of the switch's
 enabled rows, read every 5 s, and asks the front door only for a
 workspace a copy younger than 15 s enables; any other request is
 `workspace` and takes today's path with no call. It needs the typed

@@ -767,13 +767,16 @@ class FrontDoorClient:
         if self._clock() >= deadline:
             return None
         serving = tuple(self._front_doors(self._budget))
+        # Each cell's front doors, asked in turn from a start that moves on with
+        # every call that has one to ask.
+        cells = [[door for door in serving if _is_in(door, cell)] for cell in self._cells] if self._cells else [serving]
+        if not any(cells):
+            logger.warning("fastpath %s: no serving front door", path)
+            return None
         with self._lock:
             turn = self._turn
             self._turn += 1
-        addresses = _in_turn(serving, self._cells, turn)
-        if not addresses:
-            logger.warning("fastpath %s: no serving front door", path)
-            return None
+        addresses = [doors[(turn + i) % len(doors)] for doors in cells for i in range(len(doors))]
         payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
         unpublished = [] if unpublished is None else unpublished
         tries = 0
@@ -834,10 +837,10 @@ class FrontDoorClient:
                 # Too late for the caller, who has gone: neither health nor
                 # failure, the breaker is left as it was.
                 break
-            if answer.get("Unpublished") is True:
+            if _is_unpublished(path, answer):
+                unpublished.append(answer)
                 self._failed(breaker, deadline)
                 logger.warning("fastpath %s via %s: not published", path, address)
-                unpublished.append(answer)
                 continue
             breaker.record_success()
             return answer
@@ -850,20 +853,29 @@ class FrontDoorClient:
             breaker.record_failure(now)
 
 
-def _in_turn(
-    addresses: Sequence[str], cells: Sequence[ipaddress.IPv4Network], turn: int,
-) -> tuple[str, ...]:
-    """The front doors in the order to ask them: cell by cell, each cell's from
-    a start that moves on with every turn."""
-    of_cells = [[address for address in addresses if _is_in(address, cell)] for cell in cells] if cells else [addresses]
-    return tuple(doors[(turn + i) % len(doors)] for doors in of_cells for i in range(len(doors)))
+def _is_unpublished(path: str, answer: dict[str, Any]) -> bool:
+    """Whether it is a settle that failed since its front door could not publish
+    it. Any other answer that says so is malformed, and its reader refuses it."""
+    if path != "/v1/settle" or answer.get("Unpublished") is not True:
+        return False
+    try:
+        return _read_answer(answer, disposition=False).status == FAILED
+    except ValueError:
+        return False
 
 
 def _is_in(address: str, cell: ipaddress.IPv4Network) -> bool:
+    """Whether the nodes take a member of this address for one of the cell's
+    (fastpath/internal/ring/cell.go, Within): an IP address and a port, an IPv4
+    address written as an IPv6 one being the IPv4 one that it is."""
+    parts = re.fullmatch(r"(?:\[([0-9A-Fa-f:.]+)\]|([0-9.]+)):([0-9]+)", address)
+    if parts is None or int(parts[3]) > 65535:
+        return False
     try:
-        return ipaddress.IPv4Address(address.rpartition(":")[0]) in cell
+        at = ipaddress.IPv6Address(parts[1]).ipv4_mapped if parts[1] else ipaddress.IPv4Address(parts[2])
     except ValueError:
         return False
+    return at is not None and at in cell
 
 
 def _bytes(value: bytes) -> str:
