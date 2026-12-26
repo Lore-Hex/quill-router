@@ -231,7 +231,8 @@ def test_failed_repeat_probe_cannot_be_undone_by_mass_prune_guard(monkeypatch, t
 
     monkeypatch.setattr(p, "MANIFEST_PATH", tmp_path / "hixtube.json")
     monkeypatch.setenv("HIXTUBE_API_KEY", "test-key")
-    monkeypatch.setattr(p, "fetch_json", lambda *_a, **_kw: catalog())
+    declared = catalog()  # One declaration: a new retirement time would be a new offer.
+    monkeypatch.setattr(p, "fetch_json", lambda *_a, **_kw: declared)
     monkeypatch.setattr(p, "probe_openai_chat", lambda **_kw: True)
     publish()
     cutoff = provider_manifest_valid_until("hixtube", json.loads(p.MANIFEST_PATH.read_text()))

@@ -1644,12 +1644,14 @@ def _write_provider_manifests(
             if not isinstance(after_rows, list) or not after_rows:
                 raise ValueError("manifest writer produced no model rows")
             kept: dict[str, int] = {}
-            if before_rows is not None:
+            # A provider that refused our key gave no list and ran no test.
+            if before_rows is not None and result.source != "api_auth_failed":
                 written = json.dumps(after_rows)
                 kept = keep_routes_until_repeated_failure(before_rows, after_rows, hold_now=result.broken_promises)
                 if json.dumps(after_rows) != written:
                     manifest_path.write_text(
                         json.dumps(after_raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            if before_rows is not None:
                 confirm = getattr(module, "confirmed_manifest_quarantines", None)
                 confirmed_ids = (
                     confirm(result, before_rows, after_rows)
