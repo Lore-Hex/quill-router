@@ -591,14 +591,13 @@ def default_replay_settings(
     service_surface: str = "combined",
     broadcast_inline_drain_enabled: bool = False,
 ) -> Settings:
-    """Isolated settings for older-wire replay (no shadow cohort, one-commit enabled)."""
+    """Isolated settings for older-wire replay (one-commit enabled)."""
     return Settings(
         environment="test",
         storage_backend="memory",
         service_surface=service_surface,
         settle_outbox_enabled=True,
         async_settle_enabled=False,
-        async_settle_shadow_workspace_ids="",
         broadcast_inline_drain_enabled=broadcast_inline_drain_enabled,
         sentry_dsn=None,
         internal_gateway_token=None,

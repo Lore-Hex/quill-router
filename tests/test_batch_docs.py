@@ -445,7 +445,7 @@ SEALED_INTRODUCTION = [
     "batch, so if you lose the file, you lose the answers. By default the file also holds the "
     "private key that opens them: anyone with the file can decrypt them, so keep it where your "
     "secrets live. If you supply your own result key (in Python, result_key), the file does not "
-    "hold its private half; whoever has that half can decrypt the answers. Sealed batches are in preview.",
+    "hold its private half; whoever has that half can decrypt the answers.",
 ]
 SEALED_CARDS = {
     "Limits": [
@@ -537,14 +537,14 @@ def test_batch_docs_say_what_a_sealed_batch_is_and_promises(client: TestClient) 
     soup = _page(client)
     section = soup.find(id="sealed-batches")
     assert section is not None
-    assert _words(section.find(class_="eyebrow")) == "Sealed batches (preview)"
+    assert _words(section.find(class_="eyebrow")) == "Sealed batches"
     introduction = section.find(class_="marketing-copy")
     assert _text(introduction) == SEALED_INTRODUCTION
     assert {_words(link): link["href"] for link in introduction.find_all("a")} == {
         "Python SDK": "https://github.com/Lore-Hex/trusted-router-py",
         "can be checked": "https://trust.trustedrouter.com",
-        "JavaScript": "https://github.com/Lore-Hex/trusted-router-js#encrypted-batches-preview",
-        "Go": "https://github.com/Lore-Hex/trusted-router-go#managed-encrypted-batches-preview",
+        "JavaScript": "https://github.com/Lore-Hex/trusted-router-js#encrypted-batches",
+        "Go": "https://github.com/Lore-Hex/trusted-router-go#managed-encrypted-batches",
     }
     cards = {
         _words(card.find(class_="card-label")): _text(card)

@@ -1,5 +1,9 @@
 # Shadow v2 offline bundle package, round 1
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 This package is dormant and operates on explicitly enumerated captured files.
 It adds no runtime imports and does not call a remote service. The six pack
 modules produce file plans, coverage pages, measurements, review subjects and

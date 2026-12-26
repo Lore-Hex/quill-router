@@ -48,7 +48,6 @@ OURS = "TrustedRouter's own service or data store, on the listed clouds"
 SIGN_IN = "A sign-in provider the person chooses; it sends TrustedRouter their identity"
 OFF = "Off in production; list Routable before enabling it (see OFF_UNTIL_LISTED)"
 NOT_A_SUBPROCESSOR = {
-    "async_settle_shadow_probe_api_key": OURS,
     "attribution_cookie_secret": OURS,
     "clickhouse_password": OURS,
     "federation_credit_inbound_token": OURS,

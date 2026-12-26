@@ -6,7 +6,8 @@ from itertools import chain, islice
 
 MARKER = 'growth_index_v2'
 HEX = re.compile(r'[0-9a-f]{64}\Z')
-MAX_HASHES = 750_000
+# One for each event and usage row, and for each visitor's journey: up to one an event.
+MAX_HASHES = 1_200_000
 BLOCK = 512
 
 

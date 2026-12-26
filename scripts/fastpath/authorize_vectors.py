@@ -1654,14 +1654,15 @@ def cases() -> list[dict[str, Any]]:
     # are Tinfoil 0.80/2.80, Chutes 0.85/2.70, Together 0.95/3.30, Wafer
     # 1.00/3.20 and Fireworks 1.10/3.00, so each limit leaves another set of
     # candidates, and the estimate and the reservation are the largest
-    # survivor's. The fingerprint holds each float as Python's repr.
+    # survivor's. The region is a Google one, where Chutes is sold. The
+    # fingerprint holds each float as Python's repr.
     for name, limits in (
         ("float_at_a_price", {"prompt": 0.95}),
         ("floats_at_their_prices", {"prompt": 1.0, "completion": 3.2}),
         ("null_and_float", {"prompt": None, "completion": 2.8}),
         ("largest_go_reads", {"prompt": 999999999.999999}),
     ):
-        add(f"answer:provider:max_price:{name}", body={"provider": {"max_price": limits}})
+        add(f"answer:provider:max_price:{name}", body={"region": "us-central1", "provider": {"max_price": limits}})
     add("answer:provider:max_price:hold_cap", body={"max_output_tokens": HOLD_OUTPUT_TOKENS + 1,
                                                     "provider": {"max_price": {"completion": 3.0}}})
     add("answer:provider:max_price:flash@off_peak", at="off_peak",
@@ -1681,13 +1682,15 @@ def cases() -> list[dict[str, Any]]:
     # spellings, so these are answered: a capability-required parameter drops
     # the GLM 5.3 route that does not declare it; require_parameters holds
     # every route to the requested names through their aliases; min_privacy
-    # keeps the hosts of its tier.
+    # keeps the hosts of its tier (Chutes, the one Confidential host that is
+    # not Trusted, is sold to a request that names a Google gateway's region).
     add("answer:requested_parameters:tools", body={"requested_parameters": ["tools"]})
     add("answer:require_parameters:structured_alias",
         body={"requested_parameters": ["response_format"], "provider": {"require_parameters": True}})
     for spelling in ("zdr", "confidential", "trusted", " E2E "):
-        add(f"answer:provider:min_privacy:{spelling.strip().lower()}", body={"provider": {"min_privacy": spelling}})
-    add("answer:provider:min_privacy_and_order", body={"provider": {"min_privacy": "zdr", "order": ["chutes", "together"]}})
+        add(f"answer:provider:min_privacy:{spelling.strip().lower()}", body={"region": "us-central1", "provider": {"min_privacy": spelling}})
+    add("answer:provider:min_privacy_and_order",
+        body={"region": "us-central1", "provider": {"min_privacy": "zdr", "order": ["chutes", "together"]}})
     # The region a request routes to, and the regions payload.
     for region in ("us-east4", "europe-west4", "us-west1", " us-east4 ", "", "unknown-region"):
         add(f"answer:region:{region.strip() or 'empty'}{':spaced' if region != region.strip() else ''}",

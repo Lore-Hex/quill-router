@@ -208,6 +208,21 @@ def test_explicit_local_key_wins_over_kms() -> None:
     assert isinstance(wrapper, LocalAesKeyWrapper)
 
 
+def test_an_explicit_key_may_use_the_url_safe_alphabet() -> None:
+    """The same 32 bytes in either base64 alphabet are the same key."""
+    import base64
+
+    raw = b"\xfb\xff" * 16
+    url_safe, standard = base64.urlsafe_b64encode(raw).decode(), base64.b64encode(raw).decode()
+    assert "-" in url_safe and "_" in url_safe and url_safe != standard
+    first, second = (
+        key_wrapper_for(_KeySettings(environment="production", envelope_key_b64=text)) for text in (url_safe, standard)
+    )
+    assert isinstance(first, LocalAesKeyWrapper)
+    assert isinstance(second, LocalAesKeyWrapper)
+    assert vars(first) == vars(second)
+
+
 def test_kms_is_used_when_no_explicit_local_key() -> None:
     wrapper = key_wrapper_for(
         _KeySettings(

@@ -101,6 +101,24 @@ def _input_price(rates: Any, tier: str) -> int:
     return int(amount)
 
 
+def _error_code(response: httpx.Response) -> str:
+    """The provider's machine-readable error code, and nothing else it says.
+
+    A refusal for our account (terms or a sub-processor not accepted yet) and a
+    busy model both leave a route off sale; only the code tells them apart. The
+    refresh log is public, so message text stays out of it.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return "(no error code)"
+    error = body.get("error") if isinstance(body, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", code):
+        return code
+    return "(no error code)"
+
+
 class System1Catalog:
     def __init__(self, tier: str) -> None:
         if tier not in {"eu", "global"}:
@@ -150,17 +168,34 @@ class System1Catalog:
                 committed = self.committed_model_ids()
             return committed
 
+        def skip_unreadable(model_id: str, problem: str) -> None:
+            """Leave out one model we cannot read, unless we publish it.
+
+            A dotted ID, a free launch and an ID with a slash each arrived on
+            a model we had never sold, and each stopped the prices of all the
+            others for days. A model we do publish must not just vanish (see
+            the free launch below), so that one still holds the provider.
+            """
+            if model_id in committed_model_ids():
+                raise RuntimeError(f"{self.slug}: {problem}")
+            logger.warning("%s: skipping one model: %s", self.slug, problem)
+
         for item in payload["data"]:
             native = item.get("id") if isinstance(item, dict) else None
-            model_id = self.canonical_model_id(native) if isinstance(native, str) else None
-            if not model_id or model_id in seen:
+            if not isinstance(native, str) or native in seen:
                 raise RuntimeError(f"{self.slug}: invalid or duplicate model ID")
-            seen.add(model_id)
+            seen.add(native)
+            model_id = self.canonical_model_id(native)
+            if model_id is None:
+                # Not a form we publish, so no model of ours can have this ID.
+                logger.warning(
+                    "%s: skipping one model: unsupported model ID %.120r", self.slug, native
+                )
+                continue
             availability = item.get("tier_availability")
             if not isinstance(availability, dict):
-                raise RuntimeError(
-                    f"{self.slug}: {native} has no regional availability declaration"
-                )
+                skip_unreadable(model_id, f"{native} has no regional availability declaration")
+                continue
             if item.get("status") != "available" or availability.get(self.tier) is not True:
                 continue
             rates = item.get("prices")
@@ -174,10 +209,9 @@ class System1Catalog:
                     image_amount = _input_price(image_rates, self.tier)
                     if image_rates.get("applies_to") != "requests_with_image":
                         raise ValueError("unknown image billing condition")
-            except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
-                raise RuntimeError(
-                    f"{self.slug}: {native} has no exact USD/{self.tier} price"
-                ) from exc
+            except (KeyError, TypeError, ValueError, InvalidOperation):
+                skip_unreadable(model_id, f"{native} has no exact USD/{self.tier} price")
+                continue
             modalities = item.get("modalities")
             question_types = item.get("question_types")
             if (
@@ -186,13 +220,14 @@ class System1Catalog:
                 or not all(isinstance(kind, str) for kind in question_types)
                 or set(question_types) != {"noul", "choice", "score"}
             ):
-                raise RuntimeError(f"{self.slug}: {native} has an unsupported decision contract")
+                skip_unreadable(model_id, f"{native} has an unsupported decision contract")
+                continue
             context = item.get("max_input_tokens", 0)
             if type(context) is not int or context < 0:
-                raise RuntimeError(f"{self.slug}: {native} has invalid input-token limit")
+                skip_unreadable(model_id, f"{native} has invalid input-token limit")
+                continue
             if free_launch:
-                # Validated like every other model above, so a malformed
-                # contract still fails closed. A model we already publish
+                # Validated like every other model above. A model we already publish
                 # must not just vanish: the manifest writer would keep its
                 # old paid route (and the mass-prune guard would keep doing
                 # so), so hold the whole provider and let route freshness
@@ -202,7 +237,7 @@ class System1Catalog:
                         f"{self.slug}: published model {native} now has a free launch tariff"
                     )
                 logger.warning(
-                    "%s: skipping %s: free launch tariff (%s) is not routable or billable",
+                    "%s: skipping %s: free launch tariff (%.120r) is not routable or billable",
                     self.slug,
                     native,
                     account_rates.get("price_version"),
@@ -301,23 +336,30 @@ class System1Catalog:
                     },
                 },
             )
-            response.raise_for_status()
+            if not response.is_success:
+                self._log_failed_probe(row, f"HTTP {response.status_code} {_error_code(response)}")
+                return False
             body = response.json()
             usage = body["usage"]
-            return bool(
-                response.headers.get("S1-Region") == self.tier
-                and body["model"] == row["upstream_id"]
-                and body["tier"] == self.tier
-                and body["answers"]["color"]["choice"] == "red"
-                and type(usage["input_tokens"]) is int
-                and usage["input_tokens"] > 0
-                and type(usage["output_tokens"]) is int
-                and usage["output_tokens"] == 0
-                and type(usage["decisions"]) is int
-                and usage["decisions"] == 1
-            )
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            checks = {
+                "region header": response.headers.get("S1-Region") == self.tier,
+                "model name": body["model"] == row["upstream_id"],
+                "tier": body["tier"] == self.tier,
+                "answer": body["answers"]["color"]["choice"] == "red",
+                "input tokens": type(usage["input_tokens"]) is int and usage["input_tokens"] > 0,
+                "output tokens": type(usage["output_tokens"]) is int and usage["output_tokens"] == 0,
+                "decisions": type(usage["decisions"]) is int and usage["decisions"] == 1,
+            }
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            self._log_failed_probe(row, type(exc).__name__)
             return False
+        wrong = [name for name, right in checks.items() if not right]
+        if wrong:
+            self._log_failed_probe(row, "unexpected " + ", ".join(wrong))
+        return not wrong
+
+    def _log_failed_probe(self, row: dict[str, Any], reason: str) -> None:
+        logger.warning("%s: test request to %s failed: %s", self.slug, row["upstream_id"], reason)
 
     def fetch(self) -> ProviderPricingResult:
         self.rows = {}

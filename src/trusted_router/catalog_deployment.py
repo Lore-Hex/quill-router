@@ -216,6 +216,7 @@ def apply_gateway_admission_holds(
         runtime_unavailable = (
             (endpoint.provider in {
                 "maple", "confidential-ai", "friendli", "phala", "inceptron", "wandb", "thinkingmachines",
+                "chutes",
             } or bedrock_runtime or google_decision
              or tinfoil_scoped or xai_image
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio or route in USAGE_TRAILER_ROUTES

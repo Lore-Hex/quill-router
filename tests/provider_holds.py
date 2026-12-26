@@ -178,7 +178,7 @@ def why_dark(row: dict[str, Any], *, now: datetime | None = None) -> str | None:
     return f"{reason}, held until {ends:%Y-%m-%d %H:%MZ}"
 
 
-def assert_still_served(endpoint_id: str) -> bool:
+def assert_still_served(endpoint_id: str, *, timed_hold_only: bool = False) -> bool:
     """For a provider_health test that names a route: true when it is served
     now (and not only listed in a file that has expired), false when the
     refresh took it down and says why, which the report shows as a warning.
@@ -187,7 +187,11 @@ def assert_still_served(endpoint_id: str) -> bool:
     A test that wanted the route served whatever happened stayed red from the
     hour a provider dropped the model until someone edited the test. In
     December 2026 the hourly report was red for days over seven such names, and
-    a new failure in it would have looked like the old ones."""
+    a new failure in it would have looked like the old ones.
+
+    timed_hold_only is for a route something else depends on, such as a fixed
+    host chain: a hold, which ends by itself, still explains it, and the
+    provider dropping the model, which does not, fails."""
     route = ROUTE_ID.fullmatch(endpoint_id)
     assert route, f"{endpoint_id} is no route: model@provider/prepaid or /byok"
     from trusted_router.catalog import endpoints_for_model
@@ -202,7 +206,8 @@ def assert_still_served(endpoint_id: str) -> bool:
     # rows, each one must be explained: a listed one should have a route.
     rows = committed_rows(route["provider"], route["model"])
     reasons = [
-        why_dark(row) for row in rows
+        None if timed_hold_only and row.get("routable_reason") == DELISTED_REASON else why_dark(row)
+        for row in rows
         if route["kind"] == "prepaid" or row.get("routable_reason") == DELISTED_REASON
         or route["provider"] in _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS
     ]

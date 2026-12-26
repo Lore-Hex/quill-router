@@ -9,8 +9,8 @@ the documentation site's bot challenge. It needs a CAM SecretId/SecretKey
 
 Every response is parsed fail-closed: a non-USD or non-per-million-token unit
 rejects the whole response, and a model whose charging shape the runtime
-cannot bill (separate thinking, image or search charges, unknown tiers) is
-left unpriced.
+cannot bill (separate thinking, image or search charges, unknown tiers, a
+peak price that no one has reviewed) is left unpriced.
 """
 
 from __future__ import annotations
@@ -204,7 +204,7 @@ def _tier(
         if peak != {name: value * 2 for name, value in off_peak.items()}:
             raise ValueError("tencent: scheduled pricing format changed; review runtime billing")
     elif peak:
-        raise ValueError("tencent: new scheduled model requires runtime billing support")
+        return None  # The runtime bills a schedule only for reviewed models.
     prompt, completion, cached = off_peak["Input"], off_peak["Output"], off_peak.get("Cache")
     if min(prompt, completion) <= 0 or cached is not None and not 0 <= cached <= prompt:
         raise ValueError("tencent: invalid token price")

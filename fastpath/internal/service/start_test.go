@@ -3,13 +3,24 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"cloud.google.com/go/pubsub/v2"
+	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -23,6 +34,8 @@ type stallingRing struct {
 	// deaf, when set, is what a stalled call waits for instead of its
 	// context.
 	deaf <-chan struct{}
+	// failJoin, when set, is what the join fails with.
+	failJoin error
 }
 
 func (r *stallingRing) stall(ctx context.Context, stalls bool) error {
@@ -40,6 +53,9 @@ func (r *stallingRing) stall(ctx context.Context, stalls bool) error {
 func (r *stallingRing) Join(ctx context.Context, address string, roles []string) (int64, time.Time, error) {
 	if err := r.stall(ctx, r.stallJoin); err != nil {
 		return 0, time.Time{}, err
+	}
+	if r.failJoin != nil {
+		return 0, time.Time{}, r.failJoin
 	}
 	return 1, time.Now(), nil
 }
@@ -430,4 +446,185 @@ func TestAStalledSwitchReadEndsWithinItsDeadline(t *testing.T) {
 			t.Fatalf("the switch's first read ended after %v, want %v", took, cfg.startDeadline)
 		}
 	})
+}
+
+// asksPubSub is a client whose Pub/Sub answers what a subscription reads as
+// answer says, and nothing else: no connection is made.
+func asksPubSub(t *testing.T, answer func(ctx context.Context, subscription string) (string, error)) *pubsub.Client {
+	t.Helper()
+	conn, err := grpc.NewClient("passthrough:none", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, _ *grpc.ClientConn,
+			_ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+			ask, ok := req.(*pubsubpb.GetSubscriptionRequest)
+			if !ok {
+				return status.Error(codes.Unimplemented, method)
+			}
+			topic, err := answer(ctx, ask.GetSubscription())
+			if err == nil {
+				proto.Merge(reply.(proto.Message), &pubsubpb.Subscription{Name: ask.GetSubscription(), Topic: topic})
+			}
+			return err
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	client, err := pubsub.NewClient(context.Background(), "spike", option.WithGRPCConn(conn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+// rangedConfig is startConfig's auditor member given its region's range, with
+// the names of config.
+func rangedConfig(t *testing.T, r *stallingRing) Config {
+	cfg := startConfig(t, false, r)
+	cfg.RegionRange = netip.MustParsePrefix("127.0.0.0/8")
+	cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
+	cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor",
+		"projects/spike/subscriptions/stager"
+	return cfg
+}
+
+// TestANodeWithARangeReadsWhatItPublishes: a node with a range takes its ring
+// row only when Pub/Sub says that each of its subscriptions reads the topic it
+// publishes to. One without a range, or that reads neither, does not ask.
+func TestANodeWithARangeReadsWhatItPublishes(t *testing.T) {
+	const topics, subs = "projects/spike/topics/", "projects/spike/subscriptions/"
+	past := errors.New("past the subscriptions")
+	for _, tc := range []struct {
+		name            string
+		auditor, stager string // what the settle log's and the records' read
+		refuse          error
+		ranged, reads   bool
+		want            string // what the start fails with; empty is past's
+		asked           []string
+	}{
+		{"its own", "settle-log", "records", nil, true, true, "", []string{"auditor", "stager"}},
+		{"another settle log", "settle-log-us-east4", "records", nil, true, true,
+			subs + "auditor reads " + topics + "settle-log-us-east4, not " + topics + "settle-log", []string{"auditor"}},
+		{"another record topic", "settle-log", "records-us-east4", nil, true, true,
+			subs + "stager reads " + topics + "records-us-east4, not " + topics + "records", []string{"auditor", "stager"}},
+		{"each other's", "records", "settle-log", nil, true, true,
+			subs + "auditor reads " + topics + "records, not " + topics + "settle-log", []string{"auditor"}},
+		{"no leave to ask", "settle-log", "records", status.Error(codes.PermissionDenied, "refused"), true, true,
+			"what " + subs + "auditor reads: ", []string{"auditor"}},
+		{"no range", "settle-log-us-east4", "records-us-east4", nil, false, true, "", nil},
+		{"no auditor", "settle-log-us-east4", "records-us-east4", nil, true, false, "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked []string
+			client := asksPubSub(t, func(_ context.Context, subscription string) (string, error) {
+				name := strings.TrimPrefix(subscription, subs)
+				asked = append(asked, name)
+				return topics + map[string]string{"auditor": tc.auditor, "stager": tc.stager}[name], tc.refuse
+			})
+			cfg := rangedConfig(t, &stallingRing{failJoin: past})
+			cfg.startDeadline = hang
+			if !tc.ranged {
+				cfg.RegionRange = netip.Prefix{}
+			}
+			if tc.want != "" {
+				// An edge that cannot start: the node is refused before it
+				// tries.
+				cfg.Edge.Address, cfg.Edge.Upstream = "127.0.0.1:0", "ftp://none"
+			}
+			if !tc.reads {
+				ln := bufconn.Listen(1 << 10)
+				t.Cleanup(func() { _ = ln.Close() })
+				cfg.Admission, cfg.Auditor, cfg.Listener = true, false, ln
+			}
+			err := lifecycle(t.Context(), func(p *parts) { p.start(p.caller, cfg, Clients{PubSub: client}, nil, nil, nil) })
+			switch {
+			case tc.want == "" && !errors.Is(err, past):
+				t.Errorf("the start failed with %v, want it at its ring row", err)
+			case tc.want != "" && (err == nil || errors.Is(err, past) || !strings.Contains(err.Error(), tc.want)):
+				t.Errorf("the start failed with %v, want %q", err, tc.want)
+			}
+			if !slices.Equal(asked, tc.asked) {
+				t.Errorf("Pub/Sub was asked about %q, want %q", asked, tc.asked)
+			}
+		})
+	}
+}
+
+// TestAStartStoppedAsItAsksPubSubEndsCleanly: a stop while the node waits to
+// hear what its subscriptions read, or before it asks, is no failure.
+func TestAStartStoppedAsItAsksPubSubEndsCleanly(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		if before {
+			cancel()
+		}
+		client := asksPubSub(t, func(call context.Context, _ string) (string, error) {
+			cancel()
+			<-call.Done()
+			return "", status.FromContextError(call.Err()).Err()
+		})
+		cfg := rangedConfig(t, &stallingRing{failJoin: errors.New("past the subscriptions")})
+		cfg.startDeadline = hang
+		err := lifecycle(ctx, func(p *parts) { p.start(p.caller, cfg, Clients{PubSub: client}, nil, nil, nil) })
+		cancel()
+		if err != nil {
+			t.Errorf("stopped before it asked %v: %v", before, err)
+		}
+	}
+}
+
+// TestAnAskOfPubSubIsBounded: Pub/Sub's answer is waited for until
+// StartDeadline, and a call that is deaf to it fails the process at
+// StartStall, which exits within FailStop.
+func TestAnAskOfPubSubIsBounded(t *testing.T) {
+	for _, deaf := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deaf %v", deaf), func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				openRelease := sync.OnceFunc(func() { close(release) })
+				client := asksPubSub(t, func(ctx context.Context, _ string) (string, error) {
+					if deaf {
+						<-release
+						return "", status.Error(codes.Canceled, "released")
+					}
+					<-ctx.Done()
+					return "", status.FromContextError(ctx.Err()).Err()
+				})
+				cfg := rangedConfig(t, &stallingRing{failJoin: errors.New("past the subscriptions")})
+				exited := make(chan int, 2)
+				cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond, 300*time.Millisecond
+				done := make(chan error, 1)
+				go func() {
+					done <- lifecycle(t.Context(), func(p *parts) { p.start(p.caller, cfg, Clients{PubSub: client}, nil, nil, nil) })
+				}()
+				defer openRelease()
+				began, within := time.Now(), cfg.startDeadline
+				if deaf {
+					within = cfg.startStall + cfg.failStop
+				}
+				time.Sleep(within - 1)
+				synctest.Wait()
+				if len(done) != 0 || len(exited) != 0 {
+					t.Fatalf("the start ended before %v", within)
+				}
+				time.Sleep(1)
+				synctest.Wait()
+				if deaf {
+					if len(exited) != 1 || <-exited != 1 {
+						t.Fatalf("the process did not exit with 1 within %v", time.Since(began))
+					}
+					openRelease()
+					synctest.Wait()
+				}
+				if len(done) != 1 {
+					t.Fatalf("the start had not ended after %v", time.Since(began))
+				}
+				err := <-done
+				if deaf && !errors.Is(err, ErrStartStalled) ||
+					!deaf && (err == nil || !strings.Contains(err.Error(), "asking what its subscriptions read")) {
+					t.Fatalf("the start failed with %v", err)
+				}
+			})
+		})
+	}
 }

@@ -11,7 +11,6 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import asdict
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -680,56 +679,6 @@ async def _run_scheduled_remediator(
         )
 
 
-async def run_shadow_probe(*, once: bool = False, no_ingest: bool = False,
-                           generation_ids_out: Path | None = None) -> int:
-    from trusted_router.config import validate_shadow_probe_key
-    from trusted_router.synthetic.shadow_probe import denominator, run_pass
-
-    output = None
-    try:
-        settings = get_settings()
-        key_file = os.environ.get("TR_ASYNC_SETTLE_SHADOW_PROBE_API_KEY_FILE")
-        if not key_file or os.environ.get("TR_ASYNC_SETTLE_SHADOW_PROBE_API_KEY"):
-            raise ValueError("credential file required")
-        path = Path(key_file)
-        # Cloud Run manages the mounted secret volume permissions; local
-        # callers create their credential file with umask 077.
-        if not path.is_file():
-            raise ValueError("credential file required")
-        key = path.read_text(encoding="utf-8")
-        if not key:
-            raise ValueError("empty credential")
-        validate_shadow_probe_key(settings, key)
-        settings = settings.model_copy(update={"async_settle_shadow_probe_api_key": key})
-        if once:
-            if generation_ids_out is None:
-                raise ValueError("--once requires --generation-ids-out")
-            settings = settings.model_copy(update={"async_settle_shadow_probe_repetitions": 1})
-        if generation_ids_out is not None:
-            fd = os.open(generation_ids_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            output = os.fdopen(fd, "w", encoding="utf-8")
-    except Exception:
-        print("Shadow probe configuration/file invalid; --once requires a new --generation-ids-out file", file=sys.stderr)
-        return 2
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30)) as client:
-            results = await run_pass(settings, monitor_region=settings.synthetic_monitor_region or settings.primary_region,
-                                     client=client, report=print)
-        if output is not None:
-            output.write(denominator(results))
-            output.flush()
-            os.fsync(output.fileno())
-        failed = sum(result.status != "up" for result in results)
-        print(f"shadow probe: {len(results)} requests, {failed} failed")
-        return 1 if failed else 0
-    except Exception:
-        print("Shadow probe pass failed", file=sys.stderr)
-        return 1
-    finally:
-        if output is not None:
-            output.close()
-
-
 async def _minute_rotations(
     *, start: float, settings: Settings, monitor_region: str, api_key: str,
     observer_token: str, benchmark_url: str, timeout: httpx.Timeout,
@@ -1095,9 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
             "regional-quota pilot path."
         )
     )
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--async-settle-shadow-probe", action="store_true")
-    modes.add_argument(
+    parser.add_argument(
         "--expect-stage-d",
         action="store_true",
         help=(
@@ -1105,16 +1052,7 @@ def main(argv: list[str] | None = None) -> int:
             "heartbeat_seq > 0"
         ),
     )
-    parser.add_argument("--once", action="store_true", help="one complete shadow probe pass")
-    parser.add_argument("--no-ingest", action="store_true", help="print smoke metadata only; credential file required")
-    parser.add_argument("--generation-ids-out", type=Path)
     args = parser.parse_args(argv)
-    if (args.once or args.no_ingest or args.generation_ids_out) and not args.async_settle_shadow_probe:
-        parser.error("--once and --no-ingest require --async-settle-shadow-probe")
-    if args.no_ingest and not args.once:
-        parser.error("--no-ingest requires --once")
-    if args.async_settle_shadow_probe:
-        return asyncio.run(run_shadow_probe(once=args.once, no_ingest=args.no_ingest, generation_ids_out=args.generation_ids_out))
     return asyncio.run(run(expect_stage_d=args.expect_stage_d))
 
 

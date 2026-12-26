@@ -16,6 +16,7 @@ ROUTES = ('/v1/chat/completions', '/v1/responses', '/v1/messages',
 MAX_AUDITS = 20_000
 RETENTION_DAYS = 3
 OVERLAP = dt.timedelta(minutes=10)
+MAX_MILESTONES = 50_000
 RECOVERY_STEP = dt.timedelta(minutes=5)
 # Late deliveries land within minutes. History read when it was this old is
 # final, and replay never reaches back into it (gateway_settled_through): at
@@ -337,6 +338,6 @@ def preserve_milestones(state, journeys):
                                           'first_gateway_http_status') if f in journey}
         if values:
             updated[key] = {**identity, **values}
-    if len(updated) > 50_000:
+    if len(updated) > MAX_MILESTONES:
         raise ValueError('Gateway milestone bound exceeded')
     state['gateway_milestones'] = updated

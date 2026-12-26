@@ -218,6 +218,13 @@ def test_zro_aliases_collapse_and_unpriced_private_retired_routes_stay_out():
     assert len(rows) == 3
 
 
+def test_zro_context_is_the_paid_size_not_the_free_allowance():
+    # 2026-12-21: the page began to give the Free size after the paid one.
+    html = zro_html().replace("<td>1M</td>", "<td><span>1M</span> <span>(256K on Free)</span></td>")
+    assert "256K on Free" in html
+    assert zro.discover(zro_catalog(), html) == zro.discover(zro_catalog(), zro_html())
+
+
 @pytest.mark.parametrize("old,new", [("$0.15", "$-1"), ("$0.15", "$NaN"), ("$0.03", "$1"),
                                     ("USD", "EUR"), ("1M tokens", "1K tokens"), ("<td>1M", "<td>0M")])
 def test_zro_invalid_units_prices_context_fail(old, new):
