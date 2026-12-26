@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 import pytest
 
+from scripts.pricing import catalog_pages
 from scripts.pricing.catalog_pages import catalog_get, collect_text_pages
 
 URL = "https://inventory.example/v1/models?plan=paid"
@@ -139,20 +140,54 @@ def test_declared_total_without_continuation_fails_closed() -> None:
         catalog_get(client, URL)
 
 
-def test_the_log_names_the_price_fields_of_a_list_and_no_value(caplog: pytest.LogCaptureFixture) -> None:
-    rows = [
-        {"id": "one", "pricing": {"prompt": "0.1717"}, "decorated": 1, "rate_limit": 2},
-        {"id": "two", "offers": [{"inputPrice": 1717, "cost_per_token": 1717, "USD": 1717}]},
-        {"price_of 1717": 1717},  # Not a name: the log takes no text of a provider's.
+def _list_log(caplog: pytest.LogCaptureFixture, answer: Any, *urls: str) -> list[str]:
+    catalog_pages._say_price_fields.cache_clear()
+    caplog.clear()
+    serve = httpx.MockTransport(lambda _request: httpx.Response(200, json=answer))
+    with caplog.at_level(logging.INFO, logger="pricing"), httpx.Client(transport=serve) as client:
+        for url in urls:
+            catalog_get(client, url)
+    return [r.getMessage() for r in caplog.records if r.name == "pricing"]
+
+
+@pytest.mark.parametrize(
+    ("row", "names"),
+    [
+        ({"pricing": {"prompt_price": "0.1717"}}, "pricing"),
+        ({"offers": [{"inputPrice": 1717, "cost_per_token": 1717, "USD": 1717}]}, "USD,cost_per_token,inputPrice"),
+        ({"inputTokenPricePer1M": 1, "pricePer1mPromptToken": 1, "output_price_per_1m": 1},
+         "inputTokenPricePer1M,output_price_per_1m,pricePer1mPromptToken"),
+        ({"price_tiers": [], "rate_limit": 1717, "overpriced": 1717, "costume": 1717, "per_token": 1717}, "price_tiers"),
+        ({"input_token_rate": 1717}, "input_token_rate"),
+        ({"a": {"b": {"price": 1717}}}, "price"),
+        ({"a": {"b": {"c": {"price": 1717}}}}, "none"),  # The walk is short.
+        # A key that is a value: whose model it is, or a provider's free text.
+        ({"models": {"ft_acme_pricing_v1": {}, "low_cost_7b": {"price": 1717}}}, "price"),
+        ({"metadata": {"org_secret_cost_center": "x", "price_1717": 1, "price_\u79d8": 1, "price of 1717": 1}}, "none"),
+    ],
+)
+def test_the_log_names_only_plain_price_fields_of_a_list(
+    row: dict[str, Any], names: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    assert _list_log(caplog, {"data": [{"id": "one"}, row]}, URL) == [
+        f"pricing.list host=inventory.example price_fields={names}"
     ]
 
-    def serve(req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"data": rows if "priced" in req.url.path else [{"id": "one"}]})
 
-    with caplog.at_level(logging.INFO, logger="pricing"), httpx.Client(transport=httpx.MockTransport(serve)) as client:
-        catalog_get(client, "https://inventory.example/accounts/secret-account/priced?key=secret-key")
-        catalog_get(client, URL)
-    assert [r.getMessage() for r in caplog.records if r.name == "pricing"] == [
-        "pricing.list host=inventory.example price_fields=USD,cost_per_token,inputPrice,pricing",
-        "pricing.list host=inventory.example price_fields=none",
-    ]
+def test_the_log_of_a_list_has_no_part_of_the_address_but_its_host(caplog: pytest.LogCaptureFixture) -> None:
+    url = "https://user:secret-word@inventory.example:8443/accounts/secret-account/models?key=secret-key"
+    assert _list_log(caplog, [{"id": "one"}], url) == ["pricing.list host=inventory.example price_fields=none"]
+
+
+def test_a_host_that_is_asked_for_each_model_is_in_the_log_once(caplog: pytest.LogCaptureFixture) -> None:
+    urls = [f"https://inventory.example/v1/models/{n}/endpoints" for n in range(3)]
+    assert len(_list_log(caplog, {"data": [{"price": 1}]}, *urls, "https://other.example/v1/models")) == 2
+
+
+def test_the_names_of_a_long_list_come_from_its_first_rows() -> None:
+    rows = [{"id": str(n)} for n in range(1_000)]
+    assert catalog_pages.price_fields([*rows, {"price": 1}]) == set()
+    assert catalog_pages.price_fields([{"price": 1}, *rows]) == {"price"}
+    by_name = {str(n): {"id": str(n)} for n in range(1_000)}
+    assert catalog_pages.price_fields({**by_name, "last": {"price": 1}}) == set()
+    assert catalog_pages.price_fields({"first": {"price": 1}, **by_name}) == {"price"}

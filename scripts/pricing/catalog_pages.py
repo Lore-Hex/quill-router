@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
@@ -18,7 +19,12 @@ _MAX_PAGES = 256
 _ROW_KEYS = ("data", "models", "result", "items", "endpoints", "publisherModels")
 _CURSORS = {"next_cursor": "cursor", "nextCursor": "cursor",
             "nextPageToken": "pageToken", "next_page_token": "page_token"}
-_PRICE_NAME = re.compile(r"(?:^|_)(?:price|prices|pricing|cost|costs|tariff|usd)(?:_|$)")
+_PRICE_WORDS = frozenset(("price", "prices", "pricing", "cost", "costs", "rate", "rates", "tariff", "usd"))
+_PLAIN_WORDS = frozenset(
+    "1k 1m audio base by cache cached character characters completion currency discounted hour image images input "
+    "k list long m million minute output page per prompt read request retail second text tier tiered tiers token "
+    "tokens unit video write".split()
+)
 _PAGE_PARAMS = {"page", "offset", "after", "after_id", "cursor", "pageToken", "page_token"}
 
 
@@ -164,17 +170,30 @@ def _page_contract(payload: Any) -> tuple[str, Any, Any] | None:
     return None
 
 
-def price_fields(payload: Any, depth: int = 5) -> list[str]:
-    """The names of a list's fields that sound like prices, never their values: the refresh's log is public."""
-    if depth == 0:
-        return []
+def price_fields(payload: Any, depth: int = 5) -> set[str]:
+    """The price-like field names in the first rows of a list.
+
+    The refresh's log is public, and a reply can use a private name as a key.
+    So only a name made wholly of the words above is returned, never a value.
+    """
+    if depth <= 0:
+        return set()
     if isinstance(payload, list):
-        return sorted({name for row in payload for name in price_fields(row, depth - 1)})
-    if not isinstance(payload, dict):
-        return []
-    named = {k for k in payload if isinstance(k, str) and re.fullmatch(r"\w{1,40}", k)
-             and _PRICE_NAME.search(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", k).lower())}
-    return sorted(named.union(*(price_fields(v, depth - 1) for k, v in payload.items() if k not in named)))
+        return set().union(*(price_fields(row, depth - 1) for row in payload[:50]))
+    found: set[str] = set()
+    for key, value in list(payload.items())[:200] if isinstance(payload, dict) else ():
+        words = set(re.sub(r"(?<=[a-z])(?=[A-Z0-9])", "_", key).lower().split("_"))
+        if words & _PRICE_WORDS and words <= _PRICE_WORDS | _PLAIN_WORDS:
+            found.add(key)
+        else:
+            found |= price_fields(value, depth - 1)
+    return found
+
+
+@lru_cache(maxsize=1024)
+def _say_price_fields(host: str | None, names: tuple[str, ...]) -> None:
+    """Once for each host and answer: some hosts are asked for every model by itself."""
+    log.info("pricing.list host=%s price_fields=%s", host, ",".join(names) or "none")
 
 
 def collect_catalog(
@@ -194,7 +213,7 @@ def collect_catalog(
         payload = response.json()
         if page == 1:
             # So that a person can see which lists carry prices that we still read from a page.
-            log.info("pricing.list host=%s price_fields=%s", urlsplit(url).hostname, ",".join(price_fields(payload)[:12]) or "none")
+            _say_price_fields(urlsplit(url).hostname, tuple(sorted(price_fields(payload))))
             contract = _page_contract(payload)
         elif _page_contract(payload) != contract:
             raise ValueError("catalog pagination contract changed between pages")
