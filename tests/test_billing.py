@@ -665,9 +665,11 @@ def test_web_search_additional_cost_is_reserved_and_settled_exactly_once(
     assert STORE.credit_money[workspace_id].total_usage_microdollars == settled_cost
 
 
+@pytest.mark.parametrize("route_type", ("responses.web_search.planner", "messages"))
 def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
     user_headers: dict[str, str],
     client,
+    route_type: str,
 ) -> None:
     created = client.post("/v1/keys", headers=user_headers, json={"name": "bounded search"}).json()
     key_hash = created["data"]["hash"]
@@ -692,7 +694,7 @@ def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
             "model": "anthropic/claude-opus-4.7",
             "estimated_input_tokens": 20,
             "max_output_tokens": 4,
-            "route_type": "responses.web_search.planner",
+            "route_type": route_type,
             "additional_cost_reservation_microdollars": 10_000,
         },
     )
@@ -704,7 +706,7 @@ def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
             "authorization_id": auth_id,
             "actual_input_tokens": 20,
             "actual_output_tokens": 2,
-            "route_type": "responses.web_search.planner",
+            "route_type": route_type,
             "additional_cost_microdollars": 10_001,
         },
     )
@@ -714,6 +716,7 @@ def test_web_search_additional_cost_fails_closed_outside_authorized_bound(
     assert not STORE.generation_store.generations
 
 
+@pytest.mark.parametrize("route_type", ("responses.web_search.planner", "messages"))
 @pytest.mark.parametrize(
     "provider",
     (
@@ -725,6 +728,7 @@ def test_web_search_additional_cost_rejects_private_provider_filters(
     user_headers: dict[str, str],
     client,
     provider: dict[str, str],
+    route_type: str,
 ) -> None:
     created = client.post("/v1/keys", headers=user_headers, json={"name": "private search"}).json()
     response = client.post(
@@ -734,7 +738,7 @@ def test_web_search_additional_cost_rejects_private_provider_filters(
             "model": "anthropic/claude-opus-4.7",
             "estimated_input_tokens": 20,
             "max_output_tokens": 4,
-            "route_type": "responses.web_search.planner",
+            "route_type": route_type,
             "additional_cost_reservation_microdollars": 100_000,
             "provider": provider,
         },
