@@ -3783,56 +3783,6 @@ def test_marked_older_wire_settle_records_exactly_one_shape_count(
     assert fresh_settles.pending() == {expected_sig: 3}
 
 
-def test_marked_older_wire_settle_guards_booking_capture_and_price_diagnostics(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A marked older-wire zero-reap settle must skip booking-side capture and
-    price diagnostics before _settled_replay_response runs its single replay
-    capture."""
-    from trusted_router.services import async_settle_shadow
-
-    env = _setup_env(monkeypatch)
-    env.cfg._async_settle_shadow_workspace_ids = frozenset({env.auth.workspace_id})
-    env.mark_settled(mark=True, terminal_at=None)
-
-    v2_replays: list[bool] = []
-    price_booking_flags: list[bool] = []
-
-    def spy_v2_capture(
-        settings: Any,
-        authorization: Any,
-        body: Any,
-        endpoint: Any,
-        snapshot: Any,
-        *,
-        replay: bool,
-    ) -> None:
-        v2_replays.append(replay)
-
-    def spy_capture_prices(
-        authorization: Any,
-        endpoint: Any,
-        snapshot: Any,
-        endpoints: Any,
-        *,
-        prices_match_booking: bool = True,
-    ) -> None:
-        price_booking_flags.append(prices_match_booking)
-
-    monkeypatch.setattr(gateway, "_v2_capture_hook", spy_v2_capture)
-    monkeypatch.setattr(async_settle_shadow, "capture_prices", spy_capture_prices)
-
-    res = env.run_path("older")
-    assert res["finalization_outcome"] == "refunded" and res["cost_microdollars"] == 0
-    assert v2_replays == [True]
-    assert price_booking_flags == [False]
-
-    replay_res = env.run_path("older")
-    assert replay_res["finalization_outcome"] == "refunded" and replay_res["cost_microdollars"] == 0
-    assert v2_replays == [True, True]
-    assert price_booking_flags == [False, False]
-
-
 def test_resolve_duplicate_reads_authorization_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

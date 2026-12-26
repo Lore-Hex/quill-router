@@ -10,7 +10,6 @@ import socket
 import stat
 import subprocess
 import threading
-import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -25,6 +24,7 @@ from google.api_core import exceptions as google_exceptions
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
+from tests.patience import HANG, until
 from trusted_router import (
     brand_theme,
     catalog,
@@ -1165,10 +1165,9 @@ def test_agent_login_public_flag_gates_all_discovery_but_endpoints_stay_on(
     request.addfinalizer(brand_theme.brand_theme.cache_clear)
     monkeypatch.delenv("TR_AGENT_LOGIN_PUBLIC", raising=False)
 
-    # Default (off): all discovery surfaces hidden, /auth/agent endpoints still work.
-    default_settings = Settings(environment="test", storage_backend="memory")
-    assert default_settings.agent_login_public is False
-    with TestClient(create_app(default_settings, init_observability=False)) as off_client:
+    # Off: all discovery surfaces hidden, /auth/agent endpoints still work.
+    off_settings = Settings(environment="test", storage_backend="memory", agent_login_public=False)
+    with TestClient(create_app(off_settings, init_observability=False)) as off_client:
         assert off_client.get("/auth.md").status_code == 404
         for path in ("/llms.txt", "/docs/llms.txt", "/docs/llms-full.txt"):
             assert "## Get an API key in one command" not in off_client.get(path).text, path
@@ -1183,8 +1182,9 @@ def test_agent_login_public_flag_gates_all_discovery_but_endpoints_stay_on(
         assert off_client.post("/v1/auth/keys", json={"code_verifier": v}).status_code == 202
         assert off_client.get("/auth/agent", params={"code_challenge": _pkce_challenge(v)}).status_code == 401
 
-    # Public (on): /auth.md, /llms.txt, homepage block, /docs/agent-setup panel all visible.
-    pub_settings = Settings(environment="test", storage_backend="memory", agent_login_public=True)
+    # On, the default: /auth.md, /llms.txt, homepage block, /docs/agent-setup panel all visible.
+    pub_settings = Settings(environment="test", storage_backend="memory")
+    assert pub_settings.agent_login_public is True
     with TestClient(create_app(pub_settings, init_observability=False)) as on_client:
         auth_resp = on_client.get("/auth.md")
         assert auth_resp.status_code == 200
@@ -1322,10 +1322,7 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
     shells = [sh for sh in ("/bin/sh", "/bin/bash", "/bin/zsh") if Path(sh).is_file()]
     assert "/bin/sh" in shells
     try:
-        for _ in range(50):
-            if server.started:
-                break
-            time.sleep(0.05)
+        until(lambda: server.started or not thread.is_alive(), "the server never started")
         assert server.started
 
         start_cmd = start_snippet.replace("https://trustedrouter.com", origin)
@@ -1503,5 +1500,5 @@ def test_documented_openssl_curl_shell_example_against_real_test_server(tmp_path
                 assert key_info.status_code == 200, key_info.text
     finally:
         server.should_exit = True
-        thread.join(timeout=5)
+        thread.join(timeout=HANG)
         sock.close()

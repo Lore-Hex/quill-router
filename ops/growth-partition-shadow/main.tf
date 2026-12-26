@@ -88,7 +88,7 @@ resource "google_cloud_run_v2_job" "shadow" {
         command = ["python"]
         args    = ["-m", "scripts.axiom_growth.partition_shadow"]
         resources {
-          limits = { cpu = "1", memory = "2Gi" }
+          limits = { cpu = "1", memory = "4Gi" }
         }
         env {
           name  = "GROWTH_STATE_BUCKET"
