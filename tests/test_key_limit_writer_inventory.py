@@ -114,7 +114,7 @@ LIMIT_COLUMN_EXCEPTIONS = {
         'runs reserve_key_statement and reads limit_micro back to classify a refusal (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_key_reserve_writes_no_limit)'
     ),
     ('src/trusted_router/storage_gcp_strict_budget.py', 'reserve_strict_key'): (
-        'the strict hold: its UPDATE assigns reserved only, and its WHERE reads each limit column (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_strict_reserve_writes_no_limit)'
+        'the strict hold: its UPDATE assigns reserved only; its WHERE reads each limit column and its THEN RETURN gives them back (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_strict_reserve_writes_no_limit)'
     ),
     ('src/trusted_router/storage_postgres.py', 'PostgresStore.reserve_key_limit.reserve'): (
         "the Postgres hold: reads the key's limits and assigns reserved only (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_postgres_reserve_writes_no_limit)"
@@ -232,7 +232,7 @@ REVIEWED_FINGERPRINTS = {
     ('src/trusted_router/storage_gcp_counter_dml.py', 'release_key_statement'): "f43b7848bb2eb8558ee5f65d110a97b671c3caec9116ab47991f0ee977481d1d",
     ('src/trusted_router/storage_gcp_counter_dml.py', 'reserve_key_statement'): "3855ad0e192a7e2738c872c579e22ad686fa9fbf720280e5140edc30ead8820c",
     ('src/trusted_router/storage_gcp_counter_dml.py', 'reserve_key'): "9d548d5a2d1fe323bd268a853b5b6b4782bdf13bfa3c604c6a090e840fccab42",
-    ('src/trusted_router/storage_gcp_strict_budget.py', 'reserve_strict_key'): "3d24b509fb73e3daaf39a79af9cb47abe527eb4b6e005bda7c4c7452aecba872",
+    ('src/trusted_router/storage_gcp_strict_budget.py', 'reserve_strict_key'): "db424839b7cd0ea7de6aee0bcf090c1f6588e4fee200647463be61c5393d72d0",
     ('src/trusted_router/storage_postgres.py', 'PostgresStore.reserve_key_limit.reserve'): "eb608a54c788aa5cc60c0a28b35671d8ad0566707bfe8c813c616053e296f584",
     ('src/trusted_router/storage_gcp_key_shard_admin.py', 'reshard_key_usage.txn'): "10ad66628504f1d531e98c10e0a3d8b6c0d37881daa05a1830edefb60647b0aa",
     ('src/trusted_router/storage_gcp_speculation_shadow.py', 'SpannerSpeculationShadow.resolve'): "cc4882b4a82c2263e9004d90006842b0e0614b2ea30319c7dedefc43502ccda4",

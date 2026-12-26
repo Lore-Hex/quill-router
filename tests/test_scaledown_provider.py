@@ -764,6 +764,142 @@ def test_failed_canary_is_not_published(tmp_path, monkeypatch):
     )
 
 
+def _task_for_request(req: httpx.Request) -> str:
+    return next(task for task, spec in scaledown.TASKS.items() if spec["path"] == req.url.path)
+
+
+def _run_fetch_with_transport(tmp_path, monkeypatch, handle):
+    monkeypatch.setenv("SCALEDOWN_API_KEY", "test-only")
+    monkeypatch.setattr(scaledown, "fetch_html", lambda url: PRICE)
+    monkeypatch.setattr(scaledown, "_website_code", lambda: FAQ)
+    monkeypatch.setattr(scaledown, "MANIFEST_PATH", tmp_path / "scaledown.json")
+    monkeypatch.setattr(scaledown, "_ROWS", scaledown._ROWS)
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        scaledown.httpx,
+        "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw),
+    )
+    return scaledown.fetch()
+
+
+@pytest.mark.parametrize(
+    "make_failure",
+    [
+        pytest.param(lambda: httpx.ReadTimeout("timed out"), id="timeout"),
+        pytest.param(lambda: httpx.ConnectError("connection dropped"), id="connect-error"),
+        pytest.param(lambda: httpx.Response(503, text="service unavailable"), id="http-503"),
+        pytest.param(
+            lambda: httpx.Response(200, json={"input_tokens": 170, "entities": "bad"}),
+            id="invalid-body",
+        ),
+        pytest.param(lambda: httpx.Response(200, content=b"not json"), id="non-json-body"),
+    ],
+)
+def test_canary_retry_keeps_model_routable_after_one_transient_failure(
+    tmp_path, monkeypatch, make_failure
+):
+    requests: list[str] = []
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        task = _task_for_request(req)
+        requests.append(task)
+        if task == "extract" and requests.count("extract") == 1:
+            outcome = make_failure()
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        return httpx.Response(200, json=RESULTS[task])
+
+    result = _run_fetch_with_transport(tmp_path, monkeypatch, handle)
+    scaledown.write_provider_manifest(result)
+    manifest = json.loads(scaledown.MANIFEST_PATH.read_text())
+    by_id = {row["id"]: row for row in manifest["models"]}
+
+    assert requests == [*scaledown.TASKS, "extract"]
+    assert by_id["scaledown/extract"]["routable"] is True
+    assert "routable_reason" not in by_id["scaledown/extract"]
+    assert all(row["routable"] is True for row in manifest["models"])
+    assert result.notes == [
+        "native task canaries: 4/4 passed; input-only prices; asked twice: scaledown/extract"
+    ]
+
+
+def test_canary_failing_twice_holds_only_that_task(tmp_path, monkeypatch):
+    requests: list[str] = []
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        task = _task_for_request(req)
+        requests.append(task)
+        if task == "extract":
+            return httpx.Response(503, text="service unavailable")
+        return httpx.Response(200, json=RESULTS[task])
+
+    result = _run_fetch_with_transport(tmp_path, monkeypatch, handle)
+    scaledown.write_provider_manifest(result)
+    manifest = json.loads(scaledown.MANIFEST_PATH.read_text())
+    by_id = {row["id"]: row for row in manifest["models"]}
+
+    assert requests == [*scaledown.TASKS, "extract"]
+    assert by_id["scaledown/extract"]["routable"] is False
+    assert by_id["scaledown/extract"]["routable_reason"] == "provider-canary-failed"
+    for task in ("compress", "summarize", "classify"):
+        row = by_id[f"scaledown/{task}"]
+        assert row["routable"] is True
+        assert "routable_reason" not in row
+    assert result.notes == [
+        "native task canaries: 3/4 passed; input-only prices; asked twice: scaledown/extract"
+    ]
+
+
+def test_multiple_failed_canaries_retry_in_original_order(tmp_path, monkeypatch):
+    requests: list[str] = []
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        task = _task_for_request(req)
+        requests.append(task)
+        if task in {"compress", "extract"} and requests.count(task) == 1:
+            return httpx.Response(503, text="service unavailable")
+        return httpx.Response(200, json=RESULTS[task])
+
+    result = _run_fetch_with_transport(tmp_path, monkeypatch, handle)
+    assert requests == [*scaledown.TASKS, "compress", "extract"]
+    assert result.notes == [
+        "native task canaries: 4/4 passed; input-only prices; "
+        "asked twice: scaledown/compress, scaledown/extract"
+    ]
+
+
+def test_all_passing_canaries_make_four_requests_and_keep_plain_note(tmp_path, monkeypatch):
+    requests: list[str] = []
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        task = _task_for_request(req)
+        requests.append(task)
+        return httpx.Response(200, json=RESULTS[task])
+
+    result = _run_fetch_with_transport(tmp_path, monkeypatch, handle)
+    assert requests == list(scaledown.TASKS)
+    assert result.notes == ["native task canaries: 4/4 passed; input-only prices"]
+
+
+@pytest.mark.parametrize("fail_on_round", [1, 2], ids=["first-round", "second-round"])
+def test_unexpected_canary_transport_error_propagates(tmp_path, monkeypatch, fail_on_round):
+    requests: list[str] = []
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        task = _task_for_request(req)
+        requests.append(task)
+        if task == "extract":
+            if requests.count("extract") == fail_on_round:
+                raise RuntimeError("unexpected transport bug")
+            return httpx.Response(503, text="service unavailable")
+        return httpx.Response(200, json=RESULTS[task])
+
+    with pytest.raises(RuntimeError, match="unexpected transport bug"):
+        _run_fetch_with_transport(tmp_path, monkeypatch, handle)
+
+
 @pytest.mark.usefixtures("task_routes")
 def test_task_health_probes_use_catalog_examples_and_skip_throughput():
     from trusted_router.synthetic.probes import _rotation_prompt, rotation_candidates

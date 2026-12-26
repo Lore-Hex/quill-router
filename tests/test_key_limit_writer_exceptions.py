@@ -238,16 +238,26 @@ def test_the_pool_key_counter_read_locks_and_reads_only() -> None:
 # --- storage_gcp_strict_budget -----------------------------------------------
 
 
+class _StrictCapture(_Capture):
+    """The hold answers with the row it wrote; one that matched no row, with none."""
+
+    def execute_sql(self, sql: str, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        rows = super().execute_sql(sql, *args, **kwargs)
+        return rows if self.count or "UPDATE" not in sql else []
+
+
 @pytest.mark.parametrize("count", [0, 1])
 @pytest.mark.parametrize("is_byok", [False, True])
 @pytest.mark.parametrize("enforce_windows", [False, True])
 def test_the_strict_reserve_writes_no_limit(count: int, is_byok: bool, enforce_windows: bool) -> None:
     from trusted_router.storage_gcp_strict_budget import reserve_strict_key
 
-    row = (True, 0, 10, 0, None, 20, 0, None, 30, 0, None)
-    transaction = _Capture(count=count, rows=[row])
+    row = (True, 5 * count, 10, 0, None, 20, 0, None, 30, 0, None)
+    transaction = _StrictCapture(count=count, rows=[row])
     reserve_strict_key(transaction, _ParamTypes(), "kh", 5, is_byok=is_byok, enforce_windows=enforce_windows)
     _assert_writes_no_limit(transaction.statements)
+    # The hold, and only when it is refused the read that says why.
+    assert ["UPDATE tr_key_limit" in sql for sql in transaction.statements] == [True] + [False] * (1 - count)
     assert transaction.mutations == []
 
 

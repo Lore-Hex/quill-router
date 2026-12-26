@@ -809,6 +809,20 @@ def authorize_atomic(
     # admitted. The authorization row the builders write keeps the estimate.
     hold = estimate if reservation is None else reservation
 
+    def reserve_strict(transaction: Any) -> tuple[str, KeyWindowLimitDecision | None]:
+        from trusted_router.storage_gcp_strict_budget import reserve_strict_key
+
+        key_result, decision = reserve_strict_key(
+            transaction, pt, key_hash, estimate, is_byok=is_byok,
+            enforce_windows=enforce_strict_windows,
+        )
+        if key_result in {KEY_MISSING, KEY_INSUFFICIENT}:
+            raise _Reject(AuthorizeVerdict(
+                AuthorizeOutcome.KEY_MISSING if key_result == KEY_MISSING else AuthorizeOutcome.KEY_LIMIT_EXCEEDED,
+                rate_limit=decision,
+            ))
+        return key_result, decision
+
     def txn(transaction: Any) -> dict:
         if idempotency_scope is not None:
             existing = read_reservation_by_idempotency(transaction, pt, idempotency_scope)
@@ -867,18 +881,13 @@ def authorize_atomic(
         # effect on the next request. Do not add a hot api_key/counter read here.
         strict_decision = None
         if strict_budget:
-            from trusted_router.storage_gcp_strict_budget import reserve_strict_key
-
-            key_result, strict_decision = reserve_strict_key(
-                transaction, pt, key_hash, estimate, is_byok=is_byok,
-                enforce_windows=enforce_strict_windows,
-            )
+            # reserve_strict accepts or raises; only a BYOK request on a key
+            # that excludes BYOK is admitted without a hold, and the inserts
+            # below record the hold, so a BYOK request reserves before them.
+            key_result = KEY_ACCEPTED
+            if is_byok:
+                key_result, strict_decision = reserve_strict(transaction)
             selected_key_shard = UNSHARDED
-            if key_result in {KEY_MISSING, KEY_INSUFFICIENT}:
-                raise _Reject(AuthorizeVerdict(
-                    AuthorizeOutcome.KEY_MISSING if key_result == KEY_MISSING else AuthorizeOutcome.KEY_LIMIT_EXCEEDED,
-                    rate_limit=strict_decision,
-                ))
         elif speculative:
             key_result = KEY_ACCEPTED
             selected_key_shard = key_candidates[0]
@@ -962,6 +971,12 @@ def authorize_atomic(
         execute_batch_dml(
             transaction, statements, [(1,)] * len(statements), check_prefix=check_prefix,
         )
+        if strict_budget and not is_byok:
+            # Last, so that the key's one row is locked for the commit alone:
+            # every request and settle of the key waits for that lock. Still
+            # after the credit hold (one lock order for both counters), and a
+            # refusal here rolls the inserts back with it.
+            _key_result, strict_decision = reserve_strict(transaction)
         return {
             "outcome": AuthorizeVerdict(AuthorizeOutcome.ACCEPTED, rate_limit=strict_decision),
             "reservation_id": reservation_id,
