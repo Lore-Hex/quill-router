@@ -140,8 +140,15 @@ def test_twelve_hours_with_nothing_compared_page_while_the_route_carries_everyth
     # The time that the policy, its mail and the documents give is the condition's: a point stays its ten minutes more.
     (seconds,) = re.findall(r'^      duration\s+= "(\d+)s"$', policy, re.M)
     assert int(seconds) + 600 == 12 * 3600
+    # No data is the fault, so a time without data does not close the incident.
+    assert re.findall(r'^    auto_close = "(\d+)s"$', policy, re.M) == ["604800"]
+    (named,) = re.findall(r'^    display_name = "(No point .*)"$', policy, re.M)
+    (mailed,) = re.findall(r'^    content\s+= "(.*)"$', policy, re.M)
+    comment = _read("infra", "fastpath_alerts.tf").split("\n# That the two comparisons go on.")[1].split("\nlocals {")[0].replace("\n#", "")
     design = _read("docs", "design", "fast-admission-terminals.md")
-    for text in (policy, RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0], RUNBOOK.split("\n## ")[0],
+    for text in (named, mailed, comment):
+        assert set(re.findall(r"about (\w+) hours", text)) == {"twelve"}, text
+    for text in (RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0], RUNBOOK.split("\n## ")[0],
                  design.split("\n#### The standing comparison\n")[1].split("\n#### ")[0]):
         assert "about twelve hours" in " ".join(text.split()) and "about two hours" not in " ".join(text.split())
 
@@ -153,8 +160,16 @@ def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
     for heading in ("Edge heartbeat differences (`heartbeat_differs`)", "Nothing compared"):
         assert RUNBOOK.count(f"\n## {heading}\n") == 1
     section = RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0]
-    (query,) = re.findall(r"gcloud logging read '([^']*)'", section)
-    assert "--limit" not in section  # two nodes and more write one line a minute each
+    now, last = re.findall(r"^gcloud logging read '([^']*)' \\\n  (--project.*) \\$", section, re.M)
+    query = now[0]
+    # Each node writes one line a minute, so ten minutes of all of them, whole.
+    assert now[1] == "--project=quill-cloud-proxy --freshness=10m"
+    # The mail comes twelve hours after the last compared minute: its line is
+    # looked for well past that, and only the newest is given.
+    assert last[1] == "--project=quill-cloud-proxy --freshness=3d --limit=1"
+    for kind, what in KINDS.items():
+        metric = " AND ".join(_joined(_resource(_tf(POLICIES), "google_logging_metric", "fastpath_compared"), "filter"))
+        assert last[0].replace("edge settles:", f"edge {what}:") == metric.replace("${each.value.line}", what), kind
     for what in KINDS.values():
         its = query.replace("edge settles:", f"edge {what}:")
         for ends in ({}, {"passed": 7}, {"same": 1}):

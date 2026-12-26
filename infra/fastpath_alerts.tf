@@ -742,8 +742,11 @@ resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
     }
   }
 
+  # The longest that Monitoring takes. It closes an incident once the policy has
+  # had no data for this long, and here no data is the fault itself: a short time
+  # would say "resolved" while still nothing is compared. A compared one closes it.
   alert_strategy {
-    auto_close = "1800s"
+    auto_close = "604800s"
   }
 
   documentation {
