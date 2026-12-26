@@ -104,6 +104,22 @@ def test_default_particle_tier_only():
         normalize("particle", [row])
 
 
+def test_particle_reads_the_us_list_and_tests_on_the_address_we_sell_from(monkeypatch, tmp_path):
+    native = "deepseek-ai/deepseek-v41-flash-1017"
+    # What each address answers while a model has capacity in the US only.
+    lists = {
+        "https://api.particle.ai/v1/models": [dict(_particle("z-ai/glm-5.3-flash"), is_ready=False)],
+        "https://us.api.particle.ai/v1/models": [_particle(native)],
+    }
+    monkeypatch.setenv("PARTICLE_API_KEY", "fixture")
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda url, **_kw: {"data": lists[url]})
+    tested = []
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: tested.append((kw["base_url"], kw["model"])) or True)
+    adapter = _direct_openai.DirectOpenAIProvider(particle.CATALOG.spec, manifest_path=tmp_path / "models.json")
+    assert set(adapter.fetch().prices) == {"deepseek/deepseek-v4.1-flash-1017"}
+    assert tested == [("https://api.particle.ai/v1", native)]
+
+
 def test_stream_requires_exact_id_stop_usage_and_done():
     stream = _events("test")
     assert verified_stream(stream, "test")
