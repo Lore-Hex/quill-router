@@ -10,7 +10,7 @@ from decimal import Decimal
 from urllib.parse import urlsplit
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_json
-from scripts.pricing.manifest import published_price, set_manifest_model_canary_states
+from scripts.pricing.manifest import published_prices, set_manifest_model_canary_states
 from scripts.pricing.openai_catalog import probe_openai_chat
 from scripts.pricing.parsers.thinkingmachines import _SAMPLER_IDS, _SERVERLESS_IDS
 from trusted_router import refreshed_data
@@ -166,19 +166,6 @@ def _json_prices(
     return prices
 
 
-def _published_prices() -> dict[str, ModelPrice]:
-    """The price each committed row sells at now, by model."""
-    if not MANIFEST_PATH.exists():
-        return {}
-    rows = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")).get("models")
-    return {
-        row["id"]: price
-        for row in (rows if isinstance(rows, list) else ())
-        if isinstance(row, dict) and isinstance(row.get("id"), str)
-        and (price := published_price(row)) is not None
-    }
-
-
 def _hold_unlisted(prices: dict[str, ModelPrice]) -> dict[str, str]:
     """Keep the last price of a model whose exact ID left the feeds.
 
@@ -190,7 +177,7 @@ def _hold_unlisted(prices: dict[str, ModelPrice]) -> dict[str, str]:
     """
     wanted = {**_live_ids(_SERVERLESS_IDS), **_live_ids(_SAMPLER_IDS)}
     unlisted = {model_id: native_id for native_id, model_id in wanted.items() if model_id not in prices}
-    published = _published_prices() if unlisted else {}
+    published = published_prices(MANIFEST_PATH) if unlisted else {}
     if len(unlisted) * 2 >= len(wanted) or not unlisted.keys() <= published.keys():
         raise RuntimeError(f"thinkingmachines: missing exact model prices: {sorted(unlisted)}")
     holds = {}

@@ -286,6 +286,12 @@ def test_todays_pages_of_fish_audio_and_google_give_the_committed_prices(sources
     (r"\$0.06 / audio hour (launch price)", r"\$0.06 / audio hour"),
     ("Price from January 1, 2027 (USD)", "Price from March 1, 2027 (USD)"),
     (r"\$0.16 / audio hour |", r"\$0.16 / session hour |"),
+    # A launch price of the other model, for which we have no promotion.
+    (r"| `transcribe-1-pro` | \$0.36 / audio hour | \$0.36 / audio hour |",
+     r"| `transcribe-1-pro` | \$0.10 / audio hour (launch price) | \$0.36 / audio hour |"
+     "\n\n`transcribe-1-pro` is billed at a launch promotion price of $0.10 / audio hour."),
+    # The table ends the launch price, and the sentence below it does not.
+    (r"\$0.06 / audio hour (launch price)", r"\$0.16 / audio hour"),
 ])
 def test_a_changed_fish_audio_table_holds_its_prices(sources, capsys, old, new):
     path, pages, _ = sources
@@ -319,7 +325,10 @@ def test_a_request_price_on_voxtral_leaves_the_providers_other_models_refreshing
     assert "Held for price review" not in output
 
 
-@pytest.mark.parametrize("change", [{"requestPrice": None}, {"requestPrice": 0.001, "inputTokenPricePer1M": 0}])
+@pytest.mark.parametrize("change", [
+    {"requestPrice": None}, {"requestPrice": 0.001, "inputTokenPricePer1M": 0},
+    {"requestPrice": -0.001}, {"requestPrice": float("nan")}, {"requestPrice": float("inf")},
+])
 def test_an_unreadable_voxtral_price_still_holds_the_provider(sources, capsys, change):
     path, pages, _ = sources
     source = url("mistralai/voxtral-small-24b")

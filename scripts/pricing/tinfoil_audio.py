@@ -30,6 +30,8 @@ def token_prices(row: dict[str, Any]) -> dict[str, int]:
         if not micro.is_finite() or micro <= 0 or micro != micro.to_integral_value():
             raise ValueError("Invalid audio token price")
         result[kind] = int(micro)
+    if not Decimal(str(fee)).is_finite() or fee < 0:
+        raise ValueError("Invalid Voxtral requestPrice")
     if fee != 0:
         raise UnbillableAudioTariff("Voxtral token billing requires a zero requestPrice")
     return result

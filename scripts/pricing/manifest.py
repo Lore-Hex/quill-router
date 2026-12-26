@@ -196,6 +196,20 @@ def published_price(row: dict[str, Any]) -> ModelPrice | None:
     ])
 
 
+def published_prices(manifest_path: Path, *, on_sale: bool = False) -> dict[str, ModelPrice]:
+    """The price that each committed row (``on_sale``: each routable one) states, by model."""
+    if not manifest_path.exists():
+        return {}
+    rows = json.loads(manifest_path.read_text(encoding="utf-8")).get("models")
+    return {
+        row["id"]: price
+        for row in (rows if isinstance(rows, list) else ())
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+        and not (on_sale and row.get("routable") is False)
+        and (price := published_price(row)) is not None
+    }
+
+
 def _published_tiers(row: object, *, by_hand: bool) -> list[Any]:
     """The prices by prompt length of a manifest row, if it has any that new
     data may not replace unseen. A route coming back after being delisted takes
@@ -276,7 +290,7 @@ def write_discovered_chat_manifest(
     if not isinstance(rows, list):
         raise RuntimeError(f"{result.slug} manifest has no models list")
     if not discovered_rows:
-        guarded = guard_manifest_prune(rows, [], provider_slug=result.slug)
+        guarded = guard_manifest_prune(rows, [], provider_slug=manifest_path.stem)
         if guarded is rows:
             return [f"{result.slug}: kept old manifest (mass-prune guard)"]
         raise RuntimeError(f"{result.slug} discovery returned no supported model rows")
@@ -383,7 +397,7 @@ def write_discovered_chat_manifest(
     # delist/relist cycle cannot accidentally publish a held route.
     _apply_operator_holds(rebuilt, operator_hold_reasons)
     guarded = guard_manifest_prune(
-        rows, rebuilt, provider_slug=result.slug, confirmed_disabled_ids=confirmed_disabled_ids,
+        rows, rebuilt, provider_slug=manifest_path.stem, confirmed_disabled_ids=confirmed_disabled_ids,
     )
     operator_hold_only = False
     operator_hold_changes = 0

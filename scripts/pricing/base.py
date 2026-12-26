@@ -786,6 +786,8 @@ def guard_manifest_prune(
     therefore do not dilute that baseline. Nor is a model that
     ``provider_lifecycle`` has retired at this provider: the catalog sells it no
     more, so its row may be tombstoned (never deleted) however many there are.
+    ``provider_slug`` is the catalog's name of the provider, which is the name
+    of its manifest file ("google-ai-studio"), not of its reader ("gemini").
     """
 
     def routable_ids(rows: list[Any]) -> set[str]:

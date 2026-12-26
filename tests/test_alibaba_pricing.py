@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -368,9 +368,11 @@ def test_the_pricing_page_gives_the_beijing_hours(provider, client, monkeypatch)
     from trusted_router import catalog
 
     model_id = DEEPSEEK_FLASH_1214 if provider == "alibaba" else "deepseek/deepseek-v4.1-flash"
+    # Before Tencent retires this model (2027-01-21).
+    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: datetime(2026, 12, 26, tzinfo=UTC))
     template = next(e for e in catalog_vehicles.registry_endpoints().values()
                     if e.provider == provider and e.usage_type == "Credits")
-    route = replace(template, id=f"{model_id}@{provider}/prepaid", model_id=model_id)
+    route = replace(template, id=f"{model_id}@{provider}/prepaid", model_id=model_id, catalog_valid_until=None)
     base = next(iter(catalog.MODELS.values()))
     monkeypatch.setitem(catalog.MODELS, model_id, replace(base, id=model_id, name="DeepSeek Flash"))
     monkeypatch.setitem(catalog.MODEL_ENDPOINTS, route.id, route)

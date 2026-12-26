@@ -50,6 +50,15 @@ def parse_token_prices(raw: str) -> dict[str, int]:
 _FISH_DATED_HEADER = "| Model Name | Price through December 31, 2026 (USD) | Price from January 1, 2027 (USD) |"
 
 
+def _launch_schedule(source: str) -> list[tuple[str, str]]:
+    """The launch price and the list price in the sentence that dates them."""
+    return re.findall(
+        r"until January 1, 2027, 00:00 PT / 08:00 UTC\), \x60transcribe-2-pro\x60 is billed at a launch promotion price of "
+        r"\$(\d+(?:\.\d+)?) / audio hour\. From then on, it is billed at the list price of \$(\d+(?:\.\d+)?) / audio hour\.",
+        source,
+    )
+
+
 def _fish_list_price(name: str, source: str) -> str | None:
     """The price of an audio hour once any launch price has ended."""
     row = rf"(?m)^\| \x60{re.escape(name)}\x60(?: \(recommended\))? \| \$(\d+(?:\.\d+)?) / audio hour"
@@ -60,7 +69,11 @@ def _fish_list_price(name: str, source: str) -> str | None:
     if len(dated) != 1:
         return None
     now, launch, later = dated[0]
-    if now != later and (not launch or f"\x60{name}\x60 is billed at a launch promotion price of ${now} / audio hour." not in source):
+    # transcribe-2-pro's launch price has its end and its approval
+    # (hour_promotion). Any other change on that day has neither, and the row
+    # and the sentence have to say the same.
+    schedule = _launch_schedule(source) if name == "transcribe-2-pro" else []
+    if (schedule or launch or now != later) and not (launch and schedule == [(now, later)]):
         raise ValueError(f"Fish Audio changes the price of {name} on 2027-01-01; review before publishing")
     return later
 
@@ -292,7 +305,7 @@ def _source_prices(provider: str, before: dict[str, Any]) -> dict[str, Any]:
         kind = "request_prices" if spec.request_cost_microdollars else "hour_prices" if spec.hour_cost_microdollars else "minute_prices"
         if model == "fish-audio/transcribe-2-pro":
             promo = before["hour_promotion"][model]
-            schedule = re.findall(r"until January 1, 2027, 00:00 PT / 08:00 UTC\), \x60transcribe-2-pro\x60 is billed at a launch promotion price of \$(\d+(?:\.\d+)?) / audio hour\. From then on, it is billed at the list price of \$(\d+(?:\.\d+)?) / audio hour\.", raw.replace(r"\$", "$"))
+            schedule = _launch_schedule(raw.replace(r"\$", "$"))
             if datetime.now(UTC) < datetime.fromisoformat(promo["until"]) or schedule:
                 if len(schedule) != 1 or _micro(schedule[0][0]) != promo["rate"] or _micro(schedule[0][1]) != price or promo["until"] != "2027-01-01T08:00:00+00:00":
                     raise ValueError("Fish Audio launch promotion changed; review before publishing")

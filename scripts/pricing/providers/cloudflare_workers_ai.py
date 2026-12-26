@@ -22,7 +22,11 @@ from scripts.pricing.base import (
     validate,
 )
 from scripts.pricing.catalog_pages import collect_catalog
-from scripts.pricing.manifest import apply_canary_results, write_discovered_chat_manifest
+from scripts.pricing.manifest import (
+    apply_canary_results,
+    published_prices,
+    write_discovered_chat_manifest,
+)
 from scripts.pricing.model_ids import remember_upstream_id
 from scripts.pricing.openai_catalog import probe_openai_chat
 from trusted_router import refreshed_data
@@ -260,21 +264,10 @@ def _price_amount(item: dict[str, Any]) -> int | None:
     return None
 
 
-# The price units of a text model, as Cloudflare writes them. Older rows left
-# "per M" out.
+# All the price units that Cloudflare's text models have.
 _TOKEN_UNITS = {
-    f"{per}{tokens}": axis
-    for per in ("per m ", "")
-    for tokens, axis in (("input tokens", "input"), ("cached input tokens", "cached"), ("output tokens", "output"))
+    "per m input tokens": "input", "per m cached input tokens": "cached", "per m output tokens": "output",
 }
-
-
-def _other_units(properties: dict[str, Any]) -> set[str]:
-    raw = properties.get("price") or properties.get("pricing")
-    if isinstance(raw, dict):
-        raw = raw.get("items") or raw.get("prices") or raw.get("value")
-    units = {str(item.get("unit") or item.get("name") or "").lower() for item in raw or [] if isinstance(item, dict)}
-    return units - _TOKEN_UNITS.keys()
 
 
 def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_chat: bool = False) -> ModelPrice | None:
@@ -293,18 +286,15 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_
                 return None
             continue
         unit = str(item.get("unit") or item.get("name") or "").lower()
-        if table_chat:
-            if unit in units or unit not in {"per m input tokens", "per m cached input tokens", "per m output tokens"}:
-                return None
-            units.add(unit)
-        if input_only and unit not in {"per m input tokens", "per m output tokens"}:
-            return None
         axis = _TOKEN_UNITS.get(unit)
         if axis is None:
-            # Another meter (per audio minute, step or tile), not the price of
-            # a million text tokens. Looking only for the words "input" and
-            # "output" let such an item replace the token price before it.
-            continue
+            # A charge that we do not bill, or a price for other than a million
+            # tokens. Looking only for the words "input" and "output" let such
+            # an item replace the token price before it.
+            return None
+        if table_chat and unit in units:
+            return None
+        units.add(unit)
         if item.get("currency", "USD") != "USD":
             return None
         amount = _price_amount(item)
@@ -417,7 +407,8 @@ def fetch() -> ProviderPricingResult:
         source_rows = []
     account_enabled = os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1"
     discovered = {model_id: dict(row) for model_id, row in _EARLY_ACCESS_MODELS.items()}
-    other_units: list[str] = []
+    holds: dict[str, str] = {}
+    on_sale = published_prices(MANIFEST_PATH, on_sale=True)
     prices = dict(_EARLY_ACCESS_PRICES)
     table: dict[str, ModelPrice] | None = None
     for source in source_rows:
@@ -458,6 +449,12 @@ def fetch() -> ProviderPricingResult:
         discovered[model_id] = row
         price = _model_price(properties, input_only=model_id in CLOUDFLARE_CLAIRIC_MODELS or model_id in CLEF_MODELS,
                              table_chat=native_id in _TABLE_CHAT)
+        # One quote that cannot be right must not hold the other models, or take
+        # this one off sale: it keeps its price, and the review list names it.
+        last = on_sale.get(model_id) if "price" in properties or "pricing" in properties else None
+        if last is not None and price is None:
+            price = last
+            holds[model_id] = f"kept the price of {model_id}: Cloudflare's account API quotes none that we can bill"
         if native_id in _TABLE_CHAT:
             if "price" not in properties and "pricing" not in properties:
                 if table is None:
@@ -468,6 +465,16 @@ def fetch() -> ProviderPricingResult:
             else:
                 # Never mask malformed account pricing with scraped prices.
                 row["pricing_source"] = "Workers AI account API"
+                if last is not None and price != last:
+                    # From 2026-12-21 on the account API said $0.0011 for the
+                    # phone model's output, and Cloudflare's pages say $0.24.
+                    if table is None:
+                        table = _table_chat_prices(fetch_html(PRICE_TABLE))
+                    if table.get(native_id) != price:
+                        price = last
+                        row["pricing_source"] = PRICE_TABLE
+                        holds[model_id] = (f"kept the price of {model_id}: Cloudflare's account API quotes another "
+                                           "one, which its price table does not confirm")
             native_health[model_id] = bool(
                 account_enabled and price and context and probe_openai_chat(
                     base_url=base_url + "/ai/v1", api_key=token, model=native_id,
@@ -477,8 +484,10 @@ def fetch() -> ProviderPricingResult:
             )
         if price is not None:
             prices[model_id] = price
-            if units := _other_units(properties):
-                other_units.append(f"{model_id} ({', '.join(sorted(units))})")
+
+    if holds and len(holds) * 2 >= len(prices):
+        # Not one odd quote: the account API is not what this reader knows.
+        raise RuntimeError(f"cloudflare-workers-ai: no usable quote for {len(holds)} of {len(prices)} priced models")
 
     for model_id, row in discovered.items():
         if account_enabled and model_id in prices:
@@ -506,10 +515,8 @@ def fetch() -> ProviderPricingResult:
         prices=prices,
         source="api",
         fetched_url=url,
-        notes=[
-            f"discovered {len(discovered)} Workers AI text-generation models",
-            *([f"also priced in other units, not billed here: {'; '.join(sorted(other_units))}"] if other_units else []),
-        ],
+        notes=[f"discovered {len(discovered)} Workers AI text-generation models"],
+        price_holds=holds,
     )
 
 

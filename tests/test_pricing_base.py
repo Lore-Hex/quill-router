@@ -6,6 +6,8 @@ mocked LLM responses. This file focuses on the standalone primitives.
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
@@ -586,6 +588,42 @@ def test_guard_manifest_prune_leaves_retired_models_out(monkeypatch) -> None:  #
     assert guard_manifest_prune(old, lost, provider_slug="inception") is old
     monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", "2026-11-14T00:00:00Z")
     assert guard_manifest_prune(old, new, provider_slug="inception") is old
+
+
+@pytest.mark.parametrize("hooks_own_guard", [True, False])
+def test_the_prune_guard_knows_a_provider_by_its_manifest_not_its_reader(tmp_path, monkeypatch, hooks_own_guard) -> None:  # noqa: ANN001
+    # The reader "gemini" writes google-ai-studio.json, "confidential_ai" writes
+    # confidential-ai.json, and the lifecycle names the provider as the file.
+    from scripts.pricing import manifest, refresh
+
+    path = tmp_path / "a-host.json"
+    path.write_text(json.dumps({"provider": "a-host", "models": [
+        {"id": name, "input_token_price_per_m": 1, "output_token_price_per_m": 1, "routable": True} for name in ("m/old", "m/new")
+    ]}))
+    monkeypatch.setattr(pricing_base, "provider_model_retired",
+                        lambda provider, model, _upstream: (provider, model) == ("a-host", "m/old"))
+
+    class Reader:
+        MANIFEST_PATH = path
+
+        @staticmethod
+        def write_provider_manifest(result):  # noqa: ANN001, ANN205
+            if hooks_own_guard:
+                return manifest.write_discovered_chat_manifest(
+                    result, manifest_path=path, source_url="https://a-host.test",
+                    discovered_rows={"m/new": {"id": "m/new", "routable": True}, "m/old": {"id": "m/old", "routable": False}},
+                )
+            raw = json.loads(path.read_text())
+            raw["models"][0].update(routable=False, routable_reason="delisted-upstream")
+            path.write_text(json.dumps(raw))
+            return []
+
+    monkeypatch.setattr(refresh, "_import_provider", lambda _slug: Reader)
+    result = pricing_base.ProviderPricingResult(slug="a_reader", prices={"m/new": ModelPrice(1, 1)}, source="api")
+    notes, failures = refresh._write_provider_manifests({"a_reader": result})
+    assert failures == []
+    assert not [note for note in notes if "mass-prune guard" in note]
+    assert [row["id"] for row in json.loads(path.read_text())["models"] if row["routable"]] == ["m/new"]
 
 
 def test_guard_manifest_prune_allows_confirmed_provider_delistings() -> None:
