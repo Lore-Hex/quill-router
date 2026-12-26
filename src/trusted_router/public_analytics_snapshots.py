@@ -7,8 +7,6 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-import httpx
-
 PUBLIC_ANALYTICS_SNAPSHOT_MAX_AGE_SECONDS = 600
 
 
@@ -23,6 +21,9 @@ def log_public_analytics_snapshot_read_failure(
     unhandled application error. Unexpected response/schema defects remain
     ERRORs with tracebacks because those require a code or data repair.
     """
+    # The ClickHouse publisher uses snapshot_time_utc without the web dependencies.
+    import httpx
+
     context = {
         "snapshot_name": name,
         "error_class": type(exc).__name__,
