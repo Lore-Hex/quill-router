@@ -488,7 +488,7 @@
       "replacement_model_id": "tencent/hy4-flash",
       "context_length": 262144,
       "created": 1783296000,
-      "routable": true,
+      "routable": false,
       "supported_features": [
         "function-calling",
         "json-mode",
@@ -499,7 +499,8 @@
       "input_token_price_per_m": 132000,
       "output_token_price_per_m": 528000,
       "cached_input_token_price_per_m": 33000,
-      "missing_since": "2026-12-26"
+      "missing_since": "2026-12-26",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Hy4",
@@ -977,7 +978,7 @@
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
   "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
-  "generated_at": "2026-12-26T17:11:51Z",
+  "generated_at": "2026-12-26T17:46:07Z",
   "price_scale": "microdollars_per_million",
   "model_count": 32
 }
