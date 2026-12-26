@@ -93,8 +93,11 @@ def _answered(text: str) -> dict[str, Any]:
     }
 
 
-# The model that both examples name.
+# The model of the unsealed example, and that of the sealed one. A confidential
+# provider has to have the second: the gateway asks for one when a request of a
+# sealed batch sets no privacy level.
 MODEL = "deepseek/deepseek-v4-flash"
+SEALED_MODEL = "meta-llama/llama-3.3-70b-instruct"
 ONE_REQUEST = [
     {
         "custom_id": "summary-001",
@@ -382,7 +385,7 @@ def test_batch_docs_sealed_example_creates_waits_reads_and_opens(
 
     class Batches:
         def create(self, *, endpoint: str, model: str, requests: Any, job_file: str) -> Job:
-            assert (endpoint, model) == ("/v1/chat/completions", MODEL)
+            assert (endpoint, model) == ("/v1/chat/completions", SEALED_MODEL)
             assert requests == ONE_REQUEST
             did.append(("create", job_file))
             return Job()
@@ -452,13 +455,16 @@ SEALED_CARDS = {
         "What sealing does not hide",
         "The model provider sees each request and its answer. A provider that does not run in an "
         "enclave sees them in the clear, and TrustedRouter may be able to see them through its "
-        "account with that provider. For more protection, require confidential routes where the "
-        'endpoint accepts provider preferences: set provider.min_privacy to "confidential" in each '
-        "request. For now, Privatemode gets no encrypted request, and NEAR AI gets none for GLM 5.3 "
-        "Flash. If these exclusions leave no eligible provider for a request, its answer is an error "
-        "with the code sealed_route_unavailable, and nothing is charged for it. Embedding batches "
-        "reject provider preferences. So does an encrypted Pool order, which always runs on "
-        "confidential routes.",
+        "account with that provider. For more protection, require confidential routes: set "
+        'provider.min_privacy to "confidential" in each request.',
+        "Confidential routes become the default at 00:00 UTC on December 27, 2026. In a sealed batch "
+        "created from then on, a request that sets no provider.min_privacy goes to confidential "
+        "providers only. If none of them can run its model, its answer is an error, and nothing is "
+        'charged for it. To allow any provider, set provider.min_privacy to "open" in the request.',
+        "For now, Privatemode gets no encrypted request, and NEAR AI gets none for GLM 5.3 Flash. If "
+        "these exclusions leave no eligible provider for a request, its answer is an error with the "
+        "code sealed_route_unavailable, and nothing is charged for it. An encrypted Pool order takes "
+        "no provider preferences. It always runs on confidential routes.",
         "Details that stay visible include the batch id, the sealing key's id, a hash or tag that "
         "identifies the owning API key, the endpoint, the batch's status and timing, the number and "
         "size of its requests and which have answers, the model and fallback models, the provider "
