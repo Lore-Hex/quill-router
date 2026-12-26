@@ -125,6 +125,7 @@ func TestTheReasons(t *testing.T) {
 		{"affinity explicit only", "", bodyOf(`"cache_affinity_explicit":true`), jsonHeaders},
 		{"receipt", ReasonPricedExtra, bodyOf(`"inference_receipt":true`), jsonHeaders},
 		{"scanned", ReasonPricedExtra, bodyOf(`"rampart_applied":true`), jsonHeaders},
+		{"aligned only", ReasonPricedExtra, bodyOf(`"aligned_only":true`), jsonHeaders},
 		{"zero cost", "", bodyOf(`"additional_cost_reservation_microdollars":0`), jsonHeaders},
 		{"cost", ReasonPricedExtra, bodyOf(`"additional_cost_reservation_microdollars":5`), jsonHeaders},
 		{"video", ReasonPricedExtra, bodyOf(`"video_resolution":"720p"`), jsonHeaders},
