@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import logging
 import re
 import threading
@@ -11,7 +12,10 @@ from dataclasses import dataclass, replace
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.probed_routes import rotation_candidates as rotation_candidates
 from trusted_router.provider_error_detail import parse_error_message
-from trusted_router.provider_manifest_policy import ROW_ONLY_PRICE_DEADLINES
+from trusted_router.provider_manifest_policy import (
+    ROW_ONLY_PRICE_DEADLINES,
+    SELF_RENEWING_SALE_ENDS,
+)
 from trusted_router.provider_reliability import PROVIDER_FUNDING_ERROR_TYPE
 from trusted_router.storage_models import (
     ProviderBenchmarkSample,
@@ -1446,12 +1450,88 @@ CATALOG_FRESHNESS_WARNING_HOURS = 48
 # flag it permanently. Fewer than six hours left means no refresh has renewed
 # it for at least six hours past a boundary, which is worth a page.
 ROLLING_ROW_DEADLINE_WARNING_HOURS = 6
+# A list that no refresh has renewed for this long is stuck. A healthy one is
+# hours old at most: refreshed every hour, then up to four hours until its
+# rollout starts and about three until every region runs it.
+PRICE_LIST_STUCK_HOURS = 24
+# When a sale ends (SELF_RENEWING_SALE_ENDS), the refresh and its rollout bring
+# the next price within about seven hours. Later than this, they did not.
+SALE_END_GRACE_HOURS = 12
+
+
+def _sale_ends_by_itself(provider: str, deadline: dt.datetime, now: dt.datetime) -> bool:
+    """Whether nobody has to do anything about this deadline: a sale's end that
+    a working refresh replaces with the next price."""
+    from trusted_router.catalog_ingest import provider_manifest_refreshed_at
+
+    if deadline != SELF_RENEWING_SALE_ENDS.get(provider) or deadline <= now - dt.timedelta(hours=SALE_END_GRACE_HOURS):
+        return False
+    renewed = provider_manifest_refreshed_at(provider)
+    return renewed is not None and dt.timedelta(0) <= now - renewed <= dt.timedelta(hours=PRICE_LIST_STUCK_HOURS)
+
+
+def _price_lists_on_sale() -> dict[str, dt.datetime]:
+    """When a refresh last renewed each price list that has a route on sale."""
+    from trusted_router import refreshed_data
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.catalog_ingest import price_list_time, provider_manifest_refreshed_at
+
+    lists = {}
+    for provider in {endpoint.provider for endpoint in MODEL_ENDPOINTS.values()}:
+        if (renewed := provider_manifest_refreshed_at(provider)) is not None:
+            lists[provider] = renewed
+    for kind in ("speech", "transcription"):
+        try:
+            raw = json.loads((refreshed_data.DIRECTORY / f"{kind}_pricing.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        checked = raw.get("source_checked_at") if isinstance(raw, dict) else None
+        for source, value in checked.items() if isinstance(checked, dict) else ():
+            if (renewed := price_list_time(value)) is not None:
+                lists[f"{source} {kind}"] = renewed
+    return lists
+
+
+def report_stuck_price_lists(
+    *, lists: Mapping[str, dt.datetime] | None = None, now: dt.datetime | None = None,
+) -> list[str]:
+    """Name, once a day, every price list on sale that no refresh renews.
+
+    A refresh that cannot read one provider's prices keeps the old ones and
+    still succeeds. Without this, the first word of it was the expiry warning
+    twelve days later, and none came for a provider without an expiry.
+    """
+    now = now or dt.datetime.now(dt.UTC)
+    if now.astimezone(dt.UTC).hour != DEGRADATION_DIGEST_HOUR_UTC:
+        return []
+    from trusted_router.synthetic.alerts import ops_alert
+
+    ages = {name: now - renewed for name, renewed in (_price_lists_on_sale() if lists is None else lists).items()}
+    stuck = sorted(
+        (name for name, age in ages.items() if age > dt.timedelta(hours=PRICE_LIST_STUCK_HOURS)),
+        key=lambda name: (-ages[name], name),
+    )
+    if stuck:
+        day = now.astimezone(dt.UTC).date().isoformat()
+        named = ", ".join(f"{name} ({ages[name] / dt.timedelta(days=1):.1f} days)" for name in stuck)
+        ops_alert(
+            f"price-lists-stuck {day}: {len(stuck)} of {len(ages)} price lists on sale still have old prices, "
+            f"because no refresh has renewed them for over {PRICE_LIST_STUCK_HOURS} hours: {named}. The GitHub "
+            "issue '[bot] Provider prices held for review' says why for most of them; for the others, the log "
+            "of the hourly price refresh does. If most lists are named, it is the running release that is old.",
+            fingerprint=["price-lists-stuck", day],
+            tags={"stuck_price_lists": str(len(stuck))},
+        )
+    return stuck
 
 
 def report_catalog_freshness(
     *, endpoints: Iterable[ModelEndpoint] | None = None, now: dt.datetime | None = None,
 ) -> list[str]:
     """Alert before runtime expiry hides a provider, without reading request data.
+
+    The end of a sale that the refresh handles by itself is reported only when
+    the routes are still off sale hours later (_sale_ends_by_itself).
 
     The provider-wide message is reserved for the case where every one of the
     provider's routes expires. Routes without a deadline never expire, so they
@@ -1474,6 +1554,7 @@ def report_catalog_freshness(
             (deadline, route) for deadline, route in routes
             if deadline is not None
             and deadline <= (rolling_soon if getattr(route, "model_id", None) in rolling else soon)
+            and not _sale_ends_by_itself(provider, deadline, now)
         ]
         if not expiring:
             continue
@@ -1483,7 +1564,7 @@ def report_catalog_freshness(
             state = "expired" if expired else "expires within 48 hours"
             message = (
                 f"catalog-freshness: {provider} {state}; deadline={deadline.isoformat()}. "
-                "Repair discovery before fail-closed routing removes its models."
+                "Repair discovery: fail-closed routing takes its models off sale at the deadline."
             )
         else:
             # A row-level price deadline (one model's promotion) ends only

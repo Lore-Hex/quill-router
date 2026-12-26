@@ -13,6 +13,7 @@ from trusted_router.catalog import endpoint_provider_and_model
 from trusted_router.pricing import signed_receipt_price_microdollars
 from trusted_router.provider_contracts import provider_input_excludes_cache
 from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
     billing_pricing_snapshot,
     endpoint_cost_microdollars_from_document,
     parse_pricing_snapshot,
@@ -69,7 +70,11 @@ def evaluate_heartbeat_pure(
     the prompt-overrun ceiling."""
     if authorization.settled:
         return HeartbeatResult(accepted=False, reason="already_terminal")
-    if authorization.pricing_snapshot is None or not stream:
+    if (
+        authorization.pricing_snapshot is None
+        or authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+        or not stream
+    ):
         return HeartbeatResult(accepted=False, reason="out_of_cohort")
     if type(seq) is not int or not 1 <= seq <= _INT64_MAX:
         return HeartbeatResult(accepted=False, reason="endpoint_mismatch")
@@ -158,7 +163,11 @@ def heartbeat_gateway_atomic(
         _reservation_id, _credit_reserved_micro, reservation_settled, expires_at = rows[0]
         if authorization.settled or bool(reservation_settled):
             return reject("already_terminal")
-        if authorization.pricing_snapshot is None or not stream:
+        if (
+            authorization.pricing_snapshot is None
+            or authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+            or not stream
+        ):
             return reject("out_of_cohort")
 
         stored_seq = int(authorization.heartbeat_seq or 0)

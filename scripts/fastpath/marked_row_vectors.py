@@ -34,7 +34,11 @@ from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from google.cloud.spanner_v1 import param_types
 
 from trusted_router.services import fastpath_marked, fastpath_settle
-from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
+from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
+    canonical_pricing_snapshot,
+    endpoint_pricing_document,
+)
 from trusted_router.storage_codec import json_body
 from trusted_router.storage_gcp_request_records import (
     AuthorizationDataError,
@@ -223,6 +227,16 @@ def _price_texts(good: str) -> Iterator[tuple[str, str]]:
     yield "with no tiers", canonical_pricing_snapshot(endpoint_pricing_document([full.ENDPOINT_CREDITS]))
 
 
+def _not_streaming_intent(authorization: GatewayAuthorization) -> SettleOutboxRow:
+    """The settle of a marked non-streaming row, with streamed false."""
+    _case, intent = full._older_case("marked_not_streaming", dataclasses.replace(authorization, lease_mark=None), {
+        "actual_input_tokens": 40, "actual_output_tokens": 30, "request_id": "req-vec-marked", "streamed": False,
+        "elapsed_seconds": 2.25, "selected_model": full.MODEL_ID,
+        "selected_endpoint": full.ENDPOINT_CREDITS_ID,
+    })
+    return intent
+
+
 def cases() -> list[dict[str, Any]]:
     """The rows that Python takes, each as its payload and the record sent for it."""
     good = json.loads(_authorization_payload_json(BASE))
@@ -236,6 +250,26 @@ def cases() -> list[dict[str, Any]]:
             if record is not None:
                 taken.append({"name": name, "payload": payload, "columns": _columns(_row(payload, columns)),
                               "record": record.decode(), "admission": SEALED["Admission"]})
+    not_streaming = dataclasses.replace(
+        BASE, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON, fastpath_envelope="ENVELOPE",
+    )
+    ns_good = json.loads(_authorization_payload_json(not_streaming))
+    ns_written = json_body(ns_good)
+    ns_intent = _not_streaming_intent(not_streaming)
+    with full._patched_env(not_streaming, full._settings()), mock.patch.object(fastpath_settle.logger, "error"):
+        ns_record = _record(_row(ns_written, ns_good), ns_intent)
+        assert ns_record is not None, "expected Python to take leased_not_streaming marked settle"
+        taken.append({
+            "name": "leased not streaming",
+            "payload": ns_written,
+            "columns": _columns(_row(ns_written, ns_good)),
+            "record": ns_record.decode(),
+            "admission": SEALED["Admission"],
+        })
+        second_marked = {**ns_good, "lease_mark": "settle,hb"}
+        assert _record(_row(json_body(second_marked), second_marked), ns_intent) is None, (
+            "expected Python to refuse leased_not_streaming with the second mark"
+        )
     return taken
 
 

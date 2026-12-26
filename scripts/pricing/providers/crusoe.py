@@ -26,6 +26,7 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import (
+    refresh_refused,
     set_manifest_canary_state,
     write_discovered_chat_manifest,
 )
@@ -190,5 +191,6 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=URL,
     )
-    set_manifest_canary_state(MANIFEST_PATH, healthy=True)
+    if not refresh_refused(notes):
+        set_manifest_canary_state(MANIFEST_PATH, healthy=True)
     return notes

@@ -3,18 +3,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup
 
+log = logging.getLogger("pricing")
+
 _MAX_PAGES = 256
 _ROW_KEYS = ("data", "models", "result", "items", "endpoints", "publisherModels")
 _CURSORS = {"next_cursor": "cursor", "nextCursor": "cursor",
             "nextPageToken": "pageToken", "next_page_token": "page_token"}
+_PRICE_WORDS = frozenset(("price", "prices", "pricing", "cost", "costs", "rate", "rates", "tariff", "usd"))
+_PLAIN_WORDS = frozenset(
+    "1k 1m audio base by cache cached character characters completion currency discounted hour image images input "
+    "k list long m million minute output page per prompt read request retail second text tier tiered tiers token "
+    "tokens unit video write".split()
+)
 _PAGE_PARAMS = {"page", "offset", "after", "after_id", "cursor", "pageToken", "page_token"}
 
 
@@ -95,7 +105,10 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
 
 def _http_next(response: object) -> str | None:
     links = getattr(response, "links", None)
-    return links.get("next", {}).get("url") if isinstance(links, dict) else None
+    for link in links.values() if isinstance(links, dict) else ():
+        if "next" in link.get("rel", "").lower().split():  # RFC 8288: in any case, and one of several.
+            return link.get("url")
+    return None
 
 
 class TextResponse(Protocol):
@@ -160,6 +173,27 @@ def _page_contract(payload: Any) -> tuple[str, Any, Any] | None:
     return None
 
 
+def price_fields(reply: bytes) -> list[str]:
+    """The price-like field names in the first 200 kB of a JSON reply.
+
+    The refresh's log is public, and a reply can use a private name as a key.
+    So only a name made wholly of the words above is returned, never a value.
+    """
+    names = {name.decode() for name in re.findall(rb'"([A-Za-z0-9_]{1,40})"\s{0,9}:', reply[:200_000])}
+    found = []
+    for name in sorted(names):
+        words = set(re.sub(r"(?<=[a-z])(?=[A-Z0-9])", "_", name).lower().split("_"))
+        if words & _PRICE_WORDS and words <= _PRICE_WORDS | _PLAIN_WORDS:
+            found.append(name)
+    return found[:12]
+
+
+@lru_cache(maxsize=1024)
+def _say_price_fields(host: str | None, names: tuple[str, ...]) -> None:
+    """Once for each host and answer: some hosts are asked for every model by itself."""
+    log.info("pricing.list host=%s price_fields=%s", host, ",".join(names) or "none")
+
+
 def collect_catalog(
     url: str, first: httpx.Response, get_next: Callable[[str], httpx.Response],
 ) -> tuple[Any, bool]:
@@ -174,8 +208,12 @@ def collect_catalog(
     contract: tuple[str, Any, Any] | None = None
     for page in range(1, _MAX_PAGES + 1):
         response.raise_for_status()
+        if getattr(response, "status_code", 200) == 206:
+            raise ValueError("catalog reply is only part of the list")
         payload = response.json()
         if page == 1:
+            # So that a person can see which lists carry prices that we still read from a page.
+            _say_price_fields(urlsplit(url).hostname, tuple(price_fields(getattr(response, "content", b""))))
             contract = _page_contract(payload)
         elif _page_contract(payload) != contract:
             raise ValueError("catalog pagination contract changed between pages")

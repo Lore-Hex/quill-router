@@ -1078,6 +1078,39 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             "google/gemma-4-26b-a4b-it [makora:makora:google/gemma-4-26B-A4B]",
             "completion", Decimal("1E-7"), Decimal("2.8E-7"),
         ),
+        # Read by hand on 2026-12-26. USD per M: input, output, cached.
+        # GET https://llm.chutes.ai/v1/models (needs no key): $0.15, $0.60,
+        # $0.015; it was $0.056, $0.225, $0.0028.
+        ("tencent/hy4.1-flash [chutes:chutes:tencent/Hy4.1-Flash-TEE]",
+         "prompt", Decimal("5.6E-8"), Decimal("1.5E-7")),
+        ("tencent/hy4.1-flash [chutes:chutes:tencent/Hy4.1-Flash-TEE]",
+         "completion", Decimal("2.25E-7"), Decimal("6E-7")),
+        ("tencent/hy4.1-flash [chutes:chutes:tencent/Hy4.1-Flash-TEE] cached-input",
+         "prompt", Decimal("2.8E-9"), Decimal("1.5E-8")),
+        # GET https://api.inceptron.io/v1/models (needs no key): input $0.30,
+        # was $0.15. Output and cached input did not double.
+        ("deepseek/deepseek-v4.1-flash-1017 [inceptron:inceptron:deepseek-ai/DeepSeek-V4.1-Flash-1017]",
+         "prompt", Decimal("1.5E-7"), Decimal("3E-7")),
+        # GET https://api.intelligence.io.solutions/api/v1/models (needs no
+        # key): cached input $0.15, was $0.04.
+        ("meta-models/muse-glimmer-1.5-30b [io-net:io-net:meta-models/Muse-Glimmer-1.5-30B] cached-input",
+         "prompt", Decimal("4E-8"), Decimal("1.5E-7")),
+        # https://lyceum.technology/resources/pricing/: $1.40, $4.40, $0.30; it
+        # was $0.70, $2.20, $0.15.
+        ("z-ai/glm-5.4 [lyceum:lyceum:z-ai/glm-5.4]",
+         "prompt", Decimal("7E-7"), Decimal("0.0000014")),
+        ("z-ai/glm-5.4 [lyceum:lyceum:z-ai/glm-5.4]",
+         "completion", Decimal("0.0000022"), Decimal("0.0000044")),
+        ("z-ai/glm-5.4 [lyceum:lyceum:z-ai/glm-5.4] cached-input",
+         "prompt", Decimal("1.5E-7"), Decimal("3E-7")),
+        # Prima Labs' own GET /v1/models, which its docs call the price of
+        # record: input $1.40, was $0.189. One rate for all three routes.
+        ("moonshotai/kimi-k3.1-pro [primalabs:primalabs/fast:primalabs-ai/Kimi-K3.1-Pro]",
+         "prompt", Decimal("1.89E-7"), Decimal("0.0000014")),
+        ("moonshotai/kimi-k3.1-pro [primalabs:primalabs/mxfp4:primalabs-ai/Kimi-K3.1-Pro]",
+         "prompt", Decimal("1.89E-7"), Decimal("0.0000014")),
+        ("moonshotai/kimi-k3.1-pro [primalabs:primalabs:primalabs-ai/Kimi-K3.1-Pro]",
+         "prompt", Decimal("1.89E-7"), Decimal("0.0000014")),
     }
 )
 

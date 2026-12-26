@@ -328,10 +328,18 @@ def _omni_price(source: str) -> ModelPrice:
     return ModelPrice(prompt_micro_per_m=prompt, prompt_cached_micro_per_m=cached, completion_micro_per_m=completion)
 
 
+# The hours that provider_lifecycle bills by (_tencent_period), as Model Studio
+# states them. It keeps no calendar of the public holidays.
+_FLASH_PEAK_HOURS = (
+    "Peak hours are 9:00\u201312:00 and 14:00\u201318:00, Monday to Friday (UTC+8); all other times are off-peak "
+    "hours. Weekends (including makeup workdays) and Chinese public holidays are off-peak all day."
+)
+
+
 def _flash_tariff(source: str, cache: str) -> ModelPrice:
     """Verify both sides of the runtime schedule; snapshot the off-peak base."""
     section = re.search(r"(?ms)^### DeepSeek\b(.*?)(?:^#{1,3} |\Z)", source)
-    if not section or "Peak hours are 08:00 to 22:00 UTC+8, and off-peak hours are from 22:00 UTC+8 to 08:00 the next day." not in section[1]:
+    if not section or _FLASH_PEAK_HOURS not in section[1]:
         raise ValueError("alibaba: unexpected Flash 1214 price schedule")
     header = ["Model ID", "Service Deployment Scope", "Input unit price (per million tokens)",
               "Output unit price (per million tokens)"]

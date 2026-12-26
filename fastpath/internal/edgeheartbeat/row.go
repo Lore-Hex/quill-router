@@ -488,7 +488,7 @@ func BillingPricingSnapshotEligible(row *Row) bool {
 		return false
 	}
 	switch row.StageDReason {
-	case gwauth.StageDOK, estimatedUsageSnapshotReason, speechSnapshotReason,
+	case gwauth.StageDOK, gwauth.StageDLeasedNotStreaming, estimatedUsageSnapshotReason, speechSnapshotReason,
 		transcriptionSnapshotReason, fetchSnapshotReason:
 	default:
 		return false
@@ -504,7 +504,7 @@ func BillingPricingSnapshotEligible(row *Row) bool {
 		row.CustomModelMarkupBasisPoints != 0 {
 		return false
 	}
-	if row.StageDReason != gwauth.StageDOK {
+	if row.StageDReason != gwauth.StageDOK && row.StageDReason != gwauth.StageDLeasedNotStreaming {
 		// Non-ok snapshot reasons (fetch, transcription, speech, abliterate) are
 		// never marked streams; preserve exact route guards if called directly.
 		if !nonOKSnapshotReasonAllowed(row) {

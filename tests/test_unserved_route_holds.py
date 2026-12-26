@@ -650,7 +650,8 @@ def test_lift_judges_the_price_as_the_row_would_be_published(tmp_path: Path) -> 
     # A decision row with an image price is valid only while not routable;
     # lifting it must not publish it routable on the strength of the hold.
     decision = {
-        "id": "decisionmodelsio/jev", "model_type": "decision", "endpoints": ["decide"],
+        "id": "decisionmodelsio/jev", "upstream_id": "jev", "model_type": "decision", "endpoints": ["decide"],
+        "input_modalities": ["text"],
         "input_token_price_per_m": 1_000_000, "output_token_price_per_m": 0,
         "decision_image_input_price_per_m": 2_000_000,
         "routable": False, "routable_reason": UNSERVED_ROUTE_HOLD_REASON,

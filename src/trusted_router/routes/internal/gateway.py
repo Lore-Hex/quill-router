@@ -42,6 +42,7 @@ from trusted_router.acquisition import (
     record_free_credit_exhausted_safely,
     record_successful_api_call_safely,
 )
+from trusted_router.aligned_models import is_aligned_route
 from trusted_router.app_markup_billing import (
     APP_MARKUP_APP_ID_SETTLE_FIELD,
     APP_MARKUP_OWNER_SETTLE_FIELD,
@@ -237,6 +238,7 @@ from trusted_router.stage_d import (
     ESTIMATED_USAGE_SNAPSHOT_MODELS,
     ESTIMATED_USAGE_SNAPSHOT_REASON,
     FETCH_SNAPSHOT_REASON,
+    NOT_STREAMING_SNAPSHOT_REASON,
     SPEECH_SNAPSHOT_REASON,
     TRANSCRIPTION_SNAPSHOT_REASON,
     billing_pricing_snapshot,
@@ -277,6 +279,7 @@ from trusted_router.storage_gcp_settle_outbox import (
     ENQ_REFRESHED,
 )
 from trusted_router.storage_gcp_stage_d import evaluate_heartbeat_pure
+from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import (
     SYNTHETIC_APP_NAME,
     AmbiguousGatewayRequestId,
@@ -1769,6 +1772,7 @@ def _authorize_gateway_sync_impl(
                 frozenset() if catalog_video_request
                 else effective_route_preferences.input_modalities
             ),
+            aligned_only=body.aligned_only,
             available=(
                 functools.partial(available_from_gateway, body_region=body.region, region=region)
                 if moved_batch_item else None
@@ -1791,6 +1795,7 @@ def _authorize_gateway_sync_impl(
             else None
         )
         return _gateway_authorize_response(
+            aligned_only=body.aligned_only,
             authorization=existing_authorization,
             workspace_id=workspace.id,
             **_openai_response_fields(request, api_key, workspace, existing_candidates),
@@ -1920,7 +1925,8 @@ def _authorize_gateway_sync_impl(
             provider="featherless", usage_type="Credits",
             upstream_id=route_model_id.removeprefix(featherless_on_demand.PREFIX),
         )
-        if not _routing.endpoint_matches_provider(
+        # An on-demand model is anyone's upload, so it is never aligned.
+        if route_preferences.aligned_only or not _routing.endpoint_matches_provider(
             host, route_preferences, _routing._required_privacy_postures(route_preferences),
         ):
             raise api_error(400, "No route candidates match the requested provider filters", ErrorType.MODEL_NOT_SUPPORTED)
@@ -2118,7 +2124,8 @@ def _authorize_gateway_sync_impl(
         and not native_batch_eligible
     )
     stage_d_reason = _stage_d_eligibility_reason(
-        eligibility_enabled=settings.stage_d_eligibility_enabled and not api_key.budget_strict,
+        eligibility_enabled=settings.stage_d_eligibility_enabled and (
+            not api_key.budget_strict or (settings.fastpath_strict_streams and not has_spend_limit(api_key))),
         workspace_id=workspace.id,
         pilot_workspace_ids=settings.stage_d_pilot_workspaces,
         heartbeat_enabled=settings.stage_d_heartbeat_enabled,
@@ -2948,6 +2955,7 @@ def _authorize_gateway_sync_impl(
     # Fixed categories and the gateway region; never the key or any identifier.
     logger.info("gateway.authorize_affinity affinity=%s region=%s", affinity, region)
     reply = _gateway_authorize_response(
+        aligned_only=body.aligned_only,
         authorization=authorization,
         workspace_id=workspace.id,
         **_openai_response_fields(request, api_key, workspace, endpoint_candidates),
@@ -3711,6 +3719,7 @@ def _authorization_endpoint_candidates(
     video_replay: bool = False,
     measured_privacy_pool: bool = False,
     input_modalities: frozenset[str] = frozenset(),
+    aligned_only: bool = False,
     available: Callable[[ModelEndpoint], bool] | None = None,
 ) -> list[tuple[Model, ModelEndpoint]]:
     user_model_pair = _authorized_user_model_pair(authorization)
@@ -3722,6 +3731,7 @@ def _authorization_endpoint_candidates(
         endpoint_ids = [authorization.endpoint_id]
     privacy_excluded = False
     modality_excluded = False
+    aligned_excluded = False
     for endpoint_id in endpoint_ids:
         endpoint = (
             featherless_on_demand.frozen(authorization, endpoint_id)
@@ -3765,7 +3775,18 @@ def _authorization_endpoint_candidates(
         if not endpoint_supports_input_modalities(endpoint, input_modalities):
             modality_excluded = True
             continue
+        # The review of a model can change between a request and its replay.
+        if aligned_only and not is_aligned_route(model, endpoint):
+            aligned_excluded = True
+            continue
         candidates.append((model, endpoint))
+    if not candidates and aligned_excluded:
+        raise api_error(
+            409,
+            "This authorization's routes are no longer on the aligned-only list; "
+            "retry with a new idempotency key",
+            ErrorType.BAD_REQUEST,
+        )
     if not candidates and modality_excluded:
         raise api_error(
             409,
@@ -3877,6 +3898,7 @@ def _gateway_authorize_response(
     async_body: GatewayAuthorizeRequest | None = None,
     async_federated: bool = False,
     async_effective_at: dt.datetime | None = None,
+    aligned_only: bool = False,
 ) -> dict[str, Any]:
     """Compose the authorization response with a prospective generation identity.
 
@@ -3965,7 +3987,14 @@ def _gateway_authorize_response(
                if authorization.rampart_fee_basis_points else {}),
             # Eligible requests bill the served endpoint's authorization-time
             # snapshot, including on retries after a catalog refresh.
-            "candidate_cost_reporting": billing_pricing_snapshot(authorization) is not None,
+            "candidate_cost_reporting": (
+                authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
+                and billing_pricing_snapshot(authorization) is not None
+            ),
+            # The gateway refuses an aligned-only request without this answer.
+            **({"aligned_only": True} if aligned_only and all(
+                is_aligned_route(m, e) for m, e in ((model, endpoint), *endpoint_candidates)
+            ) else {}),
             "request_metadata_version": REQUEST_METADATA_VERSION,
             "native_batch_eligible": authorization.native_batch_eligible,
             **({"video_token_billing": True} if authorization.video_pricing_snapshot else {}),
@@ -4069,8 +4098,6 @@ def _gateway_stage_d_payload(
         {"candidate_prices": billing_snapshot["candidates"], "cap_micro": int(authorization.estimated_microdollars)}
         if billing_snapshot is not None and authorization.stage_d_reason == ESTIMATED_USAGE_SNAPSHOT_REASON else {}
     )
-    if reason_override is not None and reason_override != "ok":
-        return {"stage_d": {"eligible": False, "reason": reason_override}, **billing_fields}
     snapshot = authorization.pricing_snapshot
     reason = reason_override or authorization.stage_d_reason or "settlement_backend"
     if snapshot is None or reason != "ok":

@@ -125,6 +125,7 @@ func TestTheReasons(t *testing.T) {
 		{"affinity explicit only", "", bodyOf(`"cache_affinity_explicit":true`), jsonHeaders},
 		{"receipt", ReasonPricedExtra, bodyOf(`"inference_receipt":true`), jsonHeaders},
 		{"scanned", ReasonPricedExtra, bodyOf(`"rampart_applied":true`), jsonHeaders},
+		{"aligned only", ReasonPricedExtra, bodyOf(`"aligned_only":true`), jsonHeaders},
 		{"zero cost", "", bodyOf(`"additional_cost_reservation_microdollars":0`), jsonHeaders},
 		{"cost", ReasonPricedExtra, bodyOf(`"additional_cost_reservation_microdollars":5`), jsonHeaders},
 		{"video", ReasonPricedExtra, bodyOf(`"video_resolution":"720p"`), jsonHeaders},
@@ -486,7 +487,10 @@ func without(keys ...string) func(pyjson.Object) pyjson.Object {
 func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	rows := map[string]bool{"AuthorizationRow": true, "ReservationRow": true}
-	written := map[string]bool{"ScopeOf": true, "EndOfLifeText": true, "StageDOK": true, "FrozenEndpoints": true}
+	written := map[string]bool{
+		"ScopeOf": true, "EndOfLifeText": true, "StageDOK": true,
+		"StageDLeasedNotStreaming": true, "FrozenEndpoints": true,
+	}
 	root := filepath.Join("..", "..")
 	edgeDir := filepath.Join(root, "internal", "edge")
 	auditorDir := filepath.Join(root, "internal", "auditor")

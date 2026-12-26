@@ -21,7 +21,11 @@ from tests.test_settle_outbox_drain import _seed_credit
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_marks, fastpath_shares
-from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
+from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
+    canonical_pricing_snapshot,
+    endpoint_pricing_document,
+)
 from trusted_router.storage_gcp_request_records import (
     gateway_authorization_insert_statement,
     merge_authorization_typed_columns,
@@ -827,3 +831,35 @@ def test_heartbeat_held_back_of_matches_step_12_hundredth(
         fastpath_marked_heartbeats=False, fastpath_heartbeat_mark_workspaces="",
     )
     assert not fastpath_marks.heartbeat_held_back_of(off, row)
+
+
+def test_leased_not_streaming_gets_no_mark_and_is_not_held_back() -> None:
+    both_settings = _heartbeat_mark_settings()
+    percent_settings = _heartbeat_mark_settings(
+        fastpath_settle_mark_workspaces="",
+        fastpath_settle_mark_percent=100,
+        fastpath_heartbeat_mark_workspaces="",
+        fastpath_heartbeat_mark_percent=100,
+    )
+    both_num = _first_of_shares(step8_zero=False, step12_zero=False)
+    held8_num = _first_of_shares(step8_zero=True, step12_zero=False)
+    held12_num = _first_of_shares(step8_zero=False, step12_zero=True)
+
+    for cfg in (_settings(), both_settings, percent_settings):
+        row = _authorization(both_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+        assert fastpath_marks.lease_mark(cfg, row) is None
+
+        held8_row = _authorization(held8_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+        assert fastpath_marks.held_back_of(cfg, held8_row) is False
+
+    held12_row = _authorization(
+        held12_num,
+        stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
+        lease_mark=fastpath_marks.SETTLES,
+        fastpath_envelope="v1.env.sig",
+        created_at="2026-12-28T10:35:12.123456789Z",
+    )
+    assert fastpath_marks.heartbeat_held_back_hour(both_settings, held12_row) is None
+    assert fastpath_marks.heartbeat_held_back_of(both_settings, held12_row) is False
+    assert fastpath_marks.heartbeat_held_back_hour(percent_settings, held12_row) is None
+    assert fastpath_marks.heartbeat_held_back_of(percent_settings, held12_row) is False
