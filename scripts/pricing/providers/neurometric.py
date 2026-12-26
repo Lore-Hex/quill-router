@@ -110,9 +110,10 @@ TOOL_CHOICE_MODELS = frozenset({"neurometric/tool-choice"})
 # 2026-11-18 05:00Z, Sentry QUILL-ROUTER-HF and QUILL-ROUTER-HC). The canary
 # alone used to run only for new and held routes, so a route that passed once
 # stayed live while it failed. Every refresh therefore also re-canaries live
-# routes: a failure holds the route as provider-canary-failed and the next
-# passing canary lifts it. The cap bounds the probes one hourly refresh adds;
-# past it the window rotates so each live route is still rechecked.
+# routes: three failures in a row (manifest.CANARY_FAILURES_BEFORE_HOLD) hold
+# the route as provider-canary-failed and the next passing canary lifts it. The
+# cap bounds the probes one hourly refresh adds; past it the window rotates so
+# each live route is still rechecked.
 MAX_LIVE_RECHECKS_PER_RUN = 16
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}

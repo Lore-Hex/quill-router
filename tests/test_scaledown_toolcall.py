@@ -99,11 +99,15 @@ def test_refresh_holds_only_the_reviewed_model(tmp_path, monkeypatch, failure):
         source += " Additional fee."
     else:
         status = 503
-    broken = {"scaledown_toolcall": tool.fetch()}
-    assert _write_provider_manifests(broken)[1] == []
-    row, = json.loads(tool.MANIFEST_PATH.read_text())["models"]
-    assert row["routable"] is False and row["id"] == tool.MODEL
-    assert len(seen) == (1 if failure == "tariff" else 2)
+    # A lost price ends the offer at once, a failed test only at the third in a row.
+    on_sale = [False] if failure == "tariff" else [True, True, False]
+    for expected in on_sale:
+        broken = {"scaledown_toolcall": tool.fetch()}
+        assert _write_provider_manifests(broken)[1] == []
+        row, = json.loads(tool.MANIFEST_PATH.read_text())["models"]
+        assert row["routable"] is expected and row["id"] == tool.MODEL
+        assert bool(broken["scaledown_toolcall"].price_holds) is not expected
+    assert len(seen) == (1 if failure == "tariff" else 4)
     assert legacy.read_text() == '{"unchanged":true}'
 
 
