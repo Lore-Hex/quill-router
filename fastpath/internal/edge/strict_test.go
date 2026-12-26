@@ -64,13 +64,14 @@ func withStrictMode(c authorizeCase, mode string) authorizeCase {
 // strict key with a lifetime limit. The limitless key's stream (section 10)
 // is an uncapped key's with the policy's fastpath_strict_streams, Stage D's
 // reason ok, and without it passes at Stage D under enforce, as Python keeps
-// it out.
+// it out; with the member its request that does not stream is not_streaming.
 func TestTheStrictGoldensUnderEachMode(t *testing.T) {
 	f := authorizeGoldens(t)
 	shadow, enforce := routingsnapshot.StrictKeysShadow, routingsnapshot.StrictKeysEnforce
 	const limitless, noRow, mirrored, capped, sharded = "pass:key.budget_strict", "pass:key.budget_strict:no_row",
 		"pass:key.budget_strict:mirror_limit", "pass:key.key_cap:strict", "pass:key.budget_strict:two_shards"
 	const stream, streamDisabled = "pass:key.budget_strict:stream", "pass:key.budget_strict:stream_disabled"
+	const notStreaming = "pass:key.budget_strict:not_streaming"
 	for _, v := range []struct {
 		name, mode, pass string
 		decided          bool
@@ -96,6 +97,9 @@ func TestTheStrictGoldensUnderEachMode(t *testing.T) {
 		{streamDisabled, "", PassKeyBudgetStrict, false},
 		{streamDisabled, shadow, PassKeyBudgetStrict, false},
 		{streamDisabled, enforce, PassStreamStageD + "stage_d_disabled", false},
+		{notStreaming, "", PassKeyBudgetStrict, false},
+		{notStreaming, shadow, PassKeyBudgetStrict, true},
+		{notStreaming, enforce, "", true},
 	} {
 		c := withStrictMode(authorizeCaseNamed(t, v.name), v.mode)
 		label := v.name + "@" + v.mode
@@ -117,8 +121,11 @@ func TestTheStrictGoldensUnderEachMode(t *testing.T) {
 		}
 		dec := d.ForShadow()
 		stageD := "stage_d_disabled"
-		if v.name == stream {
+		switch v.name {
+		case stream:
 			stageD = "ok"
+		case notStreaming:
+			stageD = "not_streaming"
 		}
 		if !dec.StrictLimitless || dec.Input.StageDReason != stageD {
 			t.Errorf("%s: strict %v, Stage D %q, want %q", label, dec.StrictLimitless, dec.Input.StageDReason, stageD)

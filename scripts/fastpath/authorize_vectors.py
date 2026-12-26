@@ -1920,6 +1920,10 @@ def cases() -> list[dict[str, Any]]:
         world={"key": {"budget_strict": True}}, policy={**STREAMS_POLICY, "fastpath_strict_streams": True})
     add("pass:key.budget_strict:stream_disabled", "key.budget_strict", body={"stream": True, "model": GEMINI},
         world={"key": {"budget_strict": True}}, policy=STREAMS_POLICY)
+    # The same key's request that does not stream, with the switch: Stage D says
+    # not_streaming of it, as of an uncapped key's.
+    add("pass:key.budget_strict:not_streaming", "key.budget_strict", body={"model": GEMINI},
+        world={"key": {"budget_strict": True}}, policy={**STREAMS_POLICY, "fastpath_strict_streams": True})
     # A strict key with a lifetime limit: key.key_cap, whatever the mode.
     add("pass:key.key_cap:strict", "key.key_cap",
         world={"key": {"budget_strict": True, "limit_microdollars": 10_000_000}})

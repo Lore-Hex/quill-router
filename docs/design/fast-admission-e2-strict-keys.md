@@ -278,9 +278,17 @@ streams into Stage D's cohort. One rule, read by both sides:
 | strict, any lifetime, daily, weekly or monthly limit | `stage_d_disabled` | `stage_d_disabled` |
 | not strict | as today | as today |
 
-Python reads the setting when it authorizes. The edge reads the policy's
-optional member of the same name, present only as `true`, and asks it where it
-composes Stage D (`decide.go`); every other gate is the same.
+A request of the first key that does not stream gets the reason `not_streaming`
+with the switch, as an uncapped key's does, and nothing else about it changes.
+
+Python reads the setting when it authorizes, and the limits from the key. The
+edge reads the policy's optional member of the same name, present only as
+`true`, and asks it where it composes Stage D (`decide.go`); every other gate is
+the same. So a key whose counter row has a limit that the key itself has not
+(section 4.2; no writer leaves one) is still passed by the edge, and Python takes
+its stream into the cohort. The row's limit binds as before: the strict reserve
+holds the estimate against it, and answers 402 where it does not fit. Python
+does not read the row a second time to keep such a stream out.
 
 **What changes for the key's owner** is what every other key's streams have
 today. The prices are those of the admission. The gateway reports the stream's
