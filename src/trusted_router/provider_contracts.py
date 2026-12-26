@@ -378,6 +378,9 @@ TINFOIL_DECISIONS = {
     "tinfoil/decision-medium": "vllm-sr/d3-flash",
     "tinfoil/decision-large": "vllm-sr/d3",
 }
+# Models we sell from Decision Models outside its own s1- family, by native id.
+# Text only: a request with an image costs about seven times as much there.
+DECISION_MODELS_TEXT_ROUTES = {"decisionmodelsio-eu/reax-1.5": "reax-1.5"}
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
 NEAR_SAGE2 = "levanto/sage2"
@@ -625,6 +628,10 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
     ("near-ai", NEAR_AI_GATEWAY_MODEL): NEAR_AI_GATEWAY_REGIONS,
     ("near-ai", NEAR_SAGE2): NEAR_SAGE2_REGIONS,
+    # QCP #1385 takes this provider's models outside s1- as decision models. An
+    # older gateway fails them, and only the GCP fleet runs the newer one.
+    **{(mid.split("/", 1)[0], mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid in DECISION_MODELS_TEXT_ROUTES},
     # QCP #1305 reports these two without their cached tokens, as the settle rule
     # below expects. An older AWS gateway includes them, which would bill them twice.
     **{("azure", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})

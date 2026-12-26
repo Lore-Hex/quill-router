@@ -20,6 +20,7 @@ from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
 from trusted_router import refreshed_data
+from trusted_router.provider_contracts import DECISION_MODELS_TEXT_ROUTES
 
 BASE_URL = "https://api.decisionmodels.io/v1"
 URL = f"{BASE_URL}/models"
@@ -254,10 +255,15 @@ class System1Catalog:
             if legacy_pro:
                 amount = {"eu": 40_000, "global": 38_000}[self.tier]
             prices[model_id] = ModelPrice(amount, 0)
+            text_route = DECISION_MODELS_TEXT_ROUTES.get(model_id) == native
+            if text_route:
+                # Sold for text alone, so the listing offers no image and
+                # carries no image price. The gateway refuses one as well.
+                modalities, image_amount = ["text"], None
             hold = None
             if item.get("fixed_questions") is not None:
                 hold = "decision-fixed-questions-unsupported"
-            elif not native.startswith("s1-"):
+            elif not text_route and not native.startswith("s1-"):
                 hold = "decision-model-namespace-unsupported"
             elif image_amount is not None:
                 hold = "decision-image-pricing-unsupported"

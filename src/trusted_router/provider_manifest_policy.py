@@ -8,6 +8,7 @@ from typing import Any
 
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import (
+    DECISION_MODELS_TEXT_ROUTES,
     DEEPINFRA_DECISIONS,
     DEEPSEEK_FLASH_1214,
     KEV_DECISION,
@@ -182,6 +183,9 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
         isinstance(model_id, str)
         and (
             re.fullmatch(r"decisionmodelsio(?:-eu)?/[a-z0-9]+(?:-[a-z0-9]+)*", model_id) is not None
+            or (model_id in DECISION_MODELS_TEXT_ROUTES
+                and row.get("upstream_id") == DECISION_MODELS_TEXT_ROUTES[model_id]
+                and row.get("input_modalities") == ["text"] and image_price is None)
             or rune
             or (model_id == NEAR_SAGE2 and row.get("upstream_id") == NEAR_SAGE2
                 and row.get("input_modalities") == ["text"] and row.get("output_modalities") == ["decision"]

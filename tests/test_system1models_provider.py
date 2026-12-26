@@ -558,6 +558,129 @@ def test_malformed_settlement_history_cannot_create_endpoint(monkeypatch, tmp_pa
     assert catalog_ingest._supplemental_provider_models_and_endpoints(held_decisions_only=True) == ({}, {})
 
 
+def reax_catalog(*others: str) -> dict:
+    """The live entry of 2026-12-26: EU only, text and image, an image price."""
+    payload = catalog("reax-1.5", *others)
+    payload["data"][0].update(
+        tier_availability={"eu": True, "global": False},
+        modalities=["text", "image"],
+        max_input_tokens=28672,
+        max_questions=3,
+        prices={
+            "unit": "per_million_input_tokens",
+            "output_tokens": "free",
+            "USD": {"eu": "0.041"},
+            "image_requests": {
+                "applies_to": "requests_with_image",
+                "unit": "per_million_input_tokens",
+                "output_tokens": "free",
+                "USD": {"eu": "0.285"},
+            },
+        },
+    )
+    return payload
+
+
+def test_reax_is_offered_for_text_alone_and_only_that_version():
+    prices, rows = System1Catalog("eu").discover(reax_catalog("s1-fast", "reax-1.6", "reax-1.5-tee"))
+    row = rows["decisionmodelsio-eu/reax-1.5"]
+    assert prices["decisionmodelsio-eu/reax-1.5"].prompt_micro_per_m == 41_000
+    assert row["decision_contract_hold"] is None and "routable_reason" not in row
+    assert row["input_modalities"] == ["text"] and row["decision_image_input_price_per_m"] is None
+    assert row["context_length"] == 28672
+    for native in ("reax-1.6", "reax-1.5-tee"):
+        assert rows[f"decisionmodelsio-eu/{native}"]["routable_reason"] == "decision-model-namespace-unsupported"
+
+    payload = reax_catalog("s1-fast")
+    payload["data"][0]["tier_availability"]["global"] = True
+    payload["data"][0]["prices"]["USD"]["global"] = "0.03"
+    payload["data"][0]["prices"]["image_requests"]["USD"]["global"] = "0.2"
+    _, rows = System1Catalog("global").discover(payload)
+    assert rows["decisionmodelsio/reax-1.5"]["routable_reason"] == "decision-model-namespace-unsupported"
+
+
+@pytest.mark.parametrize("healthy", [True, False])
+def test_reax_goes_on_sale_once_its_test_request_succeeds(monkeypatch, tmp_path, healthy):
+    from scripts.pricing.providers import _system1models
+    from trusted_router import catalog_ingest
+    from trusted_router.pricing import _customer_price
+
+    adapter = System1Catalog("eu")
+    adapter.manifest_path = tmp_path / "decisionmodelsio-eu.json"
+    monkeypatch.setenv(adapter.key_env, "test")
+    monkeypatch.setattr(_system1models, "fetch_json", lambda *_a: reax_catalog("s1-fast"))
+    # Where production starts: the row is committed, held for its name.
+    with monkeypatch.context() as before:
+        before.setattr(_system1models, "DECISION_MODELS_TEXT_ROUTES", {})
+        before.setattr(adapter, "probe", lambda *_a: True)
+        adapter.write_provider_manifest(adapter.fetch())
+    held = {row["upstream_id"]: row for row in json.loads(adapter.manifest_path.read_text())["models"]}
+    assert held["reax-1.5"]["routable_reason"] == "decision-model-namespace-unsupported"
+
+    monkeypatch.setattr(
+        adapter, "probe", lambda _key, row: healthy or row["upstream_id"] != "reax-1.5"
+    )
+    adapter.write_provider_manifest(adapter.fetch())
+    monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
+    models, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints()
+    reax = "decisionmodelsio-eu/reax-1.5"
+    assert set(models) == {"decisionmodelsio-eu/s1-fast"} | ({reax} if healthy else set())
+    if healthy:
+        endpoint = endpoints[f"{reax}@decisionmodelsio-eu/prepaid"]
+        assert endpoint.upstream_id == "reax-1.5"
+        assert endpoint.prompt_price_microdollars_per_million_tokens == _customer_price(41_000)
+        assert endpoint.completion_price_microdollars_per_million_tokens == 0
+        assert models[reax].supports_decide and not models[reax].supports_chat
+        assert models[reax].context_length == 28672
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"input_modalities": ["text", "image"]},
+        {"decision_image_input_price_per_m": 285_000},
+        {"upstream_id": "reax-1.4"},
+        {"id": "decisionmodelsio-eu/reax-1.6", "upstream_id": "reax-1.6"},
+        {"id": "decisionmodelsio/reax-1.5"},
+        {"decision_contract_hold": "decision-model-namespace-unsupported"},
+    ],
+)
+def test_no_other_shape_of_reax_can_be_sold(change):
+    from trusted_router.provider_manifest_policy import decision_manifest_price_is_valid
+
+    _, rows = System1Catalog("eu").discover(reax_catalog("s1-fast"))
+    row = rows["decisionmodelsio-eu/reax-1.5"]
+    row.update(input_token_price_per_m=41_000, output_token_price_per_m=0, routable=True)
+    assert decision_manifest_price_is_valid(row)
+    assert not decision_manifest_price_is_valid({**row, **change})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("region,status", [("us-central1", 200), ("europe-west4", 200), ("aws-eu-west-1", 400)])
+async def test_reax_is_authorized_only_where_the_gateway_knows_it(monkeypatch, region, status):
+    from tests.fixture_routes import serve_on_fixture_route
+    from tests.test_decide_models import _authorize
+    from trusted_router.catalog_data import Model
+
+    model_id, slug = "decisionmodelsio-eu/reax-1.5", "decisionmodelsio-eu"
+    serve_on_fixture_route(
+        monkeypatch, model_id, slug, author=slug, upstream_id="reax-1.5",
+        completion_price_microdollars_per_million_tokens=0,
+        model=Model(
+            id=model_id, name="Reax fixture", provider=slug, context_length=28672,
+            supports_chat=False, supports_decide=True, byok_available=False,
+        ),
+    )
+    response = await _authorize({
+        "model": model_id, "route_type": "decide", "estimated_input_tokens": 100,
+        "max_output_tokens": 1, "region": region,
+    })
+    assert response.status_code == status, response.text
+    if status == 200:
+        payload = response.json().get("data", response.json())
+        assert payload["provider"] == slug and payload["upstream_model"] == "reax-1.5"
+
+
 def test_unsupported_vision_remains_visible_but_not_routable():
     payload = catalog("s1-future-vision")
     payload["data"][0]["modalities"] = ["text", "image"]
@@ -923,6 +1046,8 @@ def test_public_pages_identify_decision_api_and_provider(client, slug):
     assert "Formerly System1 Models" in provider.text
     assert "https://decisionmodels.io/" in provider.text
     assert "Finland" in provider.text
+    # Their sub-processor list of 2026-12-24 names more countries than Finland.
+    assert "currently Finland" not in provider.text and "Poland" in provider.text
 
 
 @pytest.mark.parametrize("tier", ["global", "eu"])

@@ -68,6 +68,7 @@ from trusted_router.provider_contract import (
 from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_PREFIX,
     COHERE_COMMAND_NATIVE,
+    DECISION_MODELS_TEXT_ROUTES,
     DEEPINFRA_DECISIONS,
     FIREWORKS_NATIVE_PROTOCOLS,
     INPUT_ONLY_PROVIDER_MODELS,
@@ -1548,7 +1549,9 @@ def _supplemental_provider_models_and_endpoints(
                 continue
             if decision and (
                 not (
-                    (provider_slug in {"decisionmodelsio", "decisionmodelsio-eu"} and model_id.startswith(provider_slug + "/s1-"))
+                    (provider_slug in {"decisionmodelsio", "decisionmodelsio-eu"}
+                        and (model_id.startswith(provider_slug + "/s1-")
+                             or (model_id.startswith(provider_slug + "/") and model_id in DECISION_MODELS_TEXT_ROUTES)))
                     or (provider_slug == "regolo" and model_id == "cloudflare/clef-flash" and upstream_id == "clef-flash")
                     or (provider_slug == "google-ai-studio" and model_id == "google/gemini-decision-1" and upstream_id == "gemini-decision-1")
                     or (provider_slug == "baseten" and baseten_systemone_model_reviewed(model_id, upstream_id))
