@@ -170,10 +170,28 @@ def test_dotted_version_ids_do_not_freeze_the_catalog(tier):
         assert row["routable"] is False and row["routable_reason"] == "decision-model-namespace-unsupported"
 
 
-@pytest.mark.parametrize("native", ["reax..1", ".reax", "reax.", "Reax-1.2", "reax_1.2", "reax/1.2"])
-def test_malformed_dotted_ids_still_fail_closed(native):
+@pytest.mark.parametrize(
+    "native",
+    ["another-lab/decision-4b", "reax..1", ".reax", "reax.", "Reax-1.2", "reax_1.2", "", "https://example.com/model"],
+)
+@pytest.mark.parametrize("tier", ["eu", "global"])
+def test_an_id_we_do_not_publish_costs_only_that_model(tier, native, caplog):
+    # One paused model with a slash in its ID stopped both price lists from
+    # 2026-12-16 to 2026-12-23.
+    slug = "decisionmodelsio-eu" if tier == "eu" else "decisionmodelsio"
+    prices, rows = System1Catalog(tier).discover(catalog(native, "s1-fast"))
+    assert set(prices) == set(rows) == {f"{slug}/s1-fast"}
+    assert f"unsupported model ID {native!r}" in caplog.text
+
+
+@pytest.mark.parametrize("row", [None, "s1-pro", {}, {"id": None}, {"id": 7}, "repeat", "repeat_slash"])
+def test_a_catalog_that_is_not_a_list_of_distinct_models_fails_closed(row):
+    payload = catalog("s1-fast", "another-lab/decision-4b")
+    if row in ("repeat", "repeat_slash"):
+        row = copy.deepcopy(payload["data"][row == "repeat_slash"])
+    payload["data"].append(row)
     with pytest.raises(RuntimeError, match="invalid or duplicate model ID"):
-        System1Catalog("eu").discover(catalog("s1-fast", native))
+        System1Catalog("eu").discover(payload)
 
 
 def free_launch(payload: dict, native: str) -> dict:
@@ -260,9 +278,11 @@ def test_launch_model_with_a_positive_price_is_discovered_normally(tier, tmp_pat
         ("bool_token_limit", "invalid input-token limit"),
     ],
 )
-def test_free_launch_skip_does_not_relax_malformed_contracts(tmp_path, change, error):
-    # The skip happens only after the model passes every check a priced model
-    # must pass, so a free launch row cannot smuggle in a broken contract.
+def test_a_model_we_cannot_read_is_left_out_or_holds_the_provider(tmp_path, caplog, change, error):
+    # One we never published is left out and named, and the others keep their
+    # prices. One we publish must not vanish, so it still holds the provider. A
+    # free launch passes the same checks, so it cannot smuggle in a broken
+    # contract.
     payload = catalog("s1-fast", "reax-1.4")
     row = free_launch(payload, "reax-1.4")
     rates = row["prices"]
@@ -304,8 +324,14 @@ def test_free_launch_skip_does_not_relax_malformed_contracts(tmp_path, change, e
         row["max_input_tokens"] = -1
     elif change == "bool_token_limit":
         row["max_input_tokens"] = True
+    adapter = unpublished("eu", tmp_path)
+    prices, rows = adapter.discover(payload)
+    assert set(prices) == set(rows) == {"decisionmodelsio-eu/s1-fast"}
+    assert "skipping one model: reax-1.4 has" in caplog.text and error in caplog.text
+
+    adapter.manifest_path.write_text(json.dumps({"models": [{"id": "decisionmodelsio-eu/reax-1.4"}]}))
     with pytest.raises(RuntimeError, match=f"reax-1.4 has (an )?{error}"):
-        unpublished("eu", tmp_path).discover(payload)
+        adapter.discover(payload)
 
 
 def test_catalog_of_only_free_launch_models_still_fails_closed(tmp_path):
@@ -757,7 +783,7 @@ def test_canary_gates_new_routes_and_failed_fetch_cannot_publish(monkeypatch, tm
 @pytest.mark.parametrize(
     "change", [None, "header", "tier", "model", "tokens", "output", "decisions"]
 )
-def test_canary_requires_matching_tier_model_and_billable_usage(monkeypatch, tier, change):
+def test_canary_requires_matching_tier_model_and_billable_usage(monkeypatch, caplog, tier, change):
     from scripts.pricing.providers import _system1models
 
     adapter = System1Catalog(tier)
@@ -789,6 +815,48 @@ def test_canary_requires_matching_tier_model_and_billable_usage(monkeypatch, tie
 
     monkeypatch.setattr(_system1models.httpx, "post", post)
     assert adapter.probe(f"test-{tier}", {"upstream_id": "s1-fast"}) is (change is None)
+    reason = {
+        None: "",
+        "header": "unexpected region header",
+        "tier": "unexpected tier",
+        "model": "unexpected model name",
+        "tokens": "unexpected input tokens",
+        "output": "unexpected output tokens",
+        "decisions": "unexpected decisions",
+    }[change]
+    assert caplog.messages == (
+        [f"{adapter.slug}: test request to s1-fast failed: {reason}"] if reason else []
+    )
+
+
+@pytest.mark.parametrize(
+    "status,body,reason",
+    [
+        (403, {"error": {"code": "terms_acceptance_required", "message": "PRIVATE"}}, "HTTP 403 terms_acceptance_required"),
+        (503, {"error": {"code": "capacity_limit", "message": "PRIVATE"}}, "HTTP 503 capacity_limit"),
+        (403, {"error": {"code": "PRIVATE account 7"}}, "HTTP 403 (no error code)"),
+        (403, {"error": {"code": ["private"]}}, "HTTP 403 (no error code)"),
+        (403, {"error": "PRIVATE"}, "HTTP 403 (no error code)"),
+        (502, ["PRIVATE"], "HTTP 502 (no error code)"),
+        (502, "<html>PRIVATE</html>", "HTTP 502 (no error code)"),
+        (200, "<html>PRIVATE</html>", "JSONDecodeError"),
+        (200, {"usage": None, "PRIVATE": 1}, "KeyError"),
+        (None, None, "ConnectTimeout"),
+    ],
+)
+def test_a_failed_canary_says_why_and_repeats_no_message(monkeypatch, caplog, status, body, reason):
+    from scripts.pricing.providers import _system1models
+
+    def post(url, **_kwargs):
+        request = httpx.Request("POST", url)
+        if status is None:
+            raise httpx.ConnectTimeout("PRIVATE", request=request)
+        content = body if isinstance(body, str) else json.dumps(body)
+        return httpx.Response(status, request=request, headers={"S1-Region": "eu"}, text=content)
+
+    monkeypatch.setattr(_system1models.httpx, "post", post)
+    assert System1Catalog("eu").probe("SECRET-KEY", {"upstream_id": "s1-fast-tee"}) is False
+    assert caplog.messages == [f"decisionmodelsio-eu: test request to s1-fast-tee failed: {reason}"]
 
 
 @pytest.mark.parametrize("tier,cost", [("global", 25_000), ("eu", 34_000)])
