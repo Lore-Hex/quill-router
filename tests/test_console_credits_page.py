@@ -248,6 +248,17 @@ def test_checkout_presets_follow_the_verification_remainder() -> None:
     assert checkout_presets(250 * MICRODOLLARS_PER_DOLLAR) == ([5, 25, 200], 200)
 
 
+def test_link_can_preselect_a_preset_amount() -> None:
+    client, _, _ = _console_client()
+    linked = client.get("/console/credits?amount=5").text
+    assert 'name="amount" value="5" checked' in linked
+    assert 'name="amount" value="25" checked' not in linked
+    for ignored in ("7", "-5", "abc", "%35%20"):
+        assert 'name="amount" value="25" checked' in client.get(f"/console/credits?amount={ignored}").text
+    verifying = client.get("/console/credits?purpose=identity_verification&amount=5").text
+    assert 'name="amount" value="25" checked' in verifying
+
+
 def test_verification_entry_preselects_the_remaining_amount() -> None:
     client, _, _ = _console_client()
     page = client.get("/console/credits?purpose=identity_verification").text
