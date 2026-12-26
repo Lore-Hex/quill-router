@@ -1,4 +1,4 @@
-"""The aligned-only path: what the router lists, selects and acknowledges."""
+"""The standard-only path: what the router lists, selects and acknowledges."""
 
 import dataclasses
 from types import SimpleNamespace
@@ -7,16 +7,16 @@ import pytest
 from fastapi import HTTPException
 
 from trusted_router import catalog
-from trusted_router.aligned_models import is_aligned_model, is_aligned_route
 from trusted_router.catalog import MODELS, endpoints_for_model
 from trusted_router.routes.internal import gateway
+from trusted_router.standard_models import is_standard_model, is_standard_route
 
 UNCENSORED = "z-ai/glm-5-3-flash-uncensored"
 LAB_MODEL = "anthropic/claude-haiku-4.5"
 
 
 def _authorize(client, user_headers, **more):
-    key = client.post("/v1/keys", headers=user_headers, json={"name": "aligned", "limit": 10}).json()["data"]
+    key = client.post("/v1/keys", headers=user_headers, json={"name": "standard", "limit": 10}).json()["data"]
     return client.post("/internal/gateway/authorize", json={
         "api_key_hash": key["hash"], "model": LAB_MODEL, "route_type": "chat.completions",
         "estimated_input_tokens": 100, "max_output_tokens": 100, **more,
@@ -28,10 +28,10 @@ def _authorize(client, user_headers, **more):
     "DeepSeek Unrestricted", "Qwen3 8B Base", "tulu-sft", "GLM base-0414", "Qwen/Qwen2.5-72B", "qwen2.5-coder-32b",
     "Qwen1.5-MoE-A2.7B",
 ])
-def test_a_name_without_its_makers_safety_training_is_never_aligned(name):
+def test_a_name_without_its_makers_safety_training_is_never_standard(name):
     model = MODELS[LAB_MODEL]
-    assert is_aligned_model(model)
-    assert not is_aligned_model(dataclasses.replace(model, name=name))
+    assert is_standard_model(model)
+    assert not is_standard_model(dataclasses.replace(model, name=name))
 
 
 @pytest.mark.parametrize("name", [
@@ -39,40 +39,40 @@ def test_a_name_without_its_makers_safety_training_is_never_aligned(name):
     "Qwen3 8B", "database-1", "baseten/glm",
 ])
 def test_an_ordinary_name_stays_in(name):
-    assert is_aligned_model(dataclasses.replace(MODELS[LAB_MODEL], name=name))
+    assert is_standard_model(dataclasses.replace(MODELS[LAB_MODEL], name=name))
 
 
 def test_a_hosts_prefix_is_reviewed_model_by_model():
     model = MODELS["cerebras/gpt-oss-120b"]
-    assert is_aligned_model(model)
-    assert not is_aligned_model(dataclasses.replace(model, id="cerebras/something-new"))
+    assert is_standard_model(model)
+    assert not is_standard_model(dataclasses.replace(model, id="cerebras/something-new"))
 
 
 def test_a_new_author_is_out_until_reviewed():
-    assert not is_aligned_model(dataclasses.replace(MODELS[LAB_MODEL], id="new-lab/chat"))
+    assert not is_standard_model(dataclasses.replace(MODELS[LAB_MODEL], id="new-lab/chat"))
 
 
 def test_a_route_is_out_when_its_host_serves_an_uncensored_variant():
     model = MODELS[LAB_MODEL]
     endpoint = endpoints_for_model(LAB_MODEL)[0]
-    assert is_aligned_route(model, endpoint)
-    assert not is_aligned_route(model, dataclasses.replace(endpoint, upstream_id="haiku-abliterated"))
+    assert is_standard_route(model, endpoint)
+    assert not is_standard_route(model, dataclasses.replace(endpoint, upstream_id="haiku-abliterated"))
 
 
 def test_the_public_list_marks_every_model(client):
-    rows = {row["id"]: row["trustedrouter"]["aligned"] for row in client.get("/v1/models").json()["data"]}
+    rows = {row["id"]: row["trustedrouter"]["standard"] for row in client.get("/v1/models").json()["data"]}
     assert rows[LAB_MODEL] is True
     assert rows[UNCENSORED] is False
-    assert not [name for name, aligned in rows.items() if aligned and ("uncensored" in name or "ablit" in name)]
+    assert not [name for name, standard in rows.items() if standard and ("uncensored" in name or "ablit" in name)]
 
 
-def test_the_list_never_shows_an_unaligned_endpoint(monkeypatch):
+def test_the_list_never_shows_a_non_standard_endpoint(monkeypatch):
     model = MODELS[LAB_MODEL]
     endpoints = endpoints_for_model(LAB_MODEL)
-    assert catalog.model_to_openrouter_shape(model)["trustedrouter"]["aligned"] is True
+    assert catalog.model_to_openrouter_shape(model)["trustedrouter"]["standard"] is True
     monkeypatch.setattr(catalog, "endpoints_for_model",
                         lambda _id: [*endpoints, dataclasses.replace(endpoints[0], upstream_id="haiku-uncensored")])
-    assert catalog.model_to_openrouter_shape(model)["trustedrouter"]["aligned"] is False
+    assert catalog.model_to_openrouter_shape(model)["trustedrouter"]["standard"] is False
 
 
 def test_a_replay_drops_a_route_that_left_the_list(monkeypatch):
@@ -80,7 +80,7 @@ def test_a_replay_drops_a_route_that_left_the_list(monkeypatch):
     stored = SimpleNamespace(candidate_endpoint_ids=[endpoint.id], endpoint_id=endpoint.id, model_id=LAB_MODEL)
     monkeypatch.setattr(gateway, "_authorized_user_model_pair", lambda _authorization: None)
     assert gateway._authorization_endpoint_candidates(stored, [], aligned_only=True)
-    monkeypatch.setattr(gateway, "is_aligned_route", lambda _model, _endpoint: False)
+    monkeypatch.setattr(gateway, "is_standard_route", lambda _model, _endpoint: False)
     assert gateway._authorization_endpoint_candidates(stored, [])
     with pytest.raises(HTTPException) as refused:
         gateway._authorization_endpoint_candidates(stored, [], aligned_only=True)
@@ -96,11 +96,16 @@ def test_an_on_demand_model_is_refused_without_asking_its_host(client, user_head
     assert refused.status_code == 400, refused.text
 
 
-def test_an_aligned_request_is_acknowledged_and_an_ordinary_one_is_not(client, user_headers):
-    aligned = _authorize(client, user_headers, aligned_only=True)
-    assert aligned.status_code == 200, aligned.text
-    assert aligned.json()["data"]["aligned_only"] is True
+def test_a_standard_request_is_acknowledged_and_an_ordinary_one_is_not(client, user_headers):
+    standard = _authorize(client, user_headers, aligned_only=True)
+    assert standard.status_code == 200, standard.text
+    assert standard.json()["data"]["aligned_only"] is True
     assert "aligned_only" not in _authorize(client, user_headers).json()["data"]
+
+
+def test_the_old_name_of_the_mark_agrees_with_the_new_one(client):
+    rows = [row["trustedrouter"] for row in client.get("/v1/models").json()["data"]]
+    assert all(row["aligned"] is row["standard"] for row in rows)
 
 
 @pytest.mark.parametrize("more", [
@@ -114,17 +119,17 @@ def test_an_uncensored_model_is_refused(client, user_headers, more):
 
 
 @pytest.mark.parametrize("pool", ["trustedrouter/eu", "trustedrouter/zdr", "trustedrouter/auto"])
-def test_pools_and_fallbacks_only_offer_aligned_models(client, user_headers, pool):
+def test_pools_and_fallbacks_only_offer_standard_models(client, user_headers, pool):
     reply = _authorize(client, user_headers, aligned_only=True, model=pool, models=[UNCENSORED])
     assert reply.status_code == 200, reply.text
     data = reply.json()["data"]
     names = {data["model"], *(candidate["model"] for candidate in data["route_candidates"])}
-    assert names and all(is_aligned_model(MODELS[name]) for name in names)
+    assert names and all(is_standard_model(MODELS[name]) for name in names)
     assert data["aligned_only"] is True
 
 
-def test_a_key_cannot_replay_an_ordinary_authorization_as_aligned(client, user_headers):
-    key = client.post("/v1/keys", headers=user_headers, json={"name": "aligned", "limit": 10}).json()["data"]
+def test_a_key_cannot_replay_an_ordinary_authorization_as_standard(client, user_headers):
+    key = client.post("/v1/keys", headers=user_headers, json={"name": "standard", "limit": 10}).json()["data"]
     body = {"api_key_hash": key["hash"], "model": LAB_MODEL, "route_type": "chat.completions",
             "estimated_input_tokens": 100, "max_output_tokens": 100, "idempotency_key": "one-key"}
     assert client.post("/internal/gateway/authorize", json=body).status_code == 200

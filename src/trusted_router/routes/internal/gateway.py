@@ -42,7 +42,6 @@ from trusted_router.acquisition import (
     record_free_credit_exhausted_safely,
     record_successful_api_call_safely,
 )
-from trusted_router.aligned_models import is_aligned_route
 from trusted_router.app_markup_billing import (
     APP_MARKUP_APP_ID_SETTLE_FIELD,
     APP_MARKUP_OWNER_SETTLE_FIELD,
@@ -247,6 +246,7 @@ from trusted_router.stage_d import (
     endpoint_pricing_document,
     parse_pricing_snapshot,
 )
+from trusted_router.standard_models import is_standard_route
 from trusted_router.storage import (
     STORE,
     Generation,
@@ -1925,7 +1925,7 @@ def _authorize_gateway_sync_impl(
             provider="featherless", usage_type="Credits",
             upstream_id=route_model_id.removeprefix(featherless_on_demand.PREFIX),
         )
-        # An on-demand model is anyone's upload, so it is never aligned.
+        # An on-demand model is anyone's upload, so it is never standard.
         if route_preferences.aligned_only or not _routing.endpoint_matches_provider(
             host, route_preferences, _routing._required_privacy_postures(route_preferences),
         ):
@@ -3816,14 +3816,14 @@ def _authorization_endpoint_candidates(
             modality_excluded = True
             continue
         # The review of a model can change between a request and its replay.
-        if aligned_only and not is_aligned_route(model, endpoint):
+        if aligned_only and not is_standard_route(model, endpoint):
             aligned_excluded = True
             continue
         candidates.append((model, endpoint))
     if not candidates and aligned_excluded:
         raise api_error(
             409,
-            "This authorization's routes are no longer on the aligned-only list; "
+            "This authorization's routes are no longer on the /v1/standard list; "
             "retry with a new idempotency key",
             ErrorType.BAD_REQUEST,
         )
@@ -4033,7 +4033,7 @@ def _gateway_authorize_response(
             ),
             # The gateway refuses an aligned-only request without this answer.
             **({"aligned_only": True} if aligned_only and all(
-                is_aligned_route(m, e) for m, e in ((model, endpoint), *endpoint_candidates)
+                is_standard_route(m, e) for m, e in ((model, endpoint), *endpoint_candidates)
             ) else {}),
             "request_metadata_version": REQUEST_METADATA_VERSION,
             "native_batch_eligible": authorization.native_batch_eligible,

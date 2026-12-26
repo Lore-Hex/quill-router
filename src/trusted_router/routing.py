@@ -11,7 +11,6 @@ from typing import Any, TypeVar
 
 from fastapi import HTTPException
 
-from trusted_router.aligned_models import is_aligned_model, is_aligned_route
 from trusted_router.catalog import (
     AUTO_MODEL_ID,
     E2E_MODEL_ID,
@@ -61,6 +60,7 @@ from trusted_router.provider_contracts import PEANUT_ID
 from trusted_router.provider_ranking import measured_provider_rank
 from trusted_router.routing_state import Thresholds, parse_thresholds
 from trusted_router.speech import SPEECH_MODELS
+from trusted_router.standard_models import is_standard_model, is_standard_route
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 from trusted_router.types import ErrorType
 from trusted_router.video_billing import video_endpoint_for_resolution
@@ -1486,7 +1486,7 @@ def _apply_provider_filters(candidates: list[Model], prefs: RoutePreferences) ->
     privacy_requirements = _required_privacy_postures(prefs)
     declared_by_model: dict[str, frozenset[str]] = {}
     for model in candidates:
-        if prefs.aligned_only and not is_aligned_model(model):
+        if prefs.aligned_only and not is_standard_model(model):
             continue
         provider = PROVIDERS[model.provider]
         if prefs.only and model.provider not in prefs.only:
@@ -1574,7 +1574,7 @@ def _apply_endpoint_provider_filters(
     privacy_requirements = _required_privacy_postures(prefs)
     declared_by_model: dict[str, frozenset[str]] = {}
     for model, endpoint in candidates:
-        if prefs.aligned_only and not is_aligned_route(model, endpoint):
+        if prefs.aligned_only and not is_standard_route(model, endpoint):
             continue
         if not endpoint_matches_provider(endpoint, prefs, privacy_requirements):
             continue
