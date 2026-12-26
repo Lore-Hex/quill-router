@@ -478,6 +478,9 @@ class GatewayAuthorizeRequest(_Lenient):
     # The control plane freezes the resulting total fee on the authorization.
     inference_receipt: bool = False
     rampart_applied: bool = Field(default=False, strict=True, exclude_if=lambda applied: not applied)
+    # Set only by the attested gateway for its aligned-only path. It is part of
+    # the idempotency fingerprint, so a key cannot be replayed across the two.
+    aligned_only: bool = Field(default=False, strict=True, exclude_if=lambda only: not only)
     # Attested hosted tools may reserve a bounded non-token cost on the same
     # atomic hold as their planner model call. This is internal-only and is
     # accepted only for enclave-owned hosted tools and asynchronous media.
