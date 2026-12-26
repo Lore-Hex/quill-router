@@ -207,6 +207,8 @@ PROVIDER_SLUGS = [
     "doubleword",
     "hetzner",
     "lithosai",
+    "river",
+    "subquadratic",
     "coralbricks",
     "boundless",
     "zro",

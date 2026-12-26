@@ -1,4 +1,4 @@
-"""Strict window admission: one conditional write, then one locked point read."""
+"""Strict window admission: one conditional write that returns the row it wrote."""
 
 from __future__ import annotations
 
@@ -18,10 +18,23 @@ from trusted_router.storage_gcp_counter_dml import (
     KEY_NO_HOLD,
 )
 
+_KEY_COLUMNS = (
+    "include_byok, reserved, day_limit_micro, day_usage, day_start, "
+    "week_limit_micro, week_usage, week_start, month_limit_micro, month_usage, month_start"
+)
+
 
 def reserve_strict_key(
     transaction: Any, pt: Any, key_hash: str, amount: int, *, is_byok: bool, enforce_windows: bool
 ) -> tuple[str, KeyWindowLimitDecision | None]:
+    """Hold ``amount`` on the key's one row, or say why not.
+
+    Every request of a strict key writes this row, and the write locks it until
+    the transaction ends, so each call between the write and the commit is time
+    in which no other request of the key can be admitted or settled. The write
+    therefore returns the row it wrote, and only a write that matched no row
+    reads it again.
+    """
     now = utcnow()
     floors = window_floors(now)
     # All outstanding holds count even across midnight: they could settle in
@@ -50,22 +63,25 @@ def reserve_strict_key(
             )
             params[f"{prefix}_floor"] = floors[window]
             types[f"{prefix}_floor"] = pt.TIMESTAMP
-    count = transaction.execute_update(sql, params=params, param_types=types)
-    rows = list(
-        transaction.execute_sql(
-            "SELECT include_byok, reserved, day_limit_micro, day_usage, day_start, "
-            "week_limit_micro, week_usage, week_start, month_limit_micro, month_usage, month_start "
-            "FROM tr_key_limit WHERE key_hash=@kh AND shard=0",
-            params={"kh": key_hash},
-            param_types={"kh": pt.STRING},
+    # Returned as written, this hold included.
+    rows = list(transaction.execute_sql(
+        f"{sql} THEN RETURN {_KEY_COLUMNS}", params=params, param_types=types,
+    ))
+    reserved = bool(rows)
+    if not reserved:
+        rows = list(
+            transaction.execute_sql(
+                f"SELECT {_KEY_COLUMNS} FROM tr_key_limit WHERE key_hash=@kh AND shard=0",  # noqa: S608 - fixed columns
+                params={"kh": key_hash},
+                param_types={"kh": pt.STRING},
+            )
         )
-    )
     if not rows:
         return KEY_MISSING, None
     row = rows[0]
     if is_byok and not row[0]:
         return KEY_NO_HOLD, None
-    held = int(row[1]) - (amount if count == 1 else 0)
+    held = int(row[1]) - (amount if reserved else 0)
     limits, used = {}, {}
     if enforce_windows:
         for offset, window in ((2, "daily"), (5, "weekly"), (8, "monthly")):
@@ -76,7 +92,7 @@ def reserve_strict_key(
                     int(usage or 0) if started is not None and started >= floors[window] else 0
                 )
     decision = decide_key_window_limits(limits, used, amount, now=now)
-    if count == 1:
+    if reserved:
         return KEY_ACCEPTED, decision
     if decision is not None and not decision.allowed:
         raise KeyWindowLimitExceeded(decision)

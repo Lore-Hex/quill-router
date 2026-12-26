@@ -35,6 +35,10 @@ from trusted_router.routing import chat_route_endpoint_candidates
 @pytest.mark.parametrize("provider,model,upstream,mode", [
     ("cohere", "cohere/embed-5-fast", "embed-v5.0-fast", "zero_retention"),
     ("cohere", "cohere/rerank-5-pro", "rerank-v5.0-pro", "zero_retention"),
+    ("subquadratic", "subquadratic/subq-savant-1.4", "subq-savant-1.4", "no_store"),
+    ("subquadratic", "subquadratic/subq-savant-1.5", "subq-savant-1.5", "no_store"),
+    ("subquadratic", "subquadratic/subq-snap-1.3", "subq-snap-1.3", "no_store"),
+    ("subquadratic", "subquadratic/subq-savant-2.0", "subq-savant-2.0", "unverified"),
     ("openai", "openai/gpt-4.1", "gpt-4.1", "zero_retention"),
     ("openai", "openai/gpt-5.5", "gpt-5.5", "durable_cache"),
     ("openai", "openai/gpt-6.1-sol", "gpt-6.1-sol", "durable_cache"),
@@ -60,8 +64,12 @@ def test_exact_route_retention(provider: str, model: str, upstream: str, mode: s
     assert metadata["mode"] == mode
     assert metadata["strict_zdr_eligible"] is (mode == "zero_retention")
     assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_STANDARD)
-    for requirement in (PRIVACY_TIER_NO_STORE, PRIVACY_TIER_ZERO_RETENTION):
-        assert endpoint_meets_privacy_requirement(endpoint, requirement) is (mode == "zero_retention")
+    assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_NO_STORE) is (
+        mode in {"zero_retention", "no_store"}
+    )
+    assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_ZERO_RETENTION) is (
+        mode == "zero_retention"
+    )
     assert not endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
 
 

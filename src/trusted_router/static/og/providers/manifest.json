@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 17,
+    "model_count": 16,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 34,
+    "route_count": 32,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -316,10 +316,10 @@
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 56,
+    "model_count": 57,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 109,
+    "route_count": 111,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
@@ -523,10 +523,10 @@
   },
   "liquid": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 3,
     "name": "Liquid AI",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "liquid"
   },
@@ -802,10 +802,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 5,
+    "route_count": 7,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
@@ -871,6 +871,15 @@
     "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "relace"
+  },
+  "river": {
+    "card_version": 2,
+    "model_count": 9,
+    "name": "River AI",
+    "privacy": "Policy documented",
+    "route_count": 9,
+    "route_mode": "Prepaid",
+    "slug": "river"
   },
   "riverflow": {
     "card_version": 2,
@@ -970,6 +979,15 @@
     "route_count": 21,
     "route_mode": "Prepaid",
     "slug": "streamlake"
+  },
+  "subquadratic": {
+    "card_version": 2,
+    "model_count": 3,
+    "name": "Subquadratic",
+    "privacy": "Policy documented",
+    "route_count": 3,
+    "route_mode": "Prepaid",
+    "slug": "subquadratic"
   },
   "telluvian": {
     "card_version": 2,
