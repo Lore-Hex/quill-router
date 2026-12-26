@@ -157,10 +157,17 @@ MODEL_REGIONS = {
 }
 
 
+def reviewed_regions(provider: str, model: str) -> frozenset[str] | None:
+    regions = MODEL_REGIONS.get((provider, model), PROVIDER_REGIONS.get(provider))
+    if regions is None and provider in {"decisionmodelsio", "decisionmodelsio-eu"}:
+        # Gateways outside GCP know only this provider's s1- names.
+        return None if model.startswith(f"{provider}/s1-") else _GCP
+    return regions
+
+
 def requires_explicit_origin(provider: str, model: str, usage_type: str) -> bool:
     return (
         provider in {"amazon-bedrock", "maple"}
         or (provider, usage_type) in CREDENTIAL_REGIONS
-        or provider in PROVIDER_REGIONS
-        or (provider, model) in MODEL_REGIONS
+        or reviewed_regions(provider, model) is not None
     )

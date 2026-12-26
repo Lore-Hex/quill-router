@@ -21,6 +21,7 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.catalog_pages import collect_text_pages
 from scripts.pricing.manifest import (
+    refresh_refused,
     set_manifest_model_canary_states,
     write_discovered_chat_manifest,
 )
@@ -453,11 +454,13 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=SUPPORTED_MODELS_URL,
         operator_hold_reasons=_OPERATOR_HOLD_REASONS,
+        # The public pages list every row as routable, tested or not.
+        untested_ids=_DISCOVERED_MANIFEST_ROWS.keys() - _LIVE_CANARY_CHECKED_MODEL_IDS,
     )
     # Public hourly refreshes intentionally do not receive production
     # Databricks credentials. Preserve the last private canary state unless
     # this process was explicitly configured to run an authenticated check.
-    if os.environ.get("DATABRICKS_TOKEN") and os.environ.get("DATABRICKS_HOST"):
+    if os.environ.get("DATABRICKS_TOKEN") and os.environ.get("DATABRICKS_HOST") and not refresh_refused(notes):
         set_manifest_model_canary_states(
             MANIFEST_PATH,
             checked_model_ids=_LIVE_CANARY_CHECKED_MODEL_IDS,

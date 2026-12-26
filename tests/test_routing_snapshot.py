@@ -501,9 +501,8 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
     helper = inspect.getsource(authorize_candidates.available_from_gateway)
     assert " ".join('''body_region or (
         "" if endpoint.provider in {"amazon-bedrock", "maple"}
-        or endpoint.provider in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER
-        or (endpoint.provider, endpoint.model_id)
-        in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL else region
+        or explicit_gateway_regions(endpoint.provider, endpoint.model_id) is not None
+        else region
     )'''.split()) in " ".join(helper.split())
     us_only = Settings(environment="test", regions="us-central1,us-east4",
                        primary_region="us-central1")
