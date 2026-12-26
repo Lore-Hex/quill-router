@@ -160,8 +160,9 @@ func parseBody(body []byte, h Headers) (Request, pyjson.Object, Pass) {
 		return Request{}, nil, passFor(ReasonUnparseable)
 	}
 	for _, field := range object {
-		if field.Key == "rampart_applied" {
-			// The control plane prices and reserves both BYOK amounts.
+		if field.Key == "rampart_applied" || field.Key == "aligned_only" {
+			// The control plane prices and reserves both BYOK amounts, and
+			// it alone knows which models the aligned-only path may serve.
 			return Request{}, nil, passFor(ReasonPricedExtra)
 		}
 	}
@@ -309,6 +310,7 @@ var declared = map[string]field{
 	"route_type":                {kind: kindStr, optional: true},
 	"inference_receipt":         {kind: kindBool, dflt: false},
 	"rampart_applied":           {kind: kindBool},
+	"aligned_only":              {kind: kindBool},
 	"additional_cost_reservation_microdollars": {kind: kindInt, dflt: json.Number("0"), bounded: true, min: 0,
 		max: 100_000_000},
 	"invocation_nonce": {kind: kindStr, optional: true, max: 64},

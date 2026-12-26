@@ -1096,6 +1096,7 @@ wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=t
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=t raw=msm00 usage=smsm00 charge=m observed=tppptp0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=t raw=msm00 usage=smsm00 charge=s observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=t raw=msm00 usage=smsm00 charge=s observed=tppptp0000ffffffffffff
+wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=t raw=msm01 usage=mmsm01 charge=m observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=t raw=msm01 usage=mmsm01 charge=s observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=t raw=msm01 usage=smsm01 charge=m observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=t raw=msm01 usage=smsm01 charge=s observed=tppptn0000ffffffffffff
@@ -2181,6 +2182,7 @@ wire=older kind=settle again=0 endpoint=first route=messages fields=mm--m---s-pp
 wire=older kind=settle again=0 endpoint=first route=messages fields=mm--m---s-ppptfpp--p-p-p---p---ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=messages fields=mm--m---s-ppptfpp--p-p-p---p-p-ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=messages fields=mm--s---m-ppptfpp--p-p-p---p---ppp------ extra=0
+wire=older kind=settle again=0 endpoint=first route=messages fields=mm--s---s-ppptfpp--p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=messages fields=mm--s---s-ppptfpp--p-p-p---p---ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=messages fields=ms--------pppffp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=messages fields=ms--------pppffp---p-p-p---p---ppp------ extra=0

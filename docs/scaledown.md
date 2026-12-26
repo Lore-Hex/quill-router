@@ -48,7 +48,8 @@ for the current customer price.
 
 The hourly refresh verifies [public pricing](https://scaledown.ai/#pricing)
 and runs a small synthetic task against each of the four endpoints. A missing
-price commitment or failed canary is not silently accepted. Native task IDs
+price commitment ends the sale at once. A live route leaves sale after three
+failed canaries in a row, as for every provider. Native task IDs
 are explicit until ScaleDown supplies a working machine-readable catalog.
 
 ScaleDown's [DPA](https://scaledown.ai/dpa) commits to no prompt/output storage,

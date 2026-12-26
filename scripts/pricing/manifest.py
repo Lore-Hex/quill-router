@@ -24,6 +24,14 @@ from trusted_router.provider_manifest_policy import (
     request_billed_transcription_price_is_valid,
 )
 
+# A live route leaves sale only after this many refreshes in a row in which its
+# test request failed. Providers have slow moments all the time: of 80 NVIDIA
+# routes one failed test took off sale in eight days, half passed the next hour.
+CANARY_FAILURES_BEFORE_HOLD = 3
+CANARY_FAILED_REASON = "provider-canary-failed"
+# How many refreshes in a row a live row has failed so far; absent when none.
+CANARY_FAILURES_FIELD = "canary_failures"
+
 
 def guard_fixed_output_prices(
     manifest_path: Path,
@@ -260,12 +268,16 @@ def write_discovered_chat_manifest(
     confirmed_disabled_ids: Collection[str] = (),
     qualified_fixed_image_prices: dict[str, dict[str, int]] | None = None,
     prepare_rows: Callable[[list[Any]], None] | None = None,
+    untested_ids: Collection[str] = (),
 ) -> list[str]:
     """Rebuild a chat-provider manifest from a fresh provider catalog.
 
     Discovery modules own model normalization. This shared writer owns the
     safety behavior: preserve annotations, never publish an unpriced route,
     tombstone only after repeated fresh misses, and block mass pruning.
+
+    A discovered row with ``routable`` true passed its test, unless
+    ``untested_ids`` names it: that lifts no hold for a failed test.
     """
 
     if manifest_path.exists():
@@ -316,6 +328,10 @@ def write_discovered_chat_manifest(
             # after the adapter sets routable=true.
             row.pop("routable_reason", None)
             row.pop("unresolved_since", None)
+            if model_id not in untested_ids:
+                row.pop(CANARY_FAILURES_FIELD, None)
+            elif existing is not None and existing.get("routable_reason") == CANARY_FAILED_REASON:
+                row.update(routable=False, routable_reason=CANARY_FAILED_REASON)
 
         price = result.prices.get(model_id)
         if price is not None:
@@ -382,8 +398,13 @@ def write_discovered_chat_manifest(
     # operator safety hold. Apply these at the final manifest boundary so a
     # delist/relist cycle cannot accidentally publish a held route.
     _apply_operator_holds(rebuilt, operator_hold_reasons)
+    # The guard counts the routes that really leave sale. This writer states each
+    # test's outcome; the refresh then keeps the routes with too few failures.
+    leaving = [dict(row) if isinstance(row, dict) else row for row in rebuilt]
+    proven = proven_canary_holds(rows, rebuilt, hold_now=result.broken_promises)
+    keep_routes_until_repeated_failure(rows, leaving, hold_now=result.broken_promises)
     guarded = guard_manifest_prune(
-        rows, rebuilt, provider_slug=result.slug, confirmed_disabled_ids=confirmed_disabled_ids,
+        rows, leaving, provider_slug=result.slug, confirmed_disabled_ids={*confirmed_disabled_ids, *proven},
     )
     operator_hold_only = False
     operator_hold_changes = 0
@@ -461,6 +482,101 @@ def _apply_operator_holds(
     return changes
 
 
+def _canary_failures(row: dict[str, Any]) -> int:
+    count = row.get(CANARY_FAILURES_FIELD)
+    return count if type(count) is int and count > 0 else 0
+
+
+def refresh_refused(notes: Collection[str]) -> bool:
+    """Whether write_discovered_chat_manifest kept the old rows. They then say
+    nothing about this refresh's tests, so no test state belongs on them."""
+    return any(note.endswith("(mass-prune guard)") for note in notes)
+
+
+def _has_price(row: dict[str, Any]) -> bool:
+    tiers = row.get("price_tiers") or [row]
+    if isinstance(tiers, list) and all(isinstance(tier, dict) for tier in tiers):
+        prices = [tier.get(field) for tier in tiers for field in ("input_token_price_per_m", "output_token_price_per_m")]
+        if all(type(price) is int and price >= 0 for price in prices) and any(prices):
+            return True
+    fixed = row.get("fixed_output_price_microdollars")
+    if isinstance(fixed, dict) and fixed and all(type(price) is int and price > 0 for price in fixed.values()):
+        return True
+    return request_billed_speech_price_is_valid(row) or request_billed_transcription_price_is_valid(row)
+
+
+def _same_priced_offer(old: dict[str, Any], row: dict[str, Any]) -> bool:
+    """Whether the tests of the committed row were of what the new row sells."""
+    return _has_price(row) and all(old.get(field) == row.get(field) for field in ("upstream_id", "retirement_at"))
+
+
+def _failed_live_routes(before: list[Any], after: list[Any]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """The committed and the new row of each route on sale whose test failed now."""
+    live = {
+        row["id"]: row for row in before
+        if isinstance(row, dict) and isinstance(row.get("id"), str) and row.get("routable") is not False
+    }
+    return [
+        (live[row["id"]], row) for row in after
+        if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] in live
+        and row.get("routable") is False and row.get("routable_reason") == CANARY_FAILED_REASON
+    ]
+
+
+def proven_canary_holds(
+    before: list[Any], after: list[Any], *, hold_now: Collection[str] = (),
+) -> frozenset[str]:
+    """The models whose own test requests are reason enough to end their sale,
+    also for the mass-prune guard: CANARY_FAILURES_BEFORE_HOLD failures in a
+    row, or a broken promise (``hold_now``). The guard is there for a page or a
+    parser that breaks in one refresh. The refresh tests with the gateways' own
+    keys, so requests that keep failing here fail for customers too."""
+    return frozenset(
+        row["id"] for old, row in _failed_live_routes(before, after)
+        if row["id"] in hold_now
+        or (_canary_failures(old) + 1 >= CANARY_FAILURES_BEFORE_HOLD and _same_priced_offer(old, row))
+    )
+
+
+def keep_routes_until_repeated_failure(
+    before: list[Any], after: list[Any], *, hold_now: Collection[str] = (),
+) -> dict[str, int]:
+    """Undo in ``after`` each hold that rests on fewer than
+    CANARY_FAILURES_BEFORE_HOLD failed tests in a row. Returns the models kept
+    on sale this way, each with its failures so far.
+
+    ``before`` is the committed manifest and ``after`` what this refresh wrote.
+    Only a route that was live can be kept: a new, returning or held one still
+    has to pass a test first. So does one whose upstream model or retirement
+    changed, because the tests it passed were of another offer, and no route is
+    on sale without a price. ``hold_now`` names the models whose test showed a
+    broken promise, such as an answer from the wrong region: those are held at
+    once.
+
+    Only a passed test starts the count over (write_discovered_chat_manifest
+    and the set_*_canary_state functions do that). A refresh that does not test
+    a route leaves its count alone.
+    """
+    proven = proven_canary_holds(before, after, hold_now=hold_now)
+    kept = {}
+    for old, row in _failed_live_routes(before, after):
+        if row["id"] in proven or not _same_priced_offer(old, row):
+            continue
+        for field in ("routable", "routable_reason"):
+            row.pop(field, None)
+            if field in old:
+                row[field] = old[field]
+        row[CANARY_FAILURES_FIELD] = kept[row["id"]] = _canary_failures(old) + 1
+    for row in after:
+        if not isinstance(row, dict):
+            continue
+        # Settlement prices are for calls still open when a route leaves sale.
+        # Left on a live row, an old one makes the next hold look like a price
+        # spike, which undoes the hold.
+        row.pop(CANARY_FAILURES_FIELD if row.get("routable") is False else "settlement_prices", None)
+    return kept
+
+
 def models_requiring_canary(
     manifest_path: Path,
     discovered_model_ids: Collection[str],
@@ -526,10 +642,13 @@ def routable_models_to_recheck(
     ``models_requiring_canary`` never rechecks a route that already passed,
     so a route that passes once stays routable until an operator acts. A
     provider whose live routes are flaky opts in by also canarying this set;
-    a failure then holds the route with the ordinary canary-failed reason and
-    the next passing canary lifts it. When more routes are live than
-    ``limit``, the window rotates each hour over a stable hash order, so every
-    live route is rechecked within ``ceil(live / limit)`` hourly refreshes.
+    CANARY_FAILURES_BEFORE_HOLD failures in a row then hold the route with the
+    ordinary canary-failed reason and the next passing canary lifts it. When
+    more routes are live than ``limit``, the window rotates each hour over a
+    stable hash order, so every live route is rechecked within
+    ``ceil(live / limit)`` hourly refreshes. A live route with a failure on
+    record is checked in every refresh, whatever the window and the limit, so
+    its failures are counted in a row.
     """
 
     if limit <= 0 or not manifest_path.exists():
@@ -555,9 +674,10 @@ def routable_models_to_recheck(
     )
     if len(live) <= limit:
         return frozenset(live)
+    failing = {row["id"] for row in rows if isinstance(row, dict) and row.get("id") in live and _canary_failures(row)}
     hour = int((now or datetime.now(UTC)).timestamp() // 3600)
     start = (hour * limit) % len(live)
-    return frozenset((live + live)[start : start + limit])
+    return frozenset((live + live)[start : start + limit]) | failing
 
 
 def apply_canary_results(
@@ -600,6 +720,7 @@ def set_manifest_canary_state(
         if not isinstance(row, dict):
             continue
         if healthy:
+            row.pop(CANARY_FAILURES_FIELD, None)
             if row.get("routable_reason") == failure_reason:
                 row.pop("routable", None)
                 row.pop("routable_reason", None)
@@ -652,6 +773,7 @@ def set_manifest_model_canary_states(
             continue
         existing_reason = row.get("routable_reason")
         if row["id"] in healthy:
+            row.pop(CANARY_FAILURES_FIELD, None)
             if existing_reason == failure_reason:
                 row.pop("routable", None)
                 row.pop("routable_reason", None)

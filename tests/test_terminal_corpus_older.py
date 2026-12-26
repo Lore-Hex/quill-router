@@ -176,6 +176,7 @@ _PINNED_NAMED_EXAMPLE_KINDS: dict[str, str] = {
     "named:hosted_surcharge:responses_web_search_planner:fail_over_reservation": "settle",
     "named:hosted_surcharge:chat_web_search_planner:ok": "settle",
     "named:hosted_surcharge:chat_web_search_planner:fail_byok": "settle",
+    "named:hosted_surcharge:messages:ok": "settle",
     "named:hosted_surcharge:images:ok": "settle",
     "named:hosted_surcharge:images:fail_over_reservation": "settle",
     "named:hosted_surcharge:unsupported_route:fail": "settle",
@@ -4320,6 +4321,14 @@ def test_named_examples_reach_branches_and_observable_boundaries(
         hit_arms=("additional_cost.byok_refused_400",),
     )
     _assert_rejection_companion("named:hosted_surcharge:chat_web_search_planner:ok", "named:hosted_surcharge:chat_web_search_planner:fail_byok", expected_usage_type="BYOK", expected_reservation=5_000, diff_keys=set())
+    _expect_named(
+        "named:hosted_surcharge:messages:ok",
+        body_items={"route_type": "messages", "actual_input_tokens": 100, "actual_output_tokens": 50, "additional_cost_microdollars": 5_000},
+        endpoint_id=luna,
+        outcome_kind="finalized_settle",
+        charge=5_084,
+        hit_arms=("additional_cost.added",),
+    )
     _expect_named(
         "named:hosted_surcharge:images:ok",
         body_items={"route_type": "images", "additional_cost_microdollars": 5_000},
