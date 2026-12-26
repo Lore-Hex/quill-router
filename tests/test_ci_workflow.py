@@ -143,9 +143,7 @@ def test_ci_runs_python_suite_once_with_coverage() -> None:
 
     # Still one full coverage pass, sharded, and split between the `test`
     # shards and the heavy lane, which run disjoint files (each test once:
-    # test_the_heavy_lane_and_the_shards_partition_the_suite). The focused P5
-    # pass checks live-object budgets that cannot safely collect in a
-    # mixed-suite worker.
+    # test_the_heavy_lane_and_the_shards_partition_the_suite).
     assert "-n 4 --dist loadgroup" in workflow
     assert "--cov=trusted_router" in workflow
     jobs = yaml.safe_load(workflow)["jobs"]
@@ -153,7 +151,7 @@ def test_ci_runs_python_suite_once_with_coverage() -> None:
                      for name, job in jobs.items() if name != "spanner-emulator"}
     assert {name for name, text in full_commands.items() if "--cov=trusted_router" in text} == {"test", "test-heavy"}
     assert all(text.count("--cov=trusted_router") <= 1 for text in full_commands.values())
-    assert workflow.count("--cov=trusted_router") == 3
+    assert workflow.count("--cov=trusted_router") == 2
 
     # The shards collect coverage with NO threshold: each sees only its own
     # slice, so a per-shard floor would fail on a suite that covers far more.
@@ -418,14 +416,14 @@ def test_native_spanner_job_runs_both_focused_server_gates() -> None:
     assert job["services"]["spanner"]["image"] == "gcr.io/cloud-spanner-emulator/emulator@sha256:c6f3402f2599684f295a0fdefb6fbbbfb18a0e43e309ff5456ccb452a4570a79"
     assert "bigtable" not in job["services"]
     steps = [step for step in job["steps"] if "uv run pytest" in step.get("run", "")]
-    assert len(steps) == 3
+    assert len(steps) == 2
     parts = job["strategy"]["matrix"]["part"]
     shards = [part for part in parts if part.startswith("conformance-")]
-    # Each part runs exactly one of the three, and no part runs none.
-    assert job["strategy"] == {"fail-fast": False, "matrix": {"part": [*shards, "acceptance", "budgets"]}}
+    # Each part runs exactly one of the two, and no part runs none.
+    assert job["strategy"] == {"fail-fast": False, "matrix": {"part": [*shards, "acceptance"]}}
     assert shards == [f"conformance-{n}" for n in range(1, int(job["env"]["CONFORMANCE_SHARDS"]) + 1)]
     assert [step["if"] for step in steps] == [
-        "startsWith(matrix.part, 'conformance-')", "matrix.part == 'acceptance'", "matrix.part == 'budgets'"]
+        "startsWith(matrix.part, 'conformance-')", "matrix.part == 'acceptance'"]
     assert "-k spanner-emulator" in steps[0]["run"] and steps[0]["run"].split()[-1] == "${SHARD_FILES}"
     choose = next(step for step in job["steps"] if "SHARD_FILES=" in step.get("run", ""))
     assert choose["if"] == steps[0]["if"] and choose["run"].startswith("set -euo pipefail\n")
@@ -636,24 +634,6 @@ def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
         other_env = other.get("env", {})
         assert "SPANNER_EMULATOR_HOST" not in other_env, name
         assert "TR_CONFORMANCE_EMULATOR_SCHEMA" not in other_env, name
-
-
-def test_p5_object_budgets_run_in_a_fresh_package_only_session() -> None:
-
-    from tests.shadow_v2_gate_cache import PACKAGE_MODULES
-
-    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
-    step = next(step for step in jobs["spanner-emulator"]["steps"]
-                if step.get("name") == "P5 package object budgets")
-    assert shlex.split(step["run"]) == [
-        "uv", "run", "pytest", "-q", "tests/test_async_settle_shadow_v2_gate*.py",
-        "-m", "not proof_oracle", "-n", "2",
-        "--cov=trusted_router", "--cov-report=", "--cov-fail-under=0",
-    ]
-    assert {path.name for path in ROOT.glob("tests/test_async_settle_shadow_v2_gate*.py")} == PACKAGE_MODULES
-    assert step["if"] == "matrix.part == 'budgets'"
-    assert step["timeout-minutes"] == 22
-    assert "continue-on-error" not in step
 
 
 def test_provider_health_is_monitored_separately_from_release_correctness() -> None:
@@ -1619,10 +1599,13 @@ def _assert_ci_job_collects_terminal_corpus(
 
         @pytest.hookimpl(tryfirst=True)
         def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
-            self.before_hooks = [item.nodeid for item in items]
+            self.before_hooks = [item.nodeid for item in items if item.nodeid.split("::", 1)[0] in expected_rels]
 
         def pytest_deselected(self, items: list[pytest.Item]) -> None:
-            self.deselected.extend(item.nodeid for item in items)
+            # A selection may name other files too, and pytest collects a file
+            # given by name whatever pytest_ignore_collect says: the proof
+            # oracle's own cases, say, which have a job of their own.
+            self.deselected.extend(item.nodeid for item in items if item.nodeid.split("::", 1)[0] in expected_rels)
 
         def pytest_collection_finish(self, session: pytest.Session) -> None:
             self.after_hooks = [item.nodeid for item in session.items]

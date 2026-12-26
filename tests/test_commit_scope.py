@@ -350,7 +350,7 @@ def provider_price_microdollars(provider_slug, model_id, *, at=None):
         return 3
 '''
 
-ORACLE_FILE, GATE_FILE = "tests/test_async_settle_proof_oracle.py", "tests/test_async_settle_shadow_v2_gate_window.py"
+ORACLE_FILE = "tests/test_async_settle_proof_oracle.py"
 
 
 def write(root: Path, files: dict[str, str]) -> None:
@@ -373,8 +373,8 @@ def tree(tmp_path: Path) -> Path:
         "tests/harness_helper.py": "from tests.fakes import store\n",
         "tests/fakes/__init__.py": "",
         "tests/fakes/store.py": "",
-        ORACLE_FILE: "from tests.oracle_helper import CASES\nfrom . import relative_helper\n",
-        GATE_FILE: "import importlib\nNAMES = ('tests.string_named',)\n",
+        ORACLE_FILE: ("import importlib\nfrom tests.oracle_helper import CASES\nfrom . import relative_helper\n"
+                      "NAMES = ('tests.string_named',)\n"),
         "tests/oracle_helper.py": "from scripts.oracle_tool import run\nfrom tests.removed_module import x\n",
         "tests/relative_helper.py": "",
         "tests/string_named.py": "",
@@ -565,7 +565,7 @@ def test_the_model_checks_skip_what_the_manifest_does_not_name(tree: Path, path:
     "src/trusted_router/main.py", "src/trusted_router/storage_gcp_settle_outbox.py",
     "src/trusted_router/templates/x.html",
     "src/sibling_package/module.py", "src/README.md", "pytest.ini", "tox.ini", "setup.cfg",
-    ORACLE_FILE, GATE_FILE, "tests/conftest.py", "tests/harness_helper.py", "tests/fakes/store.py",
+    ORACLE_FILE, "tests/conftest.py", "tests/harness_helper.py", "tests/fakes/store.py",
     "tests/fakes/__init__.py", "tests/__init__.py", "tests/oracle_helper.py", "tests/relative_helper.py",
     "tests/string_named.py", "scripts/oracle_tool.py", "tests/removed_module.py",
     "tests/fakes/frozen_main/BASE", "tests/fixtures/async_settlement/billing_v1.json",
@@ -865,8 +865,7 @@ def test_the_oracle_closure_reaches_what_its_tests_import() -> None:
     for path in ("tests/test_billing_snapshot.py", "tests/test_async_settle_handler.py",
                  "tests/test_async_settle_proof.py", "tests/fakes/frozen_package.py", "tests/fakes/spanner.py",
                  "tests/settle_drain_trace.py", "tests/test_async_settle_ticket.py", "tests/proof_oracle_ci.py",
-                 "tests/catalog_vehicles.py", "tests/lifecycle_freeze.py",
-                 "tests/test_async_settle_shadow_v2_gate_loading.py", "tests/__init__.py"):
+                 "tests/catalog_vehicles.py", "tests/lifecycle_freeze.py", "tests/__init__.py"):
         assert path in closure, path
     assert "tests/test_ci_workflow.py" not in closure
 
@@ -1277,9 +1276,7 @@ def test_the_real_heavy_closure_reaches_what_the_lane_imports_and_reads() -> Non
     closure = heavy_closure(ROOT)
     assert set(HEAVY_TESTS) <= closure
     for path in ("tests/conftest.py", "tests/test_async_settle_handler.py", "tests/test_billing_snapshot.py",
-                 "tests/shadow_v2_gate_fixture_generator.py", "tests/shadow_v2_import_guard.py",
-                 "scripts/async_settle/shadow_report.py", "tests/test_resold_claude_cache_accounting.py",
-                 "tests/fixtures/async_settlement/p4a_lifecycle_recorder.py"):
+                 "tests/fakes/frozen_package.py", "tests/test_resold_claude_cache_accounting.py"):
         assert path in closure, path
     assert all(heavy_covers(path, closure) for path in ("src/trusted_router/main.py", ".test_durations",
                                                          "tests/fixtures/async_settlement/billing_v1.json"))

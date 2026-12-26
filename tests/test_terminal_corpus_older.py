@@ -1868,7 +1868,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._partner_billing_mode_or_error", gateway._partner_billing_mode_or_error, _GW, "_partner_billing_mode_or_error", "30b13eb09a0e9484"),
     ("gateway._native_batch_cost_or_error", gateway._native_batch_cost_or_error, _GW, "_native_batch_cost_or_error", "a9f233a3a487ad57"),
     ("gateway._require_native_batch_route_binding", gateway._require_native_batch_route_binding, _GW, "_require_native_batch_route_binding", "4efb528d4f2fd0ea"),
-    ("gateway._settled_replay_response", gateway._settled_replay_response, _GW, "_settled_replay_response", "0edb404ae71a64c1"),
+    ("gateway._settled_replay_response", gateway._settled_replay_response, _GW, "_settled_replay_response", "6894478d0eef3eb9"),
     ("gateway._settle_body_with_safe_attribution", gateway._settle_body_with_safe_attribution, _GW, "_settle_body_with_safe_attribution", "d59e9e08900de0f0"),
     ("gateway._settle_body_with_safe_client_context", gateway._settle_body_with_safe_client_context, _GW, "_settle_body_with_safe_client_context", "cdd361d5497a7184"),
     ("gateway._settle_repair_metadata", gateway._settle_repair_metadata, _GW, "_settle_repair_metadata", "8aa4ac1a16a1d47d"),
@@ -1895,11 +1895,11 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
 )
 
 _PINNED_GATEWAY_REGION_FINGERPRINTS: tuple[tuple[str, str, str, str], ...] = (
-    ("gateway.replay_tags_and_attribution", "zero_reap_pending = authorization.settled", "settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)", "be0eef96ea097007"),
+    ("gateway.replay_tags_and_attribution", "zero_reap_pending = authorization.settled", "settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)", "6866141a11c9320a"),
     ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "c46b9439fb127c1e"),
-    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "83de38da8f9b6081"),
+    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "9121fddf9ae29a31"),
     ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "a00acdfeeddcc006"),
-    ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "a8805088fd240e24"),
+    ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "075e2a260fc50268"),
     ("gateway.routing_observation", "if success and (not held_route) and (body.route_type in ", "if success and (not held_route) and (body.route_type in ", "3b347d976349adbf"),
 )
 
@@ -1993,7 +1993,7 @@ _DECISION_INVENTORY: tuple[DecisionArm, ...] = (
     DecisionArm("selection.unauthorized_400_raise", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise api_error(400, 'selected endpoint was not authorized for this gateway request'", "rejection_http", "invalid_rep", "invalid:endpoint", expected_http_status=400, expected_error_substring="selected endpoint was not authorized"),
     DecisionArm("selection.missing_in_catalog_503", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)", "rejection_http", "catalog_change", "catalog_change:missing_endpoint", parent_expr="if selected_endpoint is None and missing_here is not None:", expected_http_status=503, expected_error_substring="temporarily unavailable"),
     # Replay, tags, attribution, client context
-    DecisionArm("replay.already_settled", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Return, "return _settled_replay_response(authorization, body=body, settings=settings)", "replay", "word", "word:again:1", parent_expr="if authorization.settled and (not zero_reap_pending):"),
+    DecisionArm("replay.already_settled", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Return, "return _settled_replay_response(authorization)", "replay", "word", "word:again:1", parent_expr="if authorization.settled and (not zero_reap_pending):"),
     DecisionArm("tags.invalid_ignored", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.ExceptHandler, "except InvalidTags as exc:", "successful_record", "invalid_rep", "invalid:tags"),
     DecisionArm("attribution.invalid_dropped", _GW, _ATTR_FN, "_settle_body_with_safe_attribution", ast.For, "for key in attribution_keys:", "successful_record", "invalid_rep", "invalid:http_referer", parent_expr="except InvalidAttribution as exc:", behavioral_check=lambda o: o.finalization is not None and o.finalization.generation is not None and o.finalization.generation.user is None),
     DecisionArm("attribution.valid_retained", _GW, _ATTR_FN, "_settle_body_with_safe_attribution", ast.Call, "settle_body.update(attribution.body_fields())", "successful_record", "single", "single:user:p", behavioral_check=lambda o: o.finalization is not None and o.finalization.generation is not None and o.finalization.generation.user == "user-1"),

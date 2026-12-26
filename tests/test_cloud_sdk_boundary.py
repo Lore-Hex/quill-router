@@ -41,19 +41,11 @@ ALLOWED = {
     "storage_gcp_async_admission.py",
     # Native Spanner atomic async-intent enqueue and reservation admission fence.
     "storage_gcp_async_settle.py",
-    # Bounded native Spanner evidence adapter; no money-writing APIs.
-    "storage_gcp_async_settle_shadow.py",
     "storage_gcp_batch_dml.py",
     # Builds the SDK's own Spanner transport around a failover channel.
     "storage_gcp_channel_failover.py",
     "storage_gcp_google_ads.py",
     "storage_gcp_io.py",
-    # Opt-in v2 owns a separate native client, metadata adapter and GCS attachment transport.
-    # Read-only, bounded native export adapter; no money APIs.
-    "storage_gcp_shadow_v2_export.py",
-    "storage_gcp_shadow_io.py",
-    "storage_gcp_shadow_observation.py",
-    "storage_gcp_shadow_attachments.py",
     "storage_gcp_settle_outbox.py",
     # The same store's table of the checks that follow a marked settle; a read by
     # key needs the SDK's KeySet.

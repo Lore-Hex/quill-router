@@ -2218,7 +2218,7 @@ Go on to step 14 (`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
 `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`) only once
 `comparison_day.py --of edge_heartbeat` has exited 0 for such a window (its end
 as `--end`), with nothing paged in it (section 4.6) and none of its latencies
-passed.
+passed ("Answering heartbeats").
 
 ## Turning the edge policy and the decide shadow on
 
@@ -3182,7 +3182,9 @@ and in this order:
    way back of its own section. Nor does it start with `TR_FASTPATH_EDGE_SETTLES`
    off and `TR_FASTPATH_EDGE_SETTLE_PERCENT` other than `0`, or a workspace in
    `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`: step 11 is stopped before that ("To stop"
-   in "Answering settles"). Then set `TR_FASTPATH_MARKED_SETTLES` to false
+   in "Answering settles"), as step 14 is before the third goes off
+   (`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT`, `TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES`;
+   "To stop" in "Answering heartbeats"). Then set `TR_FASTPATH_MARKED_SETTLES` to false
    in `scripts/deploy/rollout.sh`, and in the two tests that hold it there
    (`test_the_deployed_marks_are_ones_the_settings_start_with` in
    `tests/test_fastpath_lists.py` and
@@ -4691,7 +4693,11 @@ before `f2d71bb2e` refuses both the second-mark policy members and
 4. Set `TR_FASTPATH_MARKED_HEARTBEATS=false` and, since a router does not
    start with it on without the marks, `TR_FASTPATH_EDGE_HEARTBEATS=false`
    (the heartbeat route at weight `0` first, by "Raising the heartbeat route
-   weight") in `scripts/deploy/rollout.sh`, together with the tests that hold
+   weight"; nor does it start with that off and
+   `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` other than `0`, or a workspace in
+   `TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES`, so step 14 is stopped before it, "To
+   stop" in "Answering heartbeats") in `scripts/deploy/rollout.sh`, together with
+   the tests that hold
    them
    (`test_the_deployed_marks_are_ones_the_settings_start_with` in
    `tests/test_fastpath_lists.py` and
@@ -4732,6 +4738,128 @@ before `f2d71bb2e` refuses both the second-mark policy members and
    12, or a Go node pin below `f2d71bb2e` (following step 10's settle route and
    `TR_FASTPATH_EDGE_SETTLES` rollback order too, and never pinning any Go node
    below `6cca24c2e` once `lease_id` has been written).
+
+## Answering heartbeats
+
+Step 14 of `docs/design/fast-admission-terminals.md` (sections 5.2 and 8): for
+the workspaces that the edge policy names, the edge answers a second-marked
+heartbeat once it has checked and priced it and the lease's owner has given its
+verdict, and Python never sees it. Whose heartbeats those are is
+`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
+`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT`, in `scripts/deploy/rollout.sh` beside
+`TR_FASTPATH_EDGE_HEARTBEATS`.
+
+A heartbeat that the edge asks the owner about and gets nothing to answer with
+(`asked.<reason>`) goes on to Python, which asks the owner itself, as it does for
+every one that the edge passes: the owner takes the same heartbeat twice as once.
+One stream in a hundred of those whose heartbeats the edge would answer is
+Python's at every size, and is compared as in step 13; so is every second-marked
+stream of a workspace that the edge does not answer yet.
+
+**Before the first size**, all of these hold:
+
+1. The corpus, the calendar and the faults have passed on the releases that run
+   (section 8.1 of the design), and each heartbeat verdict that production
+   counted has its case, by the rule of "Answering settles" for a shape.
+2. Step 12's last size, every workspace, is closed off ("Marking heartbeats").
+3. What the last two paragraphs of "Raising the heartbeat route weight", step 5,
+   ask, of a window on the releases that still run. The route is still at weight
+   `100`.
+4. No router withholds the answers. A router that is read-only, or whose limit of
+   a request's body or of the time to read one is not the edge's own, publishes a
+   policy that names nobody (`edge_heartbeats` in
+   `src/trusted_router/services/edge_policy_publisher.py`), and the edge would
+   answer in turns with whichever policy came last.
+
+   ```bash
+   (set -o pipefail
+   for region in us-central1 us-east4 europe-west4 southamerica-east1; do
+     rev=$(gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy \
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
+     said=$(gcloud run revisions describe "$rev" --region="$region" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; env=json.load(sys.stdin)["spec"]["containers"][0]["env"]; print([[v.get("value", v.get("valueFrom")) for v in env if v["name"].upper() == n] for n in ("TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "TR_FASTPATH_EDGE_HEARTBEATS", "TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES", "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT")])') || exit 1
+     echo "$region $rev $said"
+   done) || exit 1
+   ```
+
+   It exits 0, and each of the four regions prints
+   `[[], [], [], ['true'], [], []]`. After a size's deploy, the last is the
+   size's percent, as `['10']`, and the others are as they were. A setting that is
+   read from a secret, or is there twice, is to be taken out first.
+
+**Then the sizes**: a tenth (`10`), and then all (`100`), with a half (`50`)
+between them when the tenth has too few, each by a change of
+`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`, where the
+first size adds it, and of the test that holds it (`tests/test_fastpath_lists.py`),
+and its deploy to every region. No size is one workspace by name, since this file
+and that one are public. Each has a window of its own, four hours or more of the
+standing comparison (section 8.1 of the design), and no size begins before the
+window of the one before it is closed off. When a size starts and may end, S and
+E, and what a tenth with too few is, are as "Answering settles" has them.
+
+**While a size runs**, look at it each hour, and stop (below) at once when any of
+these is so:
+
+- a `fastpath.heartbeat_differs` line, which pages (`fastpath-alerts.md`). It
+  blocks the next size, and the size's window begins again, with a new S, once
+  its cause is mended on every node and router;
+- a page of a policy whose name begins `TR Fast path`, or of `TR Gateway:
+  billing path 5xx`;
+- a page that section 4.6 of the design names, or one of those in the list
+  "While any stream is second-marked" of "Marking heartbeats";
+- a node that is not `HEALTHY` in `tr-fastpath-edge-backend` when nobody is
+  replacing it.
+
+**A size is closed off** a quarter of an hour or more after E:
+
+1. Take `heartbeats.log`, `heartbeat_passes.log`, `heartbeat_nodes.txt` and
+   `heartbeat_served.txt` by the reads of `$HOME/.tr-heartbeat-weight/steps.md`
+   ("Raising the heartbeat route weight", step 5), with this window's times, and
+   hold each to its limit as there.
+
+2. Read them as a size:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of edge_heartbeat --size \
+     --start 2026-12-30T14:00:00Z --end 2026-12-30T18:00:00Z \
+     --served heartbeat_served.txt --passes heartbeat_passes.log heartbeats.log
+   ```
+
+   with S and E in place of the times, and with `--tenth` for a tenth with too few
+   alone. It exits 0 only if every heartbeat that arrived has its end and every
+   node reported, as in step 13; none differs, failed or hit `passed.no_rules`,
+   and no owner gave a verdict that is not as the rules have it (`asked.accepted`,
+   `asked.stale`, `asked.rejected`, `asked.invalid`); the edge answered a thousand
+   or more by their owner's verdict (`served`), which leaves out what it refused
+   by itself; and ten or more of the hundredth were compared
+   (`held_back_compared`). A process whose totals stop without `last=1` is
+   explained as in step 13.
+3. In what it printed, the `asked.<reason>` ends and `unwritten` together are no
+   more than one in a hundred of the `answered.<reason>` ends. More is no wrong
+   answer: Python gave the first theirs, and the second's caller had gone. But the
+   edge is not doing what the step is for: find out why before the next size.
+4. All of the list "While any stream is second-marked" held in the window, with
+   its latencies read by step 4 of "Closing off a heartbeat gate day, or a size"
+   for this S and E. Its `comparison_day.py --of heartbeat --size` is of step 12's
+   sizes, and is not read again.
+
+**A deploy that ended on the way** is undone as in "Answering settles", with the
+heartbeat route in the place of the settle route.
+
+**To stop**, set `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` to `0`, in
+`scripts/deploy/rollout.sh` and where `tests/test_fastpath_lists.py` has the size,
+both in one change, since CI refuses the one without the other, and deploy every
+region, until the look at the routers above prints
+`[[], [], [], ['true'], [], ['0']]` of each. A deploy whose billing gate rolls it
+back, since the edge itself answers with a 5xx, is no stop: then the heartbeat
+route goes to weight `0` first ("6. The way back" in
+`$HOME/.tr-heartbeat-weight/steps.md`, step 2). A stop is never the size before:
+the workspaces of that one would still be answered by the edge. Python answers
+every heartbeat that arrives once every node has installed a policy from after
+the last region's deploy, or, for a node that does not say so, two minutes after
+that deploy. Nothing else moves: a stream keeps its marks, and its next heartbeat
+goes through Python to the same owner. The marks stay on: they stop only for a
+fault of theirs ("Stopping heartbeat marks, and going back").
 
 ## Holds: the backfill, the arm, the pause and rolling back below them
 

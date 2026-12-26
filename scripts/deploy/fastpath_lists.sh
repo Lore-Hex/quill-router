@@ -23,9 +23,8 @@ TR_FASTPATH_PILOT_WORKSPACES=""
 # probes' workspaces (section 4(c)): the Stage D probe's and the synthetic
 # monitor's, in that order. The async settle pilot's probe workspace was the
 # third until 2026-12-25: its probe stopped on 2026-11-30, and it is a test
-# workspace now, on the include list below. A shadow canary that names it in
-# TR_ASYNC_SETTLE_SHADOW_WORKSPACES again takes it off the fast path by that
-# alone (section 4(c)).
+# workspace now, on the include list below. That probe's code was removed the
+# same day.
 # A probe's key moves to another workspace only after that one is named here too,
 # on every serving revision of every router, and two minutes after the last of
 # them: an edge keeps the policy it has until it expires by the edge's own clock,
