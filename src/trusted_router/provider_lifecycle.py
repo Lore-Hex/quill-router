@@ -229,6 +229,9 @@ NOVEMBER_26_DELISTED_RETIREMENT_AT = datetime(2026, 11, 26, 5, 0, tzinfo=UTC)
 # offline on 2026-11-16; the international release notes carry no such entry
 # and its model page still listed the model. Stop at the first refusal.
 SILICONFLOW_STEP_35_FLASH_RETIREMENT_AT = datetime(2026, 11, 29, 4, 24, tzinfo=UTC)
+# SiliconFlow's Dec 21 notice gives Dec 31 only. Midnight UTC is our
+# conservative assumption, not a provider-specified time.
+SILICONFLOW_FLASH_1017_RETIREMENT_AT = datetime(2026, 12, 31, tzinfo=UTC)
 # 2026-10-30 10:00 PDT: Crusoe redirects four serverless models to replacements.
 CRUSOE_OCTOBER_30_RETIREMENT_AT = datetime(2026, 10, 30, 17, 0, tzinfo=UTC)
 TELNYX_NOVEMBER_2_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
@@ -660,6 +663,13 @@ _RETIREMENTS = (
         model_ids=frozenset({"stepfun-ai/step-3.5-flash"}),
         upstream_ids=frozenset({"stepfun-ai/Step-3.5-Flash"}),
         effective_at=SILICONFLOW_STEP_35_FLASH_RETIREMENT_AT,
+    ),
+    _Retirement(
+        provider="siliconflow",
+        model_ids=frozenset({"deepseek/deepseek-v4.1-flash-1017"}),
+        upstream_ids=frozenset({"deepseek-ai/DeepSeek-V4.1-Flash-1017"}),
+        effective_at=SILICONFLOW_FLASH_1017_RETIREMENT_AT,
+        replacement_model_ids=("deepseek/deepseek-v4.1-flash-1214",),
     ),
     _Retirement(
         provider="streamlake",
