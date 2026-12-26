@@ -613,10 +613,10 @@
   },
   "mistral": {
     "card_version": 2,
-    "model_count": 17,
+    "model_count": 19,
     "name": "Mistral",
     "privacy": "Policy documented",
-    "route_count": 29,
+    "route_count": 33,
     "route_mode": "Prepaid + BYOK",
     "slug": "mistral"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
