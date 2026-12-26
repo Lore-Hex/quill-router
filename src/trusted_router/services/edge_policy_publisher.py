@@ -286,6 +286,7 @@ def settings_facts(
             **edge_leased(settings),
             **({"decide_route": True}
                if settings.fastpath_edge_hosted_decide in ("shadow", "on") and settings.async_settle_decide_route else {}),
+            **({"image_input": True} if settings.async_settle_image_input else {}),
         },
         # Optional, published only when not off (docs/design/
         # fast-admission-e2-key-windows.md section 5): the default body stays
