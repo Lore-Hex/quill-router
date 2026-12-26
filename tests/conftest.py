@@ -73,7 +73,7 @@ from tests.fortanix_live import fortanix_route_live  # noqa: F401 - shared fixtu
 # The day a test settles in does not end while it runs.
 from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 
-# `from trusted_router.storage_models import utcnow` keeps the clock it finds. A module
+# `from trusted_router.storage_models import utcnow` (or `spend_windows`) keeps the clock it finds. A module
 # that a test is the first to load while it has that clock stopped keeps the stopped
 # one, for every test after it in the process. So all that do this are loaded now, with
 # the real one (tests/test_clock_is_bound_first.py).
@@ -83,6 +83,7 @@ from trusted_router import (
     post_commit,
     storage_gcp,  # noqa: F401
     storage_gcp_key_shard_admin,  # noqa: F401
+    storage_gcp_strict_budget,  # noqa: F401
     storage_postgres,  # noqa: F401
     storage_postgres_group_buy,  # noqa: F401
 )
