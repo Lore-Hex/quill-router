@@ -93,6 +93,10 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 # The session's catalog is complete: the data, and the vehicles put back above.
 record_the_session_catalog()
 
+# With everything above loaded, load whatever else copies the store's clock, so
+# that it has the real one before a test fakes it (see the module).
+import tests.clock_readers  # noqa: E402, F401 - import-time side effect, see above
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item: pytest.Item) -> None:
