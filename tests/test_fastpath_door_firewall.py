@@ -23,7 +23,7 @@ def _opened(rule: str, verb: str) -> str:
     return (f'project = local.gcp_project_id name = "tr-fastpath-door-{rule}" network = "default" direction = "EGRESS" '
             + ("priority = 900 " if verb == "allow" else "priority = 1000 disabled = !local.fastpath_door_closed ")
             + verb + ' { protocol = "tcp" ports = [tostring(local.fastpath_door_port)] }'
-            " destination_ranges = [local.fastpath_door_range]")
+            " destination_ranges = local.fastpath_door_ranges")
 
 
 def test_the_callers_come_before_the_rule_that_refuses_everyone_else() -> None:
@@ -40,10 +40,12 @@ def test_the_callers_come_before_the_rule_that_refuses_everyone_else() -> None:
 
 
 def test_the_rules_cover_every_node_before_it_starts() -> None:
-    """A subnet and not the nodes' addresses, which are known once they run."""
+    """The subnets and not the nodes' addresses, which are known once they run:
+    us-central1's, and us-east4's before the second region's first node."""
     assert re.search(rf"^  fastpath_door_port +(= {PORT})$", TF, re.M)
     assert re.search(rf'^  fastpath_door_client_tag += "{TAG}"$', TF, re.M)
-    assert re.search(r'^  fastpath_door_range += "10\.128\.0\.0/20"$', TF, re.M)
+    assert ("  fastpath_door_ranges = [for region in [local.fastpath_region, local.fastpath_second_region] : "
+            "local.flow_log_subnets[region]]\n") in TF
     nodes = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
     zones = re.findall(r'^    "tr-fastpath-\d+" += \{ zone = "([a-z0-9-]+)"', nodes, re.M)
     assert zones and {zone[:-2] for zone in zones} == {"us-central1"}

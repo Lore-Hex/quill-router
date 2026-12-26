@@ -12,6 +12,7 @@ in for the bucket, and each refusal is paired with the case that passes."""
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 import shutil
 import subprocess
@@ -658,7 +659,9 @@ class Upload:
     def __init__(self, tmp: Path) -> None:
         self.tmp = tmp
         self.bucket = tmp / "bucket"
-        self.prefix = self.bucket / "tr-fastpath-releases-quill-cloud-proxy" / "fastpath" / RELEASE
+        self.buckets = str(yaml.safe_load(_read(WORKFLOW))["jobs"]["release"]["env"]["BUCKETS"])
+        self.prefixes = [self.bucket / name / "fastpath" / RELEASE for name in self.buckets.split()]
+        assert len(self.prefixes) == 2
         self.release = tmp / "runner" / "release"
         self.release.mkdir(parents=True)
         self.uploads = tmp / "uploads"
@@ -667,15 +670,20 @@ class Upload:
             (self.release / name).write_bytes(data)
         (self.release / "SHA256SUMS").write_bytes(_sums(self.files))
 
-    def publish(self, name: str, data: bytes) -> None:
-        self.prefix.mkdir(parents=True, exist_ok=True)
-        (self.prefix / name).write_bytes(data)
+        self.whole = {**self.files, "SHA256SUMS": _sums(self.files)}
 
-    def published(self) -> dict[str, bytes]:
-        return {p.name: p.read_bytes() for p in self.prefix.iterdir()} if self.prefix.exists() else {}
+    def publish(self, bucket: int, name: str, data: bytes) -> None:
+        self.prefixes[bucket].mkdir(parents=True, exist_ok=True)
+        (self.prefixes[bucket] / name).write_bytes(data)
 
-    def uploaded(self) -> list[str]:
-        return self.uploads.read_text().split() if self.uploads.exists() else []
+    def published(self) -> list[dict[str, bytes]]:
+        """What each bucket holds of the release."""
+        return [{p.name: p.read_bytes() for p in prefix.iterdir()} if prefix.exists() else {} for prefix in self.prefixes]
+
+    def uploaded(self) -> list[tuple[int, str]]:
+        """The run's uploads, in order: the bucket's place, and the file."""
+        lines = self.uploads.read_text().split() if self.uploads.exists() else []
+        return [(self.prefixes.index((self.bucket / line).parent), Path(line).name) for line in lines]
 
     def run(self, hide_existing: bool = False) -> subprocess.CompletedProcess[str]:
         """hide_existing: the existence check misses every object, as a run
@@ -697,25 +705,30 @@ class Upload:
             '      [ ! -e "$object" ] || { echo "412 Precondition Failed: $2" >&2; return 1; }\n'
             '      mkdir -p "$(dirname "$object")"\n'
             '      cp "$1" "$object"\n'
-            '      printf "%s\\n" "${2##*/}" >> "$UPLOADS" ;;\n'
+            '      printf "%s\\n" "${2#gs://}" >> "$UPLOADS" ;;\n'
             '  esac\n'
             '}\n'
         )
         run = str(_steps()["Upload the release"]["run"])
         env = _env(self.tmp, BUCKET_DIR=str(self.bucket), UPLOADS=str(self.uploads), HIDE="1" if hide_existing else "",
-                   RUNNER_TEMP=str(self.tmp / "runner"), BUCKET="tr-fastpath-releases-quill-cloud-proxy",
+                   RUNNER_TEMP=str(self.tmp / "runner"), BUCKETS=self.buckets,
                    COMMIT=RELEASE, GITHUB_STEP_SUMMARY=str(self.tmp / "summary"))
         return subprocess.run(  # noqa: S603 - bash on the repository's own workflow step
             [_bash(), "-c", stub + run], capture_output=True, text=True, env=env, check=False,
         )
 
 
+def _in(bucket: int, *names: str) -> list[tuple[int, str]]:
+    return [(bucket, name) for name in names]
+
+
 def test_the_workflow_publishes_a_new_release_with_its_sums_last(tmp_path: Path) -> None:
+    """To each region's bucket, the first region's whole before the next."""
     upload = Upload(tmp_path)
     ran = upload.run()
     assert ran.returncode == 0, ran.stdout + ran.stderr
-    assert upload.uploaded() == [*FILES, "SHA256SUMS"]
-    assert upload.published() == {**upload.files, "SHA256SUMS": _sums(upload.files)}
+    assert upload.uploaded() == [*_in(0, *FILES, "SHA256SUMS"), *_in(1, *FILES, "SHA256SUMS")]
+    assert upload.published() == [upload.whole] * 2
     assert f"published fastpath/{RELEASE}" in (tmp_path / "summary").read_text()
 
 
@@ -726,34 +739,42 @@ def test_the_workflow_leaves_an_identical_release_alone_and_completes_a_partial_
     ran = again.run()
     assert ran.returncode == 0, ran.stdout + ran.stderr
     assert again.uploaded() == []
-    assert ran.stdout.count("byte-identical; left alone") == 6
-    assert again.published() == {**again.files, "SHA256SUMS": _sums(again.files)}
-    partial = Upload(tmp_path / "partial")
-    partial.publish("fastpath", partial.files["fastpath"])
-    ran = partial.run()
-    assert ran.returncode == 0, ran.stdout + ran.stderr
-    assert partial.uploaded() == [*FILES[1:], "SHA256SUMS"]
+    assert ran.stdout.count("byte-identical; left alone") == 12
+    assert again.published() == [again.whole] * 2
+    for whole, bucket in ((), 0), ((0,), 1), ((1,), 0):
+        partial = Upload(tmp_path / f"partial-{bucket}-{len(whole)}")
+        for complete in whole:
+            for name, data in partial.whole.items():
+                partial.publish(complete, name, data)
+        partial.publish(bucket, "fastpath", partial.files["fastpath"])
+        ran = partial.run()
+        assert ran.returncode == 0, ran.stdout + ran.stderr
+        rest = [] if whole else _in(1, *FILES, "SHA256SUMS")
+        assert partial.uploaded() == [*_in(bucket, *FILES[1:], "SHA256SUMS"), *rest]
+        assert partial.published() == [partial.whole] * 2
 
 
 def test_the_workflow_never_overwrites_a_published_object(tmp_path: Path) -> None:
     """A published object that differs fails the run and stays as it was,
     whether the existence check sees it or a race hides it from the check
     (the upload's precondition refuses it then)."""
-    for hide in (False, True):
-        upload = Upload(tmp_path / f"hide-{hide}")
-        upload.publish("fastpathctl", b"published earlier\n")
+    for hide, bucket in itertools.product((False, True), (0, 1)):
+        upload = Upload(tmp_path / f"hide-{hide}-{bucket}")
+        upload.publish(bucket, "fastpathctl", b"published earlier\n")
         ran = upload.run(hide_existing=hide)
-        assert ran.returncode == 1, (hide, ran.stdout)
+        assert ran.returncode == 1, (hide, bucket, ran.stdout)
         if hide:
             assert "412 Precondition Failed" in ran.stderr, ran.stderr
         else:
             # The comparison stops the run itself, before any upload is tried.
             assert f"fastpath/{RELEASE}/fastpathctl is already published and differs from this build" in ran.stdout
             assert "412" not in ran.stderr, ran.stderr
-        assert (upload.prefix / "fastpathctl").read_bytes() == b"published earlier\n"
-        # SHA256SUMS, last, was not published: the nodes refuse the release.
-        assert "SHA256SUMS" not in upload.published()
-        assert "fastpathctl" not in upload.uploaded()
+        assert upload.published()[bucket]["fastpathctl"] == b"published earlier\n"
+        # SHA256SUMS, last, was not published there: that region's nodes refuse the
+        # release. The other bucket has it whole or not at all.
+        assert "SHA256SUMS" not in upload.published()[bucket]
+        assert (bucket, "fastpathctl") not in upload.uploaded()
+        assert upload.published()[1 - bucket] == (upload.whole if bucket else {})
 
 
 def test_the_workflow_refuses_a_build_its_own_sums_do_not_match(tmp_path: Path) -> None:
@@ -761,7 +782,7 @@ def test_the_workflow_refuses_a_build_its_own_sums_do_not_match(tmp_path: Path) 
     (upload.release / "loadgen").write_bytes(b"changed after the sums\n")
     ran = upload.run()
     assert ran.returncode == 1
-    assert upload.uploaded() == [] and upload.published() == {}
+    assert upload.uploaded() == [] and upload.published() == [{}, {}]
 
 
 # --- The pin process (docs/runbooks/fastpath-deploy.md) -----------------------

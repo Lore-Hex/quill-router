@@ -61,9 +61,9 @@ WRITING_UNIT = (
     "  -database ${database} \\\n"
     "  -project ${project} \\\n"
     "  -key-secret ${key_secret} \\\n"
-    "  -topics settle-log,records \\\n"
+    "  -topics ${topics} \\\n"
     "  -write-settles \\\n"
-    "  -subscriptions auditor,stager "
+    "  -subscriptions ${subscriptions} "
 )
 
 
@@ -305,7 +305,7 @@ def test_the_unit_is_held_by_its_reviewed_lines() -> None:
         # A flag that takes a value takes the next argument, also one that begins with a dash.
         _script(WRITING_UNIT.replace(
             "  -roles admission,auditor \\\n", "  -roles -write-settles -roles admission,auditor \\\n").replace(flag, "")),
-        _script(WRITING_UNIT.replace("  -topics settle-log,records \\\n", "  -topics \\\n")),
+        _script(WRITING_UNIT.replace("  -topics ${topics} \\\n", "  -topics \\\n")),
         _script(WRITING_UNIT.replace("  -address $address \\\n", "")),
         # Off, or said in another way than the reviewed one.
         _script(WRITING_UNIT.replace(flag, "  -write-settles=false \\\n")),

@@ -18,11 +18,15 @@
 # local.fastpath_edge_port is infra/fastpath.tf's; the nodes' unit reads it too.
 locals {
   # Nodes on their way out: drained, out of the backend, removed next.
-  # Each node of infra/fastpath.tf has a group here and is a backend, but a
-  # retiring one's group is not a backend. None is retiring: 21 and 22 serve
+  # Each node of infra/fastpath.tf has a group here, and those of the regions
+  # below are backends, but for a retiring one's. None is retiring: 21 and 22 serve
   # in the place of 19 and 20, which are removed ("A flag the unit passes" in
   # docs/runbooks/fastpath-deploy.md).
   fastpath_edge_retiring = []
+  # The regions whose nodes are backends. The second one's are in none until
+  # that cell is known to work (docs/design/fast-admission-regions.md, section 9,
+  # step 10).
+  fastpath_edge_regions = [local.fastpath_region]
   # The share, in percent, of the enclave's authorize calls the control load
   # balancer sends through the edge (infra/control_lb_url_map.tf). 1 once
   # Python counted every comparison of the edge's verdict (#1904) on the
@@ -144,6 +148,7 @@ resource "google_compute_backend_service" "fastpath_edge" {
     for_each = {
       for name, group in google_compute_instance_group.fastpath_edge : name => group
       if !contains(local.fastpath_edge_retiring, name)
+      && contains(local.fastpath_edge_regions, local.fastpath_zones[google_compute_instance.fastpath_node[name].zone].region)
     }
     content {
       group          = backend.value.self_link

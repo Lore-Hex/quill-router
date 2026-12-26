@@ -132,9 +132,9 @@ fi
 # The fleet audit (docs/design/fast-admission-widening.md section 7):
 # fastpath-fleet-audit "true" passes -fleet-audit, and the node audits every
 # workspace the switch names while it owns the ring key fleet-audit; absent
-# or "false", the default, it audits nothing. Every node is given the same
-# value, so whichever node owns the key runs it, and the pinned release must
-# take the flag before the attribute is "true" (tests/test_fastpath_fleet_audit.py).
+# or "false", the default, it audits nothing. Every node of the first region is
+# given the same value, so whichever of them owns the key runs it, and one of
+# another region "false". The pinned release must take the flag before the attribute is "true" (tests/test_fastpath_fleet_audit.py).
 fleet_audit="$(attribute fastpath-fleet-audit)" || exit 1
 fleet_flags=""
 case "$fleet_audit" in
@@ -163,6 +163,34 @@ if [ -n "$settle_hedge" ]; then
   fi
   hedge_flags="-settle-hedge $settle_hedge"
 fi
+# The addresses of this region's nodes (-region-range;
+# docs/design/fast-admission-regions.md, section 5): the node counts another
+# node as one of its own cell only if its address is among them. Absent, every
+# node is one of a single cell (docs/runbooks/fastpath-deploy.md, "The range of
+# a region's nodes"). The pinned release must take -region-range before the
+# attribute is set. Each region's subnet is a /20: a wider range could hold the
+# nodes of two regions. The release refuses one that its own address is not in.
+region_range="$(attribute fastpath-region-range)" || exit 1
+cell_flags=""
+if [ -n "$region_range" ]; then
+  # The whole value, newlines included, as for the hedge.
+  if ! [[ "$region_range" =~ ^10(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}/20$ ]]; then
+    echo "fastpath: fastpath-region-range is a subnet's range (10.x.y.z/20), or absent; the startup script stops here" | systemd-cat -t fastpath -p err
+    exit 1
+  fi
+  cell_flags="-region-range $region_range"
+fi
+# "false" turns the record comparison off, which reads the leases of every
+# region and so runs in one alone. Absent, the release's default holds.
+compare_records="$(attribute fastpath-compare-records)" || exit 1
+case "$compare_records" in
+  "") ;;
+  false) cell_flags="$cell_flags -compare-records=false" ;;
+  *)
+    echo "fastpath: fastpath-compare-records is false or absent; the startup script stops here" | systemd-cat -t fastpath -p err
+    exit 1
+    ;;
+esac
 # What an owner does with a starved shard's leases (-starved-leases;
 # docs/design/billing-503-reduction-2026-11.md, option A): off, log or
 # close. Absent, the node runs the release's default (log: each starved
@@ -460,9 +488,9 @@ ExecStart=/opt/fastpath/fastpath \
   -database ${database} \
   -project ${project} \
   -key-secret ${key_secret} \
-  -topics settle-log,records \
+  -topics ${topics} \
   -write-settles \
-  -subscriptions auditor,stager $edge_flags $snapshot_flags $money_flags $fleet_flags $starved_flags $cache_wait_flags $hedge_flags
+  -subscriptions ${subscriptions} $edge_flags $snapshot_flags $money_flags $fleet_flags $starved_flags $cache_wait_flags $hedge_flags $cell_flags
 # SIGUSR1 marks the node leaving (the deploy runbook); SIGTERM stops it.
 KillSignal=SIGTERM
 # Past the live window (3 s), the hand-off (10 s), the servers' wait for their

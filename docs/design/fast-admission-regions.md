@@ -166,8 +166,8 @@ has it.
    us-central1 keeps its names, any other region's end in the region
    (`settlelog.Names`, and `settlelog.Endpoint` for the endpoint). The refill
    command goes by its lease's region for the archive that it reads
-   (`settlelog.Archive`). The unit
-   stops naming them once every node's release has the rule. A node whose
+   (`settlelog.Archive`). The unit still names the topics and the subscriptions,
+   as those that Terraform made for the node's region. A node whose
    address is not in its region's subnet range (`-region-range`) does not start.
 2. **A node sees its own cell's members.** The member table has no region, so a
    node is told its own cell's address range (`-region-range`) and drops the rows
@@ -243,14 +243,17 @@ has it.
 
 - The nodes of both cells are entries of the one resource, with one startup
   script and one set of money settings, flags and release. What differs by
-  region is computed from the zone.
+  region is computed from the zone (`local.fastpath_cells`,
+  `infra/fastpath_second_region.tf`).
 - us-east4 gets its topics, subscriptions, archives, grants and a NAT gateway,
-  as new resources. The live ones keep their names: an apply refuses to delete.
+  as new resources (`infra/fastpath_second_region.tf`, all but the gateway,
+  which costs money while it stands idle). The live ones keep their names: an
+  apply refuses to delete.
 - The edge of us-east4's nodes has us-east4's Python as its upstream, with the
   snapshot and the policy of `gcp/us-east4`.
 - The billing port's firewall rules name us-central1's range. They get both.
 - The release bucket is in us-central1. The release job writes a second one in
-  us-east4, and a node reads the one of its region.
+  us-east4, after the first, and a node reads the one of its region.
 
 ### Settings while a cell is out of reach
 
@@ -360,7 +363,8 @@ front door published there may be the one that the other cell's work waits for.
 **Before a node of the second cell is made**, since it finishes the other
 cell's packs from its first minute: every node of the first cell answers with
 the release and the settings that the script renders now, and a test shows that
-what the script renders for the two cells differs in the region's facts alone.
+what the script renders for the two cells differs in the region's facts alone
+(`tests/test_fastpath_second_region.py` runs the script for a node of each).
 The new node's own answer is read as well, but that comes too late to be the
 only check.
 

@@ -631,9 +631,7 @@ def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
         ("DynamicUser", "yes"), ("CapabilityBoundingSet", ""), ("PrivateDevices", "yes"),
         ("ProtectControlGroups", "yes"), ("ProtectKernelModules", "yes"), ("ProtectKernelTunables", "yes")]
     assert sections["Install"] == [("WantedBy", "multi-user.target")]
-    # The values that no flag's parse holds. The topics are the two that
-    # Terraform makes, in the order that the command reads them in: the settle
-    # log, then the records that the stager's subscription is of.
+    # The values that no flag's parse holds.
     tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
 
     def named(kind: str, label: str) -> list[tuple[str, str]]:
@@ -655,8 +653,6 @@ def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
         ('"settle-log" + end, "records" + end', '"auditor" + end, "stager" + end')]
     assert re.findall(r'^const FirstRegion = "(.+)"$', rule, re.MULTILINE) == re.findall(
         r'^\s*fastpath_region\s*=\s*"(.+)"$', tf, re.MULTILINE)
-    assert words[words.index("-topics") + 1] == "settle-log,records"
-    assert words[words.index("-subscriptions") + 1] == "auditor,stager"
     assert words[words.index("-address") + 1] == "$address"
     # The node's own address at the port that members are known by, which is
     # not its edge's: the two listen on one machine.
@@ -667,7 +663,8 @@ def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
     # Each of the template's own values goes to the flag that it is named for,
     # and Terraform gives each its own.
     for flag, value in (("-region", "${region}"), ("-database", "${database}"), ("-project", "${project}"),
-                        ("-key-secret", "${key_secret}")):
+                        ("-key-secret", "${key_secret}"), ("-topics", "${topics}"),
+                        ("-subscriptions", "${subscriptions}")):
         assert words[words.index(flag) + 1] == value, flag
     node = tf[tf.index('resource "google_compute_instance" "fastpath_node" {\n'):]
     # The script that the tests here read is the one that a new machine is given.
@@ -675,9 +672,12 @@ def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
         '"${path.module}/fastpath_node_startup.sh.tftpl"']
     given = node[node.index("  metadata_startup_script = templatefile("):]
     given = given[given.index("\n") + 1: given.index("\n  })\n")]
+    cell = "local.fastpath_zones[each.value.zone]"  # tests/test_fastpath_second_region.py
     assert re.findall(r"^    (\w+)\s*=\s*(.+)$", given, re.MULTILINE) == [
-        ("release_bucket", "google_storage_bucket.fastpath_releases.name"),
-        ("region", "local.fastpath_region"),
+        ("release_bucket", f"{cell}.release_bucket"),
+        ("region", f"{cell}.region"),
+        ("topics", f'join(",", {cell}.topics)'),
+        ("subscriptions", f'join(",", {cell}.subscriptions)'),
         ("database", "local.fastpath_database"),
         ("project", "local.gcp_project_id"),
         ("key_secret", '"projects/${local.gcp_project_id}/secrets/'
@@ -762,7 +762,7 @@ def test_the_unit_passes_only_flags_the_pinned_release_takes() -> None:
     variables = [word[1:] for word in words if re.fullmatch(r"\$[a-z_]+_flags", word)]
     assert variables == [
         "edge_flags", "snapshot_flags", "money_flags", "fleet_flags", "starved_flags", "cache_wait_flags",
-        "hedge_flags",
+        "hedge_flags", "cell_flags",
     ]
     for variable in variables:
         first = re.search(rf"^\s*(?:[a-z0-9|]+\)\s*)?{variable}=(.*)$", script, re.M)
@@ -896,7 +896,7 @@ def test_the_snapshot_flags_wait_for_metadata_and_a_release_that_takes_them() ->
     }
     for attribute in _SNAPSHOT_ATTRIBUTES:
         assert f"$(attribute {attribute})" in script, attribute
-    assert "-subscriptions auditor,stager $edge_flags $snapshot_flags" in script
+    assert "-subscriptions ${subscriptions} $edge_flags $snapshot_flags" in script
     # Not among the unit's unconditional flags.
     assert not flags & _unit_flags(script)
     head = _command_flags((ROOT / "fastpath" / "cmd" / "fastpath" / "main.go").read_text(encoding="utf-8"))
@@ -1113,11 +1113,12 @@ def test_the_snapshot_attributes_terraform_sets_pass_the_startup_script() -> Non
     # The starved-leases, decide cache wait and settle log's hedge
     # attributes merge in after it, as unconditionally (each empty unless
     # set, test_fastpath_starved_leases.py,
-    # test_fastpath_edge_decide_cache_wait.py and test_fastpath_settle_hedge.py).
+    # test_fastpath_edge_decide_cache_wait.py and test_fastpath_settle_hedge.py),
+    # and last what the node's region gives it (test_fastpath_second_region.py).
     assert metadata and metadata.group(1).split(", ") == [
         "local.fastpath_edge_snapshot", "local.fastpath_starved_leases_metadata",
         "local.fastpath_edge_decide_cache_wait_metadata", "NODE_CACHE_WAIT",
-        "local.fastpath_settle_hedge_metadata"], metadata
+        "local.fastpath_settle_hedge_metadata", "local.fastpath_zones[each.value.zone].metadata"], metadata
 
 
 def test_the_snapshot_flags_are_found() -> None:

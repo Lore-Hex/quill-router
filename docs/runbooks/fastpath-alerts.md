@@ -15,7 +15,9 @@ policy opens an incident at `WARNING` and notifies no one:
   cannot use up another kind's notifications.
 - **TR Fast path: subscription lag**, when the stager's subscription's or
   an archive's oldest unacked message stays over ten minutes old for five
-  minutes: a reader gone or slow.
+  minutes: a reader gone or slow. This one and the four below watch us-east4's
+  subscriptions too, whose names end in the region; they are empty until that
+  region has nodes.
 - **TR Fast path: record subscription lag, one hour**, when the stager's or
   the records archive's oldest unacked message stays over an hour old for
   five minutes (`ERROR`): about fifty minutes past the ten-minute alert if a
@@ -603,7 +605,7 @@ stop").
 **TR Fast path: no settle compared** or **no heartbeat compared**. The edge
 counts a settle or a heartbeat that it compared as `same` or `differs` among the
 `ends` of its minute line, and for about two hours Monitoring has had no point of
-such a line. Read the lines of the route that the mail names (`heartbeats` in the place of
+such a line from a node of the region that the balancer sends to. Read the lines of the route that the mail names (`heartbeats` in the place of
 `settles` for a heartbeat), one a minute from each node:
 
 ```bash
