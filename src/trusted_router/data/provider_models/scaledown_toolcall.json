@@ -36,7 +36,7 @@
   ],
   "source": "https://api.scaledown.ai/v1/chat/completions",
   "pricing_source": "https://docs.scaledown.ai/api-reference/toolcall-overview.md",
-  "generated_at": "2026-12-26T00:54:57Z",
+  "generated_at": "2026-12-26T01:46:38Z",
   "price_scale": "microdollars_per_million",
   "model_count": 1
 }

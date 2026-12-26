@@ -474,11 +474,24 @@
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 400000,
       "cached_input_token_price_per_m": 24000
+    },
+    {
+      "display_name": "z-ai/glm-5.4",
+      "title": "zai-org/GLM-5.4",
+      "model_type": "chat",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
+      "status": 1,
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "zai-org/GLM-5.4",
+      "routable": false,
+      "routable_reason": "awaiting-gateway-support"
     }
   ],
   "source": "https://api.river.ai/v1/models",
   "pricing_source": "https://console.river.ai/api/public/pricing",
-  "generated_at": "2026-12-25T21:10:48Z",
+  "generated_at": "2026-12-26T01:46:37Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 12
+  "model_count": 13
 }
