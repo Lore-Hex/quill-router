@@ -385,11 +385,37 @@
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1600000,
       "cached_input_token_price_per_m": 14000
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1214 Fast Experimental Max & Max+",
+      "title": "deepseek-v4-1-flash-1214-fast",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214-fast",
+      "upstream_id": "deepseek-v4-1-flash-1214-fast",
+      "context_length": 1048576,
+      "supports_tools": true,
+      "supports_reasoning": true,
+      "routable": false,
+      "routable_reason": "attested-enclave-qualification-pending",
+      "input_token_price_per_m": 1200000,
+      "output_token_price_per_m": 6400000,
+      "cached_input_token_price_per_m": 56000
     }
   ],
   "source": "https://maple.ai/docs/proxy/models",
   "pricing_source": "https://maple.ai/pricing",
-  "generated_at": "2026-12-23T21:47:46Z",
+  "generated_at": "2026-12-26T20:45:50Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 15
+  "model_count": 16
 }
