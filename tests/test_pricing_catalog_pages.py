@@ -1,11 +1,13 @@
 """Full inventory collection is metadata-only, scoped to the original request."""
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import httpx
 import pytest
 
+from scripts.pricing import catalog_pages
 from scripts.pricing.catalog_pages import catalog_get, collect_text_pages
 
 URL = "https://inventory.example/v1/models?plan=paid"
@@ -77,6 +79,29 @@ def test_second_page_http_failure_never_returns_page_one() -> None:
         catalog_get(client, URL)
 
 
+@pytest.mark.parametrize("relation", ["next", "NEXT", "next last", "last  Next"])
+def test_a_link_header_names_the_next_page_in_any_case_and_among_others(relation: str) -> None:
+    def serve(req: httpx.Request) -> httpx.Response:
+        if req.url.params.get("page") == "2":
+            return httpx.Response(200, json=[{"id": "two"}])
+        links = f'<?plan=paid&page=1>; rel="prev", <?plan=paid&page=2>; rel="{relation}"'
+        return httpx.Response(200, json=[{"id": "one"}], headers={"Link": links})
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        assert catalog_get(client, URL).json() == [{"id": "one"}, {"id": "two"}]
+
+
+@pytest.mark.parametrize("partial", ["one", "two"])
+def test_a_partial_reply_is_never_a_page(partial: str) -> None:
+    def serve(req: httpx.Request) -> httpx.Response:
+        page = "two" if "cursor" in req.url.params else "one"
+        body = {"data": [{"id": page}], "next_cursor": "more" if page == "one" else None}
+        return httpx.Response(206 if page == partial else 200, json=body)
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client, pytest.raises(ValueError, match="only part"):
+        catalog_get(client, URL)
+
+
 def test_first_unauthorized_is_preserved_for_provider_specific_handler() -> None:
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(403))) as client:
         assert catalog_get(client, URL).status_code == 403
@@ -136,3 +161,66 @@ def test_declared_total_without_continuation_fails_closed() -> None:
         lambda req: httpx.Response(200, json={"total_count": 2, "data": [{"id": "one"}]}),
     )) as client, pytest.raises(ValueError, match="row count"):
         catalog_get(client, URL)
+
+
+def _list_log(caplog: pytest.LogCaptureFixture, answers: dict[str, Any]) -> list[str]:
+    """What the log says of these lists, asked in this order."""
+    catalog_pages._say_price_fields.cache_clear()
+    serve = httpx.MockTransport(lambda request: httpx.Response(200, json=answers[str(request.url)]))
+    with caplog.at_level(logging.INFO, logger="pricing"), httpx.Client(transport=serve) as client:
+        for url in [url for url in answers if "page=2" not in url]:
+            catalog_get(client, url)
+    return [r.getMessage() for r in caplog.records if r.name == "pricing"]
+
+
+@pytest.mark.parametrize(
+    ("row", "names"),
+    [
+        ({"pricing": {"prompt": "0.1717"}}, "pricing"),
+        ({"offers": [{"inputPrice": 1717, "cost_per_token": 1717, "USD": 1717}]}, "USD,cost_per_token,inputPrice"),
+        ({"inputTokenPricePer1M": 1, "pricePer1mPromptToken": 1, "output_price_per_1m": 1},
+         "inputTokenPricePer1M,output_price_per_1m,pricePer1mPromptToken"),
+        ({"price_tiers": [], "rate_limit": 1, "overpriced": 1, "costume": 1, "per_token": 1}, "price_tiers"),
+        ({"input_token_rate": 1}, "input_token_rate"),
+        # A key that is a value: whose model it is, or a provider's free text.
+        ({"models": {"ft_acme_pricing_v1": {}, "low_cost_7b": {"price": 1717}}}, "price"),
+        ({"metadata": {"org_secret_cost_center": "x", "price_1717": 1, "price_\u79d8": 1, "price_\u212a": 1}}, "none"),
+        ({"price per token": 1, "price\ninput": 1, "price-input": 1}, "none"),
+        ({"note": 'the "price": 1', "id": "price"}, "none"),  # Text, and no name of a field.
+    ],
+)
+def test_the_log_names_only_plain_price_fields_of_a_list(
+    row: dict[str, Any], names: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    assert _list_log(caplog, {URL: {"data": [{"id": "one"}, row]}}) == [
+        f"pricing.list host=inventory.example price_fields={names}"
+    ]
+
+
+def test_the_log_of_a_list_has_no_part_of_the_address_but_its_host(caplog: pytest.LogCaptureFixture) -> None:
+    url = "https://user:secret-word@inventory.example:8443/accounts/secret-account/models?key=secret-key"
+    assert _list_log(caplog, {url: [{"id": "one"}]}) == ["pricing.list host=inventory.example price_fields=none"]
+
+
+def test_the_log_has_each_host_and_answer_once(caplog: pytest.LogCaptureFixture) -> None:
+    host = "https://inventory.example/v1"
+    assert _list_log(caplog, {
+        **{f"{host}/models/{n}": {"id": str(n)} for n in range(3)},
+        f"{host}/offers": [{"price": 1}],
+        f"{host}/paged": {"data": [{"id": "one"}], "next_page": 2},  # The first page speaks for the list.
+        f"{host}/paged?page=2": {"data": [{"id": "two", "cost": 1}], "next_page": None},
+        "https://other.example/v1/models": {"id": "one"},
+    }) == [
+        "pricing.list host=inventory.example price_fields=none",
+        "pricing.list host=inventory.example price_fields=price",
+        "pricing.list host=other.example price_fields=none",
+    ]
+
+
+def test_the_names_of_a_list_are_few_and_from_its_start() -> None:
+    assert catalog_pages.price_fields(b'"price":' + b" " * 199_992 + b'"cost":') == ["price"]
+    assert catalog_pages.price_fields(b'"price":' + b" " * 199_985 + b'"cost":') == ["cost", "price"]
+    longest = "price_" * 6 + "cost"  # 40 characters
+    assert catalog_pages.price_fields(f'"{longest}":1,"{longest}s":1'.encode()) == [longest]
+    names = [f"{a}_{b}_price" for a in ("input", "output") for b in ("text", "image", "audio", "video", "page", "token", "unit")]
+    assert catalog_pages.price_fields("".join(f'"{name}":' for name in names).encode()) == sorted(names)[:12]

@@ -99,8 +99,8 @@
       },
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 0,
-      "canary_failures": 2,
-      "routable": true
+      "routable": false,
+      "routable_reason": "provider-canary-failed"
     },
     {
       "display_name": "ScaleDown Summarize",
@@ -132,13 +132,13 @@
       },
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 0,
-      "canary_failures": 2,
-      "routable": true
+      "routable": false,
+      "routable_reason": "provider-canary-failed"
     }
   ],
   "source": "https://docs.scaledown.ai/quickstart",
   "pricing_source": "https://scaledown.ai/#pricing",
-  "generated_at": "2026-12-26T20:45:50Z",
+  "generated_at": "2026-12-26T21:46:28Z",
   "price_scale": "microdollars_per_million",
   "model_count": 4
 }
