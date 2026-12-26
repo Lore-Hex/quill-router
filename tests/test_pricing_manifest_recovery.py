@@ -16,6 +16,7 @@ from scripts.pricing.manifest import (
     apply_canary_results,
     keep_routes_until_repeated_failure,
     models_requiring_canary,
+    proven_canary_holds,
     routable_models_to_recheck,
     set_manifest_canary_state,
     write_discovered_chat_manifest,
@@ -192,6 +193,73 @@ def test_a_route_kept_on_sale_takes_the_new_price(tmp_path, monkeypatch) -> None
     run = _refreshes(tmp_path, monkeypatch, live=1)
     assert run(False, prices={"m0": 5}) == {"m0": 1}
     assert json.loads((tmp_path / "fake.json").read_text())["models"][0]["input_token_price_per_m"] == 5
+
+
+@pytest.mark.parametrize("price", [
+    {"price_tiers": "bad"}, {"price_tiers": [123]}, {"price_tiers": 42},
+    {"input_token_price_per_m": 0, "output_token_price_per_m": 0},
+    {"input_token_price_per_m": -1, "output_token_price_per_m": ""},
+    {"input_token_price_per_m": None, "fixed_output_price_microdollars": {"1k": 0}},
+    {"input_token_price_per_m": None, "fixed_output_price_microdollars": "bad"},
+])
+def test_a_failing_route_without_a_real_price_is_not_kept(price) -> None:
+    assert keep_routes_until_repeated_failure([_LIVE], [{**_LIVE, **_FAILED, **price}]) == {}
+
+
+@pytest.mark.parametrize("change", [{"upstream_id": "mangled"}, {"input_token_price_per_m": None}, {}])
+def test_only_failures_of_the_same_priced_offer_are_proof_for_the_prune_guard(change) -> None:
+    before = {**_LIVE, CANARY_FAILURES_FIELD: 2}
+    assert proven_canary_holds([before], [{**before, **_FAILED, **change}]) == (set() if change else {"x/live"})
+
+
+def test_a_public_databricks_refresh_leaves_the_count_alone(tmp_path, monkeypatch) -> None:
+    from scripts.pricing.providers import databricks
+
+    path = tmp_path / "databricks.json"
+    path.write_text(json.dumps({"models": [{**_LIVE, CANARY_FAILURES_FIELD: 2}]}))
+    monkeypatch.setattr(databricks, "MANIFEST_PATH", path)
+    monkeypatch.setattr(databricks, "_DISCOVERED_MANIFEST_ROWS",
+                        {"x/live": {"id": "x/live", "upstream_id": "live", "routable": True}})
+    monkeypatch.setattr(databricks, "_LIVE_CANARY_CHECKED_MODEL_IDS", set())
+    monkeypatch.delenv("DATABRICKS_TOKEN", raising=False)
+    monkeypatch.delenv("DATABRICKS_HOST", raising=False)
+    result = ProviderPricingResult(slug="databricks", source="api", prices={"x/live": ModelPrice(1, 2)})
+    databricks.write_provider_manifest(result)
+    assert json.loads(path.read_text())["models"][0][CANARY_FAILURES_FIELD] == 2
+    monkeypatch.setattr(databricks, "_LIVE_CANARY_CHECKED_MODEL_IDS", {"x/live"})
+    databricks.write_provider_manifest(result)
+    assert CANARY_FAILURES_FIELD not in json.loads(path.read_text())["models"][0]
+
+
+@pytest.mark.parametrize("healthy", [True, False])
+def test_a_refused_engy_refresh_leaves_the_old_rows_alone(tmp_path, monkeypatch, healthy) -> None:
+    from scripts.pricing.providers import engy
+
+    # Two of three models are gone from the list for the second time: the guard refuses that.
+    rows = [{**_LIVE, "id": f"m{i}", CANARY_FAILURES_FIELD: 2, **({"missing_since": "2026-01-01"} if i else {})}
+            for i in range(3)]
+    path = tmp_path / "engy.json"
+    path.write_text(json.dumps({"models": rows}))
+    monkeypatch.setattr(engy, "MANIFEST_PATH", path)
+    monkeypatch.setattr(engy, "_DISCOVERED_MANIFEST_ROWS", {"m0": {"id": "m0", "upstream_id": "live"}})
+    monkeypatch.setattr(engy, "_LIVE_CANARY_OK", healthy)
+    notes = engy.write_provider_manifest(ProviderPricingResult(slug="engy", source="api", prices={"m0": ModelPrice(1, 2)}))
+    assert notes == ["engy: kept old manifest (mass-prune guard)"]
+    assert json.loads(path.read_text())["models"] == rows
+
+
+def test_decision_models_the_list_leaves_out_do_not_fail_with_the_listed_one(tmp_path, monkeypatch) -> None:
+    from scripts.pricing.providers._system1models import System1Catalog
+
+    adapter = System1Catalog("eu")
+    path = tmp_path / "s1.json"
+    old = [{**_LIVE, "id": f"m{i}", "model_type": "decision", "output_token_price_per_m": 0} for i in range(4)]
+    path.write_text(json.dumps({"models": old}))
+    monkeypatch.setattr(adapter, "manifest_path", path)
+    adapter.rows = {"m0": {"id": "m0", "upstream_id": "live", "decision_contract_hold": None, **_FAILED}}
+    adapter.write_provider_manifest(ProviderPricingResult(slug="fake", source="api", prices={"m0": ModelPrice(1, 0)}))
+    after = json.loads(path.read_text())["models"]
+    assert [row["id"] for row in after if row.get("routable_reason") == "provider-canary-failed"] == ["m0"]
 
 
 def test_a_malformed_row_does_not_stop_the_count() -> None:

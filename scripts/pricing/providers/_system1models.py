@@ -16,7 +16,6 @@ from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import (
     apply_canary_results,
-    set_manifest_canary_state,
     write_discovered_chat_manifest,
 )
 from trusted_router import refreshed_data
@@ -411,13 +410,6 @@ class System1Catalog:
                 if type(prompt) is int and prompt > 0 and type(output) is int and output == 0:
                     row["settlement_prices"] = {"input_token_price_per_m": prompt, "output_token_price_per_m": output}
         holds = {model: row["decision_contract_hold"] for model, row in self.rows.items() if row["decision_contract_hold"]}
-        # An all-failed live canary is evidence of unavailability, not a
-        # discovery disappearance. The mass-prune guard must not keep serving
-        # these old routes. Recovery is checked on the next hourly refresh.
-        candidates = [row for row in self.rows.values() if not row["decision_contract_hold"]]
-        all_failed = bool(candidates) and all(row.get("routable") is False for row in candidates)
-        if all_failed and self.manifest_path.exists():
-            set_manifest_canary_state(self.manifest_path, healthy=False)
         notes = write_discovered_chat_manifest(
             result,
             manifest_path=self.manifest_path,

@@ -268,12 +268,16 @@ def write_discovered_chat_manifest(
     confirmed_disabled_ids: Collection[str] = (),
     qualified_fixed_image_prices: dict[str, dict[str, int]] | None = None,
     prepare_rows: Callable[[list[Any]], None] | None = None,
+    untested_ids: Collection[str] = (),
 ) -> list[str]:
     """Rebuild a chat-provider manifest from a fresh provider catalog.
 
     Discovery modules own model normalization. This shared writer owns the
     safety behavior: preserve annotations, never publish an unpriced route,
     tombstone only after repeated fresh misses, and block mass pruning.
+
+    A discovered row with ``routable`` true passed its test, unless
+    ``untested_ids`` names it.
     """
 
     if manifest_path.exists():
@@ -324,7 +328,8 @@ def write_discovered_chat_manifest(
             # after the adapter sets routable=true.
             row.pop("routable_reason", None)
             row.pop("unresolved_since", None)
-            row.pop(CANARY_FAILURES_FIELD, None)
+            if model_id not in untested_ids:
+                row.pop(CANARY_FAILURES_FIELD, None)
 
         price = result.prices.get(model_id)
         if price is not None:
@@ -480,9 +485,27 @@ def _canary_failures(row: dict[str, Any]) -> int:
     return count if type(count) is int and count > 0 else 0
 
 
+def refresh_refused(notes: Collection[str]) -> bool:
+    """Whether write_discovered_chat_manifest kept the old rows. They then say
+    nothing about this refresh's tests, so no test state belongs on them."""
+    return any(note.endswith("(mass-prune guard)") for note in notes)
+
+
 def _has_price(row: dict[str, Any]) -> bool:
-    return (published_price(row) is not None or bool(row.get("fixed_output_price_microdollars"))
-            or request_billed_speech_price_is_valid(row) or request_billed_transcription_price_is_valid(row))
+    tiers = row.get("price_tiers") or [row]
+    if isinstance(tiers, list) and all(isinstance(tier, dict) for tier in tiers):
+        prices = [tier.get(field) for tier in tiers for field in ("input_token_price_per_m", "output_token_price_per_m")]
+        if all(type(price) is int and price >= 0 for price in prices) and any(prices):
+            return True
+    fixed = row.get("fixed_output_price_microdollars")
+    if isinstance(fixed, dict) and fixed and all(type(price) is int and price > 0 for price in fixed.values()):
+        return True
+    return request_billed_speech_price_is_valid(row) or request_billed_transcription_price_is_valid(row)
+
+
+def _same_priced_offer(old: dict[str, Any], row: dict[str, Any]) -> bool:
+    """Whether the tests of the committed row were of what the new row sells."""
+    return _has_price(row) and all(old.get(field) == row.get(field) for field in ("upstream_id", "retirement_at"))
 
 
 def _failed_live_routes(before: list[Any], after: list[Any]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
@@ -508,7 +531,8 @@ def proven_canary_holds(
     keys, so requests that keep failing here fail for customers too."""
     return frozenset(
         row["id"] for old, row in _failed_live_routes(before, after)
-        if row["id"] in hold_now or _canary_failures(old) + 1 >= CANARY_FAILURES_BEFORE_HOLD
+        if row["id"] in hold_now
+        or (_canary_failures(old) + 1 >= CANARY_FAILURES_BEFORE_HOLD and _same_priced_offer(old, row))
     )
 
 
@@ -534,8 +558,7 @@ def keep_routes_until_repeated_failure(
     proven = proven_canary_holds(before, after, hold_now=hold_now)
     kept = {}
     for old, row in _failed_live_routes(before, after):
-        same_offer = all(old.get(field) == row.get(field) for field in ("upstream_id", "retirement_at"))
-        if row["id"] in proven or not same_offer or not _has_price(row):
+        if row["id"] in proven or not _same_priced_offer(old, row):
             continue
         for field in ("routable", "routable_reason"):
             row.pop(field, None)
