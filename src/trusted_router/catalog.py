@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from trusted_router import design_billing
+from trusted_router.aligned_models import is_aligned_model
 from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
@@ -1244,6 +1245,8 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         )
     if documentation is not None:
         tr_block["documentation"] = documentation
+    # The gateway serves GET /v1/aligned/models from this flag.
+    tr_block["aligned"] = is_aligned_model(model)
     if model.id == FETCH_MODEL_ID:
         tr_block["supports_fetch"] = True
         tr_block["fetch"] = fetch_metadata()
