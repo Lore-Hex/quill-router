@@ -1429,6 +1429,44 @@ func TestHostedDecidePolicyVectors(t *testing.T) {
 	}
 }
 
+// TestImageInputPolicyVectors reads async_settle.image_input as Python's
+// publisher writes it, and refuses it spelled any other way.
+func TestImageInputPolicyVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_policy_image_input_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Cases []struct {
+			Name, Body string
+			Accept     bool
+			ImageInput bool `json:"image_input"`
+		}
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	said := map[bool]int{}
+	for _, c := range f.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Fatalf("%s: accept=%v, error=%v", c.Name, c.Accept, err)
+		}
+		if c.Accept {
+			said[c.ImageInput]++
+			if p.AsyncSettle.TakesImages() != c.ImageInput {
+				t.Errorf("%s: takes images %v", c.Name, p.AsyncSettle.TakesImages())
+			}
+		}
+	}
+	if said[true] != 1 || said[false] != 1 || len(f.Cases) < 6 {
+		t.Fatalf("the vectors: %v of %d", said, len(f.Cases))
+	}
+	if (*AsyncSettle)(nil).TakesImages() {
+		t.Error("a policy without async_settle takes images")
+	}
+}
+
 // TestAsyncSettleTakesSettles verifies TakesSettles against Python's
 // async_settle_pilot_allows rule and documents its difference from Admits and
 // AdmitsLeased: nil-safe, respects admission_excluded_workspaces, and does not

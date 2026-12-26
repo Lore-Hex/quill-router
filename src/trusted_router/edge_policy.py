@@ -84,6 +84,10 @@ Fields, all required:
   ``admission_excluded_workspaces``: their leased authorizations are still
   ticketed, so the edge passes them. Both members are absent with the switch
   off; null and false are refused.
+  Its optional ``image_input`` is ``true`` when ``async_settle_image_input``
+  is on (docs/design/fast-admission-not-streaming.md section 2): a chat or
+  responses request whose ``input_modalities`` name nothing but text and
+  images can get a ticket. Absent when off; null and false are refused.
 
 Fourteen top-level fields are optional:
 
@@ -245,6 +249,8 @@ class EdgeAsyncSettle(Frozen):
     edge_decide: Flag
     # Optional, true only: Python supports decide tickets.
     decide_route: Flag | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Optional, true only: a request with an image can get a ticket.
+    image_input: Flag | None = Field(default=None, exclude_if=lambda value: value is None)
     ticket_authority: Flag
     typed_records: Flag
     # Optional: the pilot set admission covers, present only with admission
@@ -292,6 +298,8 @@ class EdgeAsyncSettle(Frozen):
     def admission_set(self) -> Self:
         if "decide_route" in self.model_fields_set and self.decide_route is not True:
             raise ValueError("decide_route is absent when off, never null or false")
+        if "image_input" in self.model_fields_set and self.image_input is not True:
+            raise ValueError("image_input is absent when off, never null or false")
         for switch, on in (("edge_tickets", self.edge_tickets), ("edge_leased", self.edge_leased)):
             if switch in self.model_fields_set and on is not True:
                 raise ValueError(f"{switch} is absent when off, never null or false")

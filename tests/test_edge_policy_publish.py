@@ -2995,6 +2995,19 @@ def test_hosted_decide_policy_dormancy_and_current_vectors():
         assert canonical_edge_policy_bytes(VECTORS.policy(cfg)) == VECTORS.OUTPUT_BODY.read_bytes()
 
 
+def test_the_image_input_member_is_what_the_setting_says_and_true_only():
+    text = VECTORS.OUTPUT_IMAGE_INPUT.read_text()
+    assert text == VECTORS.render_image_input()
+    for case in json.loads(text)["cases"]:
+        if case["accept"]:
+            read = parse_edge_policy(case["body"].encode())
+            assert (read.async_settle.image_input is True) is case["image_input"], case["name"]
+            assert canonical_edge_policy_bytes(read).decode() == case["body"]
+        else:
+            with pytest.raises(ValueError, match="image_input"):
+                parse_edge_policy(case["body"].encode())
+
+
 def test_hosted_decide_setting_default_and_environment(monkeypatch):
     monkeypatch.delenv("TR_FASTPATH_EDGE_HOSTED_DECIDE", raising=False)
     assert Settings(_env_file=None).fastpath_edge_hosted_decide == "off"

@@ -51,7 +51,8 @@ and answer controls with the workspaces Python answers, and every refused
 spelling for both readers. Workspace
 ids, digests and the monitor key are synthetic. Edge-ticket member cases
 are written to fastpath/testdata/edge_policy_tickets_v1.json, with expected
-Tickets coverage and refused spellings for both readers.
+Tickets coverage and refused spellings for both readers, and those of
+async_settle.image_input to fastpath/testdata/edge_policy_image_input_v1.json.
 tests/test_edge_policy_publish.py fails when the files are not what this
 script writes now.
 
@@ -113,6 +114,7 @@ OUTPUT_ADMISSION = ROOT / "fastpath" / "testdata" / "edge_policy_admission_v1.js
 OUTPUT_ALL_BODY = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.body.json"
 OUTPUT_ALL_MANIFEST = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.manifest.json"
 OUTPUT_HOSTED = ROOT / "fastpath/testdata/edge_policy_hosted_decide_v1.json"
+OUTPUT_IMAGE_INPUT = ROOT / "fastpath" / "testdata" / "edge_policy_image_input_v1.json"
 OUTPUT_STREAM_CEILING = ROOT / "fastpath" / "testdata" / "edge_policy_stream_ceiling_v1.json"
 OUTPUT_SETTLE_MARKS = ROOT / "fastpath" / "testdata" / "settle_marks_v1.json"
 OUTPUT_HEARTBEAT_MARKS = ROOT / "fastpath" / "testdata" / "heartbeat_marks_v1.json"
@@ -814,6 +816,19 @@ def render_hosted() -> str:
     return json.dumps({"generator": GENERATOR, "cases": cases}, indent=1, sort_keys=True) + "\n"
 
 
+def render_image_input() -> str:
+    """async_settle.image_input, true only, as async_settle_image_input has it."""
+    off, on = (canonical_edge_policy_bytes(policy(fixture_settings(async_settle_image_input=value))).decode("ascii")
+               for value in (False, True))
+    if off != render_body().decode("ascii") or on.count('"image_input":true') != 1:
+        raise AssertionError("the policy without the setting changed, or the one with it does not say so once")
+    cases = [{"name": f"publisher:{name}", "body": body, "accept": True, "image_input": name == "on"}
+             for name, body in (("off", off), ("on", on))]
+    cases += [{"name": f"refused:{name}", "body": on.replace('"image_input":true', f'"image_input":{spelling}'),
+               "accept": False, "image_input": False} for name, spelling in STREAMS_REFUSED]
+    return json.dumps({"generator": GENERATOR, "cases": cases}, indent=1, sort_keys=True) + "\n"
+
+
 # Async admission per workspace (docs/design/fast-admission-e2-g15-async.md
 # sections 4.1 and 4.5): the settings Python's admission reads, the fast-path
 # set among them. Two fast-path workspaces, one async-only workspace, one in
@@ -1105,6 +1120,7 @@ def _manifest(body: bytes) -> str:
 
 if __name__ == "__main__":
     OUTPUT_HOSTED.write_text(render_hosted())
+    OUTPUT_IMAGE_INPUT.write_text(render_image_input())
     OUTPUT_BODY.write_bytes(render_body())
     OUTPUT_MANIFEST.write_text(render_manifest())
     OUTPUT_STREAMS.write_text(render_streams())

@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/big"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
@@ -501,6 +502,10 @@ func build(object pyjson.Object, values map[string]any) (Request, Pass) {
 		f, isDeclared := declared[m.Key]
 		if m.Key == "input_modalities" {
 			r.Async.InputModalities = true // model_fields_set: present, null included
+			names := stringsOf(m.Value)
+			r.Async.TextAndImages = len(names) > 0 && !slices.ContainsFunc(names, func(name string) bool {
+				return name != "text" && name != "image"
+			})
 		}
 		if !isDeclared {
 			// body.model_extra holds a null extra too.

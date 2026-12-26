@@ -40,8 +40,8 @@ var (
 // exported field is a wire field; ParseEdgePolicy refuses any other field, a
 // missing one (async_settle, its admission_workspaces and
 // admission_excluded_workspaces, edge_tickets, edge_ticket_workspaces,
-// edge_leased, overlap_workspaces, decide_route, fastpath_pilot_key_windows,
-// fastpath_pilot_strict_keys, fastpath_pilot_soft_caps,
+// edge_leased, overlap_workspaces, decide_route, image_input,
+// fastpath_pilot_key_windows, fastpath_pilot_strict_keys, fastpath_pilot_soft_caps,
 // fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude,
 // fastpath_stream_ceiling, fastpath_settle_mark_workspaces,
 // fastpath_settle_mark_percent, fastpath_heartbeat_mark_workspaces,
@@ -503,6 +503,12 @@ type AsyncSettle struct {
 	EdgeDecide bool `json:"edge_decide"`
 	// DecideRoute says Python supports non-streamed decide tickets.
 	DecideRoute *bool `json:"decide_route,omitempty"`
+	// ImageInput is optional, present only when true (absent when off, never
+	// false): settings.async_settle_image_input, with which a chat or responses
+	// request that names nothing but text and images can get a ticket
+	// (docs/design/fast-admission-not-streaming.md section 2). TakesImages
+	// reads it.
+	ImageInput *bool `json:"image_input,omitempty"`
 	// EdgeTickets is optional, present only when true (absent when off,
 	// never false): Python's sign-only route is up
 	// (POST /internal/fastpath/async-ticket), so the edge answers an
@@ -592,6 +598,11 @@ func (a *AsyncSettle) SupportsDecide() bool {
 	return a != nil && a.DecideRoute != nil && *a.DecideRoute
 }
 
+// TakesImages is whether a request with an image can get a ticket.
+func (a *AsyncSettle) TakesImages() bool {
+	return a != nil && a.ImageInput != nil && *a.ImageInput
+}
+
 // TakesSettles is whether Python's async-v1 settle handler accepts fresh
 // settles of the workspace (async_settle_admission_enabled and
 // Settings.async_settle_pilot_allows, checked in async_settle_handler.py). On
@@ -609,6 +620,9 @@ func (a *AsyncSettle) TakesSettles(workspace string) bool {
 func (a *AsyncSettle) validate() error {
 	if a.DecideRoute != nil && !*a.DecideRoute {
 		return errors.New("async_settle.decide_route is absent when off, never false")
+	}
+	if a.ImageInput != nil && !*a.ImageInput {
+		return errors.New("async_settle.image_input is absent when off, never false")
 	}
 	if a.EdgeTickets != nil {
 		if !*a.EdgeTickets {

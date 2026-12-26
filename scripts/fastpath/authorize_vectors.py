@@ -495,6 +495,7 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         # neither; the journal region is primary_region; the edge's switch.
         async_settle_enabled=facts["admission_enabled"],
         async_settle_decide_route=facts.get("decide_route", False),
+        async_settle_image_input=facts.get("image_input", False),
         fastpath_edge_hosted_decide="on" if policy.get("fastpath_edge_hosted_decide", False) else "off",
         async_settle_negotiation_regions=facts.get("negotiation_regions", ""),
         async_settle_protection=facts["admission_enabled"],
@@ -594,6 +595,7 @@ def edge_policy_body(policy: dict[str, Any], key: dict[str, Any], at: real_dt.da
         **edge_leased(settings),
         **({"decide_route": True}
            if settings.fastpath_edge_hosted_decide in ("shadow", "on") and settings.async_settle_decide_route else {}),
+        **({"image_input": True} if settings.async_settle_image_input else {}),
     }} if "async_settle" in policy else {}
     return {
         **async_settle,
@@ -2258,6 +2260,20 @@ def async_cases() -> list[dict[str, Any]]:
     add("answer:async.A:input_modalities:text", body={"input_modalities": ["text"]})
     add("answer:async.A:input_modalities:null", None, raw_body(
         lookup, f'"model":"{GPT41}"', '"estimated_input_tokens":1000', '"input_modalities":null', PLAIN_TAIL))
+    # An image, without async_settle_image_input and with it: then a list of
+    # nothing but text and images no longer keeps a ticket from the request.
+    # (No fixture route takes audio or video; the tests of the rule have those.)
+    pictures = {"model": TENCENT_FLASH, "input_modalities": ["text", "image"]}
+    images: dict[str, Any] = {"async_settle": {"image_input": True}}
+    add("answer:async.A:input_modalities:text+image", body=pictures)
+    add("answer:async.B:image_input:text+image", body=pictures, policy=images)
+    add("answer:async.B:image_input:image", body={**pictures, "input_modalities": ["image"]}, policy=images)
+    add("answer:async.B:image_input:text", body={"input_modalities": ["text"]}, policy=images)
+    add("answer:async.B:image_input:responses", body={**pictures, "route_type": "responses"}, policy=images)
+    add("answer:async.A:input_modalities:empty:image_input", body={"input_modalities": []}, policy=images)
+    add("answer:async.A:input_modalities:null:image_input", None, raw_body(
+        lookup, f'"model":"{GPT41}"', '"estimated_input_tokens":1000', '"input_modalities":null', PLAIN_TAIL),
+        policy=images)
     # A requested parameter outside ORDINARY_PARAMETERS, alone and among
     # ordinary ones: shape A. Tools, a reasoning setting and the sampling
     # parameters are ordinary (shape B). A cost reservation beside them
@@ -2398,6 +2414,13 @@ def async_cases() -> list[dict[str, Any]]:
         body={"stream": True, "invocation_nonce": "nonce-e2-async-admission"},
         policy={"fastpath_edge_streams": True, "fastpath_pilot_streams": True, "reap_snapshot_booking_enabled": True,
                 "async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True}}, admits=True)
+    # The same with an image in the request.
+    for label, stream, admits in (("", False, False), (":eligible", False, True), (":eligible:stream", True, True)):
+        add(f"answer:async.C:edge_tickets:image_input{label}",
+            body={**pictures, "invocation_nonce": "nonce-e2-async-admission", **({"stream": True} if stream else {})},
+            policy={**({"fastpath_edge_streams": True, "fastpath_pilot_streams": True,
+                        "reap_snapshot_booking_enabled": True} if stream else {}),
+                    "async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True, "image_input": True}}, admits=admits)
     leased_cases(add)
     async_streams_cases(add)
     # Any header list but exactly ["async-v1"] adds nothing (§2.1). With no
@@ -3200,6 +3223,8 @@ def hosted_cases() -> list[dict[str, Any]]:
     add("answer:hosted:B")
     add("answer:hosted:A:parameters", body={"requested_parameters": [UNLISTED_PARAMETER]})
     add("answer:hosted:A:modalities", body={"input_modalities": ["text"]})
+    add("answer:hosted:A:modalities:image_input", body={"input_modalities": ["text"]},
+        policy={"async_settle": {"image_input": True}})
     add("answer:hosted:A:undeclared", body={"future_feature": True})
     add("pass:hosted:receipt", "body.priced_extra", body={"inference_receipt": True})
     add("pass:hosted:tier", "body.service_tier", body={"service_tier": "default"})
