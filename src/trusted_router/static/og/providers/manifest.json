@@ -872,6 +872,15 @@
     "route_mode": "Prepaid",
     "slug": "relace"
   },
+  "river": {
+    "card_version": 2,
+    "model_count": 10,
+    "name": "River AI",
+    "privacy": "Policy documented",
+    "route_count": 10,
+    "route_mode": "Prepaid",
+    "slug": "river"
+  },
   "riverflow": {
     "card_version": 2,
     "model_count": 0,
@@ -970,6 +979,15 @@
     "route_count": 21,
     "route_mode": "Prepaid",
     "slug": "streamlake"
+  },
+  "subquadratic": {
+    "card_version": 2,
+    "model_count": 3,
+    "name": "Subquadratic",
+    "privacy": "Policy documented",
+    "route_count": 3,
+    "route_mode": "Prepaid",
+    "slug": "subquadratic"
   },
   "telluvian": {
     "card_version": 2,
