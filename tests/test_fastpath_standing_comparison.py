@@ -123,7 +123,7 @@ def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> 
     assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), line)]
 
 
-def test_two_hours_with_nothing_compared_page_while_the_route_carries_everything() -> None:
+def test_twelve_hours_with_nothing_compared_page_while_the_route_carries_everything() -> None:
     policy = _resource(_tf(POLICIES), "google_monitoring_alert_policy", "fastpath_compared_absent")
     assert re.search(r"^  for_each\s+= local\.fastpath_compared$", policy, re.M)
     assert re.search(r"^  enabled\s+= each\.value\.on$", policy, re.M)
@@ -132,11 +132,18 @@ def test_two_hours_with_nothing_compared_page_while_the_route_carries_everything
     assert re.sub(r"\s+", " ", re.sub(r"^\s+#.*\n", "", condition[1], flags=re.M)).strip() == (
         'filter = join(" AND ", [ "resource.type = \\"gce_instance\\"",'
         ' "metric.type = \\"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\\"", ])'
-        ' duration = "6600s" aggregations { alignment_period = "600s" per_series_aligner = "ALIGN_SUM"'
+        ' duration = "42600s" aggregations { alignment_period = "600s" per_series_aligner = "ALIGN_SUM"'
         ' cross_series_reducer = "REDUCE_SUM" } trigger { count = 1 }'
     )
     assert "notification_channels = local.fastpath_alert_channels" in policy
     assert 'display_name = "TR Fast path: no ${each.key} compared"' in policy
+    # The time that the policy, its mail and the documents give is the condition's: a point stays its ten minutes more.
+    (seconds,) = re.findall(r'^      duration\s+= "(\d+)s"$', policy, re.M)
+    assert int(seconds) + 600 == 12 * 3600
+    design = _read("docs", "design", "fast-admission-terminals.md")
+    for text in (policy, RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0], RUNBOOK.split("\n## ")[0],
+                 design.split("\n#### The standing comparison\n")[1].split("\n#### ")[0]):
+        assert "about twelve hours" in " ".join(text.split()) and "about two hours" not in " ".join(text.split())
 
 
 def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
