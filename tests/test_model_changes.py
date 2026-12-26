@@ -308,9 +308,9 @@ def test_snapshot_at_a_peak_hour_publishes_independent_off_peak_rates(monkeypatc
     monkeypatch.setattr(catalog_data, "_utc_now", catalog_data._utc_now)
     flash = provider_lifecycle.DEEPSEEK_FLASH_1214
     monkeypatch.setattr(catalog, "MODELS", {flash: catalog.MODELS[flash]})
-    # 08:00 Beijing time: Alibaba's peak tariff, which is not a multiple of
+    # Friday 09:00 Beijing time: Alibaba's peak tariff, which is not a multiple of
     # its off-peak one, so the published off-peak rate must be read directly.
-    at = datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
+    at = datetime(2026, 12, 25, 1, 0, tzinfo=UTC)
     assert provider_lifecycle.provider_pricing_schedule("alibaba", flash, at=at)["current_period"] == "peak"
     (row,) = snapshot(at, at)["rows"]
     published = row["trustedrouter"]["pricing_schedules"]["alibaba"]

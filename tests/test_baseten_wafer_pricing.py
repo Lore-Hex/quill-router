@@ -765,6 +765,8 @@ def test_wafer_provider_appends_new_priced_models_to_manifest(tmp_path: Path, mo
 def test_wafer_delisted_expected_model_reaches_manifest_prune(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:  # noqa: ANN001
+    # Before our lifecycle retired some of these: a retired one is no route.
+    monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", "2026-07-01T00:00:00Z")
     manifest_path = tmp_path / "wafer.json"
     live_ids = {
         "z-ai/glm-5.1": "GLM-5.1",

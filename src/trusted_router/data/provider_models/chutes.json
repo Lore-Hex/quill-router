@@ -2,9 +2,9 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-25T20:46:32Z",
+  "generated_at": "2026-12-26T20:45:50Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 35,
+  "model_count": 40,
   "models": [
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2",
@@ -25,18 +25,17 @@
       "routable": false,
       "routable_reason": "provider-route-unavailable",
       "confidential_compute": true,
-      "context_length": 131072,
+      "context_length": 163840,
       "max_output_tokens": 65536,
       "supported_features": [
         "json_mode",
+        "structured_outputs",
         "tools",
-        "reasoning",
-        "structured_outputs"
+        "reasoning"
       ],
-      "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 1000000,
-      "cached_input_token_price_per_m": 100000,
-      "missing_since": "2026-12-15"
+      "input_token_price_per_m": 260000,
+      "output_token_price_per_m": 420000,
+      "cached_input_token_price_per_m": 130000
     },
     {
       "display_name": "google/gemma-4-31B-turbo",
@@ -1044,7 +1043,8 @@
       "title": "moonshotai/Kimi-K3.1-Pro-TEE",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1059,14 +1059,22 @@
       "context_length": 1048576,
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "max_output_tokens": 65535,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ]
     },
     {
       "display_name": "tencent/Hy4.1-Flash",
       "title": "tencent/Hy4.1-Flash-TEE",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1079,9 +1087,158 @@
       "upstream_id": "tencent/Hy4.1-Flash-TEE",
       "confidential_compute": true,
       "context_length": 1048576,
-      "input_token_price_per_m": 56000,
-      "output_token_price_per_m": 225000,
-      "cached_input_token_price_per_m": 2800
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 15000,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ]
+    },
+    {
+      "display_name": "mistralai/Mistral-Nemo-Instruct-2407",
+      "title": "mistralai/Mistral-Nemo-Instruct-2407-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/mistral-nemo-instruct-2407",
+      "upstream_id": "mistralai/Mistral-Nemo-Instruct-2407-TEE",
+      "confidential_compute": true,
+      "context_length": 131072,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools"
+      ],
+      "input_token_price_per_m": 30000,
+      "output_token_price_per_m": 30000,
+      "cached_input_token_price_per_m": 15000
+    },
+    {
+      "display_name": "openai/gpt-oss-120b",
+      "title": "openai/gpt-oss-120b-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-oss-120b",
+      "upstream_id": "openai/gpt-oss-120b-TEE",
+      "confidential_compute": true,
+      "context_length": 131072,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 90000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 31500
+    },
+    {
+      "display_name": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+      "title": "Qwen/Qwen3-30B-A3B-Instruct-2507-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-30b-a3b-instruct-2507",
+      "upstream_id": "Qwen/Qwen3-30B-A3B-Instruct-2507-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools"
+      ],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 320000,
+      "cached_input_token_price_per_m": 50000
+    },
+    {
+      "display_name": "Qwen/Qwen3-Coder-Next",
+      "title": "Qwen/Qwen3-Coder-Next-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-coder-next",
+      "upstream_id": "Qwen/Qwen3-Coder-Next-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools"
+      ],
+      "input_token_price_per_m": 110000,
+      "output_token_price_per_m": 800000,
+      "cached_input_token_price_per_m": 49500
+    },
+    {
+      "display_name": "Qwen/Qwen3-VL-30B-A3B-Instruct",
+      "title": "Qwen/Qwen3-VL-30B-A3B-Instruct-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-vl-30b-a3b-instruct",
+      "upstream_id": "Qwen/Qwen3-VL-30B-A3B-Instruct-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 16384,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools"
+      ],
+      "input_token_price_per_m": 170000,
+      "output_token_price_per_m": 650000,
+      "cached_input_token_price_per_m": 85000
     }
   ]
 }

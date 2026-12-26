@@ -341,15 +341,13 @@ class ProviderPrice:
 
 
 # Model Studio Frankfurt, Global scope. Rounded independently, not a 2x
-# multiplier. The hourly adapter checks both periods and the cache tariff.
+# multiplier. The hourly adapter checks both periods, their hours and the cache
+# tariff. The peak hours are Tencent's, _tencent_period; until 2026-12 they were
+# 08:00 to 22:00 every day.
 ALIBABA_FLASH_1214_PRICES = {
     "peak": ProviderPrice(283_000, 1_131_000, 6_000),
     "off_peak": ProviderPrice(141_000, 565_000, 3_000),
 }
-
-
-def _alibaba_flash_period(at: datetime) -> str:
-    return "peak" if 8 <= at.astimezone(_BEIJING_TIME).hour < 22 else "off_peak"
 
 
 # Tencent Singapore prices its own routes independently of DeepSeek direct.
@@ -378,6 +376,11 @@ def _toolcall_promotion(at: datetime) -> bool:
 
 
 def _tencent_period(at: datetime) -> str:
+    """The peak hours of Tencent and Alibaba, Monday to Friday in Beijing.
+
+    Chinese public holidays are off-peak at both all day. They are billed as
+    the weekday they fall on: no calendar of them is kept here.
+    """
     local = at.astimezone(_BEIJING_TIME)
     return "peak" if local.weekday() < 5 and (9 <= local.hour < 12 or 14 <= local.hour < 18) else "off_peak"
 
@@ -3166,8 +3169,9 @@ def provider_pricing_schedule(
     if provider_slug == "alibaba" and model_id == DEEPSEEK_FLASH_1214:
         return {
             "kind": "time_of_day", "timezone": "Asia/Shanghai",
-            "current_period": _alibaba_flash_period(effective_at),
-            "peak_windows": [{"start": "08:00", "end": "22:00"}],
+            "current_period": _tencent_period(effective_at),
+            "peak_windows": [{"start": "09:00", "end": "12:00"}, {"start": "14:00", "end": "18:00"}],
+            "weekend_off_peak": {"timezone": "Asia/Shanghai", "days": ["Saturday", "Sunday"]},
             "rate_locked_at": "authorization",
         }
 
@@ -3295,7 +3299,7 @@ def provider_price_microdollars(
     """
     effective_at = _effective_time(at)
     if provider_slug == "alibaba" and model_id == DEEPSEEK_FLASH_1214:
-        return ALIBABA_FLASH_1214_PRICES[_alibaba_flash_period(effective_at)]
+        return ALIBABA_FLASH_1214_PRICES[_tencent_period(effective_at)]
     if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
         return ProviderPrice(0, 0) if _toolcall_promotion(effective_at) else None
     if provider_slug == "tencent" and model_id == "tencent/hy4":
