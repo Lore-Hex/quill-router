@@ -145,10 +145,10 @@ def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
     assert 'role = "roles/pubsub.viewer"' in viewer[1]
 
 
-# Each says what it was asked, a call a line. No answer, so no read goes on.
+# Each says what it was asked, a call a line with a tab after each argument. No answer, so no read goes on.
 STUB = """#!/usr/bin/env bash
 [ "$2" = print-access-token ] && exit
-{ printf '%s ' "${0##*/}" "$@"; echo; } >>"$ASKED"
+{ printf '%s\\t' "${0##*/}" "$@"; echo; } >>"$ASKED"
 """
 
 
@@ -168,7 +168,8 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
 
     def run(script: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True,  # noqa: S603, S607
-                              env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "ASKED": str(asked), "ARCHIVE": "left over"})
+                              env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "ASKED": str(asked),
+                                   "TOPIC": "left over", "ARCHIVE": "left over", "BUCKET": "left over"})
 
     # As it stands, and for a region with no names, no read of step 5 goes out.
     for unnamed in (names, names.replace("REGION", "us-west1")):
@@ -184,22 +185,36 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
                      _name(ARCHIVES, **{"each.value.name": "settle-log-us-east4"})),
     }[region]
     for read in reads:
-        run(names.replace("REGION", region) + read)
-    metric = 'metric.type="pubsub.googleapis.com/{}" AND resource.labels.{}="{}" '
+        assert run(names.replace("REGION", region) + read).returncode == 0, read
+    log, of_topic, of_archive = 'logName:"cloudaudit.googleapis.com', f"projects/{PROJECT}/topics/{topic}", f"projects/{PROJECT}/subscriptions/{archive}"
+    monitoring = f"https://monitoring.googleapis.com/v3/projects/{PROJECT}/timeSeries"
+    metric = 'filter=metric.type="pubsub.googleapis.com/{}" AND resource.labels.{}="{}"'
+    # The arguments that say what is asked of whom, each whole.
     wanted = [
-        f"pubsub subscriptions describe {archive} ",
-        f"pubsub topics describe {topic} ",
-        f"pubsub topics get-iam-policy {topic} ",
-        f'%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName="projects/{PROJECT}/topics/{topic}" ',
-        f'protoPayload.resourceName=("projects/{PROJECT}/topics/{topic}" OR "projects/{PROJECT}/subscriptions/{archive}") AND NOT ',
-        metric.format("subscription/seek_request_count", "subscription_id", archive),
-        metric.format("subscription/config_updates_count", "subscription_id", archive),
-        metric.format("topic/config_updates_count", "topic_id", topic),
-        f"storage buckets describe gs://{bucket} ",
-        f'"storage.buckets.create") AND protoPayload.resourceName="projects/_/buckets/{bucket}" AND ',
+        ["gcloud", "pubsub", "subscriptions", "describe", archive],
+        ["gcloud", "pubsub", "topics", "describe", topic],
+        ["gcloud", "pubsub", "topics", "get-iam-policy", topic],
+        ["gcloud", "logging", "read", f'{log}%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" '
+                                      f'AND protoPayload.resourceName="{of_topic}"'],
+        ["gcloud", "logging", "read", f'{log}" AND protoPayload.serviceName="pubsub.googleapis.com" '
+                                      f'AND protoPayload.resourceName=("{of_topic}" OR "{of_archive}") '
+                                      'AND NOT protoPayload.methodName:("Get" OR "List" OR "IamPolicy") '
+                                      'AND timestamp>="FROM" AND timestamp<="TO"'],
+        ["curl", monitoring, metric.format("subscription/seek_request_count", "subscription_id", archive)],
+        ["curl", monitoring, metric.format("subscription/config_updates_count", "subscription_id", archive)],
+        ["curl", monitoring, metric.format("topic/config_updates_count", "topic_id", topic)],
+        ["gcloud", "storage", "buckets", "describe", f"gs://{bucket}"],
+        ["gcloud", "logging", "read", f'{log}%2Factivity" AND protoPayload.methodName:("storage.buckets.update" OR '
+                                      '"storage.buckets.delete" OR "storage.buckets.create") '
+                                      f'AND protoPayload.resourceName="projects/_/buckets/{bucket}" '
+                                      'AND timestamp>="FROM"'],
     ]
-    calls = asked.read_text(encoding="utf-8").splitlines()
+    calls = [line.split("\t")[:-1] for line in asked.read_text(encoding="utf-8").splitlines()]
     assert len(calls) == len(wanted)
-    for call, part in zip(calls, wanted, strict=True):
-        assert part in call, call
-        assert call.count("settle-log") == part.count("settle-log"), call
+    for call, said in zip(calls, wanted, strict=True):
+        if said[0] == "gcloud":
+            assert call[:len(said)] == said
+            # A bucket's name is of one project.
+            assert (f"--project={PROJECT}" in call) is (said[1:3] != ["storage", "buckets"]), call
+        else:
+            assert [one for one in call if one.startswith(("curl", "https:", "filter="))] == said

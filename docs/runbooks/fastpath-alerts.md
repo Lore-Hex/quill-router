@@ -1020,7 +1020,7 @@ the subscription's metric in Cloud Monitoring, and read and write the database
 (`roles/spanner.databaseUser`). One that can only read it gets as far as the
 question, and fails at the first write. The nodes' account may read neither the
 bucket nor the metric, on purpose. Use the `fastpathctl` of the release that the
-nodes run.
+nodes run, or, while its usage has no `refill`, of the newest release.
 
 1. Read the lease. The alert has its id alone, and this finds the rest:
 
@@ -1884,11 +1884,12 @@ the repository.
 
 The auditor's no-acks policy is a PromQL query (`fastpath_auditor_no_acks`
 in the Terraform). Once applied, its two halves are checked the same way:
-the first alone returns the auditor's series while it has messages waiting,
-and the whole query returns nothing while the auditor acknowledges.
+the first alone returns each region's auditor while it has messages waiting,
+and the whole query returns none that acknowledges. The names are by region:
+one that acknowledges says nothing of the other.
 
 ```bash
-q='min_over_time(pubsub_googleapis_com:subscription_num_undelivered_messages{monitored_resource="pubsub_subscription",subscription_id="auditor"}[5m]) > 0'
+q='min_over_time(pubsub_googleapis_com:subscription_num_undelivered_messages{monitored_resource="pubsub_subscription",subscription_id=~"auditor|auditor-us-east4"}[5m]) > 0'
 curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
   https://monitoring.googleapis.com/v1/projects/quill-cloud-proxy/location/global/prometheus/api/v1/query \
   --data-urlencode "query=$q"
