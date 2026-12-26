@@ -120,15 +120,26 @@ def _client(monkeypatch: pytest.MonkeyPatch, evaluations: list[Any] | None = Non
     return TestClient(create_app(_benchmark_ingest_settings(), init_observability=False))
 
 
-def test_every_sweep_checks_expiry_and_stuck_price_lists(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_every_sweep_checks_expiry_and_stuck_price_lists(
+    monkeypatch: pytest.MonkeyPatch, alerts: list[list[str]],
+) -> None:
     from trusted_router.routes.internal import synthetic as synthetic_routes
+    from trusted_router.synthetic.alerts import ops_alert
 
-    client = _client(monkeypatch)
+    client = _client(monkeypatch, [[], []])
+    names = ["report_catalog_freshness", "report_stuck_price_lists"]
     checked: list[str] = []
-    for name in ("report_catalog_freshness", "report_stuck_price_lists"):
-        monkeypatch.setattr(synthetic_routes, name, lambda name=name: checked.append(name))
-    assert client.post("/v1/internal/synthetic/route-health", headers=HEADERS).status_code == 200
-    assert checked == ["report_catalog_freshness", "report_stuck_price_lists"]
+
+    def report(name: str) -> None:
+        checked.append(name)
+        ops_alert(name, fingerprint=[name], tags={})
+
+    for name in names:
+        monkeypatch.setattr(synthetic_routes, name, lambda name=name: report(name))
+    for _monitor in range(2):
+        assert client.post("/v1/internal/synthetic/route-health", headers=HEADERS).status_code == 200
+    assert checked == names * 2
+    assert alerts == [[name] for name in names]
 
 
 def test_two_callers_in_one_sweep_emit_each_alert_once(

@@ -155,9 +155,9 @@ def _deadlines(provider, *deadlines):
 
 @pytest.mark.parametrize("others", [(), (None,)], ids=["every route", "some routes"])
 def test_a_sale_that_ends_by_itself_is_reported_only_if_its_routes_stay_off_sale(price_lists, alerts, others):
-    # The refresh reads the end and the next price from the provider's page, so
-    # nobody has to do anything before the end. Twelve hours after it, the
-    # refresh or its rollout has failed.
+    # The refresh has the end and the next price already, so nobody has to do
+    # anything before the end. Twelve hours after it, the refresh or its rollout
+    # has failed.
     routes = _deadlines(SALE_PROVIDER, SALE_END, SALE_END, *others)
     for now in (SALE_END - 47 * HOUR, SALE_END, SALE_END + 12 * HOUR - SECOND):
         price_lists(SALE_PROVIDER, now - 24 * HOUR)
@@ -196,6 +196,15 @@ def test_an_end_that_needs_a_person_is_reported_two_days_ahead(price_lists, aler
     now = SALE_END - 47 * HOUR
     assert route_health.report_catalog_freshness(endpoints=_deadlines(provider, SALE_END), now=now) == [provider]
     assert alerts[0][0].startswith(f"catalog-freshness: {provider} expires within 48 hours;")
+
+
+def test_another_end_of_the_same_provider_is_reported_two_days_ahead(price_lists, alerts):
+    # The next price after this end is known to nobody yet.
+    end = SALE_END + timedelta(days=35)
+    now = end - 47 * HOUR
+    price_lists(SALE_PROVIDER, now - HOUR)
+    assert route_health.report_catalog_freshness(endpoints=_deadlines(SALE_PROVIDER, end), now=now) == [SALE_PROVIDER]
+    assert alerts[0][0].startswith(f"catalog-freshness: {SALE_PROVIDER} expires within 48 hours;")
 
 
 def test_a_price_list_with_no_known_expiry_is_reported_at_once(price_lists, alerts):
@@ -276,14 +285,35 @@ def test_the_report_reads_the_lists_that_are_on_sale(price_lists, alerts, monkey
     price_lists("a-host", old)
     price_lists("off-sale", old)
     price_lists("speech_pricing", json.dumps({"source_checked_at": {"xai": DIGEST_HOUR.isoformat(), "minimax": old.isoformat()}}))
-    price_lists("transcription_pricing", "{}")
-    assert route_health.report_stuck_price_lists(now=DIGEST_HOUR) == ["a-host", "minimax speech"]
-    assert "2 of 3 price lists" in alerts[0][0]
+    price_lists("transcription_pricing", json.dumps({"source_checked_at": {"tinfoil": (old - HOUR).isoformat()}}))
+    assert route_health.report_stuck_price_lists(now=DIGEST_HOUR) == ["tinfoil transcription", "a-host", "minimax speech"]
+    assert "3 of 4 price lists" in alerts[0][0]
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "not json", "[]", "{}", '{"source_checked_at": null}', '{"source_checked_at": ["xai"]}',
+        '{"source_checked_at": {"xai": "2026-11-01"}}', '{"source_checked_at": {"xai": "2026-11-01T10:00:00"}}',
+        '{"source_checked_at": {"xai": 5}}', '{"source_checked_at": {"xai": "yesterday"}}', None,
+    ],
+)
+def test_a_price_file_without_a_usable_time_does_not_stop_the_sweep(price_lists, alerts, monkeypatch, tmp_path, body):
+    # The sweep goes on to the route-health checks after this report.
+    from trusted_router import catalog, refreshed_data
+
+    monkeypatch.setattr(catalog, "MODEL_ENDPOINTS", {})
+    monkeypatch.setattr(refreshed_data, "DIRECTORY", tmp_path)
+    if body is not None:
+        price_lists("speech_pricing", body)
+    price_lists("transcription_pricing", json.dumps({"source_checked_at": {"xai": (DIGEST_HOUR - 48 * HOUR).isoformat()}}))
+    assert route_health.report_stuck_price_lists(now=DIGEST_HOUR) == ["xai transcription"]
+
+
+@pytest.mark.live_catalog
 def test_the_packaged_price_lists_can_be_read():
     lists = route_health._price_lists_on_sale()
-    assert {"openai", "anthropic", "alibaba"} <= lists.keys()
+    assert {"openai", "anthropic", "alibaba", "scaledown", "stealth"} <= lists.keys()
 
 
 @pytest.mark.parametrize("kind", ["availability", "degradation"])

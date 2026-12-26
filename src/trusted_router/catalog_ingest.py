@@ -286,6 +286,15 @@ def provider_manifest_deadlines() -> dict[str, datetime]:
 _PRICE_LIST_FILES = {"scaledown": ("scaledown", "scaledown_toolcall"), "stealth": ("onton",)}
 
 
+def price_list_time(value: object) -> datetime | None:
+    """The moment a price list gives for its last refresh, or None if it gives none."""
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return at.astimezone(UTC) if at is not None and at.tzinfo is not None else None
+
+
 def provider_manifest_refreshed_at(provider_slug: str) -> datetime | None:
     """When a live refresh last renewed this provider's bundled price list, if known.
 
@@ -295,12 +304,12 @@ def provider_manifest_refreshed_at(provider_slug: str) -> datetime | None:
     for name in _PRICE_LIST_FILES.get(provider_slug, (provider_slug,)):
         try:
             raw = json.loads((_PROVIDER_MODELS_DIR / f"{name}.json").read_text(encoding="utf-8"))
-            at = datetime.fromisoformat(raw["generated_at"].replace("Z", "+00:00"))
-        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        except (OSError, ValueError):
             return None
-        if at.tzinfo is None:
+        at = price_list_time(raw.get("generated_at")) if isinstance(raw, dict) else None
+        if at is None:
             return None
-        renewed.append(at.astimezone(UTC))
+        renewed.append(at)
     return min(renewed)
 
 

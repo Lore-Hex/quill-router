@@ -1464,7 +1464,7 @@ def _sale_ends_by_itself(provider: str, deadline: dt.datetime, now: dt.datetime)
     a working refresh replaces with the next price."""
     from trusted_router.catalog_ingest import provider_manifest_refreshed_at
 
-    if provider not in SELF_RENEWING_SALE_ENDS or deadline <= now - dt.timedelta(hours=SALE_END_GRACE_HOURS):
+    if deadline != SELF_RENEWING_SALE_ENDS.get(provider) or deadline <= now - dt.timedelta(hours=SALE_END_GRACE_HOURS):
         return False
     renewed = provider_manifest_refreshed_at(provider)
     return renewed is not None and dt.timedelta(0) <= now - renewed <= dt.timedelta(hours=PRICE_LIST_STUCK_HOURS)
@@ -1474,16 +1474,21 @@ def _price_lists_on_sale() -> dict[str, dt.datetime]:
     """When a refresh last renewed each price list that has a route on sale."""
     from trusted_router import refreshed_data
     from trusted_router.catalog import MODEL_ENDPOINTS
-    from trusted_router.catalog_ingest import provider_manifest_refreshed_at
+    from trusted_router.catalog_ingest import price_list_time, provider_manifest_refreshed_at
 
     lists = {}
     for provider in {endpoint.provider for endpoint in MODEL_ENDPOINTS.values()}:
         if (renewed := provider_manifest_refreshed_at(provider)) is not None:
             lists[provider] = renewed
     for kind in ("speech", "transcription"):
-        raw = json.loads((refreshed_data.DIRECTORY / f"{kind}_pricing.json").read_text(encoding="utf-8"))
-        for source, renewed_at in raw.get("source_checked_at", {}).items():
-            lists[f"{source} {kind}"] = dt.datetime.fromisoformat(renewed_at)
+        try:
+            raw = json.loads((refreshed_data.DIRECTORY / f"{kind}_pricing.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        checked = raw.get("source_checked_at") if isinstance(raw, dict) else None
+        for source, value in checked.items() if isinstance(checked, dict) else ():
+            if (renewed := price_list_time(value)) is not None:
+                lists[f"{source} {kind}"] = renewed
     return lists
 
 
@@ -1512,8 +1517,8 @@ def report_stuck_price_lists(
         ops_alert(
             f"price-lists-stuck {day}: {len(stuck)} of {len(ages)} price lists on sale still have old prices, "
             f"because no refresh has renewed them for over {PRICE_LIST_STUCK_HOURS} hours: {named}. The GitHub "
-            "issue 'Provider prices held for review' says why. If most lists are named, it is the running "
-            "release that is old.",
+            "issue '[bot] Provider prices held for review' says why for most of them; for the others, the log "
+            "of the hourly price refresh does. If most lists are named, it is the running release that is old.",
             fingerprint=["price-lists-stuck", day],
             tags={"stuck_price_lists": str(len(stuck))},
         )
