@@ -620,7 +620,7 @@ def test_the_build_steps_sums_are_the_same_for_the_same_files(tmp_path: Path) ->
     """A release that is made again is compared with what the bucket has byte
     for byte, SHA256SUMS too: it has each file once and no other, in the order
     in which every release has had them."""
-    files = _release()
+    files = _release(**{"load-mix.json": b"{}\n"})
     # The runner's own folder is not the checkout, and the step runs where the workflow says.
     runner, checkout = tmp_path / "runner", tmp_path / "checkout"
     tree = {"README.md": b"one\n", "fastpath/go.mod": b"module example\n", "fastpath/testdata/load-mix.json": files["load-mix.json"]}
@@ -633,32 +633,46 @@ def test_the_build_steps_sums_are_the_same_for_the_same_files(tmp_path: Path) ->
     [where, *_] = [str(of["working-directory"]) for of in (
         step, *(one.get("defaults", {}).get("run", {}) for one in (workflow["jobs"]["release"], workflow)))
         if "working-directory" in of] or ["."]
-    # As go: it builds in the module, by the tree as it is then, and says of a binary that is there how it was built.
-    stub = '''tree() { (cd "$CHECKOUT" && find . -type f -exec cksum {} + | sort); }
-    clean="$(tree)"
-    go() {
+    env = _env(tmp_path, RUNNER_TEMP=str(runner), CHECKOUT=str(checkout), COMMIT=RELEASE,
+               GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    for words in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "one"]):
+        subprocess.run(["git", *words], cwd=checkout, env=env, check=True)  # noqa: S603, S607
+
+    # As go: it builds in the module, asks git whether the tree is changed as it is then, and says
+    # of each binary, or of those in a folder, how it was built. What is no binary it refuses.
+    stub = '''go() {
         case "$1" in
             build)
                 [ -f go.mod ] || return 2
                 while [ "$1" != "-o" ]; do shift; done
-                printf '%s of %s\\n' "${2##*/}" "$COMMIT" > "$2.made"
-                [ "$(tree)" = "$clean" ] || echo modified >> "$2.made"
-                mv "$2.made" "$2" ;;
+                printf '%s of %s\\n' "${2##*/}" "$COMMIT" > "$RUNNER_TEMP/made"
+                [ -z "$(git -C "$CHECKOUT" status --porcelain)" ] || echo modified >> "$RUNNER_TEMP/made"
+                mv "$RUNNER_TEMP/made" "$2" ;;
             version)
-                [ "$2" = -m ] && [ -f "$3" ] || return 2
-                modified=false; ! grep -q modified "$3" || modified=true
-                printf '\\tbuild\\tvcs.revision=%s\\n\\tbuild\\tvcs.modified=%s\\n' "$COMMIT" "$modified" ;;
+                [ "$2" = -m ] && [ "$#" -gt 2 ] || return 2
+                shift 2
+                local IFS=$'\\n' of file modified failed=0
+                for of in "$@"; do
+                    for file in $(if [ -d "$of" ]; then grep -l " of $COMMIT\$" "$of"/*; else echo "$of"; fi); do
+                        grep -q " of $COMMIT\$" "$file" || { failed=1; continue; }
+                        modified=false; ! grep -q modified "$file" || modified=true
+                        printf '%s: go1.26.10\\n\\tbuild\\tvcs.revision=%s\\n\\tbuild\\tvcs.modified=%s\\n' "$file" "$COMMIT" "$modified"
+                    done
+                done
+                return "$failed" ;;
             *) return 2 ;;
         esac
     }
     '''
     ran = subprocess.run(  # noqa: S603 - bash on the repository's own workflow step
         [_bash(), "-c", "set -eo pipefail\n" + stub + str(step["run"])], capture_output=True, text=True, cwd=checkout / where,
-        env=_env(tmp_path, RUNNER_TEMP=str(runner), CHECKOUT=str(checkout), COMMIT=RELEASE), check=False)
+        env=env, check=False)
     assert ran.returncode == 0, ran.stdout + ran.stderr
     made = {path.name: path.read_bytes() for path in (runner / "release").iterdir()}
     assert made == {**files, "SHA256SUMS": _sums(files)}
-    assert {str(path.relative_to(checkout)): path.read_bytes() for path in checkout.rglob("*") if path.is_file()} == tree
+    left = subprocess.run(["git", "status", "--porcelain", "--ignored"],  # noqa: S607
+                          cwd=checkout, env=env, capture_output=True, text=True, check=True)
+    assert left.stdout == ""
 
 
 def _run_vcs_check(tmp: Path, infos: dict[str, str]) -> subprocess.CompletedProcess[str]:
