@@ -26,6 +26,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -10020,6 +10022,53 @@ func checkGo(t *testing.T, dir string, from goModule) checkedGo {
 	return got
 }
 
+// inspect goes through every file of the package, in one order.
+func (c checkedGo) inspect(each func(ast.Node) bool) {
+	for _, name := range sortedKeys(c.files) {
+		ast.Inspect(c.files[name], each)
+	}
+}
+
+// reached gives a function of the package, by the name that the runtime has for
+// it, and every one that is called from there on.
+func (c checkedGo) reached(t *testing.T, first any) []*ast.FuncDecl {
+	t.Helper()
+	declared := map[types.Object]*ast.FuncDecl{}
+	c.inspect(func(n ast.Node) bool {
+		if fn, ok := n.(*ast.FuncDecl); ok && fn.Body != nil {
+			declared[c.info.Defs[fn.Name]] = fn
+		}
+		return true
+	})
+	var out []*ast.FuncDecl
+	seen := map[types.Object]bool{}
+	var from func(of types.Object)
+	from = func(of types.Object) {
+		fn := declared[of]
+		if fn == nil || seen[of] {
+			return
+		}
+		seen[of] = true
+		out = append(out, fn)
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				from(c.called(call))
+			}
+			return true
+		})
+	}
+	name := runtime.FuncForPC(reflect.ValueOf(first).Pointer()).Name()
+	for of := range declared {
+		if strings.HasSuffix(name, "."+strings.ReplaceAll(of.(*types.Func).FullName(), c.pkg.Path()+".", "")) {
+			from(of)
+		}
+	}
+	if len(out) == 0 {
+		t.Fatalf("%s is not declared here", name)
+	}
+	return out
+}
+
 // text gives what a string expression is worth, if that is known before it runs.
 func (c checkedGo) text(expr ast.Expr) (string, bool) {
 	value := c.info.Types[expr].Value
@@ -10126,11 +10175,11 @@ type word struct{ text, then string }
 const givenElsewhere = "given elsewhere"
 
 // words gives everything that a string expression can be worth: of a sum each
-// way to put its parts together, and of a variable each value that the file
+// way to put its parts together, and of a variable each value that the package
 // gives it. What is known only as it runs is named by where it comes from: a
 // type of words of its own, or a struct's field. A word that is made in another
 // way is an error, so that none is missed.
-func (c checkedGo) words(t *testing.T, file *ast.File, expr ast.Expr) []word {
+func (c checkedGo) words(t *testing.T, expr ast.Expr) []word {
 	t.Helper()
 	open := map[types.Object]bool{}
 	named := func(of ast.Expr) string {
@@ -10157,7 +10206,7 @@ func (c checkedGo) words(t *testing.T, file *ast.File, expr ast.Expr) []word {
 			return ok && c.info.ObjectOf(id) == of
 		}
 		var out []word
-		ast.Inspect(file, func(n ast.Node) bool {
+		c.inspect(func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.FuncDecl:
 				i := 0
@@ -11060,7 +11109,7 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		}
 	})
 
-	// 3. Read heartbeat.go, heartbeat_compare.go and package edgeheartbeat as Go,
+	// 3. Read this package and package edgeheartbeat as Go,
 	// to verify that no end word exists outside edge_heartbeat_words_v1.json. What
 	// each word is worth is asked of go/types, so that how it is written, wrapped
 	// or put together from constants makes no difference.
@@ -11069,7 +11118,6 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		verdicts := checkGo(t, filepath.Join("..", "edgeheartbeat"), module)
 		edge := checkGo(t, ".", module)
 		edge.followEnds(t)
-		hbFile, cmpFile := edge.files["heartbeat.go"], edge.files["heartbeat_compare.go"]
 		refused := verdicts.strings(t, "Reason", "")
 		preOwner := verdicts.strings(t, "Pass", "PassCause")
 		delete(preOwner, "PassNone")
@@ -11118,10 +11166,10 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				return true
 			})
 		}
-		collectEnds := func(file *ast.File, node ast.Node) map[string]bool {
+		collectEnds := func(inspect func(func(ast.Node) bool)) map[string]bool {
 			ends := map[string]bool{}
 			recordExpr := func(expr ast.Expr) {
-				for _, w := range edge.words(t, file, expr) {
+				for _, w := range edge.words(t, expr) {
 					switch {
 					case w == word{then: givenElsewhere}:
 					case w.then != "":
@@ -11139,7 +11187,7 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 					}
 				}
 			}
-			ast.Inspect(node, func(n ast.Node) bool {
+			inspect(func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.CallExpr:
 					if end := edge.endOf(x); end != nil {
@@ -11155,28 +11203,19 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 			return ends
 		}
 
-		findFunc := func(file *ast.File, name string) *ast.FuncDecl {
-			for _, d := range file.Decls {
-				if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == name {
-					return fn
-				}
-			}
-			t.Fatalf("function %s not found", name)
-			return nil
-		}
-
-		allEnds := map[string]bool{"arrived": true}
-		for _, f := range []*ast.File{hbFile, cmpFile} {
-			maps.Copy(allEnds, collectEnds(f, f))
-		}
+		allEnds := collectEnds(edge.inspect)
+		allEnds["arrived"] = true
 		if got := sortedKeys(allEnds); !slices.Equal(got, want.Totals) {
 			t.Fatalf("AST totals = %v, want %v", got, want.Totals)
 		}
 
-		// Held-back ends are the ends reachable from compare and compareVerdict
-		// for an already-read eligible open second-marked row.
-		cmpEnds := collectEnds(cmpFile, findFunc(cmpFile, "compare"))
-		maps.Copy(cmpEnds, collectEnds(cmpFile, findFunc(cmpFile, "compareVerdict")))
+		// Held-back ends are the ends that a comparison comes to, in whatever
+		// functions, for an already-read eligible open second-marked row.
+		cmpEnds := collectEnds(func(each func(ast.Node) bool) {
+			for _, fn := range edge.reached(t, (*heartbeats).compare) {
+				ast.Inspect(fn, each)
+			}
+		})
 		for _, preRow := range []string{
 			"gap.body", "passed.body", "passed.row_canceled", "passed.row_unread",
 			"passed.not_marked", "passed.row_unreadable",

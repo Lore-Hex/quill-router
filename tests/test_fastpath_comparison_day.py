@@ -176,6 +176,28 @@ def _gone_on(lines: Sequence[str], of: str, end: int) -> list[str]:
         if end <= at < end + 10 * MINUTE and "last=0" in line)]
 
 
+@pytest.fixture(autouse=True)
+def _no_least_forgives_nothing_but_the_numbers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whatever a log of Python's heartbeats lacks in these tests, a size says
+    the same of it with --no-least as without, but for how many it needs."""
+    real = comparison_day.day
+
+    def day(lines: Sequence[str], of: str, start: int, end: int, served: Mapping[str, Sequence[int]],
+            explained: Sequence[str] = (), *rest: Any, **more: Any) -> tuple[dict[str, Any], list[str]]:
+        lines = list(lines)
+        found = real(lines, of, start, end, served, explained, *rest, **more)
+        if of == "heartbeat" and comparison_day.size_fault(of, start, end) is None:
+            (least, whose), (none, too) = (
+                real(lines, of, start, end, served, explained, size=True, no_least=no) for no in (False, True))
+            assert (none["no_least"], none["served_least"], none["held_back_least"]) == (True, 0, 0)
+            assert none["counts"] is (none["whole"] and not none["wrong"])
+            told = {name: said for name, said in none.items() if name not in ("no_least", "served_least", "held_back_least", "counts")}
+            assert told == {name: least[name] for name in told} and told.keys() | {"no_least"} <= least.keys() and too == whose
+        return found
+
+    monkeypatch.setattr(comparison_day, "day", day)
+
+
 def _judge(lines: Sequence[str], of: str, start: int, end: int, *rest: Any, **more: Any) -> tuple[dict[str, Any], list[str]]:
     return comparison_day.day(_gone_on(lines, of, end), of, start, end, *rest, **more)
 
@@ -3317,7 +3339,7 @@ def test_heartbeat_size_no_least_checks_completeness_and_errors_with_quiet_route
 
     def quiet_router(process: str, *, begin: int = START - 15 * MINUTE, until: int = end + 15 * MINUTE,
                      last: int = 0, gap_start: int | None = None,
-                     base: dict[str, int] | None = None, extra: dict[str, int] | None = None) -> list[str]:
+                     base: dict[str, int] | None = None, extra: dict[str, int] | None = None, unfinished: int = 0) -> list[str]:
         inst = f"inst-{process}"
         out: list[str] = []
         times = list(range(begin, until + 1, 5 * MINUTE))
@@ -3328,8 +3350,8 @@ def test_heartbeat_size_no_least_checks_completeness_and_errors_with_quiet_route
             if extra and at >= START + 10 * MINUTE:
                 for k, v in extra.items():
                     totals[k] = totals.get(k, 0) + v
-            if totals:
-                totals["arrived"] = sum(v for k, v in totals.items() if k != "arrived")
+            if totals or unfinished:
+                totals["arrived"] = sum(v for k, v in totals.items() if k != "arrived") + unfinished
             is_last = 1 if (last and at == times[-1]) else 0
             out.append(
                 f"{inst} {_iso(at)} INFO trusted_router.services.shape_counts "
@@ -3426,6 +3448,24 @@ def test_heartbeat_size_no_least_checks_completeness_and_errors_with_quiet_route
     with_stop = [*busy, *quiet_router("b2", until=START + HOUR, last=0)]
     f_stop, _ = _judge(with_stop, "heartbeat", START, end, served, size=True, no_least=True)
     assert not f_stop["whole"] and not f_stop["counts"] and f_stop["unexplained"] == ["b2"]
+
+    # One that arrived and never ended fails, at a quiet router and at one that says it was its last.
+    for stopped in ({}, {"until": START + HOUR, "last": 1}):
+        with_open = [*busy, *quiet_router("b2", unfinished=1, **stopped)]
+        f_open, _ = _judge(with_open, "heartbeat", START, end, served, size=True, no_least=True)
+        assert not f_open["whole"] and not f_open["counts"]
+        assert ["b2" in fault and "did not end" in fault for fault in f_open["first_of_them"]] == [True]
+
+    # What a router says beside its totals has to agree with them: nothing after its
+    # last line, and totals of whatever process or router says that two differ or one is unjudged.
+    for more, why in (
+        ([*quiet_router("b2", until=START + HOUR, last=1), *quiet_router("b2", begin=START + 65 * MINUTE)], "after its last=1 line"),
+        ([_apart(1, "no_verdict", "gwa-1", process="b2")], "process b2 has a line of no_verdict and no totals"),
+        ([_diff("gwa-1", "heartbeat", instance="inst-b2", at=START + 10 * MINUTE)], "instance inst-b2 has a line of fastpath.heartbeat_rules_differ and no totals"),
+    ):
+        beside, _ = _judge([*busy, *more], "heartbeat", START, end, served, size=True, no_least=True)
+        assert not beside["whole"] and not beside["counts"]
+        assert any(why in fault for fault in beside["first_of_them"]), beside
 
     # A router that served one and has no totals at all fails, beside the others and alone.
     for lines, by in ((all_lines, {**served, "inst-f6": [START + 5 * MINUTE]}), ([], served), ([], {"inst-f6": [end - 1]})):
