@@ -523,7 +523,7 @@
     }
   ],
   "source": "https://api.akashml.com/v1/models",
-  "generated_at": "2026-12-27T22:46:41Z",
+  "generated_at": "2026-12-27T23:47:21Z",
   "price_scale": "microdollars_per_million",
   "model_count": 12
 }
