@@ -46,6 +46,19 @@ def _apart(words: list[str]) -> list[str]:
     return [part for word in words for part in (word.split("=", 1) if word.startswith("--") else [word])]
 
 
+def _flags_apart(words: list[str]) -> tuple[list[str], list[str]]:
+    """What a command is of, in its order, and its flags with their values,
+    which may stand anywhere among it."""
+    of, flags = [], []
+    given = iter(words)
+    for word in given:
+        if not word.startswith("--"):
+            of.append(word)
+        else:
+            flags.append(word if "=" in word else f"{word}={next(given, '')}")
+    return of, sorted(flags)
+
+
 def _value(words: list[str], flag: str) -> str:
     apart = _apart(words)
     assert apart.count(flag) == 1, words
@@ -66,8 +79,8 @@ def _commands_of(section: str) -> list[list[str]]:
 
         def run(fails: str, block: str = block) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
             stand_ins = """exec 3>&1 >/dev/null
-                python3() { printf '%s\\0' "$(($# + 1))" "$FUNCNAME" "$@" >&3; [[ "$FUNCNAME $*" != "$FAILS" ]] || return 3; }
-                gcloud() { printf '%s\\0' "$(($# + 1))" "$FUNCNAME" "$@" >&3; [[ "$FUNCNAME $*" != "$FAILS" ]] || return 3; }
+                python3() { local IFS=' '; printf '%s\\0' "$(($# + 1))" "$FUNCNAME" "$@" >&3; [[ "$FUNCNAME $*" != "$FAILS" ]] || return 3; }
+                gcloud() { local IFS=' '; printf '%s\\0' "$(($# + 1))" "$FUNCNAME" "$@" >&3; [[ "$FUNCNAME $*" != "$FAILS" ]] || return 3; }
                 """
             done = subprocess.run(  # noqa: S603
                 [BASH, "-c", stand_ins + block], capture_output=True, text=True, check=False,
@@ -410,9 +423,7 @@ def test_a_deploy_that_ended_on_the_way_is_undone_before_its_lock_is() -> None:
     # Each step's commands, whole: what each is of, and each of its flags once, in whatever order.
     region = ["--project=quill-cloud-proxy", "--region=REGION"]
     of = ["gcloud", "run", "services", "update-traffic", "trusted-router"]
-    given = [[(words[:5], sorted("=".join(pair) for pair in zip(flags[::2], flags[1::2], strict=True)))
-              for words in _commands_of(step) for flags in [_apart(words[5:])]] for step in steps]
-    assert given == [
+    assert [[_flags_apart(words) for words in _commands_of(step)] for step in steps] == [
         [], [],
         [([*of[:3], "describe", "trusted-router"], sorted([*region, "--format=yaml(status.traffic)"])),
          (of, sorted([*region, "--to-revisions=REVISION=100"]))],
