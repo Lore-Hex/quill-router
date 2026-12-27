@@ -69,6 +69,7 @@ def test_public_footer_external_links(client: TestClient, path: str) -> None:
         assert soup.select_one('#model-search a[href="/leaderboard/ultrafast"]')
     assert footer.count('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>') == 1
     assert footer.count('href="https://jperla.com/">Created by Joseph Perla</a>') == 1
+    assert footer.count('href="https://apps.apple.com/us/app/lore-games/id6764746044">Lore Games for iPhone</a>') == 1
     assert 'letsencrypt.ai' not in footer
 
 
