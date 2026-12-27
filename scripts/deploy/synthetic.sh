@@ -529,8 +529,8 @@ upsert_scheduler \
   "17 */6 * * *"
 
 # Video generation is the most expensive synthetic. Run exactly one shortest-
-# valid generation per day and rotate through every video model on sale (19 in
-# December 2026, about $8 a cycle or $13 per 30 days at our own prices; one
+# valid generation per day and rotate through every video model on sale (17 in
+# December 2026, about $7.30 a cycle or $13 per 30 days at our own prices; one
 # video costs $0.01 to $1.92). max-retries=0 plus a date-scoped idempotency key
 # prevents duplicate billing.
 video_region="us-central1"

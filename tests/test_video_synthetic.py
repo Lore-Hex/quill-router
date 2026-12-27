@@ -76,8 +76,8 @@ def test_every_daily_video_request_is_within_the_published_limits() -> None:
 
 def test_daily_video_requests_of_each_kind() -> None:
     profiles = {profile.model: profile for profile in daily_video_profiles()}
-    assert profiles["alibaba/wan-2.7"] == DailyVideoProfile(
-        "alibaba/wan-2.7", "alibaba", 2, "720p", 240_000
+    assert profiles["runway/gen-4.5"] == DailyVideoProfile(
+        "runway/gen-4.5", "runway", 2, "720p", 288_000
     )
     veo = profiles["google/veo-3.1-fast"]
     assert (veo.provider, veo.generate_audio) == ("google-vertex", True)
