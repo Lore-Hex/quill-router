@@ -1068,6 +1068,19 @@
   color: var(--nyte-ink);
 }
 
+/* The model page's signup bar is Ink too: the same Lime button as the hero,
+   beside the header's Orange Sign up. */
+:root[data-brand="nyte"] .md-bar .btn.primary {
+  border-color: var(--nyte-lime);
+  background: var(--nyte-lime);
+  color: var(--nyte-ink);
+}
+
+:root[data-brand="nyte"] .md-bar .btn.primary:hover {
+  border-color: var(--nyte-cream);
+  background: var(--nyte-cream);
+}
+
 /* Button rows on public pages: buttons side by side share one width, the
    longer label's, on a line of their own, and a row never squeezes its labels
    onto two lines. Phones: a lone body button fills the column; a pair shares
