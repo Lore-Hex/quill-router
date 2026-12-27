@@ -611,7 +611,7 @@ class BlogIndexPost:
     image: str
 
 
-OPENROUTER_ALTERNATIVES_UPDATED_ON = "2026-12-25"
+OPENROUTER_ALTERNATIVES_UPDATED_ON = "2026-12-27"
 OPENROUTER_ALTERNATIVE_ITEMS: tuple[tuple[str, str], ...] = (
     ("TrustedRouter", "/compare/openrouter"),
     ("Requesty", "/compare/requesty"),
@@ -2258,10 +2258,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "openrouter-alternative": PublicPage(
         template="public/seo_openrouter_alternative.html",
         og_card="openrouter-alternative.png",
-        title="OpenRouter Alternatives 2026: 10 Gateways by Price & Privacy",
+        title="OpenRouter Alternatives: OpenAI-Compatible Hosted APIs",
         description=(
-            "Compare 10 OpenRouter alternatives on price and privacy. TrustedRouter: "
-            "attested gateway, no prompt logs, EU gateway on every account, 5.5% fee."
+            "Compare OpenAI-compatible hosted APIs, gateway fees and privacy controls. "
+            "See how to switch from OpenRouter, test a streaming request and check fallback routes."
         ),
         faq_items=(
             (
