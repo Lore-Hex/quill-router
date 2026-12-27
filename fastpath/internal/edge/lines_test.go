@@ -4,12 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"go/types"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -26,11 +23,10 @@ func TestLinesAreAsTheirReadersHaveThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	var want struct {
-		HeartbeatDiffKinds []string `json:"heartbeat_diff_kinds"`
-		HeartbeatDiffers   []string `json:"heartbeat_differs"`
-		HeartbeatsMinute   string   `json:"heartbeats_minute"`
-		HeartbeatsTotal    string   `json:"heartbeats_total"`
-		SettlesMinute      string   `json:"settles_minute"`
+		HeartbeatDiffers []string `json:"heartbeat_differs"`
+		HeartbeatsMinute string   `json:"heartbeats_minute"`
+		HeartbeatsTotal  string   `json:"heartbeats_total"`
+		SettlesMinute    string   `json:"settles_minute"`
 	}
 	if err := json.Unmarshal(raw, &want); err != nil {
 		t.Fatal(err)
@@ -52,9 +48,9 @@ func TestLinesAreAsTheirReadersHaveThem(t *testing.T) {
 	s.period = settleTally{arrived: 12, answered: 3, wires: map[string]int64{"w": 4},
 		ends: map[string]int64{"e": 5, "f": 6}, reasons: map[string]int64{"r": 7}}
 	s.flush(false)
-	said := logs.with("fastpath edge settles: ")
-	if len(said) != 1 {
-		t.Fatalf("a minute of settles has %d lines: %q", len(said), logs.all())
+	said := logs.with("")
+	if len(said) != 2 {
+		t.Fatalf("a minute of settles has %d lines: %q", len(said), said)
 	}
 	same("a minute of settles", said[0], want.SettlesMinute, 12, 3, `{"w":4}`, `{"e":5,"f":6}`, `{"r":7}`)
 
@@ -64,26 +60,33 @@ func TestLinesAreAsTheirReadersHaveThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.process = "00112233445566aa"
-	h.period = heartbeatTally{arrived: 12, answered: 3, ends: map[string]int64{"e": 5, "f": 6},
-		diffs: map[string]int64{"d": 4}, reasons: map[string]int64{"r": 7}}
 	h.totals, h.heldBack = map[string]int64{"arrived": 21, "e": 9}, map[string]int64{"e": 8}
-	minute, total := h.snapshot(1)
-	same("a minute of heartbeats", minute, want.HeartbeatsMinute, 12, 3, `{"e":5,"f":6}`, `{"d":4}`, `{"r":7}`)
-	same("the totals of heartbeats", total, want.HeartbeatsTotal, h.process, 1, at.UnixMilli(), `{"arrived":21,"e":9}`, `{"e":8}`)
+	// A minute's own two, and the process's last two, as the journal gets them.
+	pair := func(which string, last int, write func()) {
+		t.Helper()
+		h.period = heartbeatTally{arrived: 12, answered: 3, ends: map[string]int64{"e": 5, "f": 6},
+			diffs: map[string]int64{"d": 4}, reasons: map[string]int64{"r": 7}}
+		before := len(logs.with(""))
+		write()
+		said := logs.with("")[before:]
+		if len(said) != 2 {
+			t.Fatalf("%s of heartbeats has %d lines: %q", which, len(said), said)
+		}
+		same(which+" of heartbeats", said[0], want.HeartbeatsMinute, 12, 3, `{"e":5,"f":6}`, `{"d":4}`, `{"r":7}`)
+		same(which+"'s totals", said[1], want.HeartbeatsTotal, h.process, last, at.UnixMilli(), `{"arrived":21,"e":9}`, `{"e":8}`)
+	}
+	pair("a minute", 0, func() { h.flush(false) })
 
 	h.logDiff("gwa-1", 2, hbDiffCapMicro, edgeheartbeat.Verdict{Status: http.StatusConflict, Reason: "stale_seq"},
 		pyHBAnswer{status: http.StatusBadRequest, reason: "said"}, "cafe", false)
 	h.logOwnerDiff("gwa-3", 4, edgeheartbeat.Verdict{Status: http.StatusOK, Accepted: true},
 		frontdoor.HeartbeatAnswer{Status: "odd", Hold: &frontdoor.HeartbeatHold{Before: 5, Rule: "rule"}}, "beef")
-	<-h.enqueueFinal(context.Background()) // which comes after every line before it
+	// The last lines come after every one before them.
+	pair("the end", 1, func() { <-h.enqueueFinal(context.Background()) })
 	if len(differs) != 2 || len(want.HeartbeatDiffers) != 2 {
 		t.Fatalf("differences have %d lines: %q", len(differs), differs)
 	}
 	same("a difference from Python", differs[0], want.HeartbeatDiffers[0], "gwa-1", 2, "cap_micro", 409, "stale_seq", 400, "said", "cafe")
 	same("a difference from the owner", differs[1], want.HeartbeatDiffers[1], "gwa-3", 4, "owner_answer", 200, "odd", "beef", "5", "rule")
 
-	kinds := slices.Sorted(maps.Values(checkGo(t, ".", goModule{t: t, read: map[string]*types.Package{}}).strings(t, "hbDiff", "")))
-	if !slices.Equal(kinds, want.HeartbeatDiffKinds) {
-		t.Errorf("a difference is of %q, want %q", kinds, want.HeartbeatDiffKinds)
-	}
 }

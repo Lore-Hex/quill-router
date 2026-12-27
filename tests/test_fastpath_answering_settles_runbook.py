@@ -35,6 +35,25 @@ def _block(starts: str) -> str:
     return str(found)
 
 
+def _apart(words: list[str]) -> list[str]:
+    """A command's words, a flag's value by itself: `--of=x` is `--of x`."""
+    return [part for word in words for part in (word.split("=", 1) if word.startswith("--") else [word])]
+
+
+def _value(words: list[str], flag: str) -> str:
+    apart = _apart(words)
+    assert apart.count(flag) == 1, words
+    return apart[apart.index(flag) + 1]
+
+
+def _words() -> list[str]:
+    """The command that reads a size, as it is written."""
+    blocks = re.findall(r"^ *```bash\n(.*?)^ *```$", SECTION, flags=re.M | re.S)
+    commands = [shlex.split(block.replace("\\\n", " ")) for block in blocks if "comparison_day.py" in block]
+    [words] = [words for words in commands if {"--of", "settle", "--size"} <= set(_apart(words))]
+    return words
+
+
 def _run(words: list[str], *, stdin: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.run(words, input=stdin, capture_output=True, text=True, check=False)  # noqa: S603
 
@@ -241,11 +260,11 @@ def _a_window(
 
 
 def _read_the_size(tmp_path: Path) -> tuple[int, dict[str, object]]:
-    words = shlex.split(_block("--of settle --size").replace("\\\n", " "))
+    words = _words()
     assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
-    start, end = (comparison_day.milliseconds(words[words.index(name) + 1]) for name in ("--start", "--end"))
+    start, end = (comparison_day.milliseconds(_value(words, name)) for name in ("--start", "--end"))
     assert end - start == 240 * MINUTE  # what the design asks of a window
-    names = [word for word in words if word.endswith((".log", ".txt"))]
+    names = [word for word in _apart(words) if word.endswith((".log", ".txt"))]
     assert names == ["served.txt", "passes.log", "apart.txt", "settles.log"]
     done = subprocess.run(  # noqa: S603
         [sys.executable, str(READER), *words[2:]], cwd=tmp_path, capture_output=True, text=True, check=False)
@@ -253,8 +272,8 @@ def _read_the_size(tmp_path: Path) -> tuple[int, dict[str, object]]:
 
 
 def _written_window() -> tuple[int, int]:
-    words = shlex.split(_block("--of settle --size").replace("\\\n", " "))
-    return tuple(comparison_day.milliseconds(words[words.index(name) + 1]) for name in ("--start", "--end"))  # type: ignore[return-value]
+    words = _words()
+    return tuple(comparison_day.milliseconds(_value(words, name)) for name in ("--start", "--end"))  # type: ignore[return-value]
 
 
 def test_a_size_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:

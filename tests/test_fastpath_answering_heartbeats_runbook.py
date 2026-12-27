@@ -23,9 +23,11 @@ from tests.test_fastpath_answering_settles_runbook import (
     ROOT,
     ROUTERS,
     RUNBOOK,
+    _apart,
     _env_of,
     _iso,
     _look_at_the_routers,
+    _value,
     comparison_day,
 )
 from trusted_router.config import Settings
@@ -40,17 +42,6 @@ TEXT = " ".join(SECTION.split())
 def _block(starts: str) -> str:
     [found] = [b for b in re.findall(r"^ *```bash\n(.*?)^ *```$", SECTION, flags=re.M | re.S) if starts in b]
     return str(found)
-
-
-def _apart(words: list[str]) -> list[str]:
-    """A command's words, a flag's value by itself: `--of=x` is `--of x`."""
-    return [part for word in words for part in (word.split("=", 1) if word.startswith("--") else [word])]
-
-
-def _value(words: list[str], flag: str) -> str:
-    apart = _apart(words)
-    assert apart.count(flag) == 1, words
-    return apart[apart.index(flag) + 1]
 
 
 def _reads_of(*names: str) -> list[list[str]]:
@@ -279,7 +270,7 @@ def test_a_sizes_reads_are_those_of_the_routes_own_steps(tmp_path: Path) -> None
     assert names == ["heartbeats.log", "heartbeat_passes.log", "heartbeat_nodes.txt", "heartbeat_served.txt"]
     for name in names:
         assert re.search(rf" > {re.escape(name)}\b", steps), name
-    assert set(names) - {"heartbeat_nodes.txt"} == {word for word in _words() if word.endswith((".log", ".txt"))}
+    assert set(names) - {"heartbeat_nodes.txt"} == {word for word in _apart(_words()) if word.endswith((".log", ".txt"))}
     assert "logging read" not in SECTION
     # Its way back, whose second step is the route's.
     back = steps.split("### 6. The way back", 1)[1]

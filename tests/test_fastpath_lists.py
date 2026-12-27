@@ -150,16 +150,20 @@ ARRAY = re.compile(r"^ *(?:(?:declare|readonly|typeset)(?: -\w+)* )?ENV_VARS=(\(
 def env_vars_of(rollout: str) -> tuple[tuple[str, str], ...]:
     """The settings of rollout.sh's ENV_VARS, each name with its value, as Bash
     itself reads them, however the script lays them out, quotes them or remarks
-    on them. What a shell would put in is as it is written: `${NAME}`."""
+    on them. Where Bash puts a variable in there is `${NAME}`, and where it leaves
+    a dollar sign as it is, `\\$`. What would run, or does more to a variable than
+    put it in, is as it is written."""
     [array] = ARRAY.findall(code_of(rollout))
-    kept = {"$": "\ue000", "`": "\ue001"}  # so that nothing of it is put in, or runs
-    for mark, stand_in in kept.items():
-        array = array.replace(mark, stand_in)
+    plain = r"(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"
+    array = re.sub(rf"\$(?!{plain})", "\ue000", array).replace("`", "\ue001")
+    names = {name for one in re.findall(rf"\${plain}", array) for name in one if name}
+    # Each variable has its own name for a value, which nothing else says so.
+    values = "".join(f"{name}='\ue002{name}\ue003'; " for name in sorted(names))
     given = subprocess.run(  # noqa: S603
-        ["bash", "-fc", f"given={array}; printf '%s\\0' \"${{given[@]}}\""],  # noqa: S607
+        ["bash", "-fc", f"{values}given={array}; printf '%s\\0' \"${{given[@]}}\""],  # noqa: S607
         check=True, capture_output=True, text=True, encoding="utf-8").stdout
-    for mark, stand_in in kept.items():
-        given = given.replace(stand_in, mark)
+    for said, stands_for in (("$", "\\$"), ("\ue002", "${"), ("\ue003", "}"), ("\ue000", "$"), ("\ue001", "`")):
+        given = given.replace(said, stands_for)
     settings = [setting.partition("=") for setting in given.split("\0")[:-1]]
     assert settings and all(name and equals for name, equals, _ in settings), settings
     return tuple((name, value) for name, _, value in settings)
@@ -169,9 +173,9 @@ def env_vars_of(rollout: str) -> tuple[tuple[str, str], ...]:
     'ENV_VARS=(\n  "A=1"\n  "B=${B}"\n  "C=https://c.test/#d"\n  \'D={"e": [1, 2]}\'\n)\n',
     'ENV_VARS=(  # NO=1 comes with a later step\n  "A=1"  # not NO=2\n  # "NO=3"\n  "B=${B}"\n'
     '  "C=https://c.test/#d" "D={\\"e\\": [1, 2]}"\n)  # "NO=4"\n',
-    """declare -a ENV_VARS=(A=1 'B=${B}' C=https://c.test/#d D='{"e": [1, 2]}')\n""",
+    """declare -a ENV_VARS=(A=1 B=$B C=https://c.test/#d D='{"e": [1, 2]}')\n""",
     """ENV_VARS=("A"=1 \\\n  B="${B}" "C=https:"//c.test/#d D=\\{\\"e\\":\\ [1,\\ 2]})\n""",
-    'ENV_VARS=({A=1,B=\'${B}\'} C=https://c.test/#d \'D={"e": [1, 2]}\')\n',
+    'ENV_VARS=({A=1,B="${B}"} C=https://c.test/#d \'D={"e": [1, 2]}\')\n',
 ])
 def test_the_settings_are_read_as_bash_reads_them(written: str) -> None:
     around = "#!/usr/bin/env bash\n# ENV_VARS=(NO=5)\nset -euo pipefail\n" + written + 'deploy "${ENV_VARS[@]}"  # NO=6\n'
@@ -179,6 +183,19 @@ def test_the_settings_are_read_as_bash_reads_them(written: str) -> None:
     assert "NO=" not in code_of(around)
     again = _in_other_words(around, "(  # NO=7\n", '  "{name}"="{value}"  # NO=8\n')
     assert '  "B"="${B}"  # NO=8\n' in again and "NO=" not in code_of(again)
+
+
+@pytest.mark.parametrize(("written", "value"), [
+    ('"A=${B}"', "${B}"), ('A="$B"', "${B}"), ("A=x${B}y$C", "x${B}y${C}"),
+    # Which no router gets the value of.
+    ("'A=${B}'", r"\${B}"), (r'"A=\${B}"', r"\${B}"), ("A='$B'", r"\$B"), ("A=${B}'${B}'", r"${B}\${B}"),
+    # And what is more than a variable stays for the reader to refuse, or to know.
+    ('"A=${B:-300}"', "${B:-300}"), ('"A=$(date)"', "$(date)"), ('"A=`date`"', "`date`"), ('"A=${#B}$1"', "${#B}$1"),
+])
+def test_a_variable_is_put_in_only_where_bash_does_so(written: str, value: str) -> None:
+    script = f"set -euo pipefail\nENV_VARS=({written})\n"
+    assert env_vars_of(script) == (("A", value),)
+    assert env_vars_of(_in_other_words(script, "(  # in other words\n", ' "{name}={value}"\n')) == (("A", value),)
 
 
 def _every_region() -> dict[str, str]:
@@ -199,7 +216,7 @@ def _every_region() -> dict[str, str]:
 def _in_other_words(rollout: str, start: str, one: str) -> str:
     """The script with the same settings in an array that begins so and has each
     of them so, however the script itself has them."""
-    quoted = [(name, re.sub(r'(["\\])', r"\\\1", value)) for name, value in env_vars_of(rollout)]
+    quoted = [(name, re.sub(r'(["\\])(?!\$)', r"\\\1", value)) for name, value in env_vars_of(rollout)]
     array = f"ENV_VARS={start}" + "".join(one.format(name=name, value=value) for name, value in quoted) + ")"
     respelled, arrays = ARRAY.subn(lambda _: array, code_of(rollout))
     assert arrays == 1 and env_vars_of(respelled) == env_vars_of(rollout)

@@ -56,7 +56,8 @@ def _minute(
 
 
 def test_each_heartbeat_difference_pages() -> None:
-    forms, kinds = LINES["heartbeat_differs"], LINES["heartbeat_diff_kinds"]
+    # Whatever a line says that it is of, a word that nobody has thought of too.
+    forms, kinds = LINES["heartbeat_differs"], ("seq", "answer_body", "owner_answer", "any_other")
     assert len(forms) == 2 and all(form.startswith("fastpath.heartbeat_differs ") for form in forms)
     service = _read("fastpath", "internal", "service", "service.go")
     config = re.search(r"&edge\.HeartbeatConfig\{\n(.*?)\n\t\t\}", service, re.S)
@@ -66,7 +67,6 @@ def test_each_heartbeat_difference_pages() -> None:
     parts = _joined(tf, "fastpath_heartbeat_differs_filter")
     assert parts[:2] == [LOG, UNIT] and len(parts) == 3
     query = " AND ".join(parts)
-    assert "owner_answer" in kinds and "answer_body" in kinds and "seq" in kinds
     for form in forms:
         for what in kinds:
             for edge, python in (("200", "200"), ("409", "200"), ("503", "200"), ("200", "409"), ("503", "0"), ("200", "0")):
