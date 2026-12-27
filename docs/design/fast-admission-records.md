@@ -1,223 +1,193 @@
-# Per-request rows out of the main database
+# Per-request rows in the main database
 
-Status: **a design, for the operator to decide.** Nothing of it is built and nothing
-moves before that. It answers the questions that
-[`fast-admission-terminals.md`](fast-admission-terminals.md) section 6 leaves to "a
-separate design", and settles decision 3 there ("Spanner in batches now, ClickHouse
-later"). The main design is
-[`fast-admission-and-batched-settlement.md`](fast-admission-and-batched-settlement.md)
-(section 4.9 has the records and lookups). It wins where this says nothing.
+Status: **a design, for the operator to decide.** Nothing of it is built. It proposes two
+small steps, and says what the larger one, no row at all, has to settle first. That one is
+stage C of [`fast-admission-terminals.md`](fast-admission-terminals.md) section 6 and gets
+a design of its own. The main design is
+[`fast-admission-and-batched-settlement.md`](fast-admission-and-batched-settlement.md),
+which wins where this says nothing.
 
 Sizes were measured in production on 2026-12-27. Prices are Google's list prices of the
-same day (section 6).
+same day.
 
 ## 1. The limit
 
 The fast path decides money by lease. A lease is a handful of rows, however many requests
 it carries. Yet each request still leaves its own rows in Spanner:
 
-| Row | Size, with its indexes | Kept | What it is for |
+| Row | Size, with its indexes | Kept | Of it, the large columns |
 |---|---|---|---|
-| `tr_gateway_authorization` | about 7 KB | 30 days after the end | the admission's facts, and today's claim of the one settle |
-| `tr_reservation` | under 1 KB | 30 days after the end | the hold, and the reaper's order |
-| `tr_generation` | about 2 KB, and 2 KB more in its index by time | 30 days | what the customer sees of a request |
-| `tr_lease_record`, two rows | about 7 KB | **for good** | the full record twice, for the comparison of step 7; and how a request ended, once its pack is gone |
-| `tr_lease_staged` | about 5 KB, for seconds | until its winner is recorded | the full record on its way |
-| the two analytics outboxes | about 1 KB | 7 and 30 days at most | the way to ClickHouse |
-| its share of a pack, `tr_lease_winners` | under 1 KB | 7 days after its lease closes | **who won, and for how much** |
+| `tr_gateway_authorization` | about 7 KB | 30 days after the end | `payload`, `pricing_snapshot`: 3.8 KB |
+| `tr_reservation` | about 1 KB | 30 days after the end | |
+| `tr_generation` | about 4 KB | 30 days | `payload`: 2 KB, and once more in the index by time |
+| `tr_lease_record` | about 7 KB | **for good** | `body`: 3.5 KB, in each of two rows |
+| the outboxes, the staged record, its share of a pack | about 1 KB | until drained, or 7 days after the lease retires | |
 
-Only the last row decides anything about money. The rest are copies and lookups.
+That is about 20 KB. At the target of
+[`fast-admission-load-20000.md`](fast-admission-load-20000.md), 10,000 requests a second on
+average and 20,000 at the peak, it is some 26 billion requests and 500 TB a month. Two
+things in the table are plain waste:
 
-At the target of [`fast-admission-load-20000.md`](fast-admission-load-20000.md), say
-10,000 requests a second on average and 20,000 at the peak, that is some 26 billion
-requests a month and about 500 TB in Spanner. It costs more to store than all the rest of
-the fast path costs to run (section 6), and Spanner would need some 48 nodes only to hold
-it, before a single write. Each row is also a write at the start, one at the end and a
-delete 30 days later.
+- **`tr_lease_record` holds a settle's full record twice.** The auditor writes a
+  `generation` row and an `activity` row with the same body
+  (`fastpath/internal/auditor/pending.go`, `record`). Whoever reads one reads the
+  `generation` row (`store.ReadLeaseRecords`, `store.WrittenDisposition`).
+- **Nothing deletes from it.** It has no row deletion policy, and no code removes a row.
 
-`tr_lease_record` is worth a line of its own: it has no row deletion policy, and nothing
-in the repository deletes from it. It grows today.
+## 2. Why the rows cannot simply go, or go sooner
 
-## 2. What stays in Spanner
+Most of these rows guard something. An earlier draft of this note proposed to keep ended
+authorizations and reservations for 8 days instead of 30. Its review showed what that would
+break, so **the 30 days stay**:
 
-- Balances, key limits and their windows, leases, donors, packs of winners, the drain log.
-- One row for each request that sends a retry key of the client's own (decision 5).
-- Every row of a request that does not ride a lease: Python's path, on all clouds, is not
-  changed by this design. Its rows go on as they are, only shorter (step 2).
-
-## 3. Where each fact goes
-
-| Fact | Today | After |
-|---|---|---|
-| Who won, the charge | the pack | the pack, unchanged |
-| Prices, candidates, fee terms, key, workspace, region, boot | the authorization row | the ticket and price snapshot, which the gateway already gets at admission and gives back with an `async-v1` settle |
-| The same, for a stream that never settles | the authorization row | its first heartbeat's record, on the lease's log (4.9) |
-| The full record of a settle | `tr_lease_staged`, then three tables | the record topic, then ClickHouse. Cloud Storage has every message too |
-| What `GET /generation` and the activity page show | `tr_generation`; ClickHouse | ClickHouse |
-| Refunds and releases | rows and `tr_lease_record` | a disposition row in ClickHouse |
-| How a request ended, asked by the gateway | the authorization row | the pack while it is kept, then ClickHouse, else `pending` |
-
-## 4. The ways weighed
-
-**A. Keep the rows, but not twice and not long.** No new store and no new reader. It takes
-storage down to about a quarter and no write at the start or end away. It is worth doing
-at once, whatever else is decided.
-
-**B. No row, records in ClickHouse.** Takes away the storage and the writes. It needs no
-new system: the record topic, the stager, the archive in Cloud Storage and ClickHouse with
-its three replicas are all running. The price is that every reader of a row has to be moved
-or shown not to need one.
-
-**C. The same rows in Bigtable.** The rows' readers would hardly change, and a key lookup
-there is quick. But it is one more database to run, copy and secure, and no transaction
-spans it and Spanner, so each crash between the two needs its own repair. It would cost
-more than B and buy only the lookups, which the pack and ClickHouse answer.
-
-**D. More Spanner nodes.** Nothing to build. It costs the most by far, and the cost grows
-with each request.
-
-**Proposed: A now, then B in the order of section 5.** C stays the way out if a lookup
-turns out to need an answer that ClickHouse cannot give in time.
-
-## 5. The steps
-
-Each stands alone, is off until its gate is met, and has a way back that needs no data to
-be moved.
-
-**Step 1: nothing twice.**
-- For a settle whose real rows the auditor writes itself, it writes one small row to
-  `tr_lease_record` and not two with the whole record: the outcome, the cost, the digest
-  and the boot. That is all that is asked of it once the pack is gone.
-- What reads the whole record there today is moved first: the count of records without all
-  their fields (`close_off.py windows`) is taken when the auditor has the staged record in
-  hand. The settles that Python books, the hundredth that is held back included, keep
-  their whole record for the comparison.
-- `tr_lease_record` gets a time and a row deletion policy of 30 days, like its neighbours.
-  Its rows of before have no time and are deleted by a script, in small bounded batches by
-  key.
-- `tr_generation_by_terminal_at`, which holds the payload a second time, is dropped at the
-  end of the change that is under way
-  ([`fast-admission-time-ordered-indexes.md`](fast-admission-time-ordered-indexes.md)).
-- *Gate:* the record comparison shows no difference in the four hours before.
-- *Way back:* the switch. The archive in Cloud Storage has the whole record of the time
-  between.
-
-**Step 2: nothing long.**
-- Ended authorizations and reservations are kept 8 days, not 30. Eight outlasts the
-  gateway's retry queue and the seven days for which a pack is kept.
-- First each reader of section 7 is shown not to ask for an older one, by a count of the
-  age of what it reads over a week. A reader that does is moved to ClickHouse first.
-- *Way back:* the policy's old number. What is deleted stays deleted, which is why the
-  week's count comes first.
-
-**Step 3: records in ClickHouse first.**
-- The stager writes the full record and the outcome to ClickHouse as well. A job compares
-  them with `tr_generation`, each hour, by lease: as many winners in the packs as rows
-  there, and field by field for a hundredth.
-- After 30 days without a difference, the readers move, one at a time: the activity
-  page's single lookup, `GET /generation`, broadcasts, payouts.
-- Last, the auditor stops writing `tr_generation` and the two outboxes for leased
-  requests. The staged row stays until the pack's work is done, since it is what lets the
-  auditor join a winner with its record without waiting for ClickHouse.
-- *Gate:* the comparison; and ClickHouse's first hole closed, that one host does all the
-  writing ([`clickhouse-high-availability.md`](clickhouse-high-availability.md), G1).
-- *Way back:* the auditor writes the rows again. Those of the time between are filled from
-  the archive in Cloud Storage.
-
-**Step 4: no row at the start.** This is stage C. It begins after stage B has answered for
-30 days (late January 2027), and has a spec and a model of its own. Section 6 of the
-terminals design asks:
-
-- *One authorization ID, and how an end finds its lease.* The owner makes the ID and the
-  lease's ID is in it. That is so today for every leased request. The ticket binds it to
-  the request, its boot and its prices.
-- *What keeps a request from being charged twice.* The lease: the first end in its order
-  wins, by the owner's sequence and then the drain log (4.5). Since stage A the row's claim
-  only guards the rows.
-- *Where the admission's facts live.* Section 3.
-- *Every reader.* Section 7.
-- *Requests that end up on Python anyway.* Python finds no row, reads the lease's ID in the
-  authorization's and asks a front door, as it does for a marked settle today. When none
-  answers it says 503, which the gateway repeats, and never 404. An ID without a lease in
-  it is one of Python's own and has its row.
-- *Which retry keys are the client's.* A request that carries one keeps its one row, small:
-  the key, the authorization's ID and the ticket's digest.
-- *Who gets no row.* Only a request whose gateway gives its ticket back with every end,
-  refunds too. Refunds do not carry it yet, so the gateway changes first.
-- *Way back:* rows are written again from the next request on. Requests without one end by
-  their ticket, whichever release answers.
-
-**Step 5: smaller records.** The record topic takes one uncompressed message a request.
-Sent in groups and compressed it is about a quarter. Not needed before the volume is.
-
-## 6. What it costs
-
-At 26 billion requests a month, a month of storage held, list prices, before discounts.
-Spanner's are those of the multi-region table for North America in Enterprise Plus:
-$3.705 a node-hour and about $0.52 a GiB-month. A node holds at most 10 TiB.
-
-| | Bytes a request in Spanner | Storage a month | Nodes only to hold it |
-|---|---|---|---|
-| Today's rows | about 20 KB, 30 days | about $250,000 | 48, about $130,000 |
-| After steps 1 and 2 | about 5 KB on average over 30 days | about $64,000 | 12 |
-| After step 3 | about 2.5 KB | about $32,000 | 6 |
-| After step 4 | under 1 KB for 8 days | about $2,000 to $4,000 | 1 |
-
-What takes the rows' place, for the same month:
-
-| | A month |
+| What rests on the row | Where |
 |---|---|
-| Pub/Sub: 6 KB a request, published, read once and archived ($40, $40 and $50 a TiB) | about $18,000, a quarter of it after step 5. Mostly paid already for the settle log |
-| Cloud Storage: the archive, kept 30 days, standard class | about $3,000 |
-| ClickHouse: assumed 200 bytes a row on disk, three replicas | about $2,000 a month's data. **Not measured** |
+| A client's own retry key is good for as long as its row. Once the row is gone, the same key is admitted and charged again | `tr_reservation`'s unique `idempotency_scope` |
+| Compensation for a whole batch counts an item without a row as never authorized, and says that it relies on 28 days | `scripts/sealed_batch_compensation.py` |
+| A key's usage is counted once: the auditor's claim of the row is in the same transaction. The lease guards the workspace's money alone | `fastpath/internal/store/settlewrite.go` |
+| A customer's question about a request or a settlement, by its ID or its trace | `routes/activity.py`, `routes/settlements.py`, `routes/mcp.py` |
+| Payouts to app owners and custom models, reconciled after the fact | `scripts/reconcile_app_markup_payouts.py`, `scripts/reconcile_custom_model_payouts.py` |
+| A video job's cost, asked for after the job | `routes/internal/video_jobs.py` |
+| A key's counters, held to the reservations behind them | `storage_gcp_counter_reconcile.py` |
 
-What the writes cost is on top and is not in the first table. A run of 1,000 requests a
-second without any row at the start used about 15 points of one node
-([`fast-admission-p1-results.md`](fast-admission-p1-results.md)), which makes about ten
-nodes at the target's peak, some $27,000 a month. With today's rows it has not been
-measured, and is several times that.
+What they need is the row, its keys and its small columns. The large columns are read in the
+first minutes and then almost never.
 
-At today's volume all of this is small money. The reason to begin now is that steps 1 to 3
-take weeks of comparison that cannot be hurried when the load is there.
+## 3. Step 1: nothing twice, nothing for good
 
-## 7. Every reader of the rows
+1. The auditor writes one row for a settle to `tr_lease_record`, the `generation` row, and
+   no `activity` row.
+2. `tr_lease_record` gets a column `written_at`, set as the row is written, and a policy that
+   deletes a row 30 days after it. That is as long as the authorization beside it answers how
+   the request ended. A row without the time is never deleted by the policy: the rows of
+   before, and those that a node of an older release still writes. A script sets their time
+   to now, in small batches by primary key, once no such node runs.
+3. `tr_generation_by_terminal_at`, which holds the payload a second time, goes at the end of
+   the change that is under way
+   ([`fast-admission-time-ordered-indexes.md`](fast-admission-time-ordered-indexes.md)).
 
-| Reader | Asks for | After step 2 | After step 4, for a leased request |
+- *Order:* the column and the policy first, by `migrate_fastpath.sh`; then the node release
+  that sets the column and leaves out the `activity` row; then the script.
+- *Gate:* the record comparison (`compare.go`) goes on as it is, since it reads the
+  `generation` row. It shows no difference for a day on the new release.
+- *Way back:* the release before. It writes both rows again, and nothing has missed the
+  second. A deleted row does not come back, which is why the policy has the age that the
+  authorizations have had since they got one.
+
+It takes a request from about 20 KB to about 15, and one write away from each settle.
+
+## 4. Step 2: old bodies on the cheap disks
+
+Spanner can keep a column on solid-state disks while it is new and move it to hard disks
+once it is old ([tiered storage](https://docs.cloud.google.com/spanner/docs/tiered-storage),
+in the edition that we have). Hard disks cost a fifth. The row, its keys, its indexes and
+its small columns stay where they are, every reader stays as it is, and moving costs
+nothing. So:
+
+- one locality group, `old_bodies`: solid-state for 2 days, then hard disk;
+- in it these columns and no others: `tr_lease_record.body`, `tr_generation.payload`,
+  `tr_gateway_authorization.payload` and `.pricing_snapshot`.
+
+The tables stay in the default group, so whether a row exists is still known without the
+slow disks. That matters for each insert, and for the unique retry key.
+
+What changes for a reader: a body that is more than two to nine days old takes a read from
+a hard disk, some 1,000 a second for each node and region. What asks for one that old is
+section 2's list, by key and seldom. A rewrite puts the body back on the fast disks, and a
+row is last written when it settles.
+
+- *Order:* `tr_lease_record` first, since no customer waits for it, then `tr_generation`,
+  then the authorizations, a week apart.
+- *Gate for each:* the authorize's and the settle's times are as before, since a body in a
+  group of its own is a second place to read from, new or old. `instance/disk_load` stays
+  low.
+- *Way back:* the group's storage is set to solid-state, and Spanner moves the data back
+  within about a week.
+- *When:* once the database passes 1 TiB. Below that it saves less than $500 a month.
+
+## 5. What it costs
+
+A month of 26 billion requests held for 30 days, before discounts. Spanner's prices are
+those of the multi-region table for North America in Enterprise Plus: $3.705 a node-hour,
+about $0.52 a GiB-month on solid-state and $0.104 on hard disk. A node holds 10 TiB of both
+together. Bodies are taken to leave the fast disks after 9 days, the slowest.
+
+| | Bytes a request | Storage a month | Nodes only to hold it |
 |---|---|---|---|
-| settle, refund, heartbeat | the authorization | the row | the ticket and the lease |
-| settle outbox, follow-ups, refills | the authorization of a request that just ended | the row | the pack's winner and the staged record |
-| the gateway's question how a request ended | the authorization, within its queue's life | the row | the pack, then ClickHouse, else `pending` |
-| lookup by the gateway's request ID | the authorization by trace | the row | ClickHouse, else `pending` |
-| replay of an authorize whose answer was lost | the row by its retry nonce | the row | the owner's memory. When the owner is gone the request is admitted anew, and the first hold is given back when it runs out. No charge |
-| replay by the client's own key | the row by that key | the row | the small row |
-| the reaper | reservations that ran out | the row | the owner for its open holds, the auditor for a lease that drains (4.8) |
-| overrun rollup, open-hold counts | reservations by time | the rows | the leases' allocation, and ClickHouse |
-| `GET /generation`, settlement status, broadcasts | the generation | the row | ClickHouse from step 3 on |
-| payouts of app owners and custom models | authorization and generation | the rows; those of more than 8 days ago from ClickHouse | such keys do not ride leases |
-| video and design jobs | the authorization, for the job's life | the row | not on leases |
+| Today's rows | about 20 KB | about $252,000 | 48 |
+| After step 1 | about 15 KB | about $189,000 | 36 |
+| After step 2 | the same, 6.5 KB of it on hard disks | about $123,000 | 36 |
+| No row for most requests (section 6) | under 1 KB | under $13,000 | 3 |
 
-## 8. When something fails
+Each 100 bytes that a request leaves for 30 days cost about $1,300 a month at that size.
 
-| What fails | What the customer sees | What is lost |
-|---|---|---|
-| ClickHouse is down | requests go on. `GET /generation` answers 503, as the activity page does | nothing: the record topic keeps messages for 31 days |
-| The stager is down | the newest requests are missing from the activity page | nothing, as above |
-| A row in ClickHouse is lost | a missing line in the activity | nothing: the hourly count by lease finds it, and it is written again from the archive |
-| The record topic is down | settles fail and are repeated by the gateway; admission stops, as today | nothing |
-| An owner dies between admission and the first record | the stream's first heartbeat fails, as today | the hold, until it runs out. No charge |
-| A ticket is lost by the gateway | the settle is refused with 503 and repeated; at the end the hold runs out | the charge of that one request |
+The writes come on top. A run of 1,000 requests a second without any row at the start used
+about 15 points of one node
+([`fast-admission-p1-results.md`](fast-admission-p1-results.md)), which makes about ten
+nodes at the target's peak. With today's rows it has not been measured and is several times
+that. A node both holds and computes, so the larger of the two counts.
 
-The last line is new: today the row stands in for a lost ticket. The gateway keeps both in
-the same memory as the request itself, so what loses the one loses the other. The gate of
-step 4 counts it for 30 days with the rows still there.
+**So steps 1 and 2 halve the storage, and only section 6 ends it.** At today's volume all
+of it is small money. Step 1 is worth doing now since the table grows for good. The rest
+follows the load.
 
-## 9. For the operator to decide
+## 6. What a design without rows has to settle
 
-1. **Steps 1 and 2 now?** They are small changes to tables and to one writer, and need no
-   new system. Step 2 deletes ended authorizations and reservations after 8 days, not 30.
-2. **Step 3 as written:** ClickHouse as the only place of a leased request's record, with
-   the archive behind it. Money stays in Spanner.
-3. **How long the archive keeps a record.** 30 days covers a repair. A payment dispute can
-   come after four months: keeping 400 days in the coldest class costs little and adds a
-   place that holds customers' billing records for over a year.
-4. **Step 4 is asked for again** with its own spec, after stage B's 30 days.
+Stage C begins after stage B has answered for 30 days, so in late January 2027. The way it
+would go: the record topic, which carries each settle's full record already, feeds
+ClickHouse, which answers what the rows answer; and a request that rides a lease gets no row
+at its start. The review of this note's first draft found what such a design may not pass
+over. Each needs an answer, with a test, before a row is left out:
+
+1. **One ID.** Today the gateway holds one authorization ID and the owner makes another
+   (`gwauth/ids.go`, `store/ids.go`). Only the owner's has the lease in it. A gateway's end
+   without a row must find its lease.
+2. **A signed envelope of the admission.** The ticket of today has the prices' hash, and not
+   the boot, the hold, the owner, the tags or the model asked for. The main design's 4.4 has
+   most of what it needs. The first heartbeat's record must carry the same, for a stream
+   that never settles.
+3. **It comes back with every end**, refunds and heartbeats too, on the older wire too, and
+   it is kept when the gateway parks a settle for later. A parked one is repeated without
+   an end, and a 404 buries it.
+4. **Every release that can still serve reads it**, the one a rollback would bring back too,
+   every node, the settle drain and the workers, before the first request without a row. An
+   older router answers such a request with 404. Switching the rows on again does not help
+   the requests that began without one.
+5. **A client's own retry key** keeps one atomic row for its 30 days, whichever path admits
+   the request. It has what a lost answer is made of again: the fingerprint, the nonce, the
+   candidates, the terms.
+6. **Usage of a key counted once.** A mark for each winner, written in the same transaction
+   as the key's usage and the follow-up work, takes the place of the claim.
+7. **ClickHouse has all that section 2 asks for:** the authorization's ID, the payee, the
+   trace and the owner of the key, for refunds and releases as well. Those have no
+   generation, and a late settle after a zero reap has one that costs nothing. A comparison
+   counts each kind by itself.
+8. **Something independent to compare with.** Once the auditor writes no generation, a row
+   that ClickHouse lost must still be missed: by the packs while they are kept, and by the
+   archive after.
+9. **The archive outlasts the outage that it is there for.** The record subscription keeps
+   31 days and the archive 30. A stager that is down for a month must still find both.
+10. **The record topic is money's path already.** A settle needs its record published before
+    the owner sees it. A request that does not stream, whose hold runs out while the topic is
+    down, goes free.
+11. **Old stagers lose what they do not know:** they acknowledge a kind of message that they
+    cannot read. So the readers go first there too.
+12. **ClickHouse's first hole**, that one host does all the writing
+    ([`clickhouse-high-availability.md`](clickhouse-high-availability.md), G1), is closed.
+
+What takes the rows' place for the same month: Pub/Sub, about $18,000 for 6 KB a request
+published, read once and archived ($40, $40 and $50 a TiB); Cloud Storage, about $3,000 for
+30 days of it; and ClickHouse, not measured yet.
+
+**The other ways.** Bigtable would take the same rows with the same readers, at a third of
+the storage price. But no transaction spans it and Spanner, so points 5 and 6 would stay in
+Spanner anyway, and it is one more database to run. More Spanner nodes need nothing built
+and cost what section 5 says.
+
+## 7. For the operator to decide
+
+1. **Step 1 now?** One table gets an age limit of 30 days, and one duplicate is no longer
+   written. No customer sees either.
+2. **Step 2 once the database passes 1 TiB?** The large columns of old requests go to
+   slower disks of the same database. Nothing is deleted sooner.
+3. **Section 6 comes back** with its own design in late January.
