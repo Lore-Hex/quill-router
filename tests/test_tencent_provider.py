@@ -125,7 +125,10 @@ def test_tencent_manifest_credits_route_only_priced_canary_successes() -> None:
             assert endpoint.completion_price_microdollars_per_million_tokens == 0
             continue
         assert endpoint.prompt_price_microdollars_per_million_tokens > 0
-        if endpoint.upstream_id in {"kinfra-text-embedding-0.6b", "kinfra-text-embedding-4b"}:
+        if endpoint.upstream_id in {
+            "kinfra-text-embedding-0.6b", "kinfra-text-embedding-4b",
+            "kinfra-vl-embedding-2b", "kinfra-vl-embedding-8b",
+        }:
             from trusted_router.catalog import MODELS
             model = MODELS[endpoint.model_id]
             assert row["endpoints"] == ["embeddings"] and row["model_type"] == "embedding"

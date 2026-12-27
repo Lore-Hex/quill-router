@@ -103,8 +103,16 @@ refresh checks language models and text embeddings independently:
   characters. A new or returning route must yield the expected finite vector
   and matching positive token counts.
 
-The Kinfra VL models require `/embeddings/multimodal` with typed inputs and
-separate media meters. Visual and music jobs have model-specific request,
+* `tencent/kinfra-vl-embedding-2b` (2,048) and
+  `tencent/kinfra-vl-embedding-8b` (4,096) accept **one text input** on
+  TrustedRouter. The [gateway adapter](https://github.com/Lore-Hex/quill-cloud-proxy/pull/1400)
+  sends one text part to `/embeddings/multimodal` and requires the entire
+  reported usage to be text. A list of parts would produce one fused vector,
+  not one vector per input. No image or video inputs are supported.
+
+All four require the measured adapter on the serving GCP gateways. It requests
+floats upstream and converts to base64 locally when requested by the SDK.
+Visual and music jobs have model-specific request,
 result and charging contracts; do not send them through the chat, speech
 or HY Image preview adapter. Activation alone must never publish those routes.
 

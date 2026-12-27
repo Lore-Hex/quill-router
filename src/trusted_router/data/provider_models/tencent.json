@@ -1081,11 +1081,53 @@
       "routable": true,
       "input_token_price_per_m": 84000,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Kinfra VL Embedding 2B",
+      "title": "kinfra-vl-embedding-2b",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "tencent/kinfra-vl-embedding-2b",
+      "upstream_id": "kinfra-vl-embedding-2b",
+      "context_length": 32768,
+      "routable": true,
+      "input_token_price_per_m": 70000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Kinfra VL Embedding 8B",
+      "title": "kinfra-vl-embedding-8b",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "tencent/kinfra-vl-embedding-8b",
+      "upstream_id": "kinfra-vl-embedding-8b",
+      "context_length": 32768,
+      "routable": true,
+      "input_token_price_per_m": 84000,
+      "output_token_price_per_m": 0
     }
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
   "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
-  "generated_at": "2026-12-27T02:25:52Z",
+  "generated_at": "2026-12-27T02:38:31Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 37
+  "model_count": 39
 }

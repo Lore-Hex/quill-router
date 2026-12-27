@@ -109,6 +109,12 @@ def _legacy_catalog_cost(
     default_cached, creation_rate = cache_token_prices_microdollars(
         endpoint.provider, input_rate
     )
+    # These are new endpoints with explicit five-minute writes at 1x.
+    # Keep the oracle independent of the runtime's model-to-tariff map.
+    if endpoint.provider == "tencent" and endpoint.model_id in {
+        "moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k3.1-pro-highspeed",
+    }:
+        creation_rate = input_rate
     cached_rate = (
         rates.prompt_cached_price_microdollars_per_million_tokens
         if rates.prompt_cached_price_microdollars_per_million_tokens is not None

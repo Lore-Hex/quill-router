@@ -203,8 +203,14 @@ def test_signed_embedding_catalog_is_separate_and_canary_gated(
     assert tencent.CATALOG.discovered_rows[mid]["routable"] is False
     assert "tencent/" + vl not in tencent.CATALOG.discovered_rows
     tencent.write_provider_manifest(result)
-    monkeypatch.setattr(tencent, "_probe_embedding", lambda native, key: native == text)
+    rows[-1]["ModelChargingInfo"][0]["ChargingItems"].extend([
+        {**item, "PriceName": "VideoInput", "Price": "0.252"},
+        {**item, "PriceName": "ImageInput", "Price": "0.126"},
+    ])
+    monkeypatch.setattr(tencent, "_probe_embedding", lambda native, key: native in (text, vl))
     result = tencent.fetch()
+    assert result.prices["tencent/" + vl].tiers == [PriceTier(None, 84000, 0)]
+    assert tencent.CATALOG.discovered_rows["tencent/" + vl]["input_modalities"] == ["text"]
     assert tencent.CATALOG.discovered_rows[mid]["routable"] is True
     assert tencent.CATALOG.discovered_rows[mid]["endpoints"] == ["embeddings"]
     rows[-2]["ModelChargingInfo"][0]["ChargingItems"].append({**item, "PriceName": "ImageInput"})
@@ -217,7 +223,7 @@ def test_embedding_probe_checks_identity_dimension_finiteness_and_usage(monkeypa
     native = "kinfra-text-embedding-0.6b"
     vector = [0.5] * 1024
     payload = {"model": native, "data": [{"index": 0, "embedding": vector}],
-               "usage": {"prompt_tokens": 2, "total_tokens": 2}}
+               "usage": {"prompt_tokens": 2, "total_tokens": 2, "prompt_tokens_details": {"text_tokens": 2}}}
 
     def post(url: str, **kw: Any) -> httpx.Response:
         assert url == tencent.BASE_URL + "/embeddings"
@@ -235,6 +241,27 @@ def test_embedding_probe_checks_identity_dimension_finiteness_and_usage(monkeypa
     assert not tencent._probe_embedding(native, "fixture")
     vector.append(1.0)
     payload["usage"] = {"prompt_tokens": 2, "total_tokens": 3}
+    assert not tencent._probe_embedding(native, "fixture")
+
+
+def test_vl_embedding_probe_requires_one_text_part_and_only_text_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    native = "kinfra-vl-embedding-2b"
+    details = {"text_tokens": 21}
+
+    def post(url: str, **kw: Any) -> httpx.Response:
+        assert url == tencent.BASE_URL + "/embeddings/multimodal"
+        assert kw["json"] == {"model": native, "input": [{"type": "text", "text": "PONG"}],
+                              "encoding_format": "float"}
+        return httpx.Response(200, json={
+            "model": native, "data": [{"index": 0, "embedding": [0.1] * 2048}],
+            "usage": {"prompt_tokens": 21, "total_tokens": 21, "prompt_tokens_details": details},
+        })
+
+    monkeypatch.setattr(tencent.httpx, "post", post)
+    assert tencent._probe_embedding(native, "fixture")
+    details["image_tokens"] = 1
     assert not tencent._probe_embedding(native, "fixture")
 
 

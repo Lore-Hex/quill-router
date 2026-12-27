@@ -25,7 +25,11 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from scripts.pricing.base import PROVIDER_FETCH_UA, ModelPrice, PriceTier, _provider_client
-from trusted_router.provider_contracts import TENCENT_KIMI_CACHE_MODELS
+from trusted_router.provider_contracts import (
+    TENCENT_KIMI_CACHE_MODELS,
+    TENCENT_KINFRA_DIMENSIONS,
+    TENCENT_KINFRA_VL,
+)
 
 HOST = "tokenhub.intl.tencentcloudapi.com"
 ENDPOINT = f"https://{HOST}/"
@@ -241,18 +245,23 @@ def _kimi_price(info: Mapping[str, Any]) -> ModelPrice | None:
 
 
 def text_embedding_price(model: Mapping[str, Any]) -> ModelPrice | None:
-    """A text-only meter, never a VL, time-based or bundled tariff."""
+    """Only the text meter: the gateway sends no media and rejects non-text usage."""
+    native = model.get("ModelId")
+    if native not in TENCENT_KINFRA_DIMENSIONS:
+        return None
     infos = model.get("ModelChargingInfo")
     if not isinstance(infos, list) or len(infos) != 1 or not isinstance(infos[0], dict):
         return None
     info = infos[0]
     items = info.get("ChargingItems")
     if (info.get("ChargeUnit") != "TOKEN" or info.get("Type") != "Uniform" or info.get("Scenario")
-            or not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)):
+            or not isinstance(items, list) or not all(isinstance(i, dict) for i in items)):
         return None
-    item = items[0]
-    if item.get("PriceName") != "TextInput" or _charged(item, "PeakPrice"):
+    expected = {"TextInput", "ImageInput", "VideoInput"} if native in TENCENT_KINFRA_VL else {"TextInput"}
+    by_name = {i.get("PriceName"): i for i in items}
+    if len(items) != len(expected) or set(by_name) != expected or any(_charged(i, "PeakPrice") for i in items):
         return None
+    item = by_name["TextInput"]
     price = _micro(item.get("Price"), unit=item.get("PriceUnit"))
     return ModelPrice(price, 0) if price > 0 else None
 

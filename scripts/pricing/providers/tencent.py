@@ -20,7 +20,11 @@ from scripts.pricing.providers import tencent_cloud_api
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from trusted_router import refreshed_data
 from trusted_router.image_generation import HY_IMAGE, HY_IMAGE_NATIVE, HY_IMAGE_PRICES
-from trusted_router.provider_contracts import TENCENT_KIMI_CACHE_MODELS
+from trusted_router.provider_contracts import (
+    TENCENT_KIMI_CACHE_MODELS,
+    TENCENT_KINFRA_DIMENSIONS,
+    TENCENT_KINFRA_VL,
+)
 from trusted_router.provider_lifecycle import (
     TENCENT_HY4_LIST_PRICE,
     TENCENT_HY4_PROMOTION_END_AT,
@@ -58,8 +62,6 @@ _MODEL_NAMES: dict[str, str] = {}
 _API_PRICES: dict[str, ModelPrice] | None = None
 _EXPLICIT_MAP: dict[str, str] = {}
 _SCHEDULED_NAMES = {"deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "deepseek-v4-flash 0731 ga", "deepseek-v4-pro 0813 ga"}
-# Only these use /embeddings. The VL models require /embeddings/multimodal.
-_TEXT_EMBEDDINGS = {"kinfra-text-embedding-0.6b": 1024, "kinfra-text-embedding-4b": 2560}
 # New in the November table, but not yet approved for Tencent scheduled billing.
 # Do not infer its runtime schedule from a similarly named DeepSeek route.
 _UNSUPPORTED_PRICE_NAMES = {"deepseek-v4.1-flash-1017"}
@@ -337,10 +339,11 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
     documented: dict[str, dict[str, Any]] = {}
     for native_id, spec in specs.items():
         if spec["model_type"] == "Embedding":
-            if native_id in _TEXT_EMBEDDINGS and spec["context_length"] == 32768 and native_id in prices:
+            if native_id in TENCENT_KINFRA_DIMENSIONS and spec["context_length"] == 32768 and native_id in prices:
+                family = "VL" if native_id in TENCENT_KINFRA_VL else "Text"
                 documented[native_id] = {
                     "id": f"tencent/{native_id}", "upstream_id": native_id,
-                    "display_name": "Kinfra Text Embedding " + native_id.split("-")[-1].upper(),
+                    "display_name": f"Kinfra {family} Embedding " + native_id.split("-")[-1].upper(),
                     "model_type": "embedding", "context_length": spec["context_length"],
                     "endpoints": ["embeddings"], "input_modalities": ["text"],
                     "output_modalities": ["embeddings"], "status": 1,
@@ -389,7 +392,7 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     pre_offline = _pre_offline_ids()
     for source in rows:
         native_id = str(source.get("id", ""))
-        if native_id in _TEXT_EMBEDDINGS:
+        if native_id in TENCENT_KINFRA_DIMENSIONS:
             embedding = documented.get(native_id)
             if source.get("status") == "online" and embedding and embedding.get("model_type") == "embedding":
                 if embedding["id"] in _METADATA:
@@ -446,10 +449,13 @@ UPSTREAM_ID_MAP = CATALOG.upstream_id_map
 
 
 def _probe_embedding(native: str, key: str) -> bool:
+    vl = native in TENCENT_KINFRA_VL
     try:
         response = httpx.post(
-            BASE_URL + "/embeddings", headers={"Authorization": "Bearer " + key},
-            json={"model": native, "input": ["PONG"], "encoding_format": "float"},
+            BASE_URL + ("/embeddings/multimodal" if vl else "/embeddings"),
+            headers={"Authorization": "Bearer " + key},
+            json={"model": native, "input": [{"type": "text", "text": "PONG"}] if vl else ["PONG"],
+                  "encoding_format": "float"},
             follow_redirects=False, timeout=20,
         )
         if response.status_code != 200:
@@ -458,9 +464,13 @@ def _probe_embedding(native: str, key: str) -> bool:
         row, = body["data"]
         vector = row["embedding"]
         count, total = body["usage"]["prompt_tokens"], body["usage"]["total_tokens"]
-        return (body["model"] == native and type(row["index"]) is int and row["index"] == 0
-                and type(count) is int and type(total) is int and count == total and count > 0
-                and isinstance(vector, list) and len(vector) == _TEXT_EMBEDDINGS[native]
+        details = body["usage"]["prompt_tokens_details"]
+        return ("error" not in body and body["model"] == native and type(row["index"]) is int and row["index"] == 0
+                and type(count) is int and type(total) is int and count == total and 0 < count <= 32768
+                and isinstance(details, dict) and type(details.get("text_tokens")) is int
+                and details["text_tokens"] == count and not details.get("image_tokens")
+                and not details.get("video_tokens") and not body["usage"].get("completion_tokens")
+                and isinstance(vector, list) and len(vector) == TENCENT_KINFRA_DIMENSIONS[native]
                 and all(type(v) in (float, int) and math.isfinite(v) for v in vector))
     except (httpx.HTTPError, KeyError, TypeError, ValueError, OverflowError):
         return False

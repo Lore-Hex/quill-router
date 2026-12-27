@@ -1877,7 +1877,8 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("catalog.effective_endpoint", catalog.effective_endpoint, "src/trusted_router/catalog.py", "effective_endpoint", "ff873214d154645c"),
     ("authorize_candidates.endpoint_cost_microdollars", authorize_candidates.endpoint_cost_microdollars, _AC, "endpoint_cost_microdollars", "0c4a78e55a92144c"),
     ("authorize_candidates.endpoint_cost_microdollars_from_document", authorize_candidates.endpoint_cost_microdollars_from_document, _AC, "endpoint_cost_microdollars_from_document", "cb1a331e28ee539f"),
-    ("stage_d.endpoint_pricing_candidate", stage_d.endpoint_pricing_candidate, _SD, "endpoint_pricing_candidate", "9724e9d0c3f78f5e"),
+    # The cache-write tariff now includes the model ID (Tencent Kimi K3.1).
+    ("stage_d.endpoint_pricing_candidate", stage_d.endpoint_pricing_candidate, _SD, "endpoint_pricing_candidate", "428a1dec5293eab8"),
     ("stage_d.endpoint_cost_microdollars_from_document", stage_d.endpoint_cost_microdollars_from_document, _SD, "endpoint_cost_microdollars_from_document", "e36ddd9a1234df22"),
     ("stage_d.pricing_candidate_for_endpoint", stage_d.pricing_candidate_for_endpoint, _SD, "pricing_candidate_for_endpoint", "7413574654d58964"),
     ("stage_d.endpoint_cost_microdollars_from_candidate", stage_d.endpoint_cost_microdollars_from_candidate, _SD, "endpoint_cost_microdollars_from_candidate", "e85ad191b3dc6c97"),

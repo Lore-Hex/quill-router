@@ -2572,7 +2572,7 @@ PROVIDERS: dict[str, Provider] = {
         supports_embeddings=True,
         provider_policy=(
             "TokenHub's Singapore API uses global resource scheduling, not a "
-            "Singapore-only inference guarantee. Only canaried chat routes with "
+            "Singapore-only inference guarantee. Only canaried routes with "
             "matching regional USD prices are enabled. No verified contractual "
             "ZDR, confidential-compute, or upstream E2EE claim is tracked."
         ),
