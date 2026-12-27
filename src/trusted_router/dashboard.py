@@ -51,7 +51,6 @@ from trusted_router.catalog import (
     PRIVACY_TIER_TRUSTED,
     PRIVACY_TIER_ZERO_RETENTION,
     PROVIDERS,
-    TRUSTED_MODEL_ID,
     TRUSTED_PROVIDER_SLUGS,
     VARIABLE_PRICE_META_MODEL_IDS,
     Model,
@@ -82,6 +81,7 @@ from trusted_router.catalog import (
     provider_is_routable,
     providers_for_display,
     published_context_length,
+    routing_pool_endpoints,
     serves_bare_chat,
 )
 from trusted_router.catalog_aliases import (
@@ -8158,6 +8158,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
     context_length = published_context_length(model) if is_meta else model.context_length
     endpoints = _credits_endpoints(endpoints_for_model(model.id)) if not is_meta else []
     route_endpoints = _credits_endpoints(_model_route_endpoints(model))
+    alias_offers = _alias_offers(model)
     if (
         is_meta
         and model.prompt_price_microdollars_per_million_tokens == 0
@@ -8165,7 +8166,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
     ):
         # Same members the /v1/models range is computed from, so the page and
         # the API cannot disagree about an orchestration's price.
-        prompt, completion = _alias_price_texts(_alias_offers(model))
+        prompt, completion = _alias_price_texts(alias_offers)
         if model.id in VARIABLE_PRICE_META_MODEL_IDS:
             prompt = completion = "depends on your models"
     elif endpoints:
@@ -8227,6 +8228,15 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
         endpoints=route_endpoints,
         attr="completion_price_microdollars_per_million_tokens",
     )
+    if alias_offers:
+        # The table shows these; they are the low ends of the ranges above.
+        prompt_price_sort, completion_price_sort = (
+            meta_price_range(alias_offers, attr)[0] or None
+            for attr in (
+                "prompt_price_microdollars_per_million_tokens",
+                "completion_price_microdollars_per_million_tokens",
+            )
+        )
     provider_search_terms = [
         term
         for provider_view in providers
@@ -8330,15 +8340,15 @@ def _model_route_endpoints(
         return []
     if model.id not in META_MODEL_IDS:
         return endpoints_for_model(model.id)
-    if model.hidden_public_metadata:
+    if model.hidden_public_metadata or model.id in VARIABLE_PRICE_META_MODEL_IDS:
         return []
+    if orchestration_role(model.id) == "routing_pool":
+        return routing_pool_endpoints(model.id)
     next_seen = frozenset((*_seen, model.id))
     return [
         endpoint
         for candidate in meta_candidate_models(model.id)
         for endpoint in _model_route_endpoints(candidate, _seen=next_seen)
-        if model.id != TRUSTED_MODEL_ID
-        or endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_TRUSTED)
     ]
 
 

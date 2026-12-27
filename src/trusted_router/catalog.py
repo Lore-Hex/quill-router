@@ -546,14 +546,19 @@ def meta_price_offers(model_id: str) -> list[Model | ModelEndpoint]:
             if endpoint.usage_type == "Credits"
         ]
     if orchestration_role(model_id) == "routing_pool":
-        from trusted_router.routing import routing_pool_routes
-
-        # Routing gives the price of the hour; the catalog publishes the standard one.
-        return [
-            MODEL_ENDPOINTS.get(endpoint.id, endpoint)
-            for _model, endpoint in routing_pool_routes(model_id)
-        ]
+        return list(routing_pool_endpoints(model_id))
     return list(billed_member_models(model_id))
+
+
+def routing_pool_endpoints(model_id: str) -> list[ModelEndpoint]:
+    """The routes a pool's own filters keep, at their standard prices; routing
+    itself gives the price of the hour."""
+    from trusted_router.routing import routing_pool_routes
+
+    return [
+        MODEL_ENDPOINTS.get(endpoint.id, endpoint)
+        for _model, endpoint in routing_pool_routes(model_id)
+    ]
 
 
 def meta_price_range(offers: Iterable[Model | ModelEndpoint], attr: str) -> tuple[int, int]:

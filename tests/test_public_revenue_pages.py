@@ -952,6 +952,12 @@ def test_an_alias_page_gives_one_price_everywhere(model_id: str) -> None:
     cost = next(answer for question, answer in faq.items() if question.startswith("How much"))
     offer = dashboard._model_service_node(Settings(), model, "https://example.test").get("offers")
     lowest = str(shown["prompt_price"]).split("/1M")[0]
+    # The table of all models prefers the price it sorts by to the range.
+    in_table = [shown[f"{side}_price_sort"] for side in ("prompt", "completion")]
+    for price, side in zip(in_table, ("prompt", "completion"), strict=True):
+        text = str(shown[f"{side}_price"])
+        assert (price is None) is (not text.startswith("$")), side
+        assert price is None or text.split(" to ")[0] == dashboard._price(int(str(price))), side
     if lowest.startswith("$"):
         assert f"{shown['prompt_price']}" in cost
         assert isinstance(offer, dict)

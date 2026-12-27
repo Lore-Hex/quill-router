@@ -29,6 +29,7 @@ from trusted_router.catalog import (
     FUSION_CODE_MODEL_ID,
     FUSION_MODEL_ID,
     META_MODEL_IDS,
+    MODEL_ENDPOINTS,
     MODELS,
     OPEN_PATCHER_A1_MODEL_ID,
     OPEN_PATCHER_S1_MODEL_ID,
@@ -205,8 +206,9 @@ def test_routing_pools_keep_the_router_convention() -> None:
 
 
 def _credits_routes(model_id: str) -> list[ModelEndpoint]:
+    """At the standard price: endpoints_for_model gives the one of the hour."""
     return [
-        endpoint
+        MODEL_ENDPOINTS[endpoint.id]
         for member in meta_candidate_models(model_id)
         for endpoint in endpoints_for_model(member.id)
         if endpoint.usage_type == "Credits"
