@@ -310,7 +310,8 @@ def test_copy_and_links(client: TestClient) -> None:
         "Set it up", "Which Claude models", "What a session costs", "Limits", "Troubleshooting",
     ]
     limits = soup.select_one("#limits").get_text(" ", strip=True)
-    assert "Claude's own web search works too and costs $0.01055 per search" in limits
+    assert "web search works too, with models that Anthropic or Azure serves, and costs $0.01055 per search" in limits
+    assert "Web searches are extra: $0.01055 for each one" in soup.select_one("#session-cost").get_text(" ", strip=True)
     assert soup.select_one('#limits a[href="/docs/web-search#claude"]')
     assert "web fetch and code execution, are not passed through on this path yet" in limits
     assert "api.trustedrouter.com" in limits

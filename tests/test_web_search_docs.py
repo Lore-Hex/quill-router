@@ -78,8 +78,15 @@ def test_claude_search_states_its_price_and_limits(client: TestClient) -> None:
     assert "$0.01055" in text
     assert "1 to 10 and is 5 if you leave it out" in text
     assert "A failed search is free" in text
+    assert "plus model usage. The pages Claude reads count as input tokens" in text
     assert "If you close a stream early, Claude still finishes the answer and you pay for it" in text
+    assert "not streamed if it is ready within 10 minutes, even if you have disconnected" in text
+    assert "that Anthropic or Azure serves, on the Google Cloud gateway" in text
+    assert "Bedrock or Google Vertex AI and requests for zero data retention (ZDR) are refused" in text
     assert "pause_turn" in text
+    whole = page.get_text(" ", strip=True)
+    assert "Claude's own web search takes the settings of Anthropic's tool instead" in whole
+    assert "None of these engines receives the original request body" in whole
 
 
 def test_webrouter_is_distinct_from_direct_nimble_search(client: TestClient) -> None:
