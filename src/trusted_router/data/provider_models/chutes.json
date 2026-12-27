@@ -2,9 +2,9 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-27T01:47:08Z",
+  "generated_at": "2026-12-27T02:59:01Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 40,
+  "model_count": 41,
   "models": [
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2",
@@ -1239,6 +1239,36 @@
       "input_token_price_per_m": 170000,
       "output_token_price_per_m": 650000,
       "cached_input_token_price_per_m": 85000
+    },
+    {
+      "display_name": "meta/Muse-Glimmer-1.5-30B",
+      "title": "meta/Muse-Glimmer-1.5-30B-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta/muse-glimmer-1.5-30b",
+      "upstream_id": "meta/Muse-Glimmer-1.5-30B-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 39000
     }
   ]
 }
