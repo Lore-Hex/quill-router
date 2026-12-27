@@ -168,7 +168,16 @@ def test_the_look_before_the_first_size_is_as_the_text_has_it(tmp_path: Path) ->
     [of_a_router] = routers
     fourth = _items("**Before the first size**")[3]
     # Once for the look, and once for the same after the older revisions have gone.
-    assert re.findall(r"`(\[\[[^`]*\]\])`", fourth) == [of_a_router, of_the_drain] * 2
+    assert _lines_in(fourth) == [of_a_router, of_the_drain] * 2
+    # Images that were turned off again are as good, and the text says so.
+    off = _shown(tmp_path, _block("TR_READ_ONLY"), {**ON, PERCENT: "0", ANSWERS: "false", IMAGES: "false"})
+    assert set(off.values()) == {of_a_router.removesuffix("[]]") + "['false']]"}
+    assert "`['false']` there, of images that were turned off again, is as good as `[]`" in fourth
+
+
+def _lines_in(text: str) -> list[str]:
+    """The whole lines of the look that a text says it prints."""
+    return re.findall(r"`(\[\[[^`]*\]\])`", text)
 
 
 @pytest.mark.parametrize("name", NAMED)
@@ -218,7 +227,7 @@ def test_the_look_at_the_routers_fails_when_a_read_does(tmp_path: Path, fails: s
 
 def test_a_release_that_reads_the_settings_is_told_by_its_source(tmp_path: Path) -> None:
     """The commit in place of HEAD, and not what is checked out, has all three members of the policy."""
-    words = _read_of("git", "grep")
+    words = _read_of("git", "grep", "-l")
     where = "fastpath/internal/routingsnapshot/edgepolicy.go"
     assert words.count("HEAD") == 1
     whole = (ROOT / where).read_text(encoding="utf-8")
@@ -329,7 +338,8 @@ def test_the_tenth_command_accepts_a_hundred_after_a_day(tmp_path: Path) -> None
         found: dict[str, Any] = json.loads(done.stdout)
         assert (done.returncode, found["served"], found["served_least"]) == (code, 2 * each_same, 100 if tenth else 1000), found
     # A shorter one is no tenth.
-    assert _run_in(tmp_path, _with(words, tenth=None)).returncode == 2
+    short = _with(words, end=_iso(start + comparison_day.DAY_MS - MINUTE), tenth=None)
+    assert _run_in(tmp_path, short).returncode == 2
 
 
 def test_the_hundredth_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:
@@ -391,6 +401,8 @@ def test_each_setting_is_told_with_its_file_in_the_order_of_the_design(monkeypat
     assert f"`{beside}`" in images and deployed.count(beside) == 1
     added = dict(env_vars_of(deployed.replace(beside, f"{beside}\n{line}")))
     assert added == {**dict(env_vars_of(deployed)), IMAGES: "true"}
+    # Where images were on before there is a line already, and CI takes no two.
+    assert "in place of the one that it has" in images
     marked = {PERCENT: "100", IMAGES: added[IMAGES]}
     assert _published(_start_settings(monkeypatch, **marked)) == {"fastpath_not_streaming_percent": 100, "image_input": True}
 
@@ -427,21 +439,27 @@ def test_a_stop_as_it_is_written_is_seen_by_the_looks_and_by_the_edge(
     settings = {**LIVE, **ALL_ON, **values}
     assert _published(_start_settings(monkeypatch, **settings)) == left
 
-    def places(env: dict[str, str]) -> list[list[str]]:
-        [shown] = set(_shown(tmp_path, _block("TR_READ_ONLY"), env).values())
-        return cast(list[list[str]], json.loads(shown.replace("'", '"'))[3:])
+    drain = {"TR_FASTPATH_SETTLE_MARK_PERCENT": "100", PERCENT: settings[PERCENT]}
 
-    assert places(settings) == [[settings[PERCENT]], [settings[ANSWERS]], [settings[IMAGES]]]
-    if which != "Images":
-        assert f"`['{settings[PERCENT]}']`" in text and f"`['{settings[ANSWERS]}']`" in text
+    def lines(env: dict[str, str]) -> list[str]:
+        shown = _shown(tmp_path, _block("TR_READ_ONLY"), env, elsewhere={"trusted-router-settle-drain/us-central1": _env_of(**drain)})
+        [of_a_router] = set(list(shown.values())[:4])
+        return [of_a_router, *list(shown.values())[4:]]
+
+    without = {name: value for name, value in settings.items() if name != IMAGES}
+    if which == "Images":
+        # Of the sixth place alone, for the answers may be on or off by then.
+        assert re.search(r"prints `\['false'\]` \(or `\[\]`\) in the sixth place of each of the four routers", text)
+        assert not _lines_in(text)
+    else:
+        assert _lines_in(text) == lines(settings)
         assert "`scripts/deploy/rollout.sh`" in text and "`tests/test_fastpath_lists.py`" in text
     if IMAGES in values:
         # Its line may be taken out as well, which is the same to a router.
-        assert f"`['{settings[IMAGES]}']`" in text and "`[]`" in text and "sixth" in text
-        without = {name: value for name, value in settings.items() if name != IMAGES}
         assert _published(_start_settings(monkeypatch, **without)) == left
-        assert places(without)[2] == []
-    if PERCENT in values and which == "Full":
+        assert lines(without)[0] == lines(settings)[0].removesuffix("['false']]") + "[]]"
+        assert "`[]`" in text and "sixth" in text
+    if which == "Full":
         assert "`scripts/deploy/fastpath_lists.sh`" in text
 
 
@@ -507,25 +525,68 @@ def test_what_the_section_points_to_is_there() -> None:
     assert "issued_at=%d" in written
 
 
-FLOOR = r"no router, settle drain or node goes back below"
+OLDER = r"no router, node or drain goes back below"
 
 
-def test_the_older_ways_back_have_this_steps_release_floor() -> None:
-    """A row of this step's outlives the setting, so each older way back that ends
-    with an older release points here."""
-    floor = _part("**The releases do not go back.**")
-    assert re.search(FLOOR, floor) and "`leased_not_streaming`" in floor
+def test_the_older_ways_back_have_this_steps_release_floors() -> None:
+    """A row of this step's outlives the setting, and an older step's stop leaves
+    this one's settings on, so each older way back that ends with an older release
+    points here."""
     heartbeats = RUNBOOK.split("\n### Stopping heartbeat marks, and going back\n", 1)[1].split("\n## ", 1)[0]
     route = RUNBOOK.split("\n### 6. The way back\n", 1)[1].split("\n### ", 1)[0].split("\n## ", 1)[0]
     settles = RUNBOOK.split("\n## Answering settles\n", 1)[1].split("\n## ", 1)[0].split("**To stop**", 1)[1]
     [sixth] = re.findall(r"^6\. (.*?)(?=^\d+\. |\Z)", heartbeats, flags=re.M | re.S)
     for text in (sixth, route, settles):
         text = " ".join(text.split())
-        assert re.search(rf"`{PERCENT}` has been above `0`, {FLOOR} the release floor of "
-                         '"The releases do not go back" in "Requests that do not stream"', text), text
+        assert re.search(rf"`{PERCENT}` has been above `0`, {OLDER} the release floors of "
+                         '"The releases do not go back" in "Requests that do not stream", whose second asks for a stop', text), text
     # And before the release is pinned, for whoever reads no further.
     route = " ".join(route.split())
     assert route.index("The releases do not go back") < route.index('("Pinning a release")')
+
+
+def test_a_release_goes_back_only_by_what_its_source_reads(tmp_path: Path) -> None:
+    """The first floor is its command, run here as it is written: a release that
+    reads this step's rows in both languages, and no other. The second is the
+    command of the first size, for whatever a stop leaves the edge told of."""
+    first, second = _items("**The releases do not go back.**")
+    assert "Of every router, node and drain, for good" in first and "Of every node, while any of this step's three settings is on" in second
+    assert "by the command of 3 of \"Before the first size\"" in second and "the full stop above comes first" in second
+    assert _items("**Before the first size**")[2].count("git grep") == 1
+    command = _block("leased_not_streaming")
+    files = ("src/trusted_router/stage_d.py", "fastpath/internal/gwauth/stage_d.go")
+    whole = {name: (ROOT / name).read_text(encoding="utf-8") for name in files}
+
+    def reads(folder: Path, commit: str) -> bool:
+        assert command.count(" HEAD ") == 2
+        done = subprocess.run(  # noqa: S603
+            ["bash", "-c", command.replace(" HEAD ", f" {commit} ")], cwd=folder, env=env, capture_output=True, text=True, check=False)  # noqa: S607
+        assert not done.stderr, done
+        return done.returncode == 0
+
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+    assert reads(ROOT, "HEAD")
+
+    def git(*argv: str) -> str:
+        return subprocess.run(["git", *argv], cwd=tmp_path, env=env, check=True, capture_output=True, text=True).stdout.strip()  # noqa: S603, S607
+
+    git("init", "-q")
+    commits = {}
+    for older in ((), *((name,) for name in files), files):
+        for name, text in whole.items():
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_text(text.replace("leased_not_streaming", "x") if name in older else text, encoding="utf-8")
+        (tmp_path / "notes.md").write_text(f"leased_not_streaming {older}", encoding="utf-8")
+        git("add", "-A")
+        git("-c", "user.name=one", "-c", "user.email=one@example.com", "commit", "-q", "-m", "one")
+        commits[older] = git("rev-parse", "HEAD")
+    assert {older: reads(tmp_path, commit) for older, commit in commits.items()} == {older: not older for older in commits}
+
+
+def test_a_stop_of_step_11_leaves_the_edge_told_of_this_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Which is why the second floor has a stop of its own first."""
+    stopped = {**ALL_ON, "TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: "false"}
+    assert _published(_start_settings(monkeypatch, **stopped)) == {"fastpath_not_streaming_percent": 100, "image_input": True}
 
 
 def test_no_workspace_is_named_in_the_section() -> None:

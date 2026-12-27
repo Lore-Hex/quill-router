@@ -748,8 +748,11 @@ def test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch: pytest
     """Whatever is marked when it is done in a hurry, a router starts with what
     the runbook says to set."""
     runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
-    [text] = re.findall(r"^To stop, set (`TR_FASTPATH_SETTLE_MARK_WORKSPACES`.*?), in `scripts/deploy/fastpath_lists\.sh`",
-                        runbook, re.M | re.S)
+    [paragraph] = [one for one in runbook.split("\n\n") if one.startswith("To stop, set `TR_FASTPATH_SETTLE_MARK_WORKSPACES`")]
+    # What stands before each file is what is set in it.
+    text, file, others, other_file, *_ = re.split(r"`scripts/deploy/([\w.]+)`", paragraph)
+    assert (file, other_file) == (LISTS.name, ROLLOUT.name)
+    assert set(re.findall(r"`(TR_\w+)`", others)) == {"TR_ASYNC_SETTLE_IMAGE_INPUT", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"}
     stopped = {name: value for names, value in re.findall(r'(.*?)\sto\s`"(\d*)"`', text, re.S)
                for name in re.findall(r"`(TR_\w+)`", names)}
     assert stopped == {f"TR_FASTPATH_{of}_MARK_{what}": value for of in ("SETTLE", "HEARTBEAT")

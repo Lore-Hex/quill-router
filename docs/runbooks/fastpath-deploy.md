@@ -1909,9 +1909,10 @@ That is all that is done in a hurry, and it leaves two things as they were:
   `issued_at` later than the end of the last region's deploy. A later step may have
   written rows that such a release cannot read, and then it is not pinned at all:
   the floors are in 6 of "Stopping heartbeat marks, and going back", and once
-  `TR_FASTPATH_NOT_STREAMING_PERCENT` has been above `0`, no router, settle drain or
-  node goes back below the release floor of "The releases do not go back" in
-  "Requests that do not stream". Only then, and above every floor, pin
+  `TR_FASTPATH_NOT_STREAMING_PERCENT` has been above `0`, no router, node or drain
+  goes back below the release floors of "The releases do not go back" in "Requests
+  that do not stream", whose second asks for a stop of its own first. Only then,
+  and above every floor, pin
   the older release ("Pinning a release"). The first node that takes it must
   then log `outcome=installed` or `outcome=unchanged`; `outcome=refused`
   means that the member is still published: stop there, with the other node
@@ -3155,8 +3156,10 @@ To stop, set `TR_FASTPATH_SETTLE_MARK_WORKSPACES` and
 `scripts/deploy/rollout.sh` (the second where `tests/test_fastpath_lists.py` has it
 too), whichever of the two is `true` there. Then deploy every region: a router does
 not start with a heartbeat's mark, or with step 17's ("Requests that do not
-stream"), where settles have none, but it does start with step 17's image tickets
-and answers on, which are for marked requests alone. New requests are
+stream"), where settles have none, but it does start with step 17's answers and image
+tickets on. The answers are for marked requests alone. The tickets are not: any
+request with an image would go on getting one, and without a mark its settle costs
+Python more commits than it does without a ticket. New requests are
 Python's again two minutes after the last of them. Nothing else moves: what is
 marked stays marked, and its auditor writes it. This is enough for a fault in the
 new path, and it is all that is done in a hurry.
@@ -3571,9 +3574,9 @@ that passing a settle on would have too, and a node goes back to an older
 release only after this stop, by "The way back" of "Raising the settle route
 weight" and, while `TR_FASTPATH_EDGE_HEARTBEATS` is on, step 5 of "Raising the
 heartbeat route weight", which have what must hold before it. Once
-`TR_FASTPATH_NOT_STREAMING_PERCENT` has been above `0`, no router, settle drain or
-node goes back below the release floor of "The releases do not go back" in "Requests
-that do not stream".
+`TR_FASTPATH_NOT_STREAMING_PERCENT` has been above `0`, no router, node or drain goes
+back below the release floors of "The releases do not go back" in "Requests that do
+not stream", whose second asks for a stop of its own first.
 
 ## Turning the fleet audit on
 
@@ -4776,8 +4779,9 @@ before `f2d71bb2e` refuses both the second-mark policy members and
    `TR_FASTPATH_EDGE_SETTLES` rollback order too, and never pinning any Go node
    below `6cca24c2e` once `lease_id` has been written). Any newer permanent
    release floor still holds: once `TR_FASTPATH_NOT_STREAMING_PERCENT` has been
-   above `0`, no router, settle drain or node goes back below the release floor
-   of "The releases do not go back" in "Requests that do not stream".
+   above `0`, no router, node or drain goes back below the release floors of
+   "The releases do not go back" in "Requests that do not stream", whose second
+   asks for a stop of its own first.
 
 ## Answering heartbeats
 
@@ -4942,7 +4946,9 @@ design):
 2. `TR_ASYNC_SETTLE_IMAGE_INPUT`, added to `ENV_VARS` in
    `scripts/deploy/rollout.sh` once every workspace is marked so (it is absent
    there today and defaults to `false`): a chat or responses request with an image
-   gets a ticket, so its settle is marked and compared as any other.
+   gets a ticket, marked or not. A marked one's settle is then compared as any other.
+   One without a mark (its workspace has no lease, say) is Python's as before, and
+   its settle costs more commits than on the older wire.
 3. `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING`, in `scripts/deploy/rollout.sh`: the
    edge answers them.
 
@@ -4985,7 +4991,8 @@ design):
    `[[], ['100'], ['100'], ['0'], ['false'], []]`, and the settle drain, which has
    neither of the edge's two and gives no ticket, `[[], ['100'], [], ['0'], [], []]`:
    a revision that names the fourth is of a release that has the settings. The sixth
-   is the images', which have no line in `scripts/deploy/rollout.sh` until their turn.
+   is the images', which have no line in `scripts/deploy/rollout.sh` until their turn;
+   `['false']` there, of images that were turned off again, is as good as `[]`.
    After a size's deploy the
    fourth is the size's percent, in all five lines. The drain's deploy does nothing
    while its region is held, so its own line says whether it came. The revisions
@@ -4999,8 +5006,9 @@ design):
    `cmp serving.txt serving-after.txt` prints nothing, and confirm that every line
    still prints `[[], ['100'], ['100'], ['0'], ['false'], []]` for each of the four
    `trusted-router` regions and `[[], ['100'], [], ['0'], [], []]` for
-   `trusted-router-settle-drain/us-central1` (if a deploy ran in between, run the
-   gate again from the new lines). One of an older release cannot read such a row.
+   `trusted-router-settle-drain/us-central1`, the sixth as before (if a deploy ran in
+   between, run the gate again from the new lines). One of an older release cannot
+   read such a row.
 5. `tr_lease_quarantine` is read whole and its entries are written down, by step 5
    of "Marking settles".
 
@@ -5067,9 +5075,11 @@ then a half (`50`) rather than all (`100`), read without `--tenth`.
 and that size is closed off, and before the answers (section 5 of the design: a
 settle with a ticket that is not marked costs Python more commits than one on the
 older wire, and a marked one costs none either way). `TR_ASYNC_SETTLE_IMAGE_INPUT`
-defaults to `false`, and has no line in `scripts/deploy/rollout.sh` until now. Add this
-exact line to `ENV_VARS` in `scripts/deploy/rollout.sh`, beside
-`"TR_ASYNC_SETTLE_DECIDE_ROUTE=true"`, and deploy every region. CI takes it only with
+defaults to `false`, and has no line in `scripts/deploy/rollout.sh` until now, unless
+images were on before and that line says `false`. Give `ENV_VARS` in
+`scripts/deploy/rollout.sh` this exact line, in place of the one that it has, or else
+beside `"TR_ASYNC_SETTLE_DECIDE_ROUTE=true"`, and deploy every region. There may be
+one such line, not two. CI takes it only with
 the percent at `100` and a pinned release that reads `image_input`
 (`tests/test_edge_policy_new_members.py`):
 
@@ -5082,8 +5092,9 @@ Check that it is live by the five-service look above, whose sixth place is now
 does not admit requests and does not copy it. Then verify that every
 node has logged `fastpath edge policy: poll status=200 outcome=installed` with an
 `issued_at` later than the end of the last region's deploy, so the edge carries
-`async_settle.image_input` too. With a ticket, the settle of a request with an image
-is marked and compared as any other; watch the alerts of "Answering settles" and
+`async_settle.image_input` too. With a ticket, the settle of a marked request with an
+image is compared as any other, and that of an unmarked one is Python's to write, in
+more commits than before; watch the alerts of "Answering settles" and
 "While any row is marked" before moving on to the answers.
 
 To turn images back off on their own, set `"TR_ASYNC_SETTLE_IMAGE_INPUT=false"` (or
@@ -5122,9 +5133,10 @@ the images way back above):
   `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` to `false` in `scripts/deploy/rollout.sh`
   and where `tests/test_fastpath_lists.py` has it, both in one change, and deploy
   every region, leaving `TR_FASTPATH_NOT_STREAMING_PERCENT` at `"100"` and
-  `TR_ASYNC_SETTLE_IMAGE_INPUT` as it is. The five-service look above prints
-  `['100']` in the fourth place of all five lines and `['false']` in the fifth place
-  of each of the four routers (the settle drain prints `[]` in the fifth).
+  `TR_ASYNC_SETTLE_IMAGE_INPUT` as it is. The five-service look above then prints
+  `[[], ['100'], ['100'], ['100'], ['false'], ['true']]` of each of the four routers,
+  whose sixth is as it was, and `[[], ['100'], [], ['100'], [], []]` of the settle
+  drain.
 - **Full stop** (stopping marks as well): turn `TR_ASYNC_SETTLE_IMAGE_INPUT` off
   (`"TR_ASYNC_SETTLE_IMAGE_INPUT=false"` or remove the line from `ENV_VARS` in
   `scripts/deploy/rollout.sh`) before or in the same change as setting
@@ -5132,9 +5144,10 @@ the images way back above):
   (never leave image tickets on once marks are off: section 5 of the design),
   together with `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` set to `false` in
   `scripts/deploy/rollout.sh` and where `tests/test_fastpath_lists.py` has it, and
-  deploy every region. The five-service look above prints `['0']` in the fourth
-  place of all five lines, and for each of the four routers `['false']` in the fifth
-  place and `['false']` (or `[]`) in the sixth.
+  deploy every region. The five-service look above then prints
+  `[[], ['100'], ['100'], ['0'], ['false'], ['false']]` of each of the four routers,
+  whose sixth is `[]` where the line was taken out, and
+  `[[], ['100'], [], ['0'], [], []]` of the settle drain.
 
 A deploy whose billing gate rolls it back, since the edge itself answers with a 5xx,
 is no stop: then the settle route goes to weight `0` first ("The way back" of
@@ -5149,12 +5162,31 @@ admitted with, its auditor writes it, and Python answers its settle. The edge go
 answering the settles of streams, which are step 11's: "To stop" in "Answering
 settles" stops those as well.
 
-**The releases do not go back.** Once a percent has been above `0`, no router, settle
-drain or node goes back below the first change of the design's section 5, whose
-releases know `leased_not_streaming`: one from before it cannot read such a row. Most
-rows go some thirty days after they ended, but one that waits for a dead intent or a
-quarantined settle has no such end (section 7 of the design), so no day comes by
-itself on which it could. A fault in what reads them is mended by a newer release.
+**The releases do not go back.** There are two floors, and each is checked with the
+older release in place of `HEAD`, for a node before that is pinned ("Pinning a
+release").
+
+1. Of every router, node and drain, for good, once a percent has been above `0`: the
+   release reads this step's rows, whose prices have the reason
+   `leased_not_streaming`. One that does not cannot settle such a row. Most rows go some
+   thirty days after they ended, but one that waits for a dead intent or a quarantined
+   settle has no such end (section 7 of the design), so no day comes by itself on
+   which a release from before them could. This exits 0 for a release that reads them:
+
+   ```bash
+   git grep -q leased_not_streaming HEAD -- src/trusted_router/stage_d.py \
+     && git grep -q leased_not_streaming HEAD -- fastpath/internal/gwauth/stage_d.go
+   ```
+
+2. Of every node, while any of this step's three settings is on, whatever else has
+   been stopped: the release reads the members of the policy that they publish, by the
+   command of 3 of "Before the first size". The first change of the design's section 5 reads the rows and not
+   yet the members, so a node of it refuses the whole policy, and answers nobody. A
+   stop of the settles' answers, or of the heartbeats', leaves this step's percent on.
+   So the full stop above comes first, with its look, and then every node has
+   installed a policy from after it.
+
+A fault in what reads the rows is mended by a newer release.
 
 ## Holds: the backfill, the arm, the pause and rolling back below them
 
