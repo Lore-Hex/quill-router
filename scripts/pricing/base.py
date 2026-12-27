@@ -710,9 +710,10 @@ def normalize_parser_input(source: str, *, include_raw_html: bool = True) -> str
 
 # In a header's name, wherever and however it is joined to the rest of it, what
 # speaks of pages or of a part: Link, Content-Range, X-NextPageToken,
-# X-Total_Count. Last-Modified has none of these, and Accept-Ranges says only
+# X-Total_Count, X-Results-Truncated. Last-Modified has none of these, and Accept-Ranges says only
 # what may be asked for.
-_OF_A_PART = re.compile("continuation|cursor|link|more|next|offset|page|pagina|paging|range|total")
+_OF_A_PART = re.compile(
+    "continuation|cursor|incomplete|link|more|next|offset|omitted|page|pagina|paging|partial|range|remainder|subset|total|truncat")
 
 
 def _each_field_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
