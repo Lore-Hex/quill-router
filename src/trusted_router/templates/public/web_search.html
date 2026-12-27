@@ -109,8 +109,8 @@ print(response.output_text)</code></pre>
   "name": "web_search",
   "max_uses": 3
 }</code></pre>
-  <p>Each search costs <strong>$0.01055</strong>, plus model usage. The pages Claude reads count as input tokens. A failed search is free. <code>max_uses</code> takes 1 to 10 and is 5 if you leave it out. We hold the cost of that many searches when the request starts and charge only for the searches Claude ran. <code>usage.server_tool_use.web_search_requests</code> counts them and is missing if there were none.</p>
-  <p><strong>Disconnecting does not cancel the charge.</strong> If you close a stream early, Claude still finishes the answer and you pay for it. You also pay for an answer that is not streamed if it is ready within 10 minutes, even if you have disconnected.</p>
+  <p>Each successful search costs <strong>$0.01055</strong>, plus model usage. The pages Claude reads count as input tokens. A failed search has no search fee. <code>max_uses</code> takes 1 to 10 and is 5 if you leave it out. We hold the cost of that many searches when the request starts and charge only for the successful ones. <code>usage.server_tool_use.web_search_requests</code> counts them and is missing if there were none.</p>
+  <p><strong>Disconnecting does not cancel the charge.</strong> If you close a stream early, Claude goes on, and you pay if the answer finishes. If it fails or times out, you get a full refund. You also pay for an answer that is not streamed if it is ready within 10 minutes, even if you have disconnected.</p>
   <p>Anthropic or Azure runs the model and the searches. Routes that serve Claude only from Amazon Bedrock or Google Vertex AI and requests for zero data retention (ZDR) are refused. To continue a conversation, send Claude's content blocks back unchanged, including the search results. If <code>stop_reason</code> is <code>pause_turn</code>, send the message back the same way to let Claude go on. Later versions of the tool, from <code>web_search_20260209</code> on, return a <code>400</code> error.</p>
 </section>
 
@@ -165,7 +165,7 @@ print(response.output_text)</code></pre>
   </div>
   <div>
     <p>The model can derive search queries from your prompt. Exa receives those queries when selected; context.dev or Nimble receives them when you select that engine instead. The selected engine also receives configured filters and returns results to the enclave. None of these engines receives the original request body directly, but generated queries can contain prompt-derived information. context.dev's standard policy permits retention and use for model training; this integration does not claim ZDR.</p>
-    <p>With <a href="#claude">Claude's own web search</a>, the model provider, Anthropic or Azure, receives the whole request, as it does without a search, and also performs the searches.</p>
+    <p>With <a href="#claude">Claude's own web search</a>, the model provider, Anthropic or Azure, receives your conversation and tool settings, as it does without a search, and also performs the searches.</p>
     <p>Only explicitly selected <a href="#webrouter">WebRouter</a> is available on ZDR routes; Claude's own web search is refused there too. Hosted search remains blocked on Verified (<code>trustedrouter/e2e</code> or <code>trustedrouter/confidential</code>), Trusted, Green and <code>trustedrouter/eu</code> routes. Do not attach <code>web_search</code> to sensitive requests unless this disclosure is acceptable.</p>
     <p><a class="btn" href="/legal/subprocessors">Review subprocessors</a> <a class="btn ghost" href="https://trust.trustedrouter.com">Verify the gateway</a></p>
   </div>
