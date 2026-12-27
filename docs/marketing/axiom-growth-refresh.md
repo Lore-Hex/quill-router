@@ -199,8 +199,8 @@ what to do, depends on which resource is near or over its limit:
   `max_source_rows` and `limit_pct` on every run and writes a `WARNING` to
   stderr at 70%. An hour after the directory was too old
   (`billing_directory_stale_seconds>=3600`), `growth_export_directory_stale`
-  fires with the next run that commits: so with the first one from two hours after
-  the last healthy read on, at the latest. Check `growth.billing_directory_failed`
+  fires with the next run that starts and commits: so at the latest with the first
+  committed run that started two hours or more after the last healthy read. Check `growth.billing_directory_failed`
   (`error_class` and `failed_at`) on the worker and
   `tr-clickhouse-workspace-directory.service` on the ClickHouse host.
 

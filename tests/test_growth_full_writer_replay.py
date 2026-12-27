@@ -1025,6 +1025,29 @@ def test_late_expected_reference_clears_gap_fields_and_completes_trial(
         assert io.g0_queries == 2
 
 
+def _times_of(cron: str) -> list[set[int]]:
+    """The minutes, hours, days, months and weekdays at which a cron line without names starts."""
+    fields = cron.split()
+    assert len(fields) == 5, cron
+    times = []
+    for field, (first, last) in zip(fields, ((0, 59), (0, 23), (1, 31), (1, 12), (0, 6)), strict=True):
+        found: set[int] = set()
+        for part in field.split(','):
+            span, _, step = part.partition('/')
+            low, dash, high = span.partition('-')
+            start = first if span == '*' else int(low)
+            # With a step, a single number goes on to the end of its field.
+            end = last if span == '*' or (step and not dash) else int(high or low)
+            found |= set(range(start, end + 1, int(step or 1)))
+        times.append(found)
+    return times
+
+
+@pytest.mark.parametrize('line', ['4-59/5 * * * *', '4/5 */1 1-31 * 0-6', '4,9,14,19,24,29,34-59/5 * * 1-12 *'])
+def test_the_ways_to_write_the_trials_slots_are_read_alike(line):
+    assert _times_of(line) == [set(range(4, 60, 5)), set(range(24)), set(range(1, 32)), set(range(1, 13)), set(range(7))]
+
+
 def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch):
     from pathlib import Path
     from urllib.parse import unquote
@@ -1225,6 +1248,12 @@ def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch
     # As the one that the grants above are given to, started by the one that may.
     assert inner.get('service_account') == 'google_service_account.reader.email'
     [schedule] = trial.of('google_cloud_scheduler_job.trial').values()
+    # A seed alone starts nothing: the first run is made by hand.
+    assert 'paused' in schedule.body.given and schedule.get('paused') is True
+    # It starts in each slot that writer_soak.writer_audit asks a run of: :04 and every five minutes, all day.
+    minutes, *rest = _times_of(schedule.get('schedule'))
+    assert minutes == set(range(4, 60, 5))
+    assert rest == [set(range(24)), set(range(1, 32)), set(range(1, 13)), set(range(7))]
     [target] = schedule.blocks('http_target')
     [caller] = target.blocks('oauth_token')
     assert caller.get('service_account_email') == 'google_service_account.trigger.email'
