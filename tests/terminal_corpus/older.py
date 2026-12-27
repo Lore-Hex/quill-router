@@ -1931,16 +1931,19 @@ _SPEECH_QUOTE_AUTH = AuthorizationRequirement(
     model_id="x-ai/grok-voice-tts-1.0",
     additional_cost_reservation_microdollars=ADDITIONAL_COST_RESERVATION,
 )
-# Billed by the tokens that they report, with nothing quoted beside them.
+# Billed by the tokens that they report, at the prices of their admission, with
+# nothing quoted beside them.
 _TRANSCRIPTION_METERED_AUTH = AuthorizationRequirement(
     route_kind="transcription",
     pricing_fixture="transcription_tokens",
+    pricing_snapshot="required",
     usage_type="Credits",
     model_id="google/gemini-3.5-transcribe",
 )
 _SPEECH_METERED_AUTH = AuthorizationRequirement(
     route_kind="speech",
     pricing_fixture="speech_tokens",
+    pricing_snapshot="required",
     usage_type="Credits",
     model_id="google/gemini-3.8-flash-tts",
 )
@@ -2925,18 +2928,19 @@ _SETTLE_NAMES: Callable[[str], bool] = count_lines.SETTLE_NAMES
 
 def _authorization_that_fits(route_word: str, body: dict[str, Any]) -> AuthorizationRequirement:
     """The kind of authorization that a request of this shape was made with: one
-    that its route settles, of a video by its tokens if it reports any, and with
-    the additional cost reserved that it reports. With another, the settle is
-    refused before anything is charged."""
+    that its route settles, of audio and of a video by their tokens if it reports
+    any, and with the additional cost reserved that it reports. With another, the
+    settle is refused before anything is charged."""
     fits = ROUTE_AUTHORIZATION_REQUIREMENTS.get(route_word, DEFAULT_AUTHORIZATION_REQUIREMENT)
     cost = body.get("additional_cost_microdollars") or 0
-    by_tokens = bool(body.get("actual_output_tokens"))
+    output = max(body.get(name) or 0 for name in ("actual_output_tokens", "output_tokens"))
+    tokens = max(output, *(body.get(name) or 0 for name in ("actual_input_tokens", "input_tokens")))
     if route_word == "audio.speech":
-        fits = _SPEECH_METERED_AUTH if by_tokens else _SPEECH_QUOTE_AUTH
+        fits = _SPEECH_METERED_AUTH if tokens else _SPEECH_QUOTE_AUTH
     elif route_word == "audio.transcriptions":
-        fits = _TRANSCRIPTION_METERED_AUTH if by_tokens else _TRANSCRIPTION_QUOTE_AUTH
-    elif route_word == "videos" and by_tokens:
-        fits = VIDEO_GUARD_AUTHORIZATION_REQUIREMENT
+        fits = _TRANSCRIPTION_METERED_AUTH if tokens else _TRANSCRIPTION_QUOTE_AUTH
+    elif route_word == "videos" and output:
+        fits = replace(VIDEO_GUARD_AUTHORIZATION_REQUIREMENT, video_output_token_limit=max(output, VIDEO_OUTPUT_TOKEN_LIMIT))
     if not cost:
         return fits
     if fits is DEFAULT_AUTHORIZATION_REQUIREMENT:
