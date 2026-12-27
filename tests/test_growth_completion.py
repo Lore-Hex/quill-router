@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import logging
 import re
+from typing import NamedTuple
 
 import pytest
 
@@ -402,87 +403,120 @@ def _before_job_fixture(
     }}}}}}
 
 
-def _run_workflow_steps(
-    tmp_path, job, *, before_job, inputs: dict[str, str] | None = None, execute_exit: int = 0,
-    run_shadow: bool = True,
-):
+class _Ran(NamedTuple):
+    failed: str | None  # The step that failed, and with it the job.
+    output: str
+    calls: list[list[str]]  # Of gcloud, for Cloud Run jobs.
+    others: list[list[str]]  # The other commands, their names first.
+    new_image: str
+
+
+_COMMANDS = '''
+import json, os, pathlib, subprocess, sys
+name, args = os.environ["FAKE_NAME"], sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps([name, *args]) + "\\n")
+said = json.loads(os.environ["FAKE_ANSWERS"])
+def option(name):
+    for i, arg in enumerate(args):
+        if arg == name:
+            return args[i + 1]
+        if arg.startswith(name + "="):
+            return arg.split("=", 1)[1]
+def answer(what, usual=""):
+    """What this call says and its exit code: the next of those a test gave, the last one from then on."""
+    given = said.get(what, [usual])
+    seen = pathlib.Path(os.environ["FAKE_LOG"] + "." + what.replace(" ", "_"))
+    nth = len(seen.read_text()) if seen.exists() else 0
+    seen.write_text("x" * (nth + 1))
+    one = given[min(nth, len(given) - 1)]
+    if isinstance(one, int):
+        raise SystemExit(one)
+    return one
+if name == "gh":
+    runs = answer("gh", [{"status": "completed", "conclusion": "success", "event": "push"}])
+    raise SystemExit(subprocess.run(["jq", "-c", option("--jq") or "."], input=json.dumps(runs), text=True).returncode)
+if name != "gcloud":
+    print(answer(name))
+elif args[:3] == ["run", "jobs", "describe"]:
+    # Without the format gcloud prints YAML.
+    job = pathlib.Path(os.environ["FAKE_BEFORE_JSON"]).read_text()
+    print(answer("describe", job if option("--format") == "json" else "metadata:\\n  name: " + args[3]))
+elif args[:2] == ["builds", "submit"]:
+    print(answer("submit", "build-1"))
+elif args[:2] == ["builds", "describe"]:
+    print(answer("build", "SUCCESS"))
+elif args[:4] == ["artifacts", "docker", "images", "describe"]:
+    print(answer("digest", os.environ["FAKE_DIGEST"]))
+elif args[:2] == ["run", "jobs"] and args[2] in ("update", "execute"):
+    print(answer(args[2] + " " + args[3]))
+else:
+    raise SystemExit(2)
+'''
+
+
+def _run_release(
+    tmp_path, *, before_job, inputs: dict[str, str] | None = None,
+    answers: dict[str, list[object]] | None = None,
+) -> _Ran:
+    """The job as GitHub runs it: each step in its order, until one fails."""
     import os
     import shutil
     import subprocess
     import sys
 
+    _, job = _load_growth_deploy_workflow()
     bin_dir = tmp_path / 'bin'
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    gcloud_log = tmp_path / 'gcloud.jsonl'
-    uv_log = tmp_path / 'uv.jsonl'
-    before_path = tmp_path / 'before-fixture.json'
-    runner_temp = tmp_path / 'runner-temp'
-    runner_temp.mkdir(parents=True, exist_ok=True)
-    summary = tmp_path / 'summary.md'
-    summary.write_text('')
-    before_path.write_text(json.dumps(before_job))
-    gcloud_log.write_text('')
-    uv_log.write_text('')
-
-    fake_gcloud_py = tmp_path / 'fake_gcloud.py'
-    fake_gcloud_py.write_text(
-        'import json, os, pathlib, sys\n'
-        'args = sys.argv[1:]\n'
-        'with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as fh:\n'
-        '    fh.write(json.dumps(args) + "\\n")\n'
-        'if args[:3] == ["run", "jobs", "describe"]:\n'
-        '    sys.stdout.write(pathlib.Path(os.environ["FAKE_BEFORE_JSON"]).read_text())\n'
-        '    raise SystemExit(0)\n'
-        'if args[:3] == ["run", "jobs", "execute"]:\n'
-        '    raise SystemExit(int(os.environ["FAKE_EXECUTE_EXIT"]))\n'
-        'if args[:3] == ["run", "jobs", "update"]:\n'
-        '    raise SystemExit(0)\n'
-        'raise SystemExit(2)\n'
-    )
-    gcloud_bin = bin_dir / 'gcloud'
-    gcloud_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_gcloud_py}" "$@"\n')
-    gcloud_bin.chmod(0o755)
-
-    fake_uv_py = tmp_path / 'fake_uv.py'
-    fake_uv_py.write_text(
-        'import json, os, sys\n'
-        'with open(os.environ["FAKE_UV_LOG"], "a", encoding="utf-8") as fh:\n'
-        '    fh.write(json.dumps(sys.argv[1:]) + "\\n")\n'
-    )
-    uv_bin = bin_dir / 'uv'
-    uv_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_uv_py}" "$@"\n')
-    uv_bin.chmod(0o755)
+    bin_dir.mkdir(parents=True)
+    log, github_env, summary = (tmp_path / name for name in ('commands.jsonl', 'github-env', 'summary.md'))
+    for path in (log, github_env, summary):
+        path.write_text('')
+    (tmp_path / 'before.json').write_text(json.dumps(before_job))
+    (tmp_path / 'commands.py').write_text(_COMMANDS)
+    for name in ('gcloud', 'gh', 'sleep', 'uv'):
+        command = bin_dir / name
+        command.write_text(f'#!/bin/sh\nFAKE_NAME={name} exec "{sys.executable}" "{tmp_path / "commands.py"}" "$@"\n')
+        command.chmod(0o755)
 
     workflow_inputs = {'confirmation': 'APPLY', 'gateway_attempts': 'keep', 'billing_owners': 'keep', **(inputs or {})}
-    new_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'b' * 64
-    base_env = {
+    digest = 'sha256:' + 'b' * 64
+    env = {
         **os.environ,
         'PATH': f'{bin_dir}:{os.environ["PATH"]}',
         **_eval_workflow_env(job.get('env'), workflow_inputs),
-        'GROWTH_IMAGE': new_image,
-        'RUNNER_TEMP': str(runner_temp),
+        'GITHUB_REPOSITORY': 'Lore-Hex/quill-router',
+        'GITHUB_SHA': _SHA,
+        'GITHUB_ENV': str(github_env),
         'GITHUB_STEP_SUMMARY': str(summary),
-        'FAKE_GCLOUD_LOG': str(gcloud_log),
-        'FAKE_UV_LOG': str(uv_log),
-        'FAKE_BEFORE_JSON': str(before_path),
-        'FAKE_EXECUTE_EXIT': str(execute_exit),
+        'RUNNER_TEMP': str(tmp_path),
+        'FAKE_LOG': str(log),
+        'FAKE_ANSWERS': json.dumps(answers or {}),
+        'FAKE_BEFORE_JSON': str(tmp_path / 'before.json'),
+        'FAKE_DIGEST': digest,
     }
-    bash = shutil.which('bash') or '/bin/bash'
-    steps = job['steps']
-    preserve = next(s for s in steps if s.get('name', '').startswith('Preserve the existing'))
-    update = next(s for s in steps if s.get('name', '').startswith('Update image'))
-    shadow = steps[-1]
-
-    results = []
-    for step in (preserve, update, *([shadow] if run_shadow else [])):
-        step_env = {**base_env, **_eval_workflow_env(step.get('env'), workflow_inputs)}
-        proc = subprocess.run([bash, '-c', step['run']], env=step_env, capture_output=True, text=True, timeout=60)  # noqa: S603
-        results.append(proc)
-        if proc.returncode != 0:
+    failed, output = None, ''
+    for step in job['steps']:
+        # A step runs when, and only when, all before it have succeeded, and ends the job when it fails.
+        assert step.get('if', 'success()') == 'success()' and step.get('continue-on-error', False) is False, step
+        if 'run' not in step:
+            continue
+        ran = subprocess.run(  # noqa: S603
+            [shutil.which('bash') or '/bin/bash', '-e', '-c', step['run']],
+            env={**env, **_eval_workflow_env(step.get('env'), workflow_inputs)},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300,
+        )
+        output += ran.stdout + ran.stderr
+        if ran.returncode:
+            failed = step['name']
             break
-    calls = [json.loads(line) for line in gcloud_log.read_text().splitlines() if line]
-    uv_calls = [json.loads(line) for line in uv_log.read_text().splitlines() if line]
-    return results, calls, uv_calls, new_image
+        env.update(line.split('=', 1) for line in github_env.read_text().splitlines())
+    commands = [json.loads(line) for line in log.read_text().splitlines()]
+    of_jobs = [command[1:] for command in commands if command[:3] == ['gcloud', 'run', 'jobs']]
+    return _Ran(failed, output, of_jobs, [command for command in commands if command[1:] not in of_jobs],
+                'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@' + digest)
+
+
+_SHA = '1234567890' * 4
 
 
 def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
@@ -491,10 +525,11 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
     from scripts.axiom_growth import writer_trial
 
     workflow, job = _load_growth_deploy_workflow()
-    assert "github.ref == 'refs/heads/main'" in job['if']
+    assert set(workflow[True]) == {'workflow_dispatch'}
+    assert {part.strip() for part in job['if'].split('&&')} == {
+        "github.repository == 'Lore-Hex/quill-router'", "github.ref == 'refs/heads/main'",
+    }
     steps = job['steps']
-    gate = next(s['run'] for s in steps if s.get('name', '').startswith('Require confirmation'))
-    assert '--commit "$GITHUB_SHA"' in gate and '= success' in gate and '= APPLY' in gate
     run = '\n'.join(s.get('run', '') for s in steps)
     assert 'sha256:' in run
     for forbidden in ('--set-env-vars', '--set-secrets', '--service-account', 'add-iam-policy-binding', '--hotfix'):
@@ -520,25 +555,6 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
     assert 2 * 121 <= writer_trial.RUN_SECONDS < 300 < trial_timeout < runtime.LEASE.total_seconds()
     assert job['env']['SHADOW_JOB'] == 'trusted-router-growth-partition-shadow'
 
-    # Failure propagation: no job or step swallows errors, shadow runs after worker update,
-    # and no step after the update has an `if` letting it run after a failure.
-    for job_def in workflow['jobs'].values():
-        assert 'continue-on-error' not in job_def
-        for step in job_def['steps']:
-            assert 'continue-on-error' not in step
-            if 'run' in step:
-                assert step['run'].startswith('set -euo pipefail\n')
-    update_idx = next(i for i, s in enumerate(steps) if 'gcloud run jobs update "$JOB"' in s.get('run', ''))
-    shadow_idx = next(i for i, s in enumerate(steps) if 'gcloud run jobs update "$SHADOW_JOB"' in s.get('run', ''))
-    assert shadow_idx > update_idx
-    for after_step in steps[update_idx + 1:]:
-        assert 'if' not in after_step
-
-    # Directory future allowance matches the worker's --task-timeout plus 5 minutes for clocks.
-    worker_timeouts = re.findall(r'--task-timeout\s+(\d+)s', steps[update_idx]['run'])
-    assert worker_timeouts == ['540']
-    assert runtime.MAX_BILLING_DIRECTORY_FUTURE == dt.timedelta(seconds=int(worker_timeouts[0])) + dt.timedelta(minutes=5)
-
     assert re.search(r'image\s*=\s*local\.image', shadow)
     assert re.search(rf'name\s*=\s*"{re.escape(job["env"]["JOB"])}"', shadow)
     assert 'data.google_cloud_run_v2_job.sync.template[0].template[0].containers[0].image' in shadow
@@ -558,7 +574,7 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
 def test_worker_release_updates_and_rolls_back_varied_configurations(
     tmp_path, image_suffix, cpu, memory, timeout, gateway, owners, reverse_env, with_decoy,
 ):
-    _, job = _load_growth_deploy_workflow()
+    job = _load_growth_deploy_workflow()[1]
     old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync' + image_suffix
     before_job = _before_job_fixture(
         image=old_image, cpu=cpu, memory=memory, timeout=timeout,
@@ -566,13 +582,31 @@ def test_worker_release_updates_and_rolls_back_varied_configurations(
     )
 
     # Happy path: updates worker, runs with --wait, does not roll back, updates shadow.
-    results, calls, uv_calls, new_image = _run_workflow_steps(
-        tmp_path / 'ok', job, before_job=before_job, execute_exit=0,
-    )
-    assert [r.returncode for r in results] == [0, 0, 0], [r.stderr for r in results]
-    assert len(uv_calls) == 1 and uv_calls[0][-2:] == ['scripts.axiom_growth.provision', 'source-filter']
+    ran = _run_release(tmp_path / 'ok', before_job=before_job)
+    calls, new_image = ran.calls, ran.new_image
+    assert ran.failed is None, ran.output
+    gh, uv, submit, build, digest = ran.others
+    assert gh[:3] == ['gh', 'run', 'list']
+    gh_flags = _parse_gcloud_flags(gh[3:])
+    assert gh_flags.pop('--jq') and set(str(gh_flags.pop('--json')).split(',')) == {'status', 'conclusion', 'event'}
+    assert gh_flags == {'--repo': 'Lore-Hex/quill-router', '--workflow': 'ci.yml', '--commit': _SHA}
+    assert uv[0] == 'uv' and uv[-2:] == ['scripts.axiom_growth.provision', 'source-filter']
+    assert submit[:4] == ['gcloud', 'builds', 'submit', 'scripts/axiom_growth']
+    assert _parse_gcloud_flags(submit[4:]) == {
+        '--project': 'quill-cloud-proxy', '--config': 'scripts/axiom_growth/cloudbuild.yaml',
+        '--substitutions': f'_GROWTH_TAG={_SHA}', '--async': True, '--format': 'value(id)',
+    }
+    assert build[:4] == ['gcloud', 'builds', 'describe', 'build-1']
+    assert _parse_gcloud_flags(build[4:]) == {'--project': 'quill-cloud-proxy', '--format': 'value(status)'}
+    assert digest[:6] == ['gcloud', 'artifacts', 'docker', 'images', 'describe', f'{new_image.split("@")[0]}:{_SHA}']
+    assert _parse_gcloud_flags(digest[6:]) == {
+        '--project': 'quill-cloud-proxy', '--format': 'value(image_summary.digest)',
+    }
     assert len(calls) == 4
     assert calls[0][:4] == ['run', 'jobs', 'describe', job['env']['JOB']]
+    assert _parse_gcloud_flags(calls[0][4:]) == {
+        '--project': 'quill-cloud-proxy', '--region': 'us-central1', '--format': 'json',
+    }
     assert calls[1][:4] == ['run', 'jobs', 'update', job['env']['JOB']]
     forward_flags = _parse_gcloud_flags(calls[1][4:])
     forward_env = _parse_env_vars(str(forward_flags.pop('--update-env-vars')))
@@ -604,11 +638,13 @@ def test_worker_release_updates_and_rolls_back_varied_configurations(
     # Failed execution path: rolls back to the exact previous image, CPU, memory, timeout, and flags.
     flipped_gw = 'false' if gateway == 'true' else 'true'
     flipped_ow = 'false' if owners == 'true' else 'true'
-    results, calls, _, _ = _run_workflow_steps(
-        tmp_path / 'fail', job, before_job=before_job,
-        inputs={'gateway_attempts': flipped_gw, 'billing_owners': flipped_ow}, execute_exit=1,
+    ran = _run_release(
+        tmp_path / 'fail', before_job=before_job,
+        inputs={'gateway_attempts': flipped_gw, 'billing_owners': flipped_ow},
+        answers={f'execute {job["env"]["JOB"]}': [1]},
     )
-    assert [r.returncode for r in results] == [0, 1], [r.stderr for r in results]
+    calls = ran.calls
+    assert ran.failed == _UPDATE, ran.output
     assert len(calls) == 4
     attempt_flags = _parse_gcloud_flags(calls[1][4:])
     assert _parse_env_vars(str(attempt_flags['--update-env-vars'])) == {
@@ -633,27 +669,87 @@ def test_worker_release_updates_and_rolls_back_varied_configurations(
     }
 
 
+_GATE = 'Require confirmation and green CI for this exact commit'
+_KEEP = 'Preserve the existing worker configuration and exact source filter'
+_BUILD = 'Build the reviewed worker and resolve its immutable image'
+_UPDATE = 'Update image and export memory, preserve flags, rollback on failure'
+_SHADOW = 'Put the partition shadow on the same image'
+_JOB, _SHADOW_JOB = 'trusted-router-growth-sync', 'trusted-router-growth-partition-shadow'
+_GREEN = {'status': 'completed', 'conclusion': 'success', 'event': 'push'}
+
+
+@pytest.mark.parametrize(
+    ('step', 'answers', 'of_jobs'),
+    [
+        (_GATE, {'gh': [1]}, []),
+        (_GATE, {'gh': [[]]}, []),
+        (_GATE, {'gh': [[{**_GREEN, 'event': 'pull_request'}]]}, []),
+        (_GATE, {'gh': [[{**_GREEN, 'status': 'in_progress'}]]}, []),
+        (_GATE, {'gh': [[{**_GREEN, 'event': 'pull_request'}, {**_GREEN, 'conclusion': 'failure'}, _GREEN]]}, []),
+        (_KEEP, {'describe': [1]}, ['describe']),
+        (_KEEP, {'uv': [1]}, ['describe']),
+        (_BUILD, {'submit': [1]}, ['describe']),
+        (_BUILD, {'build': [1]}, ['describe']),
+        (_BUILD, {'build': ['QUEUED', 'WORKING', 'FAILURE', 'SUCCESS']}, ['describe']),
+        (_BUILD, {'digest': [1]}, ['describe']),
+        (_BUILD, {'digest': ['']}, ['describe']),
+        (_BUILD, {'digest': ['sha256:' + 'b' * 63]}, ['describe']),
+        (_UPDATE, {f'update {_JOB}': [1]}, ['describe', 'update']),
+        (_UPDATE, {f'execute {_JOB}': [1]}, ['describe', 'update', 'execute', 'update']),
+        (_UPDATE, {f'execute {_JOB}': [1], f'update {_JOB}': ['', 1]}, ['describe', 'update', 'execute', 'update']),
+        (_SHADOW, {f'update {_SHADOW_JOB}': [1]}, ['describe', 'update', 'execute', 'update']),
+    ],
+)
+def test_worker_release_stops_at_the_command_that_fails(tmp_path, step, answers, of_jobs):
+    before_job = _before_job_fixture(
+        image='us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64,
+        cpu='1', memory='4Gi', timeout=240,
+    )
+    ran = _run_release(tmp_path, before_job=before_job, answers=answers)
+    assert ran.failed == step, ran.output
+    assert [call[2] for call in ran.calls] == of_jobs
+    assert [call[3] for call in ran.calls] == [_JOB] * (len(of_jobs) - (step == _SHADOW)) + [_SHADOW_JOB] * (step == _SHADOW)
+
+
+def test_worker_release_waits_for_its_build_and_takes_a_run_of_ci_by_hand(tmp_path):
+    before_job = _before_job_fixture(
+        image='us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64,
+        cpu='1', memory='4Gi', timeout=240,
+    )
+    ran = _run_release(tmp_path, before_job=before_job, answers={
+        'gh': [[{**_GREEN, 'event': 'pull_request', 'conclusion': 'failure'}, {**_GREEN, 'event': 'workflow_dispatch'}]],
+        'build': ['QUEUED', 'PENDING', 'WORKING', 'SUCCESS'],
+    })
+    assert ran.failed is None, ran.output
+    assert [command[0] for command in ran.others].count('sleep') == 3
+    assert [call[2] for call in ran.calls] == ['describe', 'update', 'execute', 'update']
+
+
+@pytest.mark.parametrize('confirmation', ['', 'apply', 'APPLY '])
+def test_worker_release_needs_its_confirmation(tmp_path, confirmation):
+    ran = _run_release(tmp_path, before_job={}, inputs={'confirmation': confirmation})
+    assert ran.failed == _GATE and not ran.calls and not ran.others
+
+
 @pytest.mark.parametrize(('old_gateway', 'old_owners'), [('true', 'false'), ('false', 'true'), (None, None)])
 @pytest.mark.parametrize('gateway_input', ['keep', 'true', 'false'])
 @pytest.mark.parametrize('owners_input', ['keep', 'true', 'false'])
 def test_worker_release_wires_collector_flag_inputs(
     tmp_path, old_gateway, old_owners, gateway_input, owners_input,
 ):
-    _, job = _load_growth_deploy_workflow()
     old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64
     before_job = _before_job_fixture(
         image=old_image, cpu='2', memory='8Gi', timeout=540,
         gateway=old_gateway, owners=old_owners, with_decoy=True,
     )
-    results, calls, _, _ = _run_workflow_steps(
-        tmp_path, job, before_job=before_job,
+    ran = _run_release(
+        tmp_path, before_job=before_job,
         inputs={'gateway_attempts': gateway_input, 'billing_owners': owners_input},
-        execute_exit=0, run_shadow=False,
     )
-    assert [r.returncode for r in results] == [0, 0], [r.stderr for r in results]
+    assert ran.failed is None, ran.output
     expected_old_gw = old_gateway if old_gateway is not None else 'false'
     expected_old_ow = old_owners if old_owners is not None else 'false'
-    flags = _parse_gcloud_flags(calls[1][4:])
+    flags = _parse_gcloud_flags(ran.calls[1][4:])
     assert _parse_env_vars(str(flags['--update-env-vars'])) == {
         'GROWTH_GATEWAY_ATTEMPTS_ENABLED': expected_old_gw if gateway_input == 'keep' else gateway_input,
         'GROWTH_BILLING_OWNERS_ENABLED': expected_old_ow if owners_input == 'keep' else owners_input,
@@ -733,6 +829,18 @@ def test_worker_release_wires_collector_flag_inputs(
         ('int_old_owners', None),
         ('non_array_env', None),
         ('non_object_env_entry', None),
+        ('missing_name_old_gateway', None),
+        ('null_name_old_gateway', None),
+        ('empty_name_old_gateway', None),
+        ('number_name_old_gateway', None),
+        ('space_name_old_gateway', None),
+        ('newline_name_old_gateway', None),
+        ('missing_name_old_owners', None),
+        ('null_name_old_owners', None),
+        ('empty_name_old_owners', None),
+        ('number_name_old_owners', None),
+        ('space_name_old_owners', None),
+        ('newline_name_old_owners', None),
         ('none', {'gateway_attempts': 'maybe'}),
         ('none', {'gateway_attempts': ''}),
         ('none', {'billing_owners': 'maybe'}),
@@ -740,7 +848,6 @@ def test_worker_release_wires_collector_flag_inputs(
     ],
 )
 def test_worker_release_stops_before_update_on_missing_or_malformed_field(tmp_path, defect, inputs):
-    _, job = _load_growth_deploy_workflow()
     repo = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync'
     old_image = repo + '@sha256:' + 'a' * 64
     before_job = _before_job_fixture(
@@ -827,29 +934,30 @@ def test_worker_release_stops_before_update_on_missing_or_malformed_field(tmp_pa
             container['env'][idx]['value'] = False
         elif kind == 'int':
             container['env'][idx]['value'] = 1
+        elif kind == 'missing_name':
+            del container['env'][idx]['name']
+        elif kind.endswith('_name'):
+            container['env'][idx]['name'] = {
+                'null_name': None, 'empty_name': '', 'number_name': 7, 'space_name': f' {name}', 'newline_name': f'{name}\n',
+            }[kind]
         else:
             pytest.fail(f'unhandled defect: {defect}')
 
-    results, calls, _, _ = _run_workflow_steps(
-        tmp_path, job, before_job=before_job, inputs=inputs, execute_exit=0,
-    )
-    assert [r.returncode for r in results] == [0, 1]
-    assert len(calls) == 1 and calls[0][:3] == ['run', 'jobs', 'describe']
+    ran = _run_release(tmp_path, before_job=before_job, inputs=inputs)
+    assert ran.failed == _UPDATE, ran.output
+    assert [call[2] for call in ran.calls] == ['describe']
 
 
 def test_worker_release_defaults_absent_env_list_to_false(tmp_path):
-    _, job = _load_growth_deploy_workflow()
     old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64
     before_job = _before_job_fixture(
         image=old_image, cpu='2', memory='8Gi', timeout=540,
         gateway=None, owners=None, with_decoy=False,
     )
     del before_job['spec']['template']['spec']['template']['spec']['containers'][0]['env']
-    results, calls, _, _ = _run_workflow_steps(
-        tmp_path, job, before_job=before_job, execute_exit=0, run_shadow=False,
-    )
-    assert [r.returncode for r in results] == [0, 0], [r.stderr for r in results]
-    flags = _parse_gcloud_flags(calls[1][4:])
+    ran = _run_release(tmp_path, before_job=before_job)
+    assert ran.failed is None, ran.output
+    flags = _parse_gcloud_flags(ran.calls[1][4:])
     assert _parse_env_vars(str(flags['--update-env-vars'])) == {
         'GROWTH_GATEWAY_ATTEMPTS_ENABLED': 'false',
         'GROWTH_BILLING_OWNERS_ENABLED': 'false',

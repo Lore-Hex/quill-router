@@ -313,8 +313,8 @@ checkpoint CAS. Neither event starts the independent 12-hour clock.
    stage the selected immutable primary checkpoint by GCS server-side copy;
    use destination generation precondition zero and check size and CRC32C.
    If the source generation expired, select and verify a fresh seed before
-   starting, never mid-trial. The private trial refuses data older than 36
-   hours; the bucket schedules object deletion at age two days.
+   starting, never mid-trial. The private trial refuses data 36 hours
+   old or older; the bucket schedules object deletion at age two days.
 3. Run the manual smoke before enabling the `:04 + every five minutes`
    schedule. Bootstrap, waiting for a reference, stale catch-up, source-only
    reads and synthetic fixtures are **not** parity receipts. On an unequal
@@ -342,12 +342,16 @@ checkpoint CAS. Neither event starts the independent 12-hour clock.
    marks its manifest `phase=failed` (`passed=false`,
    `reason=generation_chain_broken`), logs `growth.independent_writer_failed`
    with `stage=generation_chain_broken`, and exits 1 without accepting any gap
-   or relaxing any parity rule. Each seed writes all of its pages, wire objects,
+   or relaxing any parity rule. A search that the log view has not finished
+   within ten pages is neither a find nor an absence: the trial logs
+   `growth.trial_awaiting_reference` with `search=incomplete` and asks again at
+   its next run. Each seed writes all of its pages, wire objects,
    and manifest under its own prefix (`trial-v1/<seed>/`, with its manifest at
    `trial-v1/<seed>/manifest`), so the failed trial stays as it is for the
    record and a fresh seed shares nothing with the one before (so it cannot
    reuse older objects near the bucket's two-day deletion age). Each trial also
-   stops 36 hours after its seed watermark, well before any of its own objects
+   stops 36 hours after its seed watermark (a step that ends later publishes
+   nothing and gives no parity receipt), well before any of its own objects
    reach two days. To restart: pause the trial schedule, wait for normal
    advancing primary commits, stage a fresh verified seed, set
    `trial_seed_generation` to it, and start the trial.

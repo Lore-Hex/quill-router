@@ -205,6 +205,7 @@ def test_directory_stale_alert_fires_after_an_hour_and_not_when_current_or_disab
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     status: str, stale_seconds: int, use_read_at: bool, mailed: bool,
 ) -> None:
+    monkeypatch.setenv("GROWTH_BILLING_OWNERS_ENABLED", "false" if status == "disabled" else "true")
     policy = _resource("google_monitoring_alert_policy", "growth_export_directory_stale")
     match = re.search(
         r'filter = "\$\{local\.growth_export_committed_filter\} AND '
@@ -475,8 +476,12 @@ def test_stopped_is_an_hour_without_a_saved_state() -> None:
     assert re.search(r'^\s+auto_close\s*=\s*"604800s"$', policy, re.M)
     # The other three alerts keep reading all committed lines, including replans.
     for other in ("growth_export_near_limit", "growth_export_gateway_stalled", "growth_export_directory_stale"):
-        cond = re.search(r"condition_matched_log\s*\{(.*?)\}", _resource("google_monitoring_alert_policy", other), re.S)
-        assert cond is not None and "replanned" not in cond[1]
+        reads = _resource("google_monitoring_alert_policy", other)
+        cond = re.search(r"^    condition_matched_log \{\n(.*?)^    \}$", reads, re.M | re.S)
+        assert cond is not None and reads.count("condition_") == 1
+        lines = cond[1].splitlines()
+        assert len(lines) == 1 and re.match(r'\s+filter = "\$\{local\.growth_export_committed_filter\} AND ', lines[0])
+        assert "replanned" not in lines[0]
 
 
 def test_capacity_replans_recalculate_directory_staleness_and_exclude_stopped_metric(
@@ -565,6 +570,16 @@ def test_capacity_replans_recalculate_directory_staleness_and_exclude_stopped_me
         # Only the log line changes, never the persisted state.
         assert current["billing_owner_status"] == "current"
         assert replan_io.saved_states[-1]["billing_owner_status"] == "current"
+
+    # Switched off, it reads no directory: one that has aged since is no fault, in a replan either.
+    with monkeypatch.context() as off:
+        off.setenv("GROWTH_BILLING_OWNERS_ENABLED", "false")
+        current, _ = runtime.cycle(current, Reference(replan_io), t0 + dt.timedelta(minutes=109), generation=str(gen))
+        lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        committed = next(line for line in lines if line["event"] == "growth.checkpoint_committed")
+        assert committed["replanned"] is True and committed["billing_owner_status"] == "disabled"
+        assert "billing_directory_stale_seconds" not in committed
+        assert current["billing_owner_status"] == "current"
 
     # Helper covers absent and unavailable-without-timestamps cleanly too.
     assert runtime._billing_directory_log({}, t0) == {}

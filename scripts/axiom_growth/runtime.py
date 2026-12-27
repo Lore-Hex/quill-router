@@ -192,6 +192,9 @@ def _billing_directory_log(value, run_at):
     status = value.get('billing_owner_status')
     if not status:
         return {}
+    if os.environ.get('GROWTH_BILLING_OWNERS_ENABLED') != 'true':
+        # A run that only replans saves the state of the last one that read it.
+        return {'billing_owner_status': 'disabled'}
     observed = _billing_directory_observed_at(value.get('billing_owners', ()))
     if status == 'current':
         if observed is not None and run_at - observed > MAX_BILLING_DIRECTORY_AGE:

@@ -33,6 +33,9 @@ _LOG_VIEW = 'projects/quill-cloud-proxy/locations/global/buckets/tr-growth-sourc
 # How long the log view may take to show a reference that was written before
 # another one it shows already.
 LOG_DELAY = dt.timedelta(minutes=15)
+# How many pages one search of the log view may read. A page without an entry can
+# still name a next one: the view has then not looked through everything yet.
+MAX_LOG_PAGES = 10
 
 
 class NoNextCut(Exception):
@@ -41,6 +44,10 @@ class NoNextCut(Exception):
     def __init__(self, observed=None):
         super().__init__()
         self.observed = observed
+
+
+class IncompleteSearch(NoNextCut):
+    """The log view had more to look through than one search reads: neither found nor absent."""
 
 
 class BrokenGenerationChain(ValueError):
@@ -153,18 +160,27 @@ def _log_base(now):
             'AND jsonPayload.event="growth.writer_reference_v1" AND timestamp>="' + since + '"')
 
 
+def _references(io, query, order, enough):
+    """The first references of a search: `enough` of them, or all that there are."""
+    body = {'resourceNames': [_LOG_VIEW], 'filter': query, 'pageSize': enough, 'orderBy': order}
+    found = []
+    for _ in range(MAX_LOG_PAGES):
+        reply = io.google('POST', 'https://logging.googleapis.com/v2/entries:list', json=body).json()
+        found += [entry['jsonPayload'] for entry in reply.get('entries', [])]
+        if len(found) >= enough or not reply.get('nextPageToken'):
+            return found
+        body = {**body, 'pageToken': reply['nextPageToken']}
+    raise IncompleteSearch
+
+
 def find_cut(io, previous, now):
     if not _GEN.fullmatch(previous):
         raise ValueError('invalid generation')
     query = _log_base(now) + ' AND jsonPayload.source_generation="' + previous + '"'
-    reply = io.google('POST', 'https://logging.googleapis.com/v2/entries:list', json={
-        'resourceNames': [_LOG_VIEW], 'filter': query, 'pageSize': 2, 'orderBy': 'timestamp asc'}).json()
-    entries = reply.get('entries', [])
-    if not entries and not reply.get('nextPageToken'):
-        return None
-    if len(entries) != 1 or reply.get('nextPageToken'):
+    found = _references(io, query, 'timestamp asc', 2)
+    if len(found) > 1:
         raise ValueError('ambiguous next primary generation')
-    return entries[0]['jsonPayload']
+    return found[0] if found else None
 
 
 def next_cut(io, previous, now):
@@ -174,11 +190,9 @@ def next_cut(io, previous, now):
     # A capacity replan or other unreferenced commit moves the primary to a
     # higher generation. Report any visible later reference so the caller can
     # time the grace period from first visibility instead of event timestamp.
-    latest = io.google('POST', 'https://logging.googleapis.com/v2/entries:list', json={
-        'resourceNames': [_LOG_VIEW], 'filter': _log_base(now), 'pageSize': 1, 'orderBy': 'timestamp desc'}).json()
-    newer = latest.get('entries', [])
+    newer = _references(io, _log_base(now), 'timestamp desc', 1)
     if newer:
-        source = str(newer[0].get('jsonPayload', {}).get('source_generation', ''))
+        source = str(newer[0].get('source_generation', ''))
         if not _GEN.fullmatch(source):
             raise ValueError('invalid generation')
         if int(source) > int(previous):
@@ -187,6 +201,15 @@ def next_cut(io, previous, now):
 
 
 def next_step(store, io, seed, utcnow, *, frozen=None):
+    def expired(meta):
+        return utcnow() >= model.date(meta['expires'])
+
+    def publish(version, meta):
+        # A step may begin before the end of the trial and be done after it.
+        if expired(meta):
+            raise ValueError('private trial horizon exceeded')
+        store.publish(version, meta)
+
     version, meta = store.manifest()
     now = utcnow()
     if meta:
@@ -211,7 +234,7 @@ def next_step(store, io, seed, utcnow, *, frozen=None):
         if meta and frozen_version != meta['frozen_version']:
             raise ValueError('immutable bootstrap object changed')
         age = now - model.date(state['watermark'])
-        if not dt.timedelta(0) <= age <= TRIAL_HORIZON:
+        if not dt.timedelta(0) <= age < TRIAL_HORIZON:
             raise ValueError('bootstrap exceeds private trial replay horizon')
         if not basis['seed_ids_covered']:
             return {'event': 'growth.trial_seed_blocked', **basis}
@@ -232,7 +255,7 @@ def next_step(store, io, seed, utcnow, *, frozen=None):
             state.update(gateway, hashes=hashes)
             physical = checkpoint_index.compact_rows(runtime.checkpoint_facts(state))
             meta.update(phase='active', generation=seed, control=store.put_wire(runtime.pack_checkpoint(physical)[0]))
-        store.publish(version, meta)
+        publish(version, meta)
         return {'event': 'growth.trial_bootstrap', 'phase': meta['phase'], 'seed_rows': last,
                 'total_rows': len(events)+len(usage), 'full_writer_parity': False}
     reader = step_reader(io)
@@ -248,7 +271,7 @@ def next_step(store, io, seed, utcnow, *, frozen=None):
             # Record first sight after the lookup returned.
             meta.update(later_reference_seen_at=utcnow().isoformat(),
                         observed_source_generation=waiting.observed)
-            store.publish(version, meta)
+            publish(version, meta)
             raise
         if checked_at - model.date(seen_at) < LOG_DELAY:
             raise
@@ -257,7 +280,7 @@ def next_step(store, io, seed, utcnow, *, frozen=None):
         if ref is None:
             meta.update(phase='failed', passed=False, reason='generation_chain_broken',
                         observed_source_generation=waiting.observed)
-            store.publish(version, meta)
+            publish(version, meta)
             raise BrokenGenerationChain(meta['generation'], waiting.observed) from None
     if ref['source_generation'] != meta['generation'] or int(ref['committed_generation']) <= int(meta['generation']):
         raise ValueError('non-advancing writer reference')
@@ -272,13 +295,13 @@ def next_step(store, io, seed, utcnow, *, frozen=None):
     meta.pop('observed_source_generation', None)
     meta.update(generation=ref['committed_generation'], root=store.put_wire(branch.root),
                 control=store.put_wire(runtime.pack_checkpoint(physical)[0]))
-    store.publish(version, meta)
+    publish(version, meta)
     lag = (utcnow() - model.date(ref['acquisition_through'])).total_seconds()
     return {'event': 'growth.independent_writer_verified', **receipt, 'seed_generation': seed,
             'source_generation': ref['source_generation'],
             'committed_generation': meta['generation'], 'acquisition_through': ref['acquisition_through'],
             'gateway_through': ref['gateway_through'], 'billing_read_at': ref['billing_read_at'],
-            'source_lag_seconds': round(lag), 'full_writer_parity': 0 <= lag <= 900}
+            'source_lag_seconds': round(lag), 'full_writer_parity': 0 <= lag <= 900 and not expired(meta)}
 
 
 def catch_up(store, io, seed, *, emit, clock=time.monotonic, utcnow=lambda: dt.datetime.now(dt.UTC)):
@@ -289,8 +312,9 @@ def catch_up(store, io, seed, *, emit, clock=time.monotonic, utcnow=lambda: dt.d
     for _ in range(12):
         try:
             result = next_step(store, step_reader(io), seed, utcnow, frozen=frozen)
-        except NoNextCut:
-            emit({'event': 'growth.trial_awaiting_reference', 'full_writer_parity': False})
+        except NoNextCut as waiting:
+            cut_short = {'search': 'incomplete'} if isinstance(waiting, IncompleteSearch) else {}
+            emit({'event': 'growth.trial_awaiting_reference', **cut_short, 'full_writer_parity': False})
             break
         emit(result)
         if result['event'] == 'growth.trial_seed_blocked':
@@ -324,6 +348,7 @@ def failure(exc):
               'isolated destination readback differs': 'destination_readback',
               'ambiguous next primary generation': 'ambiguous_reference',
               'trial manifest generation conflict': 'manifest_cas',
+              'private trial horizon exceeded': 'trial_expired',
               'primary generation chain broken': 'generation_chain_broken'}
     return {'event': 'growth.independent_writer_failed', 'stage': stages.get(str(exc), 'unclassified'),
             'error_type': type(exc).__name__, 'full_writer_parity': False}

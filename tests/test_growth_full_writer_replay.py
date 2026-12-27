@@ -469,6 +469,233 @@ def test_first_sight_and_log_delay_account_for_slow_lookups(tmp_path, monkeypatc
     assert store.manifest_data['phase'] == 'failed'
 
 
+class PagedLog:
+    """The log view of a trial at G0: how many pages without an entry come before what each search finds."""
+
+    def __init__(self, inp, *, exact=(), later=(), empty=0, split=False):
+        self.inp, self.found = inp, {'exact': list(exact), 'later': list(later)}
+        self.empty, self.split = {'exact': empty, 'later': empty}, split
+        self.pages = {'exact': [], 'later': []}
+
+    def __getattr__(self, name):
+        return getattr(self.inp, name)
+
+    def google(self, method, url, **kwargs):
+        body = kwargs['json']
+        search = 'exact' if f'source_generation="{G0}"' in body['filter'] else 'later'
+        token = body.get('pageToken')
+        self.pages[search].append(token)
+        at = 0 if token is None else int(token.removeprefix(f'{search}-'))
+        entries = [{'jsonPayload': ref} for ref in self.found[search]]
+        # A page after the empty ones holds all that is left, or a single entry.
+        pages = [[]] * self.empty[search] + ([[entry] for entry in entries] + [[]] if self.split else [entries])
+        reply = {'entries': pages[at]} if pages[at] else {}
+        if at + 1 < len(pages):
+            reply['nextPageToken'] = f'{search}-{at + 1}'
+        return httpx.Response(200, json=reply)
+
+
+G0, G1, G2 = '1795900000000000', '1795900000000001', '1795900000000002'
+
+
+def _active_trial(tmp_path, monkeypatch):
+    """A trial that waits for G0's reference, that reference, and the one after it."""
+    monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
+    monkeypatch.setattr(writer_trial, 'SEED_BATCH', 100)
+    inp = Inputs()
+    start = (NOW - dt.timedelta(minutes=5)).isoformat()
+    initial = {'events': [], 'daily': [], 'hashes': {}, 'watermark': start, 'gateway_watermark': start}
+    base, _ = runtime.cycle(initial, Reference(inp), NOW, generation=str(int(G0) - 1))
+    refs, state = [], base
+    for source, committed, minutes in ((G0, G1, 5), (G1, G2, 10)):
+        seen = Reference(inp)
+        state, _ = runtime.cycle(state, seen, NOW + dt.timedelta(minutes=minutes), generation=source)
+        refs.append({**seen.receipt(source, state), 'committed_generation': committed})
+    store = PrivateStore(tmp_path / 'trial.sqlite', base)
+    assert _step(store, inp, G0, NOW)['phase'] == 'active'
+    return store, inp, *refs
+
+
+@pytest.mark.parametrize('split', [False, True])
+@pytest.mark.parametrize('empty', [0, 1, writer_trial.MAX_LOG_PAGES - 2])
+def test_reference_after_empty_pages_is_found_and_a_second_one_refused(tmp_path, monkeypatch, empty, split):
+    store, inp, ref, after = _active_trial(tmp_path, monkeypatch)
+    now = NOW + dt.timedelta(minutes=6)
+    twice = PagedLog(inp, exact=[ref, ref], empty=empty, split=split)
+    with pytest.raises(ValueError, match='ambiguous next primary generation'):
+        _step(store, twice, G0, now)
+    log = PagedLog(inp, exact=[ref], later=[after], empty=empty, split=split)
+    receipt = _step(store, log, G0, now)
+    assert receipt['event'] == 'growth.independent_writer_verified' and receipt['full_writer_parity'] is True
+    assert receipt['committed_generation'] == store.manifest_data['generation'] == G1
+    # Each page is asked for once, by the token that the one before gave.
+    assert log.pages == {'exact': [None, *(f'exact-{n}' for n in range(1, empty + 1 + split))], 'later': []}
+
+
+def test_later_reference_after_empty_pages_breaks_the_chain(tmp_path, monkeypatch):
+    store, inp, _, after = _active_trial(tmp_path, monkeypatch)
+    log = PagedLog(inp, later=[after], empty=3)
+    now = NOW + dt.timedelta(minutes=30)
+    with pytest.raises(writer_trial.NoNextCut) as waiting:
+        _step(store, log, G0, now)
+    assert waiting.value.observed == G1 == store.manifest_data['observed_source_generation']
+    assert log.pages == {name: [None, *(f'{name}-{n}' for n in (1, 2, 3))] for name in ('exact', 'later')}
+    with pytest.raises(writer_trial.BrokenGenerationChain):
+        _step(store, log, G0, now + dt.timedelta(minutes=15))
+    assert store.manifest_data['phase'] == 'failed'
+
+
+@pytest.mark.parametrize('search', ['exact', 'later', 'recheck'])
+def test_search_that_is_cut_short_is_no_answer(tmp_path, monkeypatch, search):
+    store, inp, ref, after = _active_trial(tmp_path, monkeypatch)
+    now = NOW + dt.timedelta(minutes=30)
+    log = PagedLog(inp, later=[after])
+    if search == 'recheck':
+        # The later one was seen 15 minutes ago, and only the last look at the view is cut short.
+        with pytest.raises(writer_trial.NoNextCut):
+            _step(store, log, G0, now)
+        now += dt.timedelta(minutes=15)
+        looks = []
+        whole = writer_trial.find_cut
+
+        def find_cut(*args):
+            looks.append(args)
+            log.empty['exact'] = 0 if len(looks) == 1 else writer_trial.MAX_LOG_PAGES
+            return whole(*args)
+
+        monkeypatch.setattr(writer_trial, 'find_cut', find_cut)
+    else:
+        log.empty[search] = writer_trial.MAX_LOG_PAGES
+        log.found['exact'] = [ref] if search == 'exact' else []
+    before, version = copy.deepcopy(store.manifest_data), store.version
+    log.pages = {'exact': [], 'later': []}
+    seen = []
+    assert writer_trial.catch_up(store, log, G0, emit=seen.append, utcnow=lambda: now) == 0
+    assert seen == [{'event': 'growth.trial_awaiting_reference', 'search': 'incomplete', 'full_writer_parity': False}]
+    # Neither a find nor an absence: the trial stands as it did.
+    assert (store.manifest_data, store.version) == (before, version)
+    ten = writer_trial.MAX_LOG_PAGES
+    assert {name: len(pages) for name, pages in log.pages.items()} == {
+        'exact': {'exact': ten, 'later': 1, 'recheck': 1 + ten}[search],
+        'later': {'exact': 0, 'later': ten, 'recheck': 1}[search],
+    }
+
+
+def test_one_reference_before_the_search_is_cut_short_is_not_yet_the_only_one(tmp_path, monkeypatch):
+    store, inp, ref, _ = _active_trial(tmp_path, monkeypatch)
+    log = PagedLog(inp, exact=[ref])
+
+    def google(method, url, **kwargs):
+        first = 'pageToken' not in kwargs['json']
+        return httpx.Response(200, json={'nextPageToken': 'more', **({'entries': [{'jsonPayload': ref}]} if first else {})})
+
+    log.google = google
+    before = copy.deepcopy(store.manifest_data)
+    with pytest.raises(writer_trial.IncompleteSearch):
+        _step(store, log, G0, NOW + dt.timedelta(minutes=6))
+    assert store.manifest_data == before
+
+
+class Clock:
+    """Stands at a time until a test moves it on."""
+
+    def __init__(self, at):
+        self.at = at
+
+    def __call__(self):
+        return self.at
+
+
+@pytest.mark.parametrize('done', ['before', 'at the end', 'after', 'while it is published'])
+def test_step_that_ends_with_the_trial_or_later_qualifies_nothing(tmp_path, monkeypatch, done):
+    store, inp, ref, _ = _active_trial(tmp_path, monkeypatch)
+    now = NOW + dt.timedelta(minutes=6)
+    end = now + dt.timedelta(seconds=25)
+    store.manifest_data['expires'] = end.isoformat()
+    clock, log = Clock(now), PagedLog(inp, exact=[ref])
+    run_cut, publish = writer_replay.run_cut, store.publish
+
+    def slow_cut(*args):
+        cut = run_cut(*args)
+        clock.at = {'before': end - dt.timedelta(microseconds=1), 'at the end': end,
+                    'after': end + dt.timedelta(seconds=25)}.get(done, now)
+        return cut
+
+    def slow_publish(*args):
+        publish(*args)
+        if done == 'while it is published':
+            clock.at = end
+
+    monkeypatch.setattr(writer_replay, 'run_cut', slow_cut)
+    monkeypatch.setattr(store, 'publish', slow_publish)
+    before = copy.deepcopy(store.manifest_data)
+    if done in ('at the end', 'after'):
+        with pytest.raises(ValueError, match='private trial horizon exceeded') as ended:
+            writer_trial.next_step(store, log, G0, clock)
+        assert writer_trial.failure(ended.value)['stage'] == 'trial_expired'
+        assert store.manifest_data == before
+        return
+    receipt = writer_trial.next_step(store, log, G0, clock)
+    assert receipt['event'] == 'growth.independent_writer_verified'
+    assert store.manifest_data['generation'] == G1 and receipt['source_lag_seconds'] <= 900
+    assert receipt['full_writer_parity'] is (done == 'before')
+
+
+@pytest.mark.parametrize('ends', ['first sight', 'failure'])
+def test_trial_that_ended_during_a_search_records_nothing_more(tmp_path, monkeypatch, ends):
+    store, inp, _, after = _active_trial(tmp_path, monkeypatch)
+    now = NOW + dt.timedelta(minutes=30)
+    if ends == 'failure':
+        with pytest.raises(writer_trial.NoNextCut):
+            _step(store, PagedLog(inp, later=[after]), G0, now)
+        now += dt.timedelta(minutes=15)
+    end = now + dt.timedelta(seconds=25)
+    store.manifest_data['expires'] = end.isoformat()
+    clock, log = Clock(now), PagedLog(inp, later=[after])
+    google = log.google
+
+    def slow(*args, **kwargs):
+        clock.at = end
+        return google(*args, **kwargs)
+
+    log.google = slow
+    before = copy.deepcopy(store.manifest_data)
+    with pytest.raises(ValueError, match='private trial horizon exceeded'):
+        writer_trial.next_step(store, log, G0, clock)
+    assert store.manifest_data == before
+
+
+@pytest.mark.parametrize(('age', 'done', 'error'), [
+    (dt.timedelta(hours=36), dt.timedelta(), 'bootstrap exceeds private trial replay horizon'),
+    (dt.timedelta(hours=36, microseconds=-1), dt.timedelta(), None),
+    (dt.timedelta(hours=36, microseconds=-1), dt.timedelta(microseconds=1), 'private trial horizon exceeded'),
+])
+def test_seed_starts_no_trial_at_its_36_hours(tmp_path, monkeypatch, age, done, error):
+    monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
+    monkeypatch.setattr(writer_trial, 'SEED_BATCH', 1)
+    inp = Inputs()
+    start = (NOW - dt.timedelta(minutes=5)).isoformat()
+    initial = {'events': [], 'daily': [], 'hashes': {}, 'watermark': start, 'gateway_watermark': start}
+    base, _ = runtime.cycle(initial, Reference(inp), NOW, generation=str(int(G0) - 1))
+    store = PrivateStore(tmp_path / 'trial.sqlite', base)
+    clock = Clock(model.date(base['watermark']) + age)
+    put_wire = store.put_wire
+
+    def slow(body):
+        clock.at = model.date(base['watermark']) + age + done
+        return put_wire(body)
+
+    monkeypatch.setattr(store, 'put_wire', slow)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            writer_trial.next_step(store, inp, G0, clock)
+        assert store.manifest_data == {}
+    else:
+        assert writer_trial.next_step(store, inp, G0, clock)['phase'] == 'seed'
+
+
 @pytest.mark.parametrize('arrive_during_recheck', [False, True])
 def test_late_expected_reference_clears_gap_fields_and_completes_trial(
     tmp_path, monkeypatch, arrive_during_recheck,

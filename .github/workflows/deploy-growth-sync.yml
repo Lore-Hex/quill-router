@@ -117,7 +117,9 @@ jobs:
               .spec.template.spec.template.spec.containers[0] |
               if type != "object" then ("invalid rollback container\n" | halt_error(1)) else . end |
               if has("env") and .env != null and (.env | type) != "array" then ("invalid rollback env\n" | halt_error(1)) else . end |
-              [(.env // [])[] | if type != "object" then ("invalid rollback env entry\n" | halt_error(1)) else . end | select(.name == $name)] |
+              [(.env // [])[] | if type != "object" then ("invalid rollback env entry\n" | halt_error(1)) else . end |
+                if (.name | type) != "string" or (.name | test("\\A[-._A-Za-z][-._A-Za-z0-9]*\\z") | not) then ("invalid rollback env name\n" | halt_error(1)) else . end |
+                select(.name == $name)] |
               if length == 0 then "false"
               elif length == 1 and (.[0] | (keys | sort) == ["name", "value"] and (.value | type) == "string" and (.value == "true" or .value == "false")) then .[0].value
               else ("invalid rollback flag " + $name + "\n" | halt_error(1)) end
