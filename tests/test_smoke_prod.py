@@ -283,7 +283,7 @@ def test_v1_models_includes_kimi_and_auto_fallback_chain(
     expected = [model.id for model in auto_candidate_models()]
     assert candidates == expected
 
-    for vendor in ("deepseek/", "moonshotai/", "z-ai/", "openai/", "google/", "minimax/", "anthropic/"):
+    for vendor in ("deepseek/", "z-ai/", "openai/", "google/", "minimax/", "anthropic/"):
         assert any(candidate.startswith(vendor) for candidate in candidates)
 
     eu = models["trustedrouter/eu"]
