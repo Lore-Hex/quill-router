@@ -4,6 +4,7 @@ section 5 rule 7), and that it is another setting than which regions admit."""
 from __future__ import annotations
 
 import functools
+import os
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
@@ -20,7 +21,7 @@ HERE, THERE = "us-central1=10.128.0.0/20", "us-east4=10.150.0.0/20"
 
 
 def _settings(**fields: Any) -> Settings:
-    return Settings(environment="test", service_surface="internal", **fields)
+    return Settings(_env_file=None, environment="test", service_surface="internal", **fields)
 
 
 @pytest.mark.parametrize(("cells", "region", "asked", "admit"), [
@@ -74,15 +75,33 @@ def test_a_list_that_does_not_tell_its_cells_is_refused(cells: str) -> None:
         _settings(fastpath_cells=cells)
 
 
-def test_a_pilot_in_two_regions_needs_the_list() -> None:
-    """Without it a control plane would ask a cell on trial."""
-    both = {"fastpath_pilot_regions": "us-central1,us-east4"}
-    _settings(**both)
-    _settings(**both, fastpath_pilot_enabled=True, fastpath_cells=HERE)
-    _settings(fastpath_pilot_regions="us-east4", fastpath_pilot_enabled=True)
-    for none in ("", " ", ",", " , "):
+@pytest.mark.parametrize("pilot", [
+    {"TR_FASTPATH_PILOT_WORKSPACES": "ws-pilot"},
+    {"TR_FASTPATH_PILOT_ALL": "true", "TR_STORAGE_BACKEND": "spanner-clickhouse"},
+], ids=["a list", "all"])
+def test_a_pilot_in_two_regions_needs_the_list(monkeypatch: pytest.MonkeyPatch, pilot: dict[str, str]) -> None:
+    """Without it a control plane would ask a cell on trial. By the environment,
+    where the setting can also be missing."""
+    for name in [name for name in os.environ if name.startswith("TR_")]:
+        monkeypatch.delenv(name)
+    environment = {**pilot, "TR_FASTPATH_PILOT_ENABLED": "true", "TR_FASTPATH_PILOT_REGIONS": "us-central1,us-east4"}
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    for none in (None, "", " ", ",", " , "):
+        if none is not None:
+            monkeypatch.setenv("TR_FASTPATH_CELLS", none)
         with pytest.raises(ValueError, match="several regions requires fastpath_cells"):
-            _settings(**both, fastpath_pilot_enabled=True, fastpath_cells=none)
+            _settings()
+    monkeypatch.setenv("TR_FASTPATH_CELLS", HERE)
+    assert _settings().fastpath_admission_region_ids == {"us-central1"}
+    monkeypatch.delenv("TR_FASTPATH_CELLS")
+    # One region needs none, nor does a pilot that is off.
+    monkeypatch.setenv("TR_FASTPATH_PILOT_REGIONS", "us-east4")
+    assert _settings().fastpath_admission_region_ids == {"us-east4"}
+    monkeypatch.setenv("TR_FASTPATH_PILOT_REGIONS", "us-central1,us-east4")
+    monkeypatch.setenv("TR_FASTPATH_PILOT_ENABLED", "false")
+    monkeypatch.delenv("TR_FASTPATH_PILOT_ALL", raising=False)
+    _settings()
 
 
 @pytest.mark.parametrize(("cells", "region", "doors"), [

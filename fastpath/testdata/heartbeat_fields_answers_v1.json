@@ -2743,6 +2743,38 @@
       "reason": "Missing Status is rejected."
     },
     {
+      "name": "disposition_reject_unpublished_true",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"Unpublished\":true}",
+      "accept": false,
+      "reason": "A disposition has no Unpublished, true or not."
+    },
+    {
+      "name": "disposition_reject_pending_unpublished_true",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"pending\",\"Unpublished\":true}",
+      "accept": false,
+      "reason": "A disposition has no Unpublished, true or not."
+    },
+    {
+      "name": "disposition_reject_unpublished_false",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"Unpublished\":false}",
+      "accept": false,
+      "reason": "A disposition has no Unpublished, false or not."
+    },
+    {
+      "name": "disposition_reject_pending_unpublished_false",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"pending\",\"Unpublished\":false}",
+      "accept": false,
+      "reason": "A disposition has no Unpublished, false or not."
+    },
+    {
       "name": "disposition_reject_status_won",
       "type": "DispositionAnswer",
       "source": "raw",

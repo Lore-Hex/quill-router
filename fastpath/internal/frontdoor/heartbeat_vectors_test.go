@@ -541,6 +541,12 @@ func buildPublicAnswerVectors() answerVectorFile {
 	addRawTerm("terminal_reject_counts_extra_key", termWonBase.set("Snapshot", string(snap31.set("counts", string(sampleCountsObj().add("extra", "0").bytes())).bytes())).bytes(), false, false, nil, "Extra key inside Snapshot.counts is rejected.")
 
 	addRawDisp("disposition_reject_missing_status", dispSettledBase.del("Status").bytes(), false, false, nil, "Missing Status is rejected.")
+	for _, v := range []string{"true", "false"} {
+		addRawDisp("disposition_reject_unpublished_"+v, dispSettledBase.set("Unpublished", v).bytes(),
+			false, false, nil, "A disposition has no Unpublished, "+v+" or not.")
+		addRawDisp("disposition_reject_pending_unpublished_"+v, jsonObj{{"Status", `"pending"`}, {"Unpublished", v}}.bytes(),
+			false, false, nil, "A disposition has no Unpublished, "+v+" or not.")
+	}
 	addRawDisp("disposition_reject_status_won", jsonObj{{"Status", `"won"`}}.bytes(), false, false, nil, "DispositionAnswer rejects status won.")
 	addRawDisp("disposition_reject_pending_with_outcome", jsonObj{{"Status", `"pending"`}, {"Outcome", `"pending"`}}.bytes(), false, false, nil, "Non-settled disposition carrying Outcome is rejected.")
 	addRawDisp("disposition_reject_pending_with_cost_known", jsonObj{{"Status", `"pending"`}, {"CostKnown", "true"}}.bytes(), false, false, nil, "Non-settled disposition carrying CostKnown is rejected.")
