@@ -1,8 +1,8 @@
 {
   "_about": "Provider-native private-route supplement for 0G Private Computer. Prices and capabilities refresh hourly from 0G's public marketplace. Routes remain disabled until the managed account passes a private TeeML PONG canary.",
   "provider": "zero-g",
-  "source": "https://pc.0g.ai/models",
-  "pricing_source": "https://pc.0g.ai/models",
+  "source": "https://router-api.0g.ai/v1/providers",
+  "pricing_source": "https://router-api.0g.ai/v1/providers",
   "price_scale": "microdollars_per_million",
   "models": [
     {
@@ -347,5 +347,5 @@
     }
   ],
   "model_count": 6,
-  "generated_at": "2026-12-26T20:45:50Z"
+  "generated_at": "2026-12-27T05:46:50Z"
 }

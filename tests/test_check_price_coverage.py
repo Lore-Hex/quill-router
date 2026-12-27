@@ -144,7 +144,7 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://api.liquid.ai/openai/v1/models":
         assert _env_names == ("LIQUID_API_KEY",)
         return {"data": [{"id": "lfm3-1.7b"}]}
-    if url == "https://api.particle.ai/v1/models":
+    if url == "https://us.api.particle.ai/v1/models":
         assert _env_names == ("PARTICLE_API_KEY",)
         return {"data": [{"id": "deepseek-ai/deepseek-v41-flash-1017", "is_ready": True},
                          {"id": "tier/only", "service_tier": "flex", "is_ready": True}]}

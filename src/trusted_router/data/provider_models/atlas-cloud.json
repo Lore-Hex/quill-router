@@ -3175,7 +3175,10 @@
       ],
       "input_token_price_per_m": 225000,
       "output_token_price_per_m": 1800000,
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-27",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.5 397BA17B",
@@ -7373,6 +7376,6 @@
       ]
     }
   ],
-  "generated_at": "2026-12-26T20:45:50Z",
+  "generated_at": "2026-12-27T05:46:50Z",
   "model_count": 219
 }

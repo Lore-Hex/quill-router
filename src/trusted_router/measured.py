@@ -22,7 +22,7 @@ from trusted_router.public_analytics_snapshots import (
 )
 from trusted_router.storage import STORE
 from trusted_router.storage_models import utcnow
-from trusted_router.synthetic.leaderboard import aggregate_leaderboard
+from trusted_router.synthetic.leaderboard import aggregate_leaderboard, current_leaderboard_samples
 
 _TTL_SECONDS = 300
 _EVIDENCE_RETRY_SECONDS = 60
@@ -146,7 +146,7 @@ def measured_snapshot(*, test_mode: bool = False) -> dict[str, Any]:
             limit=PUBLIC_BENCHMARK_SAMPLE_LIMIT,
             recent_minutes=PUBLIC_BENCHMARK_RECENT_MINUTES,
         )
-        payload = aggregate_leaderboard(samples, min_samples=1)
+        payload = aggregate_leaderboard(current_leaderboard_samples(samples), min_samples=1)
     except Exception as exc:
         cached = _CACHE.entry
         logger.warning(

@@ -61,7 +61,7 @@ ALIAS_POLICIES = {
     "auto": "Broad model pool with provider fallback.",
     "cheap": "Paid model pool ordered by input plus output prices.",
     "e2e": "Routes requiring verified confidential compute, provider E2EE and explicit ZDR.",
-    "fast": "Explicit Cerebras model pool for speed-oriented routing.",
+    "fast": "A short list of fast models, ordered by measured output speed.",
     "synth": "Multiple model candidates combined into one synthesized answer.",
     "synth-code": "Code-tuned multi-model synthesis.",
     "zdr": "Routes restricted to zero data retention providers.",

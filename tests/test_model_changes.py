@@ -354,10 +354,11 @@ def test_same_second_reinstatement_has_a_new_active_id(tmp_path, monkeypatch):
     assert len({e["recorded_at"] for e in rows}) == 1
 
 
-def test_grade_pool_ids_are_the_catalog_grade_routing_pools():
-    from trusted_router.catalog_data import GRADE_MEMBERS, TIER_MODEL_ORDERS
+def test_grade_pool_ids_are_the_routing_pools_that_follow_the_grades():
+    from trusted_router.catalog_data import CHEAP_MODEL_ID, GRADE_MEMBERS, TIER_MODEL_ORDERS
 
-    assert history.GRADE_POOL_IDS == set(GRADE_MEMBERS) == set(TIER_MODEL_ORDERS)
+    assert set(GRADE_MEMBERS) == set(TIER_MODEL_ORDERS)
+    assert history.GRADE_POOL_IDS == {*GRADE_MEMBERS, CHEAP_MODEL_ID}
 
 
 def test_check_leaves_grade_pools_to_the_hourly_refresh(tmp_path, monkeypatch, capsys):

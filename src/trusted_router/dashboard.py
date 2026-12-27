@@ -42,6 +42,7 @@ from trusted_router.catalog import (
     DECIDE_PATH,
     DECIDE_PATH_ALIASES,
     META_MODEL_IDS,
+    MODEL_ENDPOINTS,
     MODELS,
     MONITOR_MODEL_ID,
     NATIVE_DECISION_MODEL_IDS,
@@ -83,6 +84,7 @@ from trusted_router.catalog import (
     serves_bare_chat,
 )
 from trusted_router.catalog_aliases import (
+    canonical_listing_id,
     is_listing_alias,
     model_display_name,
     model_search_aliases,
@@ -90,6 +92,7 @@ from trusted_router.catalog_aliases import (
 from trusted_router.catalog_data import (
     ADVANCED_MODEL_ID,
     AUTHORS_NAMING_NO_MAKER,
+    CHEAP_MODEL_ID,
     PROFESSIONAL_MODEL_ID,
     maker_provider_slug,
     model_origin_for_model_id,
@@ -610,7 +613,7 @@ class BlogIndexPost:
     image: str
 
 
-OPENROUTER_ALTERNATIVES_UPDATED_ON = "2026-12-25"
+OPENROUTER_ALTERNATIVES_UPDATED_ON = "2026-12-27"
 OPENROUTER_ALTERNATIVE_ITEMS: tuple[tuple[str, str], ...] = (
     ("TrustedRouter", "/compare/openrouter"),
     ("Requesty", "/compare/requesty"),
@@ -1219,7 +1222,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Is TrustedRouter as fast as Groq?",
-                "For a single request on a model Groq serves, Groq's LPU hardware is very fast. TrustedRouter's claim is about production: the trustedrouter/fast meta-route sends each request to the fastest measured provider for that model, gpt-oss-120b runs on a Cerebras-served fast route, and the latency numbers are published from real routed requests. When a provider goes down, requests roll over automatically.",
+                "For a single request on a model Groq serves, Groq's LPU hardware is very fast. TrustedRouter's claim is about production: the trustedrouter/fast meta-route tries a short list of models in order of measured output speed, starting on Cerebras hardware, and the latency numbers are published from real routed requests. When a provider goes down, requests roll over automatically.",
             ),
             (
                 "How do I migrate from Groq to TrustedRouter?",
@@ -2001,7 +2004,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         title="OpenRouter-Compatible Batch API Quickstart",
         description=(
             "Submit OpenRouter-compatible inline batches through the attested "
-            "TrustedRouter gateway and poll their results by batch ID."
+            "TrustedRouter gateway, or send end-to-end encrypted batches with an SDK."
         ),
         faq_items=(
             (
@@ -2009,12 +2012,16 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
                 "Yes. Submit an inline request to POST /api/beta/batches, then poll GET /api/beta/batches/{id} with the same API key. Switch the hostname and API key in an existing compatible integration; no JSONL upload is required. An integration switched this way sends unsealed batches; sealed batches have their own request format, described under Sealed batches on this page.",
             ),
             (
+                "Are batches end-to-end encrypted?",
+                "Sealed batches are. The Python, JavaScript, Go, Java, Rust, or Swift SDK encrypts each request on your machine, a confidential provider runs it by default, and each answer comes back encrypted to your key. The Providers card on this page says how to allow other providers, and what they can see. A batch that you send as plain JSON is unsealed: it travels over TLS, and the attested gateway encrypts it before storing it.",
+            ),
+            (
                 "Which endpoints can I use in a batch?",
                 "Batch items support Chat Completions, Responses, Anthropic Messages, and Embeddings. Streaming, file uploads, listing, and cancellation are not supported by this beta.",
             ),
             (
                 "Does the Batch API retain prompts and outputs?",
-                "Batch is an opt-in encrypted-retention mode. An unsealed batch's artifacts are encrypted inside the attested gateway; a sealed batch's requests are sealed on your machine and its answers to your key, as described under Sealed batches on this page. Each stored part of a batch becomes eligible for automatic deletion 30 days after it was written, and storage deletes it at some time after that. Eligible provider-native execution, which is never sealed, has an additional provider retention boundary; review the retention and eligibility details on this page before submitting confidential content.",
+                "Batch is an opt-in encrypted-retention mode. An unsealed batch's artifacts are encrypted inside the attested gateway; a sealed batch is end-to-end encrypted, as described under Sealed batches on this page. Each stored part of a batch becomes eligible for automatic deletion 30 days after it was written, and storage deletes it at some time after that. Eligible provider-native execution, which is never sealed, has an additional provider retention boundary; review the retention and eligibility details on this page before submitting confidential content.",
             ),
         ),
     ),
@@ -2253,10 +2260,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "openrouter-alternative": PublicPage(
         template="public/seo_openrouter_alternative.html",
         og_card="openrouter-alternative.png",
-        title="OpenRouter Alternatives 2026: 10 Gateways by Price & Privacy",
+        title="OpenRouter Alternatives: OpenAI-Compatible Hosted APIs",
         description=(
-            "Compare 10 OpenRouter alternatives on price and privacy. TrustedRouter: "
-            "attested gateway, no prompt logs, EU gateway on every account, 5.5% fee."
+            "Compare OpenAI-compatible hosted APIs, gateway fees and privacy controls. "
+            "See how to switch from OpenRouter, test a streaming request and check fallback routes."
         ),
         faq_items=(
             (
@@ -5842,6 +5849,40 @@ def _speed_route_privacy(endpoint: ModelEndpoint) -> str:
     return "ZDR" if tier >= PRIVACY_TIER_ZERO_RETENTION else "Open"
 
 
+def _short_output_routes(settings: Settings, minimum: int) -> list[dict[str, Any]]:
+    """Keep short completions and long-stream generation rates separate."""
+    snapshot, _ = performance_snapshot(test_mode=settings.environment == "test")
+    hosts = _performance_hosts_by_model(snapshot["models"])
+    rows = []
+    # Limit the full current-route lookup to models with a short Credits endpoint.
+    candidates = {
+        ep.model_id for ep in MODEL_ENDPOINTS.values()
+        if ep.usage_type == "Credits" and ep.model_id in MODELS
+        and 0 < (ep.max_completion_tokens or MODELS[ep.model_id].max_completion_tokens or 0) <= minimum
+    }
+    for model_id in candidates:
+        model = MODELS[model_id]
+        if model_id in META_MODEL_IDS or not offers_chat(model) or not _public_comparison_model(model_id):
+            continue
+        for endpoint in _credits_endpoints(endpoints_for_model(model_id)):
+            cap = endpoint.max_completion_tokens or model.max_completion_tokens
+            if not cap or cap > minimum:
+                continue
+            slug = listing_provider(endpoint)
+            if slug not in PROVIDERS or PROVIDERS[slug].internal_only:
+                continue
+            sample = hosts.get(model_id, {}).get(slug, {})
+            speed = _measured_throughput(sample)
+            if speed is None or speed <= 0:
+                continue
+            rows.append({
+                "id": model_id, "provider": PROVIDERS[slug].name, "cap": cap,
+                "speed": speed, "samples": sample["throughput_sample_count"],
+            })
+    rows.sort(key=lambda row: (-row["speed"], row["id"], row["provider"]))
+    return rows
+
+
 def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> str:
     from trusted_router.synthetic import fast_routes
     from trusted_router.synthetic.long_output import (
@@ -5854,10 +5895,10 @@ def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> 
 
     path = "/leaderboard/ultrafast"
     url = f"https://{settings.trusted_domain}{path}"
-    recent = public_samples() if settings.environment == "production" and metric != "archive" else []
-    generation = bool(recent) and metric == "generation"
-    rows = published_results(recent or None, generation=generation)
-    if recent:
+    recent = public_samples() if settings.environment == "production" else []
+    generation = metric != "answer"
+    rows = published_results(recent, generation=generation)
+    if rows:
         history = [Sample.model_validate(s) for s in recent if s["outcome"] != "pending"]
         active = set(roster(history, fast_routes.text_pool(), [], None))
         for row in rows:
@@ -5894,13 +5935,16 @@ def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> 
     description = (
         f"Compare sustained text speed for {len(rows)} model and provider pairs across "
         f"{len(samples)} streaming requests targeting 10,000 output tokens each."
+        if ranked else "Compare model and provider speeds on TrustedRouter using measured tokens per second "
+        "and time to first token for streaming requests."
     )
     return _env().get_template("public/ultrafast.html").render(
         api_base_url=settings.api_base_url, site_url=url,
         title="Ultrafast LLM benchmark: 10K output tokens | TrustedRouter",
-        heading="Long-output LLM speed", description=description,
+        heading="Long-output LLM speed" if ranked else "Model speed", description=description,
         page_kind="ultrafast-leaderboard", rows=ranked, days=days,
-        metric=metric, generation=generation, scheduled=bool(recent), target=TARGET,
+        short_routes=_short_output_routes(settings, MIN_STREAM_TOKENS),
+        generation=generation, target=TARGET,
         rotation_limit=fast_routes.ACTIVE_LIMIT, min_rate=fast_routes.MIN_RATE,
         unranked=[row for row in rows if row["stream_median"] is None],
         min_tokens=MIN_STREAM_TOKENS, min_seconds=MIN_STREAM_MS / 1000,
@@ -5909,7 +5953,7 @@ def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> 
             settings,
             _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"), ("Long output", path))),
             _dataset_node(
-                name=f"Ultrafast LLM benchmark through {days[-1]}",
+                name=f"Ultrafast LLM benchmark through {days[-1]}" if days else "Ultrafast LLM benchmark",
                 url=url, description=description,
                 keywords=("LLM throughput", "time to first token", "long output", "tokens per second"),
             ),
@@ -7080,7 +7124,7 @@ def _latency_ranking(settings: Settings) -> dict[str, Any]:
         model = MODELS[model_id]
         if not offers_chat(model):
             continue
-        endpoints = {ep.provider: ep for ep in _credits_endpoints(endpoints_for_model(model_id))}
+        endpoints = {listing_provider(ep): ep for ep in _credits_endpoints(endpoints_for_model(model_id))}
         for sample in observations:
             slug = sample["provider"]
             endpoint = endpoints.get(slug)
@@ -7499,7 +7543,10 @@ LLMS_CHECK_A_KEY = (
     "key is missing or invalid. Do not validate a key with GET /v1/models: the catalog "
     "is public and returns 200 whatever key is sent. On api.trustedrouter.com, GET /v1/models/{id}, "
     "/v1/models/count, /v1/endpoints and /v1/providers need a key and answer 401 "
-    '"Invalid API key" when none is sent.'
+    '"Invalid API key" when none is sent.\n'
+    "- Disable an exposed key: POST https://trustedrouter.com/v1/keys/self/disable with that "
+    "key as the bearer token, no body or query parameters. Only that key is disabled. "
+    "Never use this operation to check whether a key works."
 )
 
 # Same boundary as /who-can-see-your-data: the gateway sees plaintext inside the
@@ -8120,6 +8167,9 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
         candidates = billed_member_models(model.id)
         prompt = _price_range(candidates, "prompt_price_microdollars_per_million_tokens")
         completion = _price_range(candidates, "completion_price_microdollars_per_million_tokens")
+        if model.id == CHEAP_MODEL_ID and route_endpoints:
+            prompt = _endpoint_price_range(route_endpoints, "prompt_price_microdollars_per_million_tokens")
+            completion = _endpoint_price_range(route_endpoints, "completion_price_microdollars_per_million_tokens")
         if model.id in VARIABLE_PRICE_META_MODEL_IDS:
             prompt = completion = "varies by panel"
     elif endpoints:
@@ -8254,7 +8304,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
             )
         ).casefold(),
         "endpoints_url": None if is_meta else f"/v1/models/{model.id}/endpoints",
-        "detail_href": f"/models/{model.id}",
+        "detail_href": f"/models/{canonical_listing_id(model.id, MODELS)}",
         **model_kind_view(model, endpoints),
         "benchmarks_href": (
             f"/models/{model.id}/benchmarks"

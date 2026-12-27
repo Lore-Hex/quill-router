@@ -704,14 +704,15 @@ def _main(client: TestClient, path: str) -> Any:
 # wrong for the other, so a change here is a change of the promise.
 ENCRYPTED_ORDERS = [
     "Encrypted Pool orders",
-    "An encrypted Pool order is a sealed batch with a pool block. The Python SDK encrypts "
-    "each request on your machine to a key that only attested gateway releases hold. The answers "
-    "come back encrypted to you and signed. The JavaScript (0.13.0 or later) and Go (0.9.0 or "
-    "later) SDKs take encrypted Pool orders as well.",
+    "An encrypted Pool order is a sealed batch with a pool block. It is end-to-end encrypted. The "
+    "Python SDK encrypts each request on your machine to a key that only attested gateway releases "
+    "hold. A confidential provider runs it, and the answers come back encrypted to you and signed. "
+    "The JavaScript (0.13.0 or later), Go (0.9.0 or later), Java (0.5.0 or later), Rust (0.6.0 or "
+    "later), and Swift (0.10.0 or later, on Apple platforms) SDKs take encrypted Pool orders as "
+    "well.",
     "Nobody can read a sealed batch without first publishing a release of the gateway that does it, "
-    "and every release is published and can be checked. This claim covers sealed batches only. The "
-    "orders in the examples above are not sealed. The claim also has limits, listed under Sealed "
-    "batches.",
+    "and every release is published and can be checked. The orders in the examples above are not "
+    "sealed.",
     "What the pool block takes for now. max_price is as for every order. finish_within is from 60 "
     'seconds to three days, and not "instant". on_deadline has to be written, as "cancel". '
     'min_privacy is "confidential", or left out. Everything else is refused with HTTP 400. What '
@@ -738,10 +739,10 @@ ENCRYPTED_ORDERS = [
     "finish_within that leaves room for this.",
     "Money works as for every Pool order. The hold, the price of the round, and the release when "
     "the order is final are described below.",
-    "Who sees what. The provider that runs a request sees that request and its answer. It is always "
-    "a confidential provider. The exchange, which matches the orders, never sees the requests. "
-    "Besides what stays visible for every sealed batch, it sees the grade, your max_price and "
-    "finish_within, and for each request the length of its body in bytes and its output cap.",
+    "Who sees what. Only confidential providers run the requests. The exchange, which matches the "
+    "orders, never sees them. Besides what stays visible for every sealed batch, it sees the grade, "
+    "your max_price and finish_within, and for each request the length of its body in bytes and its "
+    "output cap.",
     "Privatemode gets no encrypted request for now, although it is a confidential provider. If no "
     "other provider offers capacity in the time you give, nothing is run and nothing is charged.",
     "Disabling your API key does not cancel an order that was placed. That is so for every Pool "
@@ -776,9 +777,12 @@ def test_pool_docs_say_what_an_encrypted_order_is_and_promises(pool_client: Test
         ("Python SDK", "https://github.com/Lore-Hex/trusted-router-py"),
         ("JavaScript", "https://github.com/Lore-Hex/trusted-router-js#sealed-pool-orders"),
         ("Go", "https://github.com/Lore-Hex/trusted-router-go#sealed-pool-orders"),
+        ("Java", "https://github.com/Lore-Hex/trusted-router-java#sealed-pool-orders"),
+        ("Rust", "https://github.com/Lore-Hex/trusted-router-rust#sealed-pool-orders"),
+        ("Swift", "https://github.com/Lore-Hex/trusted-router-swift#sealed-pool-orders"),
         ("can be checked", "https://trust.trustedrouter.com"),
-        ("Sealed batches", "/docs/batch#sealed-batches"),
         ("below", "#pool-money"),
+        ("what stays visible for every sealed batch", "/docs/batch#sealed-batches"),
         ("support", "/support"),
     ]
     assert _main(pool_client, "/docs/batch").find(id="sealed-batches") is not None
@@ -790,11 +794,11 @@ def test_pool_docs_claim_what_the_batch_page_claims(pool_client: TestClient) -> 
     claims = []
     for path in ("/docs/pool", "/docs/batch"):
         main = _main(pool_client, path)
-        # It stands once on each page, up to the sentence that says what it covers.
+        # It stands once on each page, with the sentence that every release can be checked.
         [paragraph] = [p for p in main.find_all("p") if "Nobody can read" in _words(p)]
         assert _words(main).count("Nobody can read") == 1
-        claim, covers, _ = _words(paragraph).partition("This claim covers sealed batches only.")
-        assert claim.startswith("Nobody can read a sealed batch without first publishing") and covers
+        claim, checkable, _ = _words(paragraph).partition("and every release is published and can be checked.")
+        assert claim.startswith("Nobody can read a sealed batch without first publishing") and checkable
         checked = paragraph.find("a")
         claims.append((claim, _words(checked), checked["href"]))
     assert claims[0] == claims[1]
@@ -883,7 +887,7 @@ def test_pool_docs_encrypted_example_creates_waits_and_reads(
     # The order can wait for its four hours, and what was matched by then can take up to 25 more.
     assert did == [
         "enter",
-        ("create", "summary.sealed.json"),
+        ("create", "pool-summary.sealed.json"),
         ("wait", 30 * 3600),
         "results",
         "exit",
@@ -960,10 +964,8 @@ def test_pool_docs_promise_no_run_and_say_which_price_is_charged(pool_client: Te
 
 def test_pool_docs_say_which_rules_are_not_for_an_encrypted_order(pool_client: TestClient) -> None:
     main = _main(pool_client, "/docs/pool")
-    [pointer] = [p for p in main.find_all("p") if _words(p).startswith("Want each request")]
-    assert _words(pointer) == (
-        "Want each request encrypted on your own machine? See Encrypted Pool orders."
-    )
+    [pointer] = [p for p in main.find_all("p") if _words(p).startswith("Want your batch")]
+    assert _words(pointer) == "Want your batch end-to-end encrypted? See Encrypted Pool orders."
     assert pointer.find("a", href="#sealed-pool") is not None
     assert _words(pointer.find_parent("section").find("h2")) == "What Pool is"
 
