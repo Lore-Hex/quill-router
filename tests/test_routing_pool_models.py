@@ -239,6 +239,12 @@ def test_auto_routes_and_advertises_its_order(floor: str | None) -> None:
     assert advertised["trustedrouter"]["auto_candidates"][:2] == expected
 
 
+def test_auto_falls_back_across_labs() -> None:
+    """One lab's outage or retirement leaves the others. Checked here and not
+    against production, where a change of the list showed only after its deploy."""
+    assert len({model.split("/")[0] for model in DEFAULT_AUTO_MODEL_ORDER}) >= 5
+
+
 AUTO_MAX_COMPLETION_MICRODOLLARS_PER_MILLION = 5_000_000
 
 
