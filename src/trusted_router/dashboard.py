@@ -7541,7 +7541,10 @@ LLMS_CHECK_A_KEY = (
     "key is missing or invalid. Do not validate a key with GET /v1/models: the catalog "
     "is public and returns 200 whatever key is sent. On api.trustedrouter.com, GET /v1/models/{id}, "
     "/v1/models/count, /v1/endpoints and /v1/providers need a key and answer 401 "
-    '"Invalid API key" when none is sent.'
+    '"Invalid API key" when none is sent.\n'
+    "- Disable an exposed key: POST https://trustedrouter.com/v1/key/disable with that "
+    "key as the bearer token, no body or query parameters. Only that key is disabled. "
+    "Never use this operation to check whether a key works."
 )
 
 # Same boundary as /who-can-see-your-data: the gateway sees plaintext inside the
