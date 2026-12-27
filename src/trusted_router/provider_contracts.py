@@ -200,11 +200,17 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         ("fireworks", "z-ai/glm-5.3-spot"),
         # NVIDIA publishes no price for its hosted models, so the price reader
         # books a $2 / $10 per million placeholder. Every request reserves
-        # credit at its dearest candidate's price: for each output token this
-        # route alone raised the reservation about tenfold for GLM 5.3 Flash
-        # and threefold for trustedrouter/auto. Held on December 27, 2026;
-        # dozens of priced hosts serve the model. To lift: a real price.
+        # credit at its dearest candidate's price, and the other hosts of
+        # these models ask under $1 per million output tokens, so NVIDIA's
+        # route alone raised the reservation at least tenfold (threefold for
+        # trustedrouter/auto, through GLM 5.3 Flash). Held on December 27,
+        # 2026. To lift: a real price. The models that only NVIDIA hosts here
+        # stay on sale.
         ("nvidia-nim", "z-ai/glm-5.3-flash"),
+        ("nvidia-nim", "qwen/qwen4-35b-a3b"),
+        ("nvidia-nim", "thinkingmachines/inkling-2-mini"),
+        ("nvidia-nim", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+        ("nvidia-nim", "nvidia/nemotron-3.5-lightning-30b-a3b"),
         # QUILL-ROUTER-PD: Atlas still lists this ID but rejects minimal JSON
         # and streaming chat with HTTP 400, even without temperature. Require
         # both canaries on this exact ID before restoring it. Other hosts and

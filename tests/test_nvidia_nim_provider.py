@@ -16,6 +16,7 @@ from trusted_router.catalog_data import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
     PROVIDERS,
 )
+from trusted_router.provider_contracts import provider_model_operator_held
 from trusted_router.provider_lifecycle import provider_model_retired
 
 LLM_REFERENCE_HTML = """
@@ -493,6 +494,10 @@ def test_routable_nvidia_manifest_rows_create_prepaid_endpoints() -> None:
         if provider_model_retired("nvidia-nim", row["id"], row["upstream_id"]):
             # A lifecycle retirement removes the route while the row stays
             # in the manifest with its retirement_at annotation.
+            assert f"{row['id']}@nvidia-nim/prepaid" not in built
+            continue
+        if provider_model_operator_held("nvidia-nim", row["id"], row["upstream_id"]):
+            # Held for its placeholder price: priced hosts sell the model.
             assert f"{row['id']}@nvidia-nim/prepaid" not in built
             continue
         endpoints = [
