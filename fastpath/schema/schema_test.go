@@ -62,7 +62,7 @@ func TestStatementsAreTheFastPathsTablesAndIndexes(t *testing.T) {
 	want := "tr_credit_balance tr_key_limit tr_reservation tr_reservation_by_expiry tr_reservation_by_idemp " +
 		"tr_reservation_by_authorization tr_gateway_authorization tr_gateway_authorization_by_lease " +
 		"tr_gateway_authorization_by_zero_reap tr_gateway_authorization_by_mark tr_generation " +
-		"tr_settle_outbox tr_operational_analytics_outbox tr_analytics_outbox " +
+		"tr_generation_by_end tr_settle_outbox tr_operational_analytics_outbox tr_analytics_outbox " +
 		"tr_entities tr_lease tr_lease_by_state tr_lease_by_owner tr_lease_by_id tr_lease_by_retirement " +
 		"tr_lease.admit_floor tr_lease.granted_at tr_lease.granted_at.default " +
 		"tr_lease_donor tr_lease_hold " +
@@ -312,18 +312,35 @@ func TestGatewayAuthorizationIsProductions(t *testing.T) {
 	}
 }
 
-// TestGenerationIsProductions holds fastpath.sql's tr_generation to the table
-// scripts/deploy/migrate_generation_records.sh makes (without its row deletion
-// policy), up to whitespace, and checks no deploy script adds a column to it.
+// TestGenerationIsProductions holds fastpath.sql's tr_generation and its index
+// by end to what scripts/deploy/migrate_generation_records.sh makes (without
+// the row deletion policy), up to whitespace, checks that every column the
+// script adds to tr_generation is in fastpath.sql's table, checks no other
+// deploy script adds a column to it, and checks the script waits until the
+// index is read-write.
 func TestGenerationIsProductions(t *testing.T) {
+	const scriptName = "migrate_generation_records.sh"
+	script := deployScript(t, scriptName)
 	made := regexp.MustCompile(`(?s)"(CREATE TABLE tr_generation \(.*?\) PRIMARY KEY \(generation_id\)),\s*ROW DELETION POLICY`).
-		FindAllSubmatch(deployScript(t, "migrate_generation_records.sh"), -1)
+		FindAllSubmatch(script, -1)
 	if len(made) != 1 {
 		t.Fatalf("the script makes tr_generation %d times", len(made))
 	}
 	want := words(string(made[0][1]))
-	if got := ourStatement(t, "CREATE TABLE tr_generation "); got != want {
-		t.Fatalf("fastpath.sql's tr_generation:\n%s\nproduction's:\n%s", got, want)
+	ours := ourStatement(t, "CREATE TABLE tr_generation ")
+	if ours != want {
+		t.Fatalf("fastpath.sql's tr_generation:\n%s\nproduction's:\n%s", ours, want)
+	}
+	added := regexp.MustCompile(`(?m)"ALTER TABLE tr_generation ADD COLUMN (\w+) ([^"\n]+)"`).
+		FindAllSubmatch(script, -1)
+	if len(added) == 0 {
+		t.Fatal("the script adds no column to tr_generation: the pattern no longer matches it")
+	}
+	for _, m := range added {
+		col := string(m[1]) + " " + words(string(m[2]))
+		if !strings.Contains(ours, col) {
+			t.Errorf("production adds %q to tr_generation, and fastpath.sql lacks it", col)
+		}
 	}
 	scripts, err := filepath.Glob(filepath.Join("..", "..", "scripts", "deploy", "*.sh"))
 	if err != nil || len(scripts) == 0 {
@@ -332,9 +349,25 @@ func TestGenerationIsProductions(t *testing.T) {
 	adds := regexp.MustCompile(`(?im)^.*(ensure_column|add\s+column).*\btr_generation\b.*$|` +
 		`^.*\btr_generation\b.*(ensure_column|add\s+column).*$`)
 	for _, path := range scripts {
-		if found := adds.FindAll(deployScript(t, filepath.Base(path)), -1); len(found) > 0 {
+		found := adds.FindAll(deployScript(t, filepath.Base(path)), -1)
+		if filepath.Base(path) == scriptName && len(found) == len(added) {
+			continue
+		}
+		if len(found) > 0 {
 			t.Errorf("%s adds a column to tr_generation the test does not read: %q", path, found)
 		}
+	}
+	madeIndex := regexp.MustCompile(`(?s)"(CREATE INDEX tr_generation_by_end\s.*?)"`).
+		FindAllSubmatch(script, -1)
+	if len(madeIndex) != 1 {
+		t.Fatalf("the script makes tr_generation_by_end %d times", len(madeIndex))
+	}
+	wantIndex := words(string(madeIndex[0][1]))
+	if got := ourStatement(t, "CREATE INDEX tr_generation_by_end "); got != wantIndex {
+		t.Errorf("fastpath.sql's tr_generation_by_end:\n%s\nproduction's:\n%s", got, wantIndex)
+	}
+	if wait := []byte("\n  wait_index_read_write tr_generation_by_end\n"); bytes.Count(script, wait) != 1 {
+		t.Errorf("the script does not wait once for tr_generation_by_end, after making it or finding it")
 	}
 }
 

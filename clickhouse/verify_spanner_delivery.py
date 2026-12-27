@@ -28,6 +28,34 @@ from trusted_router.storage_models import Generation
 PROJECT = "quill-cloud-proxy"
 SPANNER_INSTANCE = "trusted-router-nam6"
 SPANNER_DATABASE = "trusted-router"
+# Must match tr_generation.end_shard in scripts/deploy/migrate_generation_records.sh.
+END_SHARDS = 16
+_END_INDEX = "tr_generation_by_end"
+
+
+def _fetch_sql() -> str:
+    arms = " UNION ALL ".join(
+        "(SELECT generation_id, terminal_at "  # noqa: S608 - constant index and shard literal
+        f"FROM tr_generation@{{FORCE_INDEX={_END_INDEX}}} "
+        f"WHERE end_shard = {shard} AND terminal_at >= @start AND terminal_at < @end "
+        "ORDER BY terminal_at DESC, generation_id LIMIT @limit)"
+        for shard in range(END_SHARDS)
+    )
+    return (
+        f"WITH shards AS ({arms}), "  # noqa: S608 - built from fixed shard range
+        "recent AS ("
+        "SELECT generation_id, terminal_at FROM shards "
+        "ORDER BY terminal_at DESC, generation_id LIMIT @limit"
+        ") "
+        "SELECT g.payload "
+        "FROM recent "
+        "JOIN@{JOIN_METHOD=APPLY_JOIN, FORCE_JOIN_ORDER=TRUE} tr_generation AS g "
+        "ON g.generation_id = recent.generation_id "
+        "ORDER BY recent.terminal_at DESC, recent.generation_id"
+    )
+
+
+_FETCH_SQL = _fetch_sql()
 
 
 class GenerationSource(Protocol):
@@ -59,6 +87,15 @@ class SpannerGenerationSource:
         )
         self._pt = param_types
 
+    @classmethod
+    def from_database(cls, database: Any) -> SpannerGenerationSource:
+        from google.cloud.spanner_v1 import param_types
+
+        source = cls.__new__(cls)
+        source._database = database
+        source._pt = param_types
+        return source
+
     def fetch(
         self,
         *,
@@ -68,10 +105,7 @@ class SpannerGenerationSource:
     ) -> list[Generation]:
         with self._database.snapshot() as snapshot:
             rows = snapshot.execute_sql(
-                "SELECT payload FROM "
-                "tr_generation@{FORCE_INDEX=tr_generation_by_terminal_at} "
-                "WHERE terminal_at >= @start AND terminal_at < @end "
-                "ORDER BY terminal_at DESC LIMIT @limit",
+                _FETCH_SQL,
                 params={"start": start, "end": end, "limit": limit},
                 param_types={
                     "start": self._pt.TIMESTAMP,

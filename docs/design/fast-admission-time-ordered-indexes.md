@@ -1,8 +1,12 @@
 # The indexes that are ordered by time
 
-Status: a design note. Nothing of it is built, and today's load needs none of it.
-Each change below is one to production's schema and is asked for by itself. The
-limit is described in `fast-admission-load-20000.md`, section 2.
+Status: the first index is under way. Steps 1 and 2 of section 4 are in the code:
+`scripts/deploy/migrate_generation_records.sh` makes `tr_generation_by_end` and waits
+for it, and `clickhouse/verify_spanner_delivery.py` reads it. Steps 3 and 4 are not
+done, so `tr_generation_by_terminal_at` is still written. The others are not built,
+and today's load needs none of them. Each change below is one to production's schema
+and is asked for by itself. The limit is described in `fast-admission-load-20000.md`,
+section 2.
 
 ## 1. The limit
 
@@ -77,10 +81,12 @@ means another index, made in the same way.
 
 ## 3. Each index
 
-**1. `tr_generation_by_terminal_at`** becomes `(end_shard, terminal_at DESC)` with
-nothing stored. The delivery check takes its 5,000 rows' payloads from the table,
-by key, twice an hour. This is the change that saves most: each generation then
-writes its payload once and not twice, today as well as at a high rate.
+**1. `tr_generation_by_terminal_at`** becomes `tr_generation_by_end` on
+`(end_shard, terminal_at DESC)` with nothing stored. The delivery check takes
+its 5,000 rows' payloads from the table, by key, twice an hour. This is the
+change that saves most: each generation then writes its payload once and not
+twice, today as well as at a high rate. It does so from step 4 on, once every
+ClickHouse node's delivery check reads the new index.
 
 **2. `tr_reservation_by_expiry`** becomes an index of open reservations alone, by
 shard and expiry, with both columns empty once the row is settled, and null
