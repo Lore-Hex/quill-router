@@ -3408,6 +3408,15 @@ def test_heartbeat_size_no_least_checks_completeness_and_errors_with_quiet_route
     f_diff, _ = _judge(with_diff, "heartbeat", START, end, served, size=True, no_least=True)
     assert f_diff["whole"] and not f_diff["counts"] and f_diff["wrong"] == {"differs": 1}
 
+    # One that no rule judged is no fault, but the line that says whose it was is
+    # to be there, with its number.
+    unjudged = [*busy, *quiet_router("b2", extra={"no_verdict": 2}), _apart(1, "no_verdict", "gwa-1", process="b2")]
+    said, who = _judge([*unjudged, _apart(2, "no_verdict", "gwa-2", process="b2")], "heartbeat", START, end, served, size=True, no_least=True)
+    assert said["whole"] and said["counts"] and said["ends"]["no_verdict"] == 2 and who == ["gwa-1", "gwa-2"]
+    unsaid, _ = _judge(unjudged, "heartbeat", START, end, served, size=True, no_least=True)
+    assert not unsaid["whole"] and not unsaid["counts"]
+    assert unsaid["first_of_them"] == ["process b2 has no line of its no_verdict number 2"]
+
     # A reporting gap (> 10m) on a quiet router fails.
     with_gap = [*busy, *quiet_router("b2", gap_start=START + HOUR)]
     f_gap, _ = _judge(with_gap, "heartbeat", START, end, served, size=True, no_least=True)

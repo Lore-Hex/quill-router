@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -16,6 +17,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+
+from tests.test_fastpath_lists import env_vars_of
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNBOOK = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
@@ -27,6 +30,7 @@ comparison_day = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = comparison_day
 _spec.loader.exec_module(comparison_day)
 
+BASH = shutil.which("bash") or "/bin/bash"
 NODES = ("tr-fastpath-19", "tr-fastpath-20")
 
 
@@ -46,11 +50,40 @@ def _value(words: list[str], flag: str) -> str:
     return apart[apart.index(flag) + 1]
 
 
+def _reads_of(section: str, *names: str) -> list[list[str]]:
+    """A section's python3 commands that have these words. A shell runs each of
+    its blocks as an operator's does, under no option that the block does not
+    set, with stand-ins that tell what they were given, and has no other program:
+    a line that lost its end is an error there. A block in which any one of its
+    commands fails, fails."""
+    commands = []
+    for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, flags=re.M | re.S):
+        def run(fails: str, block: str = block) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+            stand_ins = """exec 3>&1 >/dev/null
+                python3() { printf '%s\\0' "$#" "$@" >&3; [[ "$*" != "$FAILS" ]] || return 3; }
+                gcloud() { :; }
+                """
+            done = subprocess.run(  # noqa: S603
+                [BASH, "-c", stand_ins + block], capture_output=True, text=True, check=False,
+                env={"PATH": "/nonexistent", "FAILS": fails})
+            said, given = done.stdout.split("\0")[:-1], []
+            while said:
+                count = int(said.pop(0))
+                given.append(said[:count])
+                del said[:count]
+            return done, given
+
+        done, given = run("none of them")
+        assert done.returncode == 0 and not done.stderr, (block, done.stderr)
+        for words in given:
+            assert run(" ".join(words))[0].returncode != 0, (block, words)
+        commands += [["python3", *words] for words in given]
+    return [words for words in commands if set(names) <= set(_apart(words))]
+
+
 def _words() -> list[str]:
     """The command that reads a size, as it is written."""
-    blocks = re.findall(r"^ *```bash\n(.*?)^ *```$", SECTION, flags=re.M | re.S)
-    commands = [shlex.split(block.replace("\\\n", " ")) for block in blocks if "comparison_day.py" in block]
-    [words] = [words for words in commands if {"--of", "settle", "--size"} <= set(_apart(words))]
+    [words] = _reads_of(SECTION, "--of", "settle", "--size")
     return words
 
 
@@ -77,20 +110,25 @@ ROUTERS = {at.partition("/")[2]: revision for at, revision in SERVES.items() if 
 
 
 def _look_at_the_routers(
-    tmp_path: Path, env: str, *, elsewhere: dict[str, str] | None = None, fails: str = "", block: str = "",
+    tmp_path: Path, env: str, *, elsewhere: dict[str, str] | None = None, fails: str = "", block: str = "", split: str = "",
 ) -> subprocess.CompletedProcess[str]:
     """Run the look with a gcloud that answers the ten reads of SERVES, whole, as
     the real one would, and no other: a command, what it is of, and each flag
     once, wherever it stands, with its value after a `=` or as the next word. Two
     words that the shell gives as one are one word here, and no such read. Each
     revision has the settings `env`, or those that `elsewhere` has for its place.
+    Before the one that serves stands one that a tag alone leads to; at the place
+    `split` that one has half of the traffic, and the same settings.
     A read whose words have `fails` in them exits 1 after its answer."""
     answers = {}
     for at, revision in SERVES.items():
         service, _, region = at.partition("/")
+        before = {"revisionName": f"{service}-00001-old", "tag": "staged-drain"}
+        traffic = [{**before, "percent": 50}, {"revisionName": revision, "percent": 50}] if at == split else [
+            before, {"revisionName": revision, "percent": 100}]
         for of, name, said in (
-            ("services", service, json.dumps({"status": {"traffic": [{"revisionName": revision, "percent": 100}]}})),
-            ("revisions", revision, (elsewhere or {}).get(at, env)),
+            ("services", service, json.dumps({"status": {"traffic": traffic}})),
+            *(("revisions", one, (elsewhere or {}).get(at, env)) for one in (revision, f"{service}-00001-old")),
         ):
             answers["run", of, "describe", name, "--format=json", "--project=quill-cloud-proxy", f"--region={region}"] = said
     (tmp_path / "gcloud.py").write_text(f"""import sys
@@ -193,6 +231,13 @@ def test_a_stop_is_seen_by_the_same_look(tmp_path: Path) -> None:
     assert f"prints `{shown}` of each" in " ".join(SECTION.split("**To stop**", 1)[1].split())
 
 
+@pytest.mark.parametrize("region", ROUTERS)
+def test_the_look_at_the_routers_fails_while_two_revisions_serve(tmp_path: Path, region: str) -> None:
+    """One of the two may still publish what the other has stopped."""
+    done = _look_at_the_routers(tmp_path, _env_of(TR_FASTPATH_EDGE_SETTLES="true"), split=f"trusted-router/{region}")
+    assert done.returncode != 0 and f"{region} " not in done.stdout
+
+
 @pytest.mark.parametrize("fails", ["run services describe", "run revisions describe", "--region=southamerica-east1"])
 def test_the_look_at_the_routers_fails_when_a_read_does(tmp_path: Path, fails: str) -> None:
     """Whatever was printed before it did: a whole line is no sign of a whole read."""
@@ -214,6 +259,8 @@ def test_the_lists_that_the_looks_for_an_instance_left_need_are_of_whole_reads(
         assert (done.returncode == 0) is (not fails), done
         if not fails:
             assert done.stdout.splitlines() == [f"{at} {SERVES[at]} ['{'false' if at == odd else 'true'}']" for at in read]
+            # Nor is a list whole that has one of two revisions that serve.
+            assert _look_at_the_routers(tmp_path, _env_of(**{name: "true"}), split=odd, block=block).returncode != 0
 
 
 def _settles(at: int, process: str, instance: str, *, held: int = 0, **totals: int) -> str:
@@ -362,8 +409,9 @@ def test_the_stop_names_both_files_that_have_the_size() -> None:
     back = " ".join(RUNBOOK.split("To stop routing settles through the edge at any point:", 1)[1].split("\n2. ", 1)[0].split())
     for text in (said, back):
         assert "`scripts/deploy/rollout.sh`" in text and "`tests/test_fastpath_lists.py`" in text
-    for name in ("scripts/deploy/rollout.sh", "tests/test_fastpath_lists.py"):
-        assert "TR_FASTPATH_EDGE_SETTLE_PERCENT" in (ROOT / name).read_text(encoding="utf-8")
+    name = "TR_FASTPATH_EDGE_SETTLE_PERCENT"
+    assert name in dict(env_vars_of((ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8")))
+    assert name in (ROOT / "tests/test_fastpath_lists.py").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(("flag", "refused"), [("--day-end", True), ("--size-end", False)])

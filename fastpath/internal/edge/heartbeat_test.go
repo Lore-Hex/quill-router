@@ -10158,6 +10158,70 @@ func (c checkedGo) words(t *testing.T, file *ast.File, expr ast.Expr) []word {
 	return from(expr)
 }
 
+// madeBeforeEachBareReturn refuses a bare return that some way through fn comes
+// to with nothing yet given to its named result, which is then empty.
+func (c checkedGo) madeBeforeEachBareReturn(t *testing.T, fn *ast.FuncDecl, result *ast.Ident) {
+	t.Helper()
+	// Each gives whether the result is made at its end, or its end is not come to.
+	var all func(list []ast.Stmt, made bool) bool
+	var one func(stmt ast.Stmt, made bool) bool
+	clauses := func(body *ast.BlockStmt, made, always bool) bool {
+		each := true
+		for _, clause := range body.List {
+			switch x := clause.(type) {
+			case *ast.CaseClause:
+				always = always || x.List == nil
+				each = all(x.Body, made) && each
+			case *ast.CommClause:
+				each = all(x.Body, made) && each
+			}
+		}
+		return made || always && each
+	}
+	one = func(stmt ast.Stmt, made bool) bool {
+		switch x := stmt.(type) {
+		case *ast.AssignStmt:
+			return made || slices.ContainsFunc(x.Lhs, func(name ast.Expr) bool {
+				id, ok := name.(*ast.Ident)
+				return ok && c.info.ObjectOf(id) == c.info.ObjectOf(result)
+			})
+		case *ast.ReturnStmt:
+			if len(x.Results) == 0 && !made {
+				t.Errorf("a bare return comes before anything is given to %s", result.Name)
+			}
+			return true
+		case *ast.BlockStmt:
+			return all(x.List, made)
+		case *ast.LabeledStmt:
+			return one(x.Stmt, made)
+		case *ast.IfStmt:
+			then, otherwise := all(x.Body.List, made), made
+			if x.Else != nil {
+				otherwise = one(x.Else, made)
+			}
+			return then && otherwise
+		case *ast.SwitchStmt:
+			return clauses(x.Body, made, false)
+		case *ast.TypeSwitchStmt:
+			return clauses(x.Body, made, false)
+		case *ast.SelectStmt:
+			return clauses(x.Body, made, true)
+		case *ast.ForStmt:
+			all(x.Body.List, made)
+		case *ast.RangeStmt:
+			all(x.Body.List, made)
+		}
+		return made
+	}
+	all = func(list []ast.Stmt, made bool) bool {
+		for _, stmt := range list {
+			made = one(stmt, made)
+		}
+		return made
+	}
+	all(fn.Body.List, false)
+}
+
 func isCallOf(call *ast.CallExpr, method string) bool {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	return ok && sel.Sel.Name == method
@@ -10946,6 +11010,7 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				t.Fatalf("answer gives %v, not five that have names", names)
 			}
 			record(names[3])
+			edge.madeBeforeEachBareReturn(t, fn, names[3])
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.FuncLit:
@@ -10979,6 +11044,8 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 						}
 					case w.text != "":
 						ends[w.text] = true
+					default:
+						t.Error("an end can be of no word")
 					}
 				}
 			}

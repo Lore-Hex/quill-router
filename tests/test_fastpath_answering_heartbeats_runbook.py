@@ -8,7 +8,6 @@ import inspect
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -27,13 +26,14 @@ from tests.test_fastpath_answering_settles_runbook import (
     _env_of,
     _iso,
     _look_at_the_routers,
+    _reads_of,
     _value,
     comparison_day,
 )
+from tests.test_fastpath_lists import env_vars_of
 from trusted_router.config import Settings
 from trusted_router.services import edge_policy_publisher
 
-BASH = shutil.which("bash") or "/bin/bash"
 SECTION = RUNBOOK.split("\n## Answering heartbeats\n", 1)[1].split("\n## ", 1)[0]
 SETTLES = RUNBOOK.split("\n## Answering settles\n", 1)[1].split("\n## ", 1)[0]
 TEXT = " ".join(SECTION.split())
@@ -44,39 +44,8 @@ def _block(starts: str) -> str:
     return str(found)
 
 
-def _reads_of(*names: str) -> list[list[str]]:
-    """The section's python3 commands that have these words. A shell runs
-    each of its blocks as an operator's does, under no option that the block does
-    not set, with stand-ins that tell what they were given, and has no other
-    program: a line that lost its end is an error there. A block in which any one
-    of its commands fails, fails."""
-    commands = []
-    for block in re.findall(r"^ *```bash\n(.*?)^ *```$", SECTION, flags=re.M | re.S):
-        def run(fails: str, block: str = block) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
-            stand_ins = """exec 3>&1 >/dev/null
-                python3() { printf '%s\\0' "$#" "$@" >&3; [[ "$*" != "$FAILS" ]] || return 3; }
-                gcloud() { :; }
-                """
-            done = subprocess.run(  # noqa: S603
-                [BASH, "-c", stand_ins + block], capture_output=True, text=True, check=False,
-                env={"PATH": "/nonexistent", "FAILS": fails})
-            said, given = done.stdout.split("\0")[:-1], []
-            while said:
-                count = int(said.pop(0))
-                given.append(said[:count])
-                del said[:count]
-            return done, given
-
-        done, given = run("none of them")
-        assert done.returncode == 0 and not done.stderr, (block, done.stderr)
-        for words in given:
-            assert run(" ".join(words))[0].returncode != 0, (block, words)
-        commands += [["python3", *words] for words in given]
-    return [words for words in commands if set(names) <= set(_apart(words))]
-
-
 def _read_of(*names: str) -> list[str]:
-    [found] = _reads_of(*names)
+    [found] = _reads_of(SECTION, *names)
     return found
 
 
@@ -188,6 +157,14 @@ def test_a_stop_is_seen_by_the_same_look(tmp_path: Path, monkeypatch: pytest.Mon
     assert edge_policy_publisher.edge_heartbeats(settings) == {"fastpath_edge_heartbeats": {}}
 
 
+@pytest.mark.parametrize("region", ROUTERS)
+def test_the_look_at_the_routers_fails_while_two_revisions_serve(tmp_path: Path, region: str) -> None:
+    """One of the two may still publish what the other has stopped."""
+    done = _look_at_the_routers(
+        tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true"), split=f"trusted-router/{region}", block=_block("TR_READ_ONLY"))
+    assert done.returncode != 0 and f"{region} " not in done.stdout
+
+
 @pytest.mark.parametrize("fails", ["run services describe", "run revisions describe", "--region=southamerica-east1"])
 def test_the_look_at_the_routers_fails_when_a_read_does(tmp_path: Path, fails: str) -> None:
     env = _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true")
@@ -296,7 +273,7 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
     size's window, passing when most routers saw no heartbeat and failing on
     any Python failed, differs, or unexplained forced stop."""
     assert "not read again" not in TEXT
-    words, *parts = _reads_of("heartbeat", "--size", "--no-least")
+    words, *parts = _reads_of(SECTION, "heartbeat", "--size", "--no-least")
     for one in (words, *parts):
         assert one[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
     start, end = (comparison_day.milliseconds(_value(words, flag)) for flag in ("--start", "--end"))
@@ -382,8 +359,9 @@ def test_the_stop_names_both_files_that_have_the_size() -> None:
     assert (name, value) == ("TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", "0")
     said = TEXT.split("**To stop**", 1)[1]
     assert "`scripts/deploy/rollout.sh`" in said and "`tests/test_fastpath_lists.py`" in said
-    for path in ("scripts/deploy/rollout.sh", "tests/test_fastpath_lists.py"):
-        assert name in (ROOT / path).read_text(encoding="utf-8")
+    # The one gives a router the switch that the size goes with, and the other holds what it gives.
+    assert ("TR_FASTPATH_EDGE_HEARTBEATS", "true") in env_vars_of((ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8"))
+    assert name in (ROOT / "tests/test_fastpath_lists.py").read_text(encoding="utf-8")
 
 
 def test_what_the_section_points_to_is_there() -> None:
