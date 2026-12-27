@@ -532,6 +532,8 @@ func buildPublicAnswerVectors() answerVectorFile {
 	}
 	addRawTerm("terminal_unpublished_false", jsonObj{{"Status", `"failed"`}, {"Unpublished", "false"}}.bytes(),
 		false, true, &TerminalAnswer{Status: Failed}, "Unpublished false is Unpublished left out.")
+	addRawTerm("terminal_won_unpublished_false", jsonObj{{"Status", `"won"`}, {"Kind", `"settle"`}, {"Charge", "55"}, {"Unpublished", "false"}}.bytes(),
+		false, true, &TerminalAnswer{Status: Won, Kind: "settle", Charge: 55}, "Unpublished false is Unpublished left out, of any answer.")
 	addRawTerm("terminal_reject_non_reap_with_seq", jsonObj{{"Status", `"won"`}, {"Kind", `"settle"`}, {"Charge", "55"}, {"SnapshotSeq", "1"}}.bytes(), false, false, nil, "Non-reap TerminalAnswer carrying SnapshotSeq is rejected.")
 	addRawTerm("terminal_reject_snapshot_extra_key", termWonBase.set("Snapshot", string(snap31.add("extra", "1").bytes())).bytes(), false, false, nil, "Extra key inside Snapshot object is rejected.")
 	addRawTerm("terminal_reject_snapshot_missing_key", termWonBase.set("Snapshot", string(snap31.del("charge").bytes())).bytes(), false, false, nil, "Missing key inside Snapshot object is rejected.")

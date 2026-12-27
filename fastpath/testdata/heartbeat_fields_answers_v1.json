@@ -2676,6 +2676,25 @@
       "reason": "Unpublished false is Unpublished left out."
     },
     {
+      "name": "terminal_won_unpublished_false",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Unpublished\":false}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "settle",
+        "charge": 55,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Unpublished false is Unpublished left out, of any answer."
+    },
+    {
       "name": "terminal_reject_non_reap_with_seq",
       "type": "TerminalAnswer",
       "source": "raw",

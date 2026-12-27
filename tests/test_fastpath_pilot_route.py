@@ -227,10 +227,14 @@ def test_turning_the_pilot_off_keeps_replay_protection_for_leased_keys(door: _Do
         (_pilot(fastpath_pilot_regions="us-central1,us-east4", fastpath_cells="us-east4=10.150.0.0/20"), {}, True),
         # No region has both.
         (_pilot(fastpath_pilot_regions="us-central1", fastpath_cells="us-east4=10.150.0.0/20"), {}, True),
+        # The primary region is on trial, and this control plane is another's.
+        (_pilot(serving_region="us-east4", primary_region="us-central1"), {}, True),
+        (_pilot(serving_region="us-east4", primary_region="us-central1",
+                fastpath_cells="us-central1=10.128.0.0/20,us-east4=10.150.0.0/20"), {}, True),
         (_pilot(), {"stream": True}, True),
         (_pilot(), {}, False),
     ],
-    ids=["disabled", "workspace", "region", "no_cell", "no_region", "stream", "no_boot"],
+    ids=["disabled", "workspace", "region", "no_cell", "no_region", "not_primary", "not_primary_with_cells", "stream", "no_boot"],
 )
 def test_a_request_outside_the_cohort_reserves_as_today(
     door: _Door, settings: Settings, body_overrides: dict[str, Any], request_boot: bool,

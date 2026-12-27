@@ -58,7 +58,7 @@ def test_a_cell_of_a_region_outside_the_pilot_admits_nothing() -> None:
     "us-central1=10.128.0.0/33", "us-central1=10.128.0.0/020", "us-central1=10.128.0.0/255.255.240.0",
     "us-central1=10.128.0.0/0.0.15.255", f"{HERE}\n", "us-central1=.........", "us-central1=fd00::/64", "us-central1=0.0.0.0/0", "US=10.128.0.0/20",
     "us-central1=10.128.0.0/20=1", f"{HERE},us-central1=10.150.0.0/20", f"{HERE},us-east4=10.128.8.0/24",
-    f"{HERE};{THERE}",
+    f"us-east4=10.128.8.0/24,{HERE}", f"{HERE};{THERE}",
 ])
 def test_a_list_that_does_not_tell_its_cells_is_refused(cells: str) -> None:
     with pytest.raises(ValueError, match="fast path cell"):
@@ -71,8 +71,9 @@ def test_a_pilot_in_two_regions_needs_the_list() -> None:
     _settings(**both)
     _settings(**both, fastpath_pilot_enabled=True, fastpath_cells=HERE)
     _settings(fastpath_pilot_regions="us-east4", fastpath_pilot_enabled=True)
-    with pytest.raises(ValueError, match="several regions requires fastpath_cells"):
-        _settings(**both, fastpath_pilot_enabled=True)
+    for none in ("", " ", ",", " , "):
+        with pytest.raises(ValueError, match="several regions requires fastpath_cells"):
+            _settings(**both, fastpath_pilot_enabled=True, fastpath_cells=none)
 
 
 @pytest.mark.parametrize(("cells", "region", "doors"), [
