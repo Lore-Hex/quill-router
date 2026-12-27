@@ -107,6 +107,9 @@ const scenarios = () => {
     await page.goto("/?show=skyline");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Every AI model. Secure by design.");
     await expect(page.locator("#top .hero .button-primary")).toHaveText("Start building");
+    // Phones get a shorter line under the headline.
+    await expect(page.locator("#top .sky-phone")).toBeVisible({ visible: isMobile });
+    await expect(page.locator("#top .sky-wide")).toBeVisible({ visible: !isMobile });
     await expect.poll(() => page.evaluate(() => window.__skyline?.running)).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: testInfo.outputPath("skyline.png") });
