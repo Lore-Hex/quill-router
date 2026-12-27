@@ -213,6 +213,36 @@ def normalized_statement(text: str) -> str:
     return " ".join(text.split())
 
 
+_SQL = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`|\w+|[^\w\s]""")
+_SQL_WORDS = frozenset(
+    "ARRAY AS BOOL BYTES CASE DATE DEFAULT ELSE END FALSE FLOAT32 FLOAT64 HIDDEN INT64 INTERVAL IS JSON MAX NOT NULL NUMERIC OPTIONS "
+    "STORED STRING STRUCT THEN TIMESTAMP TRUE WHEN AND OR IN DAY HOUR MINUTE SECOND".split())
+
+
+def sql_words(text: str) -> tuple[str, ...]:
+    """A statement's words, however it is laid out: GoogleSQL's own and a function's
+    in one letter case, a name and what stands in quotes as written."""
+    found = [(match[0], text[match.end():].lstrip()[:1]) for match in _SQL.finditer(text)]
+    return tuple(word.upper() if word.upper() in _SQL_WORDS or after == "(" else word for word, after in found)
+
+
+def spaced(text: str) -> str:
+    """On one line, with what stands in quotes as written."""
+    return re.sub(r"""('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|\s+""", lambda match: match[1] or " ", text).strip()
+
+
+def column_words(create: str, column: str) -> tuple[str, ...] | None:
+    """What a CREATE TABLE says of a column, or None if it has no such."""
+    words, depth, begun = sql_words(create), 0, None
+    for at, word in enumerate(words):
+        if begun is not None and depth == 1 and word in ",)":
+            return words[begun:at]
+        if begun is None and depth == 1 and word == column and words[at - 1] in "(,":
+            begun = at + 1
+        depth += (word == "(") - (word == ")")
+    return None
+
+
 def ddl_dispatch_arguments(source: str, path: Path, physical_lines: list[int], root: Path,
                            *, reviewed_library: bool = False) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     """Discover dispatchers from sinks, then account for every call by span.
@@ -694,6 +724,13 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
     commit_columns: set[tuple[str, str]] = set()
     retired_indexes: set[str] = set()
     views: list[str] = []
+
+    def add_column(table: str, column: str, definition: str, where: str) -> None:
+        definition = spaced(definition)
+        before = additions.setdefault((table, column), definition)
+        assert sql_words(before) == sql_words(definition), (
+            f"{where}: conflicting additions of {table}.{column}: {before!r} and {definition!r}")
+
     for path in sources:
         assert_ddl_carriers_consumed(path, None, root)
         source, physical_lines = shell_source(path)
@@ -711,6 +748,11 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
         # infra.sh also bootstraps IAM; ensure_project_role emits no SQL.
         unknown = set(calls) - {"ensure_column", "ensure_policy", "ensure_commit_ts_col", "ensure_project_role"}
         assert not unknown, f"Unknown schema helper in {path}: {sorted(unknown)}; extend the parser"
+        # One within a line (after `then`, `&&` or `run`) is not read below.
+        shell_words = [token[0] for token in shell_tokens(source)]
+        for helper in ("ensure_column", "ensure_policy", "ensure_commit_ts_col"):
+            named = sum(pair[0] == helper and pair[1] != "(" for pair in zip(shell_words, [*shell_words[1:], ""], strict=True))
+            assert named == calls.count(helper), f"unparsed {helper} call in {path}: put it on a line of its own"
         commit_calls = re.findall(r"(?m)^\s*ensure_commit_ts_col\s+(\w+)\s+(\w+)\s*$", source)
         assert len(commit_calls) == calls.count("ensure_commit_ts_col"), f"unparsed commit timestamp call in {path}"
         if commit_calls:
@@ -720,7 +762,7 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
         variables = dict(re.findall(r"(?m)^([A-Z_]+)=([a-zA-Z_][a-zA-Z_0-9]*)$", source))
         for match in re.finditer(r'''(["'])(CREATE\s+(?:TABLE|(?:UNIQUE\s+)?(?:NULL_FILTERED\s+)?INDEX)\b.*?)\1''', source, re.I | re.S):
             consume(match)
-            ddl = " ".join(match[2].split())
+            ddl = spaced(match[2])
             ddl = re.sub(r"\$([A-Z_]+)", lambda variable, variables=variables: variables.get(variable[1], variable[0]), ddl)
             assert_no_shell_variables(ddl, location(match))
             if ddl.upper().startswith("CREATE TABLE"):
@@ -742,16 +784,16 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
                 assert helper, f"unknown ensure_column helper in {path}"
                 definition = helper[1]
             assert_no_shell_variables(definition, location(match))
-            additions[table, column] = " ".join(definition.split())
+            add_column(table, column, definition, location(match))
         for match in re.finditer(r'"ALTER TABLE (\w+) ADD COLUMN (\w+) ([^"]+)"', source):
             table, column, definition = match.groups()
             consume(match)
-            additions[table, column] = definition.replace(r"\$", "$")
+            add_column(table, column, definition.replace(r"\$", "$"), location(match))
         for match in re.finditer(r'"ALTER TABLE (\w+) ALTER COLUMN (\w+) SET DEFAULT ([^"]+)"', source):
             table, column, default_expr = match.groups()
             consume(match)
             assert_no_shell_variables(default_expr, location(match))
-            defaults[table, column] = " ".join(default_expr.split())
+            defaults[table, column] = spaced(default_expr)
         policy_calls = list(re.finditer(r'(?m)^\s*ensure_policy (\w+)\s*$', source))
         assert len(policy_calls) == calls.count("ensure_policy"), f"unparsed ensure_policy call in {path}"
         for match in policy_calls:
@@ -812,9 +854,13 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
     result = list(creates.values())
     for (table, column), definition in additions.items():
         assert table in creates, f"missing base table {table}"
-        # Fresh CREATE wins over additive nullable rolling-upgrade definitions.
-        if not re.search(rf"(?:\(|,)\s*{column}\s", creates[table]):
+        added, fresh = sql_words(definition), column_words(creates[table], column)
+        if fresh is None:
             result.append(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        # Fresh CREATE wins over additive nullable rolling-upgrade definitions, but
+        # not over a computed column's, which decides what a reader finds in it.
+        elif any(pair == ("AS", "(") for words in (added, fresh) for pair in zip(words, words[1:], strict=False)):
+            assert added == fresh, f"{table}.{column} is added as {definition!r}, and the fresh table has it otherwise"
     for (table, column), default_expr in defaults.items():
         assert table in creates, f"missing default table {table}"
         assert (table, column) in additions or re.search(rf"(?:\(|,)\s*{column}\s", creates[table]), (

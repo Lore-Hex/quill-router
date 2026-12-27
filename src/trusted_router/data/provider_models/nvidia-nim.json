@@ -2,7 +2,7 @@
   "provider": "nvidia-nim",
   "source": "https://integrate.api.nvidia.com/v1/models",
   "pricing_source": "https://docs.api.nvidia.com/nim/docs/run-anywhere",
-  "generated_at": "2026-12-27T22:46:42Z",
+  "generated_at": "2026-12-27T23:47:21Z",
   "model_count": 137,
   "models": [
     {
@@ -2205,8 +2205,8 @@
       "upstream_id": "z-ai/glm-5.3-flash",
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "routable": true,
-      "canary_failures": 1
+      "canary_failures": 2,
+      "routable": true
     },
     {
       "display_name": "z-ai/glm-5.3",
@@ -2290,9 +2290,10 @@
       "status": 1,
       "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
       "upstream_id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-      "routable": true,
       "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000
+      "output_token_price_per_m": 10000000,
+      "routable": true,
+      "canary_failures": 1
     },
     {
       "display_name": "minimaxai/minimax-m3.1-flash",

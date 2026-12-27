@@ -181,11 +181,27 @@
         "count": 1,
         "reason": "Migration comment, verification/acknowledgement or diagnostic text; does not submit additional schema."
       },
+      "COLUMN_DDL=\"ALTER TABLE tr_generation ADD COLUMN end_shard INT64 AS (MOD(MOD(FARM_FINGERPRINT(generation_id), 16) + 16, 16))\"": {
+        "count": 1,
+        "reason": "Extractor-reviewed helper declaration or variable binding; dispatch arguments remain structurally validated."
+      },
+      "log \"dry-run DDL: ${COLUMN_DDL}\"": {
+        "count": 1,
+        "reason": "Migration comment, verification/acknowledgement or diagnostic text; does not submit additional schema."
+      },
       "INDEX_DDL=\"CREATE INDEX tr_generation_by_terminal_at ON tr_generation(terminal_at DESC) STORING (payload)\"": {
         "count": 1,
         "reason": "Extractor-reviewed helper declaration or variable binding; dispatch arguments remain structurally validated."
       },
       "log \"dry-run DDL: ${INDEX_DDL}\"": {
+        "count": 1,
+        "reason": "Migration comment, verification/acknowledgement or diagnostic text; does not submit additional schema."
+      },
+      "END_INDEX_DDL=\"CREATE INDEX tr_generation_by_end ON tr_generation(end_shard, terminal_at DESC)\"": {
+        "count": 1,
+        "reason": "Extractor-reviewed helper declaration or variable binding; dispatch arguments remain structurally validated."
+      },
+      "log \"dry-run DDL: ${END_INDEX_DDL}\"": {
         "count": 1,
         "reason": "Migration comment, verification/acknowledgement or diagnostic text; does not submit additional schema."
       }
