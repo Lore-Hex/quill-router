@@ -128,6 +128,25 @@ def test_api_known_model_that_gains_a_peak_price_leaves_sale() -> None:
     assert "hy3" not in prices and "deepseek-v4.1-flash" in prices
 
 
+@pytest.mark.parametrize("name,price", [("Input", "0"), ("Output", "0"), ("Cache", "99")])
+def test_api_model_with_an_unusable_price_is_unpriced_and_holds_back_no_other(
+    name: str, price: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 2026-12-27: one such model stopped the refresh of all of Tencent's prices.
+    rows = models()
+    _, before = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    hy3 = model("hy3", rows)
+    item, = (i for i in hy3["ModelChargingInfo"][0]["ChargingItems"] if i["PriceName"] == name)
+    item["Price"] = price
+    with caplog.at_level("INFO", logger="pricing"):
+        specs, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    lost = {"hy3", *hy3.get("ExtraModelIds", [])}
+    assert "hy3" in specs
+    assert prices == {native: value for native, value in before.items() if native not in lost}
+    message, = (r.getMessage() for r in caplog.records if "pricing.unpriced" in r.getMessage())
+    assert "hy3" in message.split("models=")[1].split(",")
+
+
 @pytest.mark.parametrize("price", ["-0.1", "abc", "0.0000001"])
 def test_api_rejects_invalid_prices(price: str) -> None:
     rows = models()

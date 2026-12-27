@@ -10,7 +10,8 @@ the documentation site's bot challenge. It needs a CAM SecretId/SecretKey
 Every response is parsed fail-closed: a non-USD or non-per-million-token unit
 rejects the whole response, and a model whose charging shape the runtime
 cannot bill (separate thinking, image or search charges, unknown tiers, a
-peak price that no one has reviewed) is left unpriced.
+peak price that no one has reviewed, a rate of zero, a cache rate above the
+input rate) is left unpriced and named in the log.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -25,6 +27,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from scripts.pricing.base import PROVIDER_FETCH_UA, ModelPrice, PriceTier, _provider_client
+
+log = logging.getLogger("pricing")
 
 HOST = "tokenhub.intl.tencentcloudapi.com"
 ENDPOINT = f"https://{HOST}/"
@@ -207,7 +211,7 @@ def _tier(
         return None  # The runtime bills a schedule only for reviewed models.
     prompt, completion, cached = off_peak["Input"], off_peak["Output"], off_peak.get("Cache")
     if min(prompt, completion) <= 0 or cached is not None and not 0 <= cached <= prompt:
-        raise ValueError("tencent: invalid token price")
+        return None  # Never sell at this rate, but let the other models refresh.
     return PriceTier(max_prompt_tokens, prompt, completion, cached)
 
 
@@ -277,4 +281,7 @@ def parse_model_list(
                 prices[native_id] = price
     if not prices:
         raise ValueError("tencent: TokenHub API returned no international USD token prices")
+    unpriced = sorted(specs.keys() - prices.keys())
+    if unpriced:
+        log.info("pricing.unpriced slug=tencent models=%s", ",".join(unpriced))
     return specs, prices
