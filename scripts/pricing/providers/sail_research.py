@@ -1,6 +1,7 @@
 """Sail Research's authenticated model list, which has each service tier's prices."""
 
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+import re
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
@@ -20,46 +21,38 @@ EXPLICIT_MODEL_MAP = {
     "google/gemma-4-31B-it": "google/gemma-4-31b-it",
     "nvidia/Gemma-4-31B-IT-NVFP4": "google/gemma-4-31b-it-nvfp4",
 }
-# Sail's default service tier. In the others a request can wait for minutes or an
-# hour before it starts, so an ordinary one is never billed at their discount.
+# Sail's default service tier, and the slowest one, which some models have alone.
+# In the others a request can wait for minutes or an hour before it starts, so an
+# ordinary one is never billed at their discount.
 TIER = "asap"
+SLOWEST_TIER = "flex"
+_NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?([eE]-[0-9]+)?")
 
 
-def _micro_per_m(prices: dict[str, Any], axis: str, *, native_id: str) -> int:
-    value = prices.get(axis)
-    try:
-        amount = Decimal(str(value))
-    except InvalidOperation:
-        amount = Decimal("NaN")
-    if not amount.is_finite() or amount < 0:
-        raise RuntimeError(f"sail-research: malformed {axis} price for {native_id}")
-    return int((amount * 1_000_000).to_integral_value(ROUND_HALF_UP))
+def _micro_per_m(price: dict[str, Any], axis: str) -> int:
+    value = str(price.get(axis))  # a number, or one as text
+    if _NUMBER.fullmatch(value) is None:
+        raise ValueError(axis)
+    return int((Decimal(value) * 1_000_000).to_integral_value(ROUND_HALF_UP))
 
 
-def row_prices(rows: list[dict[str, Any]]) -> dict[str, ModelPrice]:
-    """Each model's price of the default tier. One without that tier has none here."""
-    prices: dict[str, ModelPrice] = {}
-    for row in rows:
-        native_id = str(row.get("id") or "")
-        tiers = row.get("pricing_usd_per_million_tokens")
-        if tiers is None:
-            continue
-        price = tiers.get(TIER) if isinstance(tiers, dict) else tiers
-        if price is None:
-            continue
-        if not isinstance(price, dict):
-            raise RuntimeError(f"sail-research: malformed prices for {native_id}")
-        model_id = CATALOG.model_id(native_id)
-        if model_id is None:
-            continue
-        read = ModelPrice(
-            _micro_per_m(price, "input", native_id=native_id),
-            _micro_per_m(price, "output", native_id=native_id),
-            prompt_cached_micro_per_m=_micro_per_m(price, "cached_input", native_id=native_id),
-        )
-        if prices.setdefault(model_id, read) != read:
-            raise RuntimeError(f"sail-research: conflicting prices for {model_id}")
-    return prices
+def _default_price(tiers: object) -> ModelPrice | None:
+    """A row's price of the default tier, or None if it has no price, or the
+    slowest tier's alone. Anything else is not as we know Sail's list."""
+    if tiers is None:
+        return None
+    if not isinstance(tiers, dict):
+        raise ValueError("tiers")
+    offered = {tier for tier, price in tiers.items() if price is not None}
+    if offered <= {SLOWEST_TIER} and all(isinstance(tiers[tier], dict) for tier in offered):
+        return None
+    price = tiers.get(TIER)
+    if not isinstance(price, dict):
+        raise ValueError(TIER)
+    prompt, cached, completion = (_micro_per_m(price, axis) for axis in ("input", "cached_input", "output"))
+    if not (0 < prompt and 0 < completion and cached <= prompt):
+        raise ValueError("a rate of nothing, or a cache that costs more than none")
+    return ModelPrice(prompt, completion, prompt_cached_micro_per_m=cached)
 
 
 class SailCatalog(DirectOpenAIProvider):
@@ -68,10 +61,29 @@ class SailCatalog(DirectOpenAIProvider):
     def _price_rows(
         self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
     ) -> ProviderPricingResult:
-        self._prices = row_prices(rows)
-        if not self._prices:
+        """Only the rows with a price of the default tier go on, so a route has the
+        price, the upstream ID and the limits of one row. A row that cannot be
+        read holds the whole list at what was published."""
+        prices: dict[str, ModelPrice] = {}
+        offered = []
+        for row in rows:
+            native_id = str(row.get("id") or "")
+            model_id = self.model_id(native_id)
+            if model_id is None:
+                continue
+            try:
+                price = _default_price(row.get("pricing_usd_per_million_tokens"))
+            except ValueError as exc:
+                raise RuntimeError(f"sail-research: malformed prices for {native_id} ({exc})") from exc
+            if price is None:
+                continue
+            if prices.setdefault(model_id, price) != price:
+                raise RuntimeError(f"sail-research: conflicting prices for {model_id}")
+            offered.append(row)
+        if not prices:
             raise RuntimeError(f"sail-research: the model list has no {TIER} price")
-        return super()._price_rows(api_key, catalog_url, rows)
+        self._prices = prices
+        return super()._price_rows(api_key, catalog_url, offered)
 
     def _joined_prices(self) -> dict[str, ModelPrice]:
         return self._prices

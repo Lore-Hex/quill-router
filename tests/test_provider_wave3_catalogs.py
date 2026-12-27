@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from scripts.check_price_coverage import _DISCOVERABLE_MANIFEST_PROVIDERS
-from scripts.pricing.base import ModelPrice
+from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.openai_catalog import discover_available_priced_chat_catalog
 from scripts.pricing.providers import (
     _direct_openai,
@@ -385,79 +385,108 @@ def test_sail_requires_a_gateway_with_the_rotated_credential(monkeypatch: pytest
         ) == (region in rule.only)
 
 
-def _sail_tiers(asap: object, **others: object) -> dict[str, object]:
-    """A row's prices as Sail's list has them, a price for each service tier."""
-    cheap = {"input": 0.01, "cached_input": 0.001, "output": 0.02}
-    return {"asap": asap, "balanced": cheap, "flex": cheap, **others}
-
-
 def _sail_rates(prompt: object, cached: object, completion: object) -> dict[str, object]:
     return {"input": prompt, "cached_input": cached, "output": completion}
 
 
-def _sail_fetch(monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]]) -> object:
-    monkeypatch.setenv("SAIL_RESEARCH_API_KEY", "test-secret")
-    asked = []
+def _sail_row(native_id: str, asap: object, **more: object) -> dict[str, object]:
+    """A row as Sail's list has it, a price for each service tier. The first tier,
+    the last one and the cheapest are not the default one."""
+    cheap = _sail_rates(0.01, 0.001, 0.02)
+    return {"id": native_id, "pricing_usd_per_million_tokens": {"flex": cheap, "asap": asap, "balanced": cheap}, **more}
+
+
+def _sail_fetch(monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]]) -> ProviderPricingResult:
+    asked: list[str] = []
 
     def fetch_json(url: str, **_kwargs: object) -> object:
         asked.append(url)
         return {"object": "list", "data": rows}
 
+    monkeypatch.setenv("SAIL_RESEARCH_API_KEY", "test-secret")
     monkeypatch.setattr(_direct_openai, "fetch_json", fetch_json)
-    monkeypatch.setattr(_direct_openai, "models_requiring_canary", lambda *_args: set())
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **_kwargs: True)
     result = sail_research.fetch()
-    assert asked == ["https://api.sailresearch.com/v1/models"]
+    assert asked == ["https://api.sailresearch.com/v1/models"] == [result.fetched_url]
     return result
 
 
 def test_sail_prices_are_its_lists_for_the_default_tier(monkeypatch: pytest.MonkeyPatch) -> None:
     result = _sail_fetch(monkeypatch, [
-        {"id": "deepseek-ai/DeepSeek-V4-Flash-0731", "context_window": 163_840,
-         "pricing_usd_per_million_tokens": _sail_tiers(_sail_rates(0.09, 0.02, 0.18))},
-        # As text, and to a thousandth of a cent.
-        {"id": "zai-org/GLM-5.3", "pricing_usd_per_million_tokens": _sail_tiers(_sail_rates("0.98", "0.182", "3.08"))},
-        # No price of the default tier: its own discount is not an ordinary request's.
-        {"id": "Qwen/Qwen3.6-35B-A3B", "pricing_usd_per_million_tokens": {"flex": _sail_rates(0.05, 0.02, 0.40)}},
-        {"id": "google/gemma-4-12B-it", "pricing_usd_per_million_tokens": _sail_tiers(None)},
-        {"id": "moonshotai/Kimi-K3", "pricing_usd_per_million_tokens": None},
-        {"id": "moonshotai/Kimi-K2.6"},
+        _sail_row("deepseek-ai/DeepSeek-V4-Flash-0731", _sail_rates(0.09, 0.02, 0.18), context_window=163_840,
+                  max_output_tokens=4_096, input_modalities=["text", "image"], output_modalities=["text"]),
+        # As text, to the half of a millionth of a dollar, and with a cache that costs nothing.
+        _sail_row("zai-org/GLM-5.3", _sail_rates("0.98", 0, "3.0800005")),
+        # One that we have never sold.
+        _sail_row("zai-org/GLM-97.3", _sail_rates(1, 1e-05, 2.5)),
     ])
     assert result.prices == {
         "deepseek/deepseek-v4-flash-0731": ModelPrice(90_000, 180_000, prompt_cached_micro_per_m=20_000),
-        "z-ai/glm-5.3": ModelPrice(980_000, 3_080_000, prompt_cached_micro_per_m=182_000),
+        "z-ai/glm-5.3": ModelPrice(980_000, 3_080_001, prompt_cached_micro_per_m=0),
+        "z-ai/glm-97.3": ModelPrice(1_000_000, 2_500_000, prompt_cached_micro_per_m=10),
     }
-    assert sail_research.CATALOG.discovered_rows["deepseek/deepseek-v4-flash-0731"]["context_length"] == 163_840
-    assert result.fetched_url == "https://api.sailresearch.com/v1/models"
+    row = sail_research.CATALOG.discovered_rows["deepseek/deepseek-v4-flash-0731"]
+    assert (row["upstream_id"], row["context_length"], row["max_output_tokens"], row["input_modalities"], row["output_modalities"]) == (
+        "deepseek-ai/DeepSeek-V4-Flash-0731", 163_840, 4_096, ["text", "image"], ["text"])
+
+
+@pytest.mark.parametrize("without", [
+    {}, {"pricing_usd_per_million_tokens": None}, {"pricing_usd_per_million_tokens": {}},
+    {"pricing_usd_per_million_tokens": {"flex": _sail_rates(0.05, 0.02, 0.40)}},
+    {"pricing_usd_per_million_tokens": {"asap": None, "balanced": None, "flex": _sail_rates(0.05, 0.02, 0.40)}},
+])
+@pytest.mark.parametrize("last", [True, False])
+def test_sail_offer_without_the_default_tier_is_not_sold(
+    monkeypatch: pytest.MonkeyPatch, without: dict[str, object], last: bool,
+) -> None:
+    """Nor does it lend its name or its limits to the same model's other offer."""
+    priced = _sail_row("zai-org/GLM-5.3", _sail_rates(0.98, 0.18, 3.08), context_window=1_000)
+    rows = [{"id": "Qwen/Qwen3.6-35B-A3B", **without}, {"id": "z-ai/glm-5.3", "context_window": 2_000, **without}]
+    result = _sail_fetch(monkeypatch, [priced, *rows] if last else [*rows, priced])
+    assert result.prices == {"z-ai/glm-5.3": ModelPrice(980_000, 3_080_000, prompt_cached_micro_per_m=180_000)}
+    [row] = sail_research.CATALOG.discovered_rows.values()
+    assert (row["upstream_id"], row["context_length"]) == ("zai-org/GLM-5.3", 1_000)
+
+
+_SAIL_RATES = _sail_rates(0.09, 0.02, 0.18)
 
 
 @pytest.mark.parametrize("prices", [
-    _sail_tiers(_sail_rates(0.09, 0.02, None)), _sail_tiers(_sail_rates("$0.09", 0.02, 0.18)),
-    _sail_tiers(_sail_rates(0.09, -0.02, 0.18)), _sail_tiers(_sail_rates(True, 0.02, 0.18)),
-    _sail_tiers(_sail_rates("NaN", 0.02, 0.18)), _sail_tiers({"input": 0.09, "output": 0.18}),
-    _sail_tiers(0.09), _sail_tiers([]), [_sail_rates(0.09, 0.02, 0.18)], 0.09, "",
+    # An axis that is missing, no number, nothing, or below it.
+    *({"asap": {**_SAIL_RATES, axis: value}} for axis in _SAIL_RATES
+      for value in (None, "", "$0.09", " 0.09", "0.0_9", "NaN", "Infinity", float("nan"), True, -0.01, "-0.01", [0.09])),
+    *({"asap": {key: value for key, value in _SAIL_RATES.items() if key != axis}} for axis in _SAIL_RATES),
+    *({"asap": {**_SAIL_RATES, axis: value}} for axis in ("input", "output") for value in (0, "0.0", 0.0000001)),
+    {"asap": _sail_rates(0, 0, 0.18)}, {"asap": _sail_rates(0, 0, 0)},
+    # A cache that costs more than none.
+    {"asap": _sail_rates(0.09, 0.090001, 0.18)}, {"asap": _sail_rates(0.09, 20_000, 0.18)},
+    # No tiers, or none that we know the meaning of.
+    _SAIL_RATES, {"default": _SAIL_RATES}, {"default": _SAIL_RATES, "flex": _SAIL_RATES}, {"balanced": _SAIL_RATES, "flex": _SAIL_RATES},
+    {"asap": None, "balanced": _SAIL_RATES}, {"asap": 0.09}, {"asap": []}, {"asap": ""}, {"flex": 0.09},
+    [_SAIL_RATES], [], 0.09, 0, "", False,
 ])
 def test_sail_malformed_prices_hold_the_whole_list(monkeypatch: pytest.MonkeyPatch, prices: object) -> None:
-    good = {"id": "zai-org/GLM-5.3", "pricing_usd_per_million_tokens": _sail_tiers(_sail_rates(0.98, 0.18, 3.08))}
-    with pytest.raises(RuntimeError, match="malformed .*deepseek-ai/DeepSeek-V4-Flash-0731"):
-        _sail_fetch(monkeypatch, [
-            good, {"id": "deepseek-ai/DeepSeek-V4-Flash-0731", "pricing_usd_per_million_tokens": prices}])
+    good = _sail_row("zai-org/GLM-5.3", _sail_rates(0.98, 0.18, 3.08))
+    bad = {"id": "deepseek-ai/DeepSeek-V4-Flash-0731", "pricing_usd_per_million_tokens": prices}
+    with pytest.raises(RuntimeError, match="malformed prices for deepseek-ai/DeepSeek-V4-Flash-0731"):
+        _sail_fetch(monkeypatch, [good, bad])
 
 
-def test_sail_conflicting_prices_hold_the_whole_list(monkeypatch: pytest.MonkeyPatch) -> None:
-    rows = [{"id": native, "pricing_usd_per_million_tokens": _sail_tiers(_sail_rates(0.8, 0.16, rate))}
-            for native, rate in (("zai-org/GLM-5.2-FP8", 3), ("zai-org/GLM-5.2", 3.1))]
-    with pytest.raises(RuntimeError, match="conflicting prices for z-ai/glm-5.2"):
-        _sail_fetch(monkeypatch, rows)
+def test_sail_two_offers_of_one_model_have_one_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    def rows(*second: object) -> list[dict[str, object]]:
+        return [_sail_row("zai-org/GLM-5.2-FP8", _sail_rates(0.8, 0.16, 3)), _sail_row("zai-org/GLM-5.2", _sail_rates(*second))]
+
+    assert _sail_fetch(monkeypatch, rows("0.80", 0.16, 3.0)).prices == {
+        "z-ai/glm-5.2": ModelPrice(800_000, 3_000_000, prompt_cached_micro_per_m=160_000)}
+    for other in ((0.81, 0.16, 3), (0.8, 0.17, 3), (0.8, 0.16, 3.1)):
+        with pytest.raises(RuntimeError, match="conflicting prices for z-ai/glm-5.2"):
+            _sail_fetch(monkeypatch, rows(*other))
 
 
-@pytest.mark.parametrize("prices", [
-    {}, {"pricing_usd_per_million_tokens": {}},
-    {"pricing_usd_per_million_tokens": {"default": _sail_rates(0.98, 0.18, 3.08)}},
-])
+@pytest.mark.parametrize("prices", [{}, {"pricing_usd_per_million_tokens": {"flex": _SAIL_RATES}}])
 def test_sail_list_without_prices_holds_what_was_published(
     monkeypatch: pytest.MonkeyPatch, prices: dict[str, object],
 ) -> None:
-    """The field left out, or the tier called something else: neither empties the list."""
     with pytest.raises(RuntimeError, match="no asap price"):
         _sail_fetch(monkeypatch, [{"id": "zai-org/GLM-5.3", **prices}])
 
