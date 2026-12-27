@@ -202,10 +202,10 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # books a $2 / $10 per million placeholder. Every request reserves
         # credit at its dearest candidate's price, and the other hosts of
         # these models ask under $1 per million output tokens, so NVIDIA's
-        # route alone raised the reservation at least tenfold (threefold for
-        # trustedrouter/auto, through GLM 5.3 Flash). Held on December 27,
-        # 2026. To lift: a real price. The models that only NVIDIA hosts here
-        # stay on sale.
+        # route alone raised the output price reserved at least tenfold
+        # (threefold for trustedrouter/auto, through GLM 5.3 Flash). Held on
+        # December 27, 2026. To lift: a real price. The models that only
+        # NVIDIA hosts here stay on sale.
         ("nvidia-nim", "z-ai/glm-5.3-flash"),
         ("nvidia-nim", "qwen/qwen4-35b-a3b"),
         ("nvidia-nim", "thinkingmachines/inkling-2-mini"),

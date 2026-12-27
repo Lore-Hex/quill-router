@@ -63,6 +63,7 @@ def test_fireworks_listed_but_missing_glm_53_spot_stays_out_of_the_catalog() -> 
     assert ordinary in MODEL_ENDPOINTS or committed_route_taken_down(ordinary)
 
 
+@pytest.mark.catalog_as_built
 @pytest.mark.live_catalog
 @pytest.mark.parametrize("model", [
     "z-ai/glm-5.3-flash",
