@@ -468,7 +468,7 @@ def _ci_refuses(settings: dict[str, str]) -> list[str]:
 
 def test_the_table_of_the_stops_is_what_each_sets() -> None:
     """Cell by cell, for each is a rule. The text around the table is free, and
-    has no line of a look, whole or in part."""
+    says of no place what a look shows there."""
     table = _table("**To stop**")
     assert {stop: (row["For a fault in"], row["Made by"]) for stop, row in table.items()} == {
         "images": ("the tickets of requests with an image", "this section"),
@@ -481,7 +481,7 @@ def test_the_table_of_the_stops_is_what_each_sets() -> None:
         stop: {name: shown[name] if name in values else "as it was" for name in shown} for stop, values in STOPS.items()}
     prose = SECTION.split("**To stop**", 1)[1].split("**The releases do not go back.**", 1)[0]
     prose = "\n".join(line for line in prose.splitlines() if not line.startswith("|"))
-    assert not _lines_in(prose) and not _places_in(prose)
+    assert not re.search(r"`[^`]*\[[^`]*`|\[\]|\['", prose)
 
 
 @pytest.mark.parametrize("before", [
@@ -515,7 +515,7 @@ def test_a_stop_ends_as_its_table_has_it_whatever_was_stopped_before(
     for name, shown, shown_was in zip(NAMED, router, router_was, strict=True):
         said = _places_in(row.get(f"`{name}`", ""))
         if name in STOPS[stop]:
-            assert str(shown) in said, name
+            assert str(shown) in said and shown == ([now[name]] if name in now else []), name
         else:
             assert not said and shown == shown_was, name
     percent = NAMED.index(PERCENT)
