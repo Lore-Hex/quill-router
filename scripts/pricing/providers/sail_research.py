@@ -5,11 +5,17 @@ import re
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from scripts.pricing.base import MAX_PRICE_MICRO_PER_M, ModelPrice, ProviderPricingResult
+from scripts.pricing.base import (
+    MAX_PRICE_MICRO_PER_M,
+    ModelPrice,
+    ProviderPricingResult,
+    fetch_json,
+)
 from scripts.pricing.manifest import refresh_refused
 from scripts.pricing.openai_catalog import _supports_text_output
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from trusted_router import refreshed_data
+from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
 
 SLUG = "sail-research"
 BASE_URL = "https://api.sailresearch.com/v1"
@@ -31,6 +37,19 @@ _MODELS = {native_id.casefold(): model_id for native_id, model_id in EXPLICIT_MO
 TIER = "asap"
 SLOWEST_TIER = "flex"
 _NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?([eE]-[0-9]+)?")
+
+
+def _model_list(api_key: str) -> list[dict[str, Any]]:
+    """Each of its models by a name. An entry that is none could be any model that we sell."""
+    payload = fetch_json(URL, extra_headers={"Authorization": f"Bearer {api_key}"})
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise RuntimeError("sail-research: malformed model list")
+    for row in rows:
+        native_id = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(native_id, str) or not native_id.strip():
+            raise RuntimeError("sail-research: malformed model list (an entry without a name)")
+    return rows
 
 
 def _price(rates: object) -> ModelPrice:
@@ -61,12 +80,14 @@ def _default_price(tiers: object) -> ModelPrice | None:
 
 class SailCatalog(DirectOpenAIProvider):
     _prices: dict[str, ModelPrice]
-    # On sale until now, and in the list without a price of the default tier.
+    # On sale until now, and in the list without text or a price of the default tier.
     _ended: frozenset[str] = frozenset()
 
     def model_id(self, native_id: str) -> str | None:
-        """One name of Sail's is one model of ours, in whatever case it is written."""
-        return _MODELS.get(native_id.strip().casefold()) or super().model_id(native_id)
+        """One name of Sail's is one model of ours, in whatever case it is written,
+        and so are two that were reviewed to be of one model."""
+        model_id = _MODELS.get(native_id.strip().casefold()) or super().model_id(native_id)
+        return MODEL_LISTING_ALIASES.get(model_id, model_id) if model_id else None
 
     def _price_rows(
         self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
@@ -80,14 +101,17 @@ class SailCatalog(DirectOpenAIProvider):
         offers: dict[str, tuple[ModelPrice, dict[str, Any]]] = {}
         without = set()
         for row in rows:
-            native_id, tiers = row.get("id"), row.get("pricing_usd_per_million_tokens")
-            if tiers is None or not _supports_text_output(row):
+            native_id, tiers = row["id"], row.get("pricing_usd_per_million_tokens")
+            model_id = self.model_id(native_id)
+            if not _supports_text_output(row):
+                without.add(model_id)
+                continue
+            if tiers is None:
                 continue
             try:
                 price = _default_price(tiers)
             except ValueError as exc:
                 raise RuntimeError(f"sail-research: malformed prices for {native_id!r} ({exc})") from exc
-            model_id = self.model_id(native_id) if isinstance(native_id, str) else None
             if price is None:
                 without.add(model_id)
                 continue
@@ -109,8 +133,9 @@ class SailCatalog(DirectOpenAIProvider):
         return self._prices
 
     def _operator_holds(self, prices: dict[str, ModelPrice]) -> dict[str, str]:
-        """A model that the list has without our tier leaves sale at once. One that
-        the list does not have at all does at the second such list, as anywhere."""
+        """A model that the list has without our tier, or without text, leaves sale at
+        once. One that the list has without a price, or does not have, does at the
+        second such list, as anywhere."""
         return {**dict.fromkeys(self._ended, "delisted-upstream"), **super()._operator_holds(prices)}
 
     def write_provider_manifest(self, result: ProviderPricingResult, **kwargs: Any) -> list[str]:
@@ -127,6 +152,7 @@ CATALOG = SailCatalog(
         slug=SLUG,
         base_url=BASE_URL,
         api_key_env="SAIL_RESEARCH_API_KEY",
+        catalog_loader=_model_list,
         explicit_model_map=EXPLICIT_MODEL_MAP,
         expected_models=("z-ai/glm-5.2", "deepseek/deepseek-v4-flash-0731"),
         pricing_source_url=URL,
