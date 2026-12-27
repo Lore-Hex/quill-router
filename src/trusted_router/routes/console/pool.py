@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse
 
 from trusted_router import pool_portal
 from trusted_router.auth import SettingsDep
+from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_registry import MODELS
 from trusted_router.config import Settings
 from trusted_router.routes.console._shared import ConsoleContext, ConsoleDep, render
@@ -212,11 +213,8 @@ def _order_view(order: Order) -> _OrderView:
 
 def _fill_view(fill: BuyerFill) -> _FillView:
     model_info = MODELS.get(fill.model)
-    model_name = (
-        model_info.name
-        if model_info is not None and model_info.name != fill.model
-        else None
-    )
+    display_name = model_display_name(model_info) if model_info is not None else None
+    model_name = display_name if display_name != fill.model else None
     inp, out = pool_portal.format_price_rates(fill.price)
     return _FillView(
         created_at=pool_portal.format_utc_datetime(fill.created_at),

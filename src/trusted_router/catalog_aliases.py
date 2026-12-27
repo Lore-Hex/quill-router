@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 
 from trusted_router.catalog_data import Model, ModelEndpoint
+from trusted_router.model_names import clean_model_name
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 
 MODEL_LISTING_ALIASES = {
@@ -47,8 +48,8 @@ _DOCUMENTED_ABLITERATED_IDS = {
 
 
 def model_display_name(model: Model) -> str:
-    """Pair the two discovery terms on variants explicitly labeled as abliterated."""
-    name = model.name
+    """Clean a raw model name and pair discovery terms on abliterated variants."""
+    name = clean_model_name(model.id, model.name)
     identity = f"{model.id.rsplit('/', 1)[-1]} {name.rsplit('/', 1)[-1]}".casefold()
     if "abliterate" not in identity and model.id not in _DOCUMENTED_ABLITERATED_IDS:
         return name

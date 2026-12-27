@@ -25,6 +25,7 @@ from trusted_router.catalog_data import (
     PRIVACY_TIER_ZERO_RETENTION,
 )
 from trusted_router.gateway_confidential_routes import listing_provider
+from trusted_router.model_names import clean_model_name
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +165,7 @@ def _build(public_ids: Iterable[str]) -> list[dict[str, Any]]:
     models: list[dict[str, Any]] = []
     seen: set[str] = set()
     for lab, model_id in skyline_model_ids():
+        # Group by the raw name: a cleaned one can carry a seller label.
         key = _same_name_key(MODELS[model_id].name) if model_id in MODELS else ""
         if model_id not in same_name.get(key, ()) or key in seen:
             continue
@@ -179,9 +181,8 @@ def _build(public_ids: Iterable[str]) -> list[dict[str, Any]]:
             weaker = [route for route in routes if route[0] == level]
             if weaker:
                 rows.append({"level": level, "providers": len(weaker), "price": price(weaker[0][2])})
-        models.append({
-            "name": _display_name(MODELS[model_id].name), "lab": lab, "level": routes[0][0], "rows": rows,
-        })
+        name = _display_name(clean_model_name(model_id, MODELS[model_id].name))
+        models.append({"name": name, "lab": lab, "level": routes[0][0], "rows": rows})
     return models
 
 

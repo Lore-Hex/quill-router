@@ -24,6 +24,7 @@ from trusted_router.catalog import (
     published_context_length,
     published_max_completion_tokens,
 )
+from trusted_router.catalog_aliases import model_display_name
 from trusted_router.pricing import (
     STANDARD_PRICE_MARKUP_BASIS_POINTS,
     PriceTier,
@@ -73,7 +74,7 @@ def _money(value: Decimal) -> str:
 
 
 def _model_name(model: Model) -> str:
-    return model.name.split(": ", 1)[-1]
+    return model_display_name(model).split(": ", 1)[-1]
 
 
 def _price_date_label(stamp: str) -> str:

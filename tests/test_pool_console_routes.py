@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import psycopg
@@ -1289,9 +1289,13 @@ def test_xss_escaping_for_batch_id_and_model_names(
 
     xss_batch = '<script>alert("batch")</script>'
     xss_model_id = '<script>alert("model-id")</script>'
-    xss_model_name = '<script>alert("model-name")</script>'
+    xss_model_name = 'Model <script>alert("model-name")</script>'
     catalog_key = "xss/catalog-model"
-    monkeypatch.setitem(MODELS, catalog_key, SimpleNamespace(name=xss_model_name))
+    monkeypatch.setitem(
+        MODELS,
+        catalog_key,
+        replace(next(iter(MODELS.values())), id=catalog_key, name=xss_model_name),
+    )
 
     fake.views.orders = [
         make_order(

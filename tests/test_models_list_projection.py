@@ -30,6 +30,20 @@ OPENCLAW_DECODED_CATALOG_CAP = 4 * 1024 * 1024
 # guard still catches repeated metadata bloat independently of model count.
 DEFAULT_LIST_BUDGET_BYTES = OPENCLAW_DECODED_CATALOG_CAP - 1024 * 1024
 DEFAULT_LIST_BUDGET_BYTES_PER_ROW = 2_560
+# Some clients cap a provider's decoded model list at 2 MiB. At 1,100 bytes
+# per row, that leaves room for about 1,900 models.
+COMPACT_LIST_BUDGET_BYTES = 2 * 1024 * 1024
+COMPACT_LIST_BUDGET_BYTES_PER_ROW = 1_100
+COMPACT_TRUSTEDROUTER_KEYS = (
+    "provider",
+    "route_kind",
+    "open_weights",
+    "standard",
+    "privacy_tier",
+    "available_privacy_tier",
+    "zero_data_retention_available",
+    "us_provider_available",
+)
 OMITTED = {"endpoints", "provider_policy"}
 ORCHESTRATION = {
     "auto_candidates", "orchestration_primitive", "orchestration_role", "canonical_model_id",
@@ -71,6 +85,16 @@ def _without_omitted(row: dict[str, Any]) -> dict[str, Any]:
         for key in ORCHESTRATION:
             del metadata[key]
     return {**row, "trustedrouter": metadata}
+
+
+def _compact(row: dict[str, Any]) -> dict[str, Any]:
+    metadata = row["trustedrouter"]
+    return {
+        **row,
+        "trustedrouter": {
+            key: metadata[key] for key in COMPACT_TRUSTEDROUTER_KEYS if key in metadata
+        },
+    }
 
 
 @pytest.mark.parametrize("extra", [
@@ -132,12 +156,25 @@ def test_include_endpoints_is_the_pre_projection_list_byte_for_byte(
 ) -> None:
     catalog_routes._public_catalog_payload.cache_clear()
     expected = _rebuilt_pre_projection_body()
+    expected_default = json.dumps(
+        {
+            "object": "list",
+            "data": [_without_omitted(row) for row in json.loads(expected)["data"]],
+        },
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode()
 
+    default_identity = client.get("/v1/models", headers=IDENTITY)
     identity = client.get("/v1/models?include=endpoints", headers=IDENTITY)
     compressed = client.get(
         "/v1/models?include=endpoints", headers={"accept-encoding": "gzip"}
     )
 
+    assert default_identity.status_code == 200
+    assert default_identity.content == expected_default
+    assert default_identity.headers["etag"] == f'"{hashlib.sha256(expected_default).hexdigest()}"'
     assert identity.status_code == 200
     assert identity.content == expected
     assert identity.headers["etag"] == f'"{hashlib.sha256(expected).hexdigest()}"'
@@ -229,7 +266,173 @@ def test_default_list_gzip_round_trips_to_the_identity_bytes(client: TestClient)
     assert len(raw) < len(identity.content) // 10
 
 
-def test_openapi_documents_the_include_parameter(client: TestClient) -> None:
+def test_compact_list_reduces_trustedrouter_and_fits_the_size_budget(
+    client: TestClient,
+) -> None:
+    default = client.get("/v1/models", headers=IDENTITY)
+    compact = client.get("/v1/models?view=compact", headers=IDENTITY)
+
+    assert compact.status_code == 200
+    assert "content-encoding" not in compact.headers
+    body = compact.json()
+    assert body["object"] == "list"
+    default_rows = default.json()["data"]
+    compact_rows = body["data"]
+    assert [row["id"] for row in compact_rows] == [row["id"] for row in default_rows]
+    for row, default_row in zip(compact_rows, default_rows, strict=True):
+        assert list(row) == list(default_row), row["id"]
+        expected_keys = [
+            key for key in COMPACT_TRUSTEDROUTER_KEYS if key in default_row["trustedrouter"]
+        ]
+        assert list(row["trustedrouter"]) == expected_keys, row["id"]
+        assert row == _compact(default_row), row["id"]
+
+    size = len(compact.content)
+    assert int(compact.headers["content-length"]) == size
+    assert size < COMPACT_LIST_BUDGET_BYTES, size
+    assert size <= COMPACT_LIST_BUDGET_BYTES_PER_ROW * len(compact_rows), (size, len(compact_rows))
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "view=compact",
+        "view=COMPACT",
+        "view=other,compact",
+        "view=other&view=compact",
+    ],
+)
+def test_compact_view_spellings_select_the_compact_rows(
+    client: TestClient,
+    query: str,
+) -> None:
+    compact = client.get("/v1/models?view=compact", headers=IDENTITY)
+    response = client.get(f"/v1/models?{query}", headers=IDENTITY)
+
+    assert response.content == compact.content
+    assert response.headers["etag"] == compact.headers["etag"]
+
+
+@pytest.mark.parametrize("query", ["view=", "view=unknown", "view=full", "view=picker"])
+def test_unknown_view_values_keep_the_default_list(client: TestClient, query: str) -> None:
+    default = client.get("/v1/models", headers=IDENTITY)
+    response = client.get(f"/v1/models?{query}", headers=IDENTITY)
+
+    assert response.content == default.content
+    assert response.headers["etag"] == default.headers["etag"]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "view=compact&include=endpoints",
+        "include=endpoints&view=compact",
+        "view=COMPACT&include=ENDPOINTS",
+    ],
+)
+def test_include_endpoints_wins_over_view_compact(client: TestClient, query: str) -> None:
+    full = client.get("/v1/models?include=endpoints", headers=IDENTITY)
+    response = client.get(f"/v1/models?{query}", headers=IDENTITY)
+
+    assert response.content == full.content
+    assert response.headers["etag"] == full.headers["etag"]
+
+
+def test_compact_list_revalidates_with_its_own_etag_and_gzip_round_trips(
+    client: TestClient,
+) -> None:
+    default = client.get("/v1/models", headers=IDENTITY)
+    full = client.get("/v1/models?include=endpoints", headers=IDENTITY)
+    compact = client.get("/v1/models?view=compact", headers=IDENTITY)
+
+    assert compact.headers["etag"] not in {default.headers["etag"], full.headers["etag"]}
+    assert (
+        client.get(
+            "/v1/models?view=compact",
+            headers={**IDENTITY, "if-none-match": compact.headers["etag"]},
+        ).status_code
+        == 304
+    )
+    assert (
+        client.get(
+            "/v1/models?view=compact",
+            headers={**IDENTITY, "if-none-match": default.headers["etag"]},
+        ).status_code
+        == 200
+    )
+
+    with client.stream(
+        "GET", "/v1/models", headers={"accept-encoding": "gzip"}
+    ) as default_gzip_response:
+        default_gzip_raw = b"".join(default_gzip_response.iter_raw())
+        default_gzip_headers = default_gzip_response.headers
+
+    with client.stream(
+        "GET", "/v1/models?view=compact", headers={"accept-encoding": "gzip"}
+    ) as response:
+        raw = b"".join(response.iter_raw())
+        headers = response.headers
+
+    assert headers["content-encoding"] == "gzip"
+    assert headers["vary"] == "Accept-Encoding"
+    assert headers["etag"] == f'"{hashlib.sha256(raw).hexdigest()}"'
+    assert headers["etag"] not in {compact.headers["etag"], default_gzip_headers["etag"]}
+    assert int(headers["content-length"]) == len(raw)
+    assert gzip.decompress(raw) == compact.content
+    assert gzip.decompress(default_gzip_raw) == default.content
+    assert (
+        client.get(
+            "/v1/models?view=compact",
+            headers={"accept-encoding": "gzip", "if-none-match": headers["etag"]},
+        ).status_code
+        == 304
+    )
+    assert (
+        client.get(
+            "/v1/models?view=compact",
+            headers={"accept-encoding": "gzip", "if-none-match": default_gzip_headers["etag"]},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.get(
+            "/v1/models",
+            headers={"accept-encoding": "gzip", "if-none-match": headers["etag"]},
+        ).status_code
+        == 200
+    )
+
+
+@pytest.mark.live_catalog
+def test_filtered_compact_list_applies_the_same_projection(client: TestClient) -> None:
+    filtered_default = client.get("/v1/models?open_weights=true", headers=IDENTITY)
+    filtered_full = client.get(
+        "/v1/models?open_weights=true&include=endpoints", headers=IDENTITY
+    )
+    filtered_compact = client.get("/v1/models?open_weights=true&view=compact", headers=IDENTITY)
+    filtered_both = client.get(
+        "/v1/models?open_weights=true&view=compact&include=endpoints", headers=IDENTITY
+    )
+
+    assert filtered_compact.status_code == 200
+    expected_default = filtered_default.json()["data"]
+    assert expected_default
+    assert filtered_compact.json()["data"] == [_compact(row) for row in expected_default]
+    assert filtered_both.content == filtered_full.content
+    assert filtered_compact.headers["etag"] not in {
+        filtered_default.headers["etag"],
+        filtered_full.headers["etag"],
+    }
+    assert (
+        client.get(
+            "/v1/models?open_weights=true&view=compact",
+            headers={**IDENTITY, "if-none-match": filtered_compact.headers["etag"]},
+        ).status_code
+        == 304
+    )
+
+
+def test_openapi_documents_the_include_and_view_parameters(client: TestClient) -> None:
     operation = client.get("/openapi.json").json()["paths"]["/v1/models"]["get"]
 
     assert operation["parameters"] == [
@@ -242,9 +445,22 @@ def test_openapi_documents_the_include_parameter(client: TestClient) -> None:
                 "trustedrouter.provider_policy for every model."
             ),
             "schema": {"type": "string", "enum": ["endpoints"]},
-        }
+        },
+        {
+            "name": "view",
+            "in": "query",
+            "required": False,
+            "description": (
+                "compact: keep every top-level field and reduce trustedrouter "
+                "to its core routing and privacy flags, for clients with a "
+                "smaller model-list size limit. Ignored when include=endpoints "
+                "is also sent."
+            ),
+            "schema": {"type": "string", "enum": ["compact"]},
+        },
     ]
     assert "?include=endpoints" in operation["description"]
+    assert "?view=compact" in operation["description"]
     assert "auto_candidates" in operation["description"]
 
 
