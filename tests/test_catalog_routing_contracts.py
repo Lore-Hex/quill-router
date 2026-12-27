@@ -136,7 +136,7 @@ from trusted_router.catalog_ingest import (
     _modalities,
 )
 from trusted_router.config import Settings
-from trusted_router.gateway_confidential_routes import local_peanut_endpoint
+from trusted_router.gateway_confidential_routes import local_gateway_endpoint
 from trusted_router.main import create_app
 from trusted_router.open_weight_checkpoints import API_ONLY_MODELS, PUBLISHED_CHECKPOINTS
 from trusted_router.pricing import _customer_price
@@ -338,8 +338,8 @@ def test_every_prepaid_endpoint_is_backed_by_attested_gateway_dispatch() -> None
         if endpoint.usage_type != "Credits":
             continue
         if endpoint.provider == "trustedrouter":
-            assert endpoint.id == "hixtube/peanut@trustedrouter/prepaid"
-            assert local_peanut_endpoint(endpoint)
+            assert endpoint.id in {"hixtube/peanut@trustedrouter/prepaid", "hixtube/walnut@trustedrouter/prepaid"}
+            assert local_gateway_endpoint(endpoint)
         else:
             assert endpoint.provider in GATEWAY_PREPAID_PROVIDER_SLUGS
 

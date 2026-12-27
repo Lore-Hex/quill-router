@@ -496,7 +496,7 @@ async def _throughput_pass(
             interval_seconds=interval_seconds,
         )
     if settings.api_base_url.rstrip("/") != peanut.GATEWAY or settings.synthetic_canonical_attested:
-        picked = [route for route in picked if route != peanut.ROUTE]
+        picked = [route for route in picked if route not in peanut.ROUTES]
     results = await asyncio.gather(*(
         probe_throughput_route(
             provider, model, settings=settings, monitor_region=monitor_region, api_key=api_key,
