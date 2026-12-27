@@ -25,10 +25,8 @@ def test_release_ships_the_load_generator_and_its_mix() -> None:
     assert '-o "$out/loadgen" ./cmd/loadgen' in workflow
     assert '-o "$out/fastpathwatch" ./cmd/fastpathwatch' in workflow
     assert 'cp testdata/load-mix.json "$out/load-mix.json"' in workflow
-    # The sums in one order always: a release that is made again has to have the
-    # same SHA256SUMS, byte for byte. The files may be sent in any, the sums last
-    # (tests/test_fastpath_release_integrity.py).
-    assert "sha256sum fastpath fastpathctl loadgen fastpathwatch load-mix.json > SHA256SUMS" in workflow
+    # In whatever order, the sums last. What is in the sums, and in which order,
+    # tests/test_fastpath_release_integrity.py sees by making them.
     [*sent, last] = re.findall(r"for file in ([\w. -]+); do", workflow)[0].split()
     assert sorted(sent) == sorted(["fastpath", "fastpathctl", "loadgen", "fastpathwatch", "load-mix.json"]) and last == "SHA256SUMS"
 
@@ -1080,6 +1078,7 @@ def test_the_snapshot_attributes_terraform_sets_pass_the_startup_script() -> Non
         assert pinned and rendered[attribute] == pinned.group(1), (attribute, pinned)
     key = rendered["fastpath-edge-snapshot-public-key"]
     assert len(base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))) == 32, key
+    assert rendered["fastpath-edge-shadow"] in {"true", "false"}
     assert rendered["fastpath-edge-decide-shadow"] in {"true", "false"}
     assert rendered["fastpath-edge-decide"] in {"true", "false"}
     ran = _run_snapshot_block(script, upstream=upstream.group(1), **rendered)
@@ -1087,8 +1086,9 @@ def test_the_snapshot_attributes_terraform_sets_pass_the_startup_script() -> Non
     assert ran.stdout == (
         f"-edge-snapshot-url {upstream.group(1)}/internal/fastpath/routing-snapshot "
         f"-edge-snapshot-public-key {rendered['fastpath-edge-snapshot-public-key']} "
-        f"-edge-snapshot-kid {rendered['fastpath-edge-snapshot-kid']} -edge-snapshot-plane gcp/us-central1 -edge-shadow "
-        f"-edge-policy-url {upstream.group(1)}/internal/fastpath/edge-policy"
+        f"-edge-snapshot-kid {rendered['fastpath-edge-snapshot-kid']} -edge-snapshot-plane gcp/us-central1"
+        + (" -edge-shadow" if rendered["fastpath-edge-shadow"] == "true" else "")
+        + f" -edge-policy-url {upstream.group(1)}/internal/fastpath/edge-policy"
         + (" -edge-decide-shadow" if rendered["fastpath-edge-decide-shadow"] == "true" else "")
         + (" -edge-decide" if rendered["fastpath-edge-decide"] == "true" else "")
     )

@@ -81,11 +81,21 @@ def _fleet_decide(tf: str) -> str:
     return decide.group(1)
 
 
+_FLEET_WAIT = re.compile(r'^(\s*fastpath_edge_decide_cache_wait\s*=\s*)"([^"]*)"$', re.M)
+
+
+def _fleet_wait(tf: str) -> str:
+    [(_, wait)] = _FLEET_WAIT.findall(tf)
+    return str(wait)
+
+
 def _node_wait_problems(tf: str, script: str) -> list[str]:
+    """What is wrong with the wait that each node comes to, its own or the fleet's."""
     rule = _script_wait_rule(script)
     decide = _fleet_decide(tf)
     problems = []
-    for name, wait in _node_cache_waits(tf).items():
+    for name, own in _node_cache_waits(tf).items():
+        wait = own or _fleet_wait(tf)
         if wait == "":
             continue
         if not rule.fullmatch(wait):
@@ -130,7 +140,7 @@ def test_the_node_check_refuses_a_bad_value_an_early_node_and_the_decide_path_of
     early node's control."""
     script = SCRIPT.read_text(encoding="utf-8")
     # Whatever the fleet has now, in the copy the decide path is on and one node waits.
-    tf = re.sub(r'(fastpath-edge-decide\s*=\s*)"false"', r'\1"true"', TF.read_text(encoding="utf-8"))
+    tf = re.sub(r'(fastpath-edge-decide\s*=\s*)"false"', r'\1"true"', _FLEET_WAIT.sub(r'\1""', TF.read_text(encoding="utf-8")))
     late = next(iter(_node_cache_waits(tf)))
     tf = _with_wait(tf, late, "100ms")
     waits = _node_cache_waits(tf)
@@ -155,6 +165,9 @@ def test_the_node_check_refuses_a_bad_value_an_early_node_and_the_decide_path_of
     for name in waits:
         cleared = _with_wait(cleared, name, "")
     assert _node_wait_problems(cleared, script) == []
+    # A node without a wait of its own has the fleet's, "0" too.
+    for wait in ("0", "100ms"):
+        assert _node_wait_problems(_FLEET_WAIT.sub(rf'\1"{wait}"', cleared), script) == [f"{name}: the decide path is off" for name in waits]
 
 
 def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
@@ -387,16 +400,14 @@ def test_a_nodes_own_wait_wins_over_the_fleets() -> None:
     absent. The control: with the node's map first, the fleet's would win."""
     real = TF.read_text(encoding="utf-8")
     waits = _node_cache_waits(real)
-    [of_the_fleet] = re.findall(r'^\s*fastpath_edge_decide_cache_wait\s*=\s*"([^"]*)"$', real, flags=re.M)
     assert {name: _merged_cache_wait(real, name) for name in waits} == {
-        name: wait or of_the_fleet or None for name, wait in waits.items()}
+        name: wait or _fleet_wait(real) or None for name, wait in waits.items()}
     # The precedence is read on a copy where one node alone carries a wait and
     # another carries none, so the fleet value's reach to a node without one
     # shows. They are two of the map's, whichever it has: no node is named
     # here, so a change of the map changes the two inventories and no more.
     carrier, bare = sorted(waits)[:2]
-    tf, fleet = re.subn(r'^(\s*fastpath_edge_decide_cache_wait\s*=\s*)"[^"]*"$', r'\1""', real, flags=re.M)
-    assert fleet == 1
+    tf = _FLEET_WAIT.sub(r'\1""', real)
     for name in waits:
         tf = _with_wait(tf, name, "100ms" if name == carrier else "")
     assert _merged_cache_wait(tf, carrier) == "100ms"

@@ -616,6 +616,29 @@ def test_the_workflow_builds_outside_the_checkout_and_checks_each_binary() -> No
     assert "vcs.modified=false" in build and "vcs.revision=%s" in build
 
 
+def test_the_build_steps_sums_are_the_same_for_the_same_files(tmp_path: Path) -> None:
+    """A release that is made again is compared with what the bucket has byte
+    for byte, SHA256SUMS too: it has each file once and no other, in the order
+    in which every release has had them."""
+    files = _release()
+    (tmp_path / "testdata").mkdir()
+    (tmp_path / "testdata" / "load-mix.json").write_bytes(files["load-mix.json"])
+    stub = '''go() {
+        case "$1" in
+            build) while [ "$1" != "-o" ]; do shift; done; printf '%s of %s\\n' "${2##*/}" "$COMMIT" > "$2" ;;
+            version) printf '\\tbuild\\tvcs.revision=%s\\n\\tbuild\\tvcs.modified=false\\n' "$COMMIT" ;;
+            *) return 2 ;;
+        esac
+    }
+    '''
+    ran = subprocess.run(  # noqa: S603 - bash on the repository's own workflow step
+        [_bash(), "-c", "set -eo pipefail\n" + stub + str(_steps()["Build the node's binaries"]["run"])], capture_output=True, text=True,
+        cwd=tmp_path, env=_env(tmp_path, RUNNER_TEMP=str(tmp_path), COMMIT=RELEASE), check=False)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    made = {path.name: path.read_bytes() for path in (tmp_path / "release").iterdir()}
+    assert made == {**files, "SHA256SUMS": _sums(files)}
+
+
 def _run_vcs_check(tmp: Path, infos: dict[str, str]) -> subprocess.CompletedProcess[str]:
     """The build step's check of each binary's build information, with go
     version -m answering from the given text."""
