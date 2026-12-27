@@ -82,7 +82,7 @@ func TestTheEdgeReportSumsTheSpansLines(t *testing.T) {
 		t.Fatalf("%d %v", code, err)
 	}
 	if len(*asked) != 1 || (*asked)[0] != `logName="projects/p/logs/fastpath_journal" AND `+
-		`resource.labels.zone:"us-central1-" AND timestamp>="2026-10-24T11:00:00Z" AND timestamp<"2026-10-24T13:00:00Z" AND `+
+		`resource.labels.zone=~"^us-central1-[a-z]$" AND timestamp>="2026-10-24T11:00:00Z" AND timestamp<"2026-10-24T13:00:00Z" AND `+
 		`jsonPayload.MESSAGE:"fastpath edge decide"` {
 		t.Fatalf("the filter: %q", *asked)
 	}
@@ -254,7 +254,8 @@ func TestTheEdgeReportFailsRatherThanUndercount(t *testing.T) {
 // TestTheEdgeReportIsOfOneRegion: the read takes the nodes of the region
 // named, by their zones, and the report says which that was.
 func TestTheEdgeReportIsOfOneRegion(t *testing.T) {
-	for region, args := range map[string][]string{"us-central1": nil, "us-east4": {"-region", "us-east4"}} {
+	for region, args := range map[string][]string{"us-central1": nil, "us-east4": {"-region", "us-east4"},
+		"s-central1": {"-region", "s-central1"}} {
 		d, asked := edgeDeps(edgeEntries, nil)
 		var out bytes.Buffer
 		code, err := run(context.Background(),
@@ -262,7 +263,7 @@ func TestTheEdgeReportIsOfOneRegion(t *testing.T) {
 		if code != 0 || err != nil {
 			t.Fatalf("%s: %d %v", region, code, err)
 		}
-		if len(*asked) != 1 || !strings.Contains((*asked)[0], ` AND resource.labels.zone:"`+region+`-" AND `) {
+		if len(*asked) != 1 || !strings.Contains((*asked)[0], ` AND resource.labels.zone=~"^`+region+`-[a-z]$" AND `) {
 			t.Errorf("%s: the filter: %q", region, *asked)
 		}
 		var r edgeReport

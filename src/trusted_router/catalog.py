@@ -560,13 +560,13 @@ def _meta_price_range(
             if endpoint.usage_type == "Credits" and getattr(endpoint, attr, 0) > 0
         ]
         return (min(values), max(values)) if values else (0, 0)
-    if model_id == GREEN_MODEL_ID:
+    if model_id in {CHEAP_MODEL_ID, GREEN_MODEL_ID}:
         values = [
             getattr(endpoint, attr)
             for candidate in candidates
             for endpoint in endpoints_for_model(candidate.id)
             if endpoint.usage_type == "Credits"
-            and provider_has_renewable_inference(PROVIDERS[endpoint.provider])
+            and (model_id != GREEN_MODEL_ID or provider_has_renewable_inference(PROVIDERS[endpoint.provider]))
             and getattr(endpoint, attr, 0) > 0
         ]
         return (min(values), max(values)) if values else (0, 0)

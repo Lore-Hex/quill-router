@@ -229,37 +229,34 @@ func TestANodeThatCannotPublishLeavesTheBalancer(t *testing.T) {
 			cfg.Edge = EdgeConfig{Address: edgeLn.Addr().String(), Listener: edgeLn, Upstream: "http://python.invalid", Token: "token-1"}
 			start(t, cfg, Clients{Spanner: shared, PubSub: ps})
 			t.Cleanup(taken) // before the node stops, which waits for its calls
-			client := &http.Client{Timeout: 10 * time.Second}
+			client := &http.Client{Timeout: hang}
 			gw := frontdoor.Gateway{Client: client, Base: "http://" + ln.Addr().String()}
 			var sealed []string
 			for range 2 {
 				s, _ := admitted(t, gw, ownedBy(t, shared, ln), "r1", ln)
 				sealed = append(sealed, s)
 			}
-			healthy := func() bool {
+			// health is the health check's status, 0 for a call that got none.
+			health := func() int {
 				resp, err := client.Get("http://" + edgeLn.Addr().String() + "/internal/gateway/edge/health")
 				if err != nil {
-					t.Fatal(err)
+					return 0
 				}
-				_, err = io.Copy(io.Discard, resp.Body) // so the next asks on the same connection
-				if resp.Body.Close(); err != nil {
-					t.Fatal(err)
-				}
-				return resp.StatusCode == http.StatusOK
+				_, _ = io.Copy(io.Discard, resp.Body) // so the next asks on the same connection
+				_ = resp.Body.Close()
+				return resp.StatusCode
 			}
-			if !healthy() {
-				t.Fatal("the node does not serve before its topic refuses it")
-			}
+			eventually(t, time.Minute, "the node serving at first", func() (bool, error) { return health() == http.StatusOK, nil })
 			refused.Store(true)
 			eventually(t, time.Minute, "the health check failing", func() (bool, error) {
 				for _, s := range sealed {
 					_, _ = gw.Settle(ctx, frontdoor.SettleOf{Envelope: s, Charge: 30,
 						Full: []byte(`{"request":"r1","charge":30}`), Money: []byte(`{"cost":30}`)})
 				}
-				return !healthy(), nil
+				return health() == http.StatusServiceUnavailable, nil
 			})
 			probes.Store(true)
-			eventually(t, time.Minute, "the node serving again", func() (bool, error) { return healthy(), nil })
+			eventually(t, time.Minute, "the node serving again", func() (bool, error) { return health() == http.StatusOK, nil })
 		})
 	}
 }

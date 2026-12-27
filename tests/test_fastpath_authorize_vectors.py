@@ -993,7 +993,7 @@ def test_every_async_case_has_the_shape_its_name_claims() -> None:
         else:
             assert _shape(python["response"]) == claimed, name
     assert seen["B"] >= 10 and seen["A"] >= 12 and seen["none"] >= 8, seen
-    assert edge_ticketed == 11 and seen["C"] == 5 + edge_ticketed, seen
+    assert edge_ticketed == 12 and seen["C"] == 5 + edge_ticketed, seen
     assert seen["affinity.warm_A.cold_B"] == 1, seen
 
 
@@ -1135,7 +1135,7 @@ def test_the_async_header_carries_pythons_sets_snapshot_and_policy() -> None:
             assert case["expect"]["outcome"] == "answer" and case["expect"]["async_shape"] in ("A", "B"), name
             data = json.loads(case["expect"]["response"])["data"]
             assert data["async_eligible"] is False, name
-    assert named == 1 and other == 3 and excluded == 4 and ticketed == 11 and leased == 11
+    assert named == 1 and other == 3 and excluded == 4 and ticketed == 12 and leased == 11
     # The edge's async switch off is a pass with Python's admission-off answer.
     (off,) = [case for case in vectors["cases"] if case["expect"].get("reason") == "async.off"
               and ":leased" not in case["name"]]
@@ -1306,6 +1306,7 @@ def test_an_eligible_ticket_carries_the_requests_nonce() -> None:
     assert eligible == ["answer:async.C:edge_tickets:eligible", "answer:async.C:edge_tickets:eligible:read_back",
                         "answer:async.C:edge_tickets:eligible:stream",
                         "answer:async.C:edge_tickets:image_input:eligible",
+                        "answer:async.C:edge_tickets:image_input:eligible:responses",
                         "answer:async.C:edge_tickets:image_input:eligible:stream"]
 
 
