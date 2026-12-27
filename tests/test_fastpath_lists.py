@@ -378,7 +378,8 @@ def test_a_withholding_setting_in_any_case_in_rollout_withholds_step_14(
     """A withholding setting written in lowercase or mixed case in rollout.sh is
     recognized by the real Settings loader and caught by the deploy test."""
     base = ROLLOUT.read_text(encoding="utf-8")
-    mutated = re.sub(r"^(ENV_VARS=\(.*)$", lambda head: f"{head[1]}\n{line}", base, count=1, flags=re.M)
+    mutated, arrays = re.subn(r"^\s*ENV_VARS=\(", lambda head: f"{head[0]}\n{line}\n", base, flags=re.M)
+    assert arrays == 1
     assert _edge_heartbeats_for_rollout(mutated, monkeypatch, 10) == {"fastpath_edge_heartbeats": {}}
     # Adding it outside ENV_VARS (via ENV_VARS+=) is also refused.
     appended = base + '\nENV_VARS+=("tr_read_only=true")\n'

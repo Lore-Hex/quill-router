@@ -275,14 +275,17 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
         (tmp_path / "hb_served_size.txt").write_text("".join(
             f"router-1 {_iso(at)}\n" for at in range(start + 5 * MINUTE, end, 60 * MINUTE)), encoding="utf-8")
 
-    def run_over(first: int, last: int) -> subprocess.CompletedProcess[str]:
-        asked = [*words[2:]]
-        asked[asked.index("--start") + 1], asked[asked.index("--end") + 1] = _iso(first), _iso(last)
+    def run(asked: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(  # noqa: S603
             [sys.executable, str(READER), *asked], cwd=tmp_path, capture_output=True, text=True, check=False)
 
+    def run_over(first: int, last: int) -> subprocess.CompletedProcess[str]:
+        asked = [*words[2:]]
+        asked[asked.index("--start") + 1], asked[asked.index("--end") + 1] = _iso(first), _iso(last)
+        return run(asked)
+
     def run_cmd() -> tuple[int, dict[str, Any]]:
-        done = run_over(start, end)
+        done = run(words[2:])  # as it is written
         return done.returncode, json.loads(done.stdout)
 
     write_exports()

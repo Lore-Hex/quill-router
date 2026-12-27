@@ -9730,13 +9730,18 @@ func heartbeatTotals(t *testing.T, logs *logLines) []map[string]int64 {
 	return out
 }
 
-// TestAMinuteCountsEveryAnswerOfOwners sends heartbeats whose owners answer in
-// turn as the rules have it, not as they have it, and with no verdict: each is
-// counted in its own minute as often as it came, whatever came between, and the
-// totals go on over the minutes.
-func TestAMinuteCountsEveryAnswerOfOwners(t *testing.T) {
-	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
-	baseRow := vec.Row.toSettleRow(t)
+// ownerKind is an answer of an owner, with how its heartbeat ends.
+type ownerKind struct {
+	answer    func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer
+	end, diff string
+	// How many come in the first minute and in the second.
+	times [2]int
+}
+
+// ownerKinds are answers of every kind to a vector's heartbeat: as the rules have
+// it, not as they have it, and with no verdict.
+func ownerKinds(t *testing.T, vec hbVerdictCase) []ownerKind {
+	t.Helper()
 	deadline, err := time.Parse(time.RFC3339Nano, vec.OwnerDeadline)
 	if err != nil {
 		t.Fatal(err)
@@ -9753,12 +9758,7 @@ func TestAMinuteCountsEveryAnswerOfOwners(t *testing.T) {
 	says := func(ans frontdoor.HeartbeatAnswer) func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
 		return func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer { return ans }
 	}
-	kinds := []struct {
-		answer    func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer
-		end, diff string
-		// How many come in the first minute and in the second.
-		times [2]int
-	}{
+	return []ownerKind{
 		{taken(0), "answered.accepted", "", [2]int{4, 1}},
 		{taken(1), "answered.replay", "", [2]int{1, 2}},
 		{says(frontdoor.HeartbeatAnswer{
@@ -9774,6 +9774,16 @@ func TestAMinuteCountsEveryAnswerOfOwners(t *testing.T) {
 		{says(frontdoor.HeartbeatAnswer{}), "asked.unknown", "", [2]int{1, 1}},
 		{says(frontdoor.HeartbeatAnswer{Status: frontdoor.Busy}), "asked.unknown", "", [2]int{2, 0}},
 	}
+}
+
+// TestAMinuteCountsEveryAnswerOfOwners sends heartbeats whose owners answer in
+// turn as the rules have it, not as they have it, and with no verdict: each is
+// counted in its own minute as often as it came, whatever came between, and the
+// totals go on over the minutes.
+func TestAMinuteCountsEveryAnswerOfOwners(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	baseRow := vec.Row.toSettleRow(t)
+	kinds := ownerKinds(t, vec)
 
 	bubble.Test(t, func(t *testing.T) {
 		var next func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer
@@ -9860,6 +9870,63 @@ func TestAMinuteCountsEveryAnswerOfOwners(t *testing.T) {
 	})
 }
 
+// TestAHeartbeatIsCountedWholeInTheMinuteThatItEndsIn: minutes pass while its
+// owner and while Python have it, and have only that it arrived. Its end, its
+// reason and its difference come together, in the last.
+func TestAHeartbeatIsCountedWholeInTheMinuteThatItEndsIn(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	baseRow := vec.Row.toSettleRow(t)
+	for _, kind := range ownerKinds(t, vec) {
+		bubble.Test(t, func(t *testing.T) {
+			var h *hbHarness
+			h = newHeartbeatHarness(t, hbOpts{
+				answerWorkspaces: []string{baseRow.WorkspaceID},
+				admitter: &hbFakeAdmitter{fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					h.edge.heartbeats.flush(false)
+					return kind.answer(hb)
+				}},
+			})
+			h.rows.by[baseRow.AuthorizationID] = baseRow
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				h.edge.heartbeats.flush(false)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(pythonAcceptBody(1, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())))
+			})
+			h.sendSigned(vec.RequestBody)
+			h.waitEnd()
+			h.edge.WaitHeartbeats(context.Background())
+
+			head, reason, _ := strings.Cut(kind.end, ".")
+			empty := func() map[string]map[string]int64 {
+				return map[string]map[string]int64{"ends": {}, "diffs": {}, "reasons": {}}
+			}
+			want := []CountsLine{{Counts: map[string]int64{"arrived": 1, "answered": 0}, ByName: empty()}}
+			last := CountsLine{Counts: map[string]int64{"arrived": 0, "answered": 0}, ByName: empty()}
+			if head == "answered" {
+				last.Counts["answered"] = 1
+			} else { // a minute passed while Python had it
+				want = append(want, CountsLine{Counts: map[string]int64{"arrived": 0, "answered": 0}, ByName: empty()})
+			}
+			last.ByName["ends"][head], last.ByName["reasons"][reason] = 1, 1
+			if kind.diff != "" {
+				last.ByName["diffs"][kind.diff] = 1
+			}
+			want = append(want, last)
+			totals := heartbeatTotals(t, h.logs)
+			for i, got := range parsedLines(t, h.logs) {
+				wantTotals := map[string]int64{"arrived": 1}
+				if i == len(want)-1 {
+					wantTotals[kind.end] = 1
+				}
+				if len(totals) != len(want) || i >= len(want) || !maps.Equal(totals[i], wantTotals) ||
+					!maps.Equal(got.Counts, want[i].Counts) || !maps.EqualFunc(got.ByName, want[i].ByName, maps.Equal) {
+					t.Fatalf("%s: minute %d of %d is %+v, totals %v", kind.end, i, len(want), got, totals)
+				}
+			}
+		})
+	}
+}
+
 // checkedGo is a package's own files, read and checked as Go for what its
 // string constants are worth, however they are written.
 type checkedGo struct {
@@ -9868,18 +9935,27 @@ type checkedGo struct {
 	info  *types.Info
 }
 
-type importFrom map[string]*types.Package
-
-func (from importFrom) Import(path string) (*types.Package, error) {
-	if pkg, ok := from[path]; ok {
-		return pkg, nil
-	}
-	return nil, errors.New("not read")
+// goModule reads this module's packages, each once, for the ones that import
+// them. What comes of other modules has no known type, which no constant here
+// needs.
+type goModule struct {
+	t    *testing.T
+	read map[string]*types.Package
 }
 
-// checkGo reads the package of a folder. It has only the given packages to
-// import: what comes of others has no known type, which no constant here needs.
-func checkGo(t *testing.T, dir string, from importFrom) checkedGo {
+func (m goModule) Import(path string) (*types.Package, error) {
+	inner, ok := strings.CutPrefix(path, "github.com/Lore-Hex/quill-router/fastpath/")
+	if !ok {
+		return nil, errors.New("not read")
+	}
+	if m.read[path] == nil {
+		m.read[path] = checkGo(m.t, filepath.Join("..", "..", filepath.FromSlash(inner)), m).pkg
+	}
+	return m.read[path], nil
+}
+
+// checkGo reads the package of a folder.
+func checkGo(t *testing.T, dir string, from goModule) checkedGo {
 	t.Helper()
 	paths, err := filepath.Glob(filepath.Join(dir, "*.go"))
 	if err != nil {
@@ -10377,6 +10453,9 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 					})
 					h.sendSigned(body)
 					h.waitEnd()
+					// Its minute, a quiet one, and the last.
+					h.edge.heartbeats.flush(false)
+					h.edge.heartbeats.flush(false)
 					h.edge.WaitHeartbeats(context.Background())
 
 					if adm.count() != tc.wantOwner || h.upstreamCount() != tc.wantUpstream {
@@ -10386,18 +10465,19 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 					h.logs.mu.Lock()
 					allLogs := append([]string(nil), h.logs.lines...)
 					h.logs.mu.Unlock()
-					var totalLine string
+					var gotHeld []map[string]int64
 					for _, l := range allLogs {
-						if strings.HasPrefix(l, heartbeatsTotalPrefix) && strings.Contains(l, " last=1 ") {
-							totalLine = l
+						if strings.HasPrefix(l, heartbeatsTotalPrefix) {
+							var held map[string]int64
+							if err := json.Unmarshal([]byte(logFields(l)["held_back"]), &held); err != nil {
+								t.Fatalf("parse held_back: %v", err)
+							}
+							gotHeld = append(gotHeld, held)
 						}
 					}
-					var gotHeld map[string]int64
-					if err := json.Unmarshal([]byte(logFields(totalLine)["held_back"]), &gotHeld); err != nil {
-						t.Fatalf("parse held_back: %v", err)
-					}
-					if !maps.Equal(gotHeld, tc.wantHeldBack) {
-						t.Fatalf("held_back = %v, want %v", gotHeld, tc.wantHeldBack)
+					want := tc.wantHeldBack
+					if !slices.EqualFunc(gotHeld, []map[string]int64{want, want, want}, maps.Equal) {
+						t.Fatalf("held_back = %v, want %v in each of three minutes", gotHeld, want)
 					}
 				})
 			})
@@ -10409,10 +10489,9 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 	// each word is worth is asked of go/types, so that how it is written, wrapped
 	// or put together from constants makes no difference.
 	t.Run("ast_complete_vocabulary", func(t *testing.T) {
-		verdicts := checkGo(t, filepath.Join("..", "edgeheartbeat"), nil)
-		edge := checkGo(t, ".", importFrom{
-			"github.com/Lore-Hex/quill-router/fastpath/internal/edgeheartbeat": verdicts.pkg,
-		})
+		module := goModule{t: t, read: map[string]*types.Package{}}
+		verdicts := checkGo(t, filepath.Join("..", "edgeheartbeat"), module)
+		edge := checkGo(t, ".", module)
 		hbFile, cmpFile := edge.files["heartbeat.go"], edge.files["heartbeat_compare.go"]
 		refused := verdicts.strings(t, "Reason", "")
 		preOwner := verdicts.strings(t, "Pass", "PassCause")
