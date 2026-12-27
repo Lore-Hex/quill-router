@@ -208,8 +208,10 @@ HELD_BACK_LINE = re.compile(
 HELD_BACK_NAME = re.compile(r"(step=(?:8|17)) admitted=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})")
 HELD_BACK_STEP = "step=8"
 HELD_BACK_NOT_STREAMING_STEP = "step=17"
-# src/trusted_router/services/shape_counts.py, HELD_BACK (keep=HELD_BACK_NAMES).
-HELD_BACK_KEEP = 72
+# src/trusted_router/services/shape_counts.py, HELD_BACK_NAMES: how many names a
+# process keeps, and HELD_BACK_NAMES_OF_TWO, while step 17 has a share too.
+HELD_BACK_KEEP = 48
+HELD_BACK_KEEP_OF_TWO = 72
 # How far a router's clock may be from the store's, and more.
 CLOCK_SECONDS = 600
 # Section 8.1: what a gate's day compared, and what a size's hundredth did.
@@ -748,13 +750,13 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, bool, dict
             raise Refused(f"line {number}: not one whole line of the totals")
         totals = _json(found["totals"], f"line {number}: its totals")
         # src/trusted_router/services/shape_counts.py, RunningTotals.add: every
-        # entry starts at 1 and entries past keep=HELD_BACK_KEEP are evicted.
+        # entry starts at 1 and entries past its keep are evicted.
         if not isinstance(totals, dict) or not all(
             type(count) is int and count > 0 for count in totals.values()
         ):
             raise Refused(f"line {number}: totals that are not positive counts by name")
-        if len(totals) > HELD_BACK_KEEP:
-            raise Refused(f"line {number}: more than {HELD_BACK_KEEP} hours in totals")
+        if len(totals) > HELD_BACK_KEEP_OF_TWO:
+            raise Refused(f"line {number}: more than {HELD_BACK_KEEP_OF_TWO} hours in totals")
         for name in totals:
             _held_back_hour(name, f"line {number}")
         # As text, so that the same line read twice is one.
@@ -763,13 +765,17 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, bool, dict
         )
     out: dict[str, list[tuple[int, bool, dict[str, int]]]] = {}
     for process, seen in processes.items():
-        # RunningTotals(keep=HELD_BACK_KEEP) only grows each kept count and
-        # evicts strictly older names once full at HELD_BACK_KEEP. last_lines
+        # RunningTotals only grows each kept count and evicts strictly older
+        # names once it is full. It has one keep for its life, which is the
+        # larger if any line has more names than the smaller. last_lines
         # sets last=True only once after the server drains and never resets it
         # (shape_counts.py, last_lines; serve.py, _drain_completed). For any
         # valid transition between distinct snapshots, (last, len, sorted keys,
         # sum) strictly increases, so sorting by it places same-millisecond
         # lines in their unique valid order when one exists.
+        keep = HELD_BACK_KEEP
+        if any(len(json.loads(text)) > keep for _, _, text in seen):
+            keep = HELD_BACK_KEEP_OF_TWO
         ordered = sorted(
             ((at, is_last, json.loads(text)) for at, is_last, text in seen),
             key=lambda line: (
@@ -782,18 +788,17 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, bool, dict
                     raise Refused(f"process {process}: a line with last=0 after last=1")
                 if after != before:
                     raise Refused(f"process {process}: totals change after last=1")
-            # A process keeps the HELD_BACK_KEEP names of the latest hours
-            # (shape_counts.HELD_BACK): one may leave only when after has all
-            # HELD_BACK_KEEP and every one of them comes after it; once gone it
-            # cannot return.
+            # A process keeps the names of its latest hours (shape_counts.HELD_BACK):
+            # one may leave only when after has as many as it keeps and every one
+            # of them comes after it; once gone it cannot return.
             first = min(map(_held_back_order, after), default=("", ""))
             for name, count in before.items():
                 if name in after:
                     if after[name] < count:
                         raise Refused(f"process {process}: totals that fall")
-                elif len(after) != HELD_BACK_KEEP or not _held_back_order(name) < first:
+                elif len(after) != keep or not _held_back_order(name) < first:
                     raise Refused(
-                        f"process {process}: totals that fall or drop an hour before {HELD_BACK_KEEP} later ones"
+                        f"process {process}: totals that fall or drop an hour before {keep} later ones"
                     )
         out[process] = ordered
     return out

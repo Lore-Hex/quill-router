@@ -42,7 +42,6 @@ from trusted_router.acquisition import (
     record_free_credit_exhausted_safely,
     record_successful_api_call_safely,
 )
-from trusted_router.aligned_models import is_aligned_route
 from trusted_router.app_markup_billing import (
     APP_MARKUP_APP_ID_SETTLE_FIELD,
     APP_MARKUP_OWNER_SETTLE_FIELD,
@@ -247,6 +246,7 @@ from trusted_router.stage_d import (
     endpoint_pricing_document,
     parse_pricing_snapshot,
 )
+from trusted_router.standard_models import is_standard_route
 from trusted_router.storage import (
     STORE,
     Generation,
@@ -1925,7 +1925,7 @@ def _authorize_gateway_sync_impl(
             provider="featherless", usage_type="Credits",
             upstream_id=route_model_id.removeprefix(featherless_on_demand.PREFIX),
         )
-        # An on-demand model is anyone's upload, so it is never aligned.
+        # An on-demand model is anyone's upload, so it is never standard.
         if route_preferences.aligned_only or not _routing.endpoint_matches_provider(
             host, route_preferences, _routing._required_privacy_postures(route_preferences),
         ):
@@ -2258,9 +2258,12 @@ def _authorize_gateway_sync_impl(
             and pricing_snapshot is None
             and standard_endpoint_pricing
             and endpoint_candidates
+            # One with an estimated count of tokens beside others leaves the
+            # list to Python, as the edge does (EstimatedUsageModels in decide.go).
             and all(
                 UsageType.for_endpoint(candidate_endpoint) == UsageType.CREDITS
-                for _candidate_model, candidate_endpoint in endpoint_candidates
+                and candidate_model.id not in ESTIMATED_USAGE_SNAPSHOT_MODELS
+                for candidate_model, candidate_endpoint in endpoint_candidates
             )
             and receipt_fee_basis_points == 0
             and app_markup_basis_points == 0
@@ -3816,14 +3819,14 @@ def _authorization_endpoint_candidates(
             modality_excluded = True
             continue
         # The review of a model can change between a request and its replay.
-        if aligned_only and not is_aligned_route(model, endpoint):
+        if aligned_only and not is_standard_route(model, endpoint):
             aligned_excluded = True
             continue
         candidates.append((model, endpoint))
     if not candidates and aligned_excluded:
         raise api_error(
             409,
-            "This authorization's routes are no longer on the aligned-only list; "
+            "This authorization's routes are no longer on the /v1/standard list; "
             "retry with a new idempotency key",
             ErrorType.BAD_REQUEST,
         )
@@ -4033,7 +4036,7 @@ def _gateway_authorize_response(
             ),
             # The gateway refuses an aligned-only request without this answer.
             **({"aligned_only": True} if aligned_only and all(
-                is_aligned_route(m, e) for m, e in ((model, endpoint), *endpoint_candidates)
+                is_standard_route(m, e) for m, e in ((model, endpoint), *endpoint_candidates)
             ) else {}),
             "request_metadata_version": REQUEST_METADATA_VERSION,
             "native_batch_eligible": authorization.native_batch_eligible,
@@ -6409,6 +6412,7 @@ def _new_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None:
         _fastpath.SpannerFrontDoors(database),
         timeout_seconds=settings.fastpath_front_door_timeout_seconds,
         names_every_row=settings.fastpath_marked_settles,
+        cells=settings.fastpath_cells_to_ask,
     )
 
 
@@ -6421,11 +6425,11 @@ def _fastpath_switch_copy(settings: Settings) -> _fastpath.EnabledWorkspaceCopy 
     (docs/design/fast-admission-widening.md section 11, PR 5), built and
     started on first use, over the store's Spanner database. None, and
     nothing read, unless the pilot is on in all mode and this process's
-    serving region is a pilot region; None without a database, which then
+    serving region may admit; None without a database, which then
     enables nobody."""
     global _fastpath_switch  # noqa: PLW0603 - one copy per process, as the front door client
     if not (settings.fastpath_pilot_enabled and settings.fastpath_pilot_all
-            and settings.effective_serving_region in settings.fastpath_pilot_region_ids):
+            and settings.effective_serving_region in settings.fastpath_admission_region_ids):
         return None
     if _fastpath_switch is not None:
         return _fastpath_switch
@@ -6489,7 +6493,7 @@ def _fastpath_admission(
         workspace_id=workspace_id,
         pilot_workspace_ids=settings.fastpath_pilot_workspace_ids,
         region=settings.effective_serving_region,
-        pilot_region_ids=settings.fastpath_pilot_region_ids,
+        pilot_region_ids=settings.fastpath_admission_region_ids,
         federated=federated,
         # The workspaces the edge policy publishes as
         # async_settle_shadow_workspaces, whatever the shadow's own gates say.
@@ -7533,7 +7537,8 @@ def _held_settlement_endpoint(
     the endpoint that served it, since the primary route the authorization
     implies may not be the one. A heartbeat must have recorded that endpoint,
     unless it is the only one authorized: the first heartbeat can commit after
-    this read, and the endpoint it records never changes. A settlement also
+    this read, and the endpoint it records never changes. A request that does not
+    stream has no heartbeat to wait for. A settlement also
     needs prices frozen at authorization: the refresh can reprice a held row,
     so its own tariff is not evidence of what was authorized. Priority is priced from
     the catalog even with a snapshot. Without frozen prices the settlement
@@ -7548,7 +7553,11 @@ def _held_settlement_endpoint(
     endpoint, recorded = held[1], authorization.selected_endpoint_id
     if success and (
         body.selected_endpoint_id != endpoint.id
-        or (recorded is None and _authorized_endpoint_ids(authorization) != {endpoint.id})
+        or (
+            recorded is None
+            and authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
+            and _authorized_endpoint_ids(authorization) != {endpoint.id}
+        )
         or recorded not in {None, endpoint.id}
         or billing_pricing_snapshot(authorization) is None
         or openai_priority_applies(

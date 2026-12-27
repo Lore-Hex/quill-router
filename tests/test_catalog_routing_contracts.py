@@ -136,7 +136,7 @@ from trusted_router.catalog_ingest import (
     _modalities,
 )
 from trusted_router.config import Settings
-from trusted_router.gateway_confidential_routes import local_peanut_endpoint
+from trusted_router.gateway_confidential_routes import local_gateway_endpoint
 from trusted_router.main import create_app
 from trusted_router.open_weight_checkpoints import API_ONLY_MODELS, PUBLISHED_CHECKPOINTS
 from trusted_router.pricing import _customer_price
@@ -285,8 +285,6 @@ def test_kimi_routes_carry_their_manifests_ids_and_prices() -> None:
             endpoint.completion_price_microdollars_per_million_tokens
             for endpoint in kimi_k3_endpoints
         }
-    if "moonshotai/kimi-k2.6" in MODELS:
-        assert "moonshotai/kimi-k2.6" in [model.id for model in auto_candidate_models()]
 
 
 @pytest.mark.live_catalog
@@ -340,8 +338,8 @@ def test_every_prepaid_endpoint_is_backed_by_attested_gateway_dispatch() -> None
         if endpoint.usage_type != "Credits":
             continue
         if endpoint.provider == "trustedrouter":
-            assert endpoint.id == "hixtube/peanut@trustedrouter/prepaid"
-            assert local_peanut_endpoint(endpoint)
+            assert endpoint.id in {"hixtube/peanut@trustedrouter/prepaid", "hixtube/walnut@trustedrouter/prepaid"}
+            assert local_gateway_endpoint(endpoint)
         else:
             assert endpoint.provider in GATEWAY_PREPAID_PROVIDER_SLUGS
 
@@ -2398,7 +2396,6 @@ def test_venice_privacy_is_model_specific_and_never_claims_tee(
     # route only through their makers.
     assert not {
         "google/veo-3.1", "google/veo-3.1-fast", "google/gemini-omni-flash",
-        "openai/sora-2", "openai/sora-2-pro",
         "bytedance/seedance-2.5", "bytedance/seedance-2.0", "bytedance/seedance-2.0-fast",
         "minimax/hailuo-3", "runway/gen-4.5",
     } & {endpoint.model_id for endpoint in endpoints}

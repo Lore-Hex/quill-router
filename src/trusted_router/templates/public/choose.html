@@ -157,7 +157,7 @@ Estimate cost and speed before making billable calls.</code></pre>
 
 # let the router pick, per request:
 model="trustedrouter/auto"     # general rollover, no upstream privacy floor
-model="trustedrouter/fast"     # lowest measured TTFT among healthy candidates
+model="trustedrouter/fast"     # short list ordered by measured output speed
 model="trustedrouter/cheap"    # lowest-cost paid candidate pool
 model="trustedrouter/frontier"  # fixed SOTA pool, ordered fallback, no privacy floor
 model="trustedrouter/advanced"  # fixed advanced pool, ordered fallback, no privacy floor

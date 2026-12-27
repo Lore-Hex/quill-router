@@ -130,6 +130,12 @@ def test_batch_docs_publish_drop_in_contract(client: TestClient) -> None:
         "/v1/messages",
         "/v1/embeddings",
     ]
+    assert [_words(entry) for entry in endpoints.select("p")] == [
+        "Streaming is not available inside a batch. Embedding batches accept text, text arrays, "
+        "token arrays, and arrays of token arrays. input_type, multimodal embedding inputs, and "
+        "provider preferences are rejected before the job is created. The one exception is "
+        "provider.min_privacy, which a request of a sealed embedding batch may set."
+    ]
     assert "Keep endpoint and model before requests" in response.text
     assert "Use the provider's real Batch API" in response.text
 
@@ -214,8 +220,8 @@ def test_batch_docs_label_the_unsealed_example(client: TestClient) -> None:
     opening = _section(soup, "Submit many requests. Poll one batch.")
     assert (
         "A batch sent this way is unsealed: your client sends it over TLS, and the attested "
-        "gateway encrypts prompts and outputs before storing them. To seal each request on "
-        "your own machine, see Sealed batches."
+        "gateway encrypts prompts and outputs before storing them. For end-to-end encrypted "
+        "batches, see Sealed batches."
     ) in _words(opening)
     assert opening.find("a", href="#sealed-batches") is not None
     assert "Use the unsealed create-and-poll example above:" in _words(soup)
@@ -324,6 +330,38 @@ def test_batch_docs_are_discoverable(client: TestClient) -> None:
     assert "<loc>https://trustedrouter.com/docs/batch</loc>" in client.get("/sitemap-core.xml").text
 
 
+def test_who_can_see_your_data_tells_sealed_batches_from_unsealed_ones(client: TestClient) -> None:
+    response = client.get("/who-can-see-your-data")
+    assert response.status_code == 200
+    section = _section(
+        BeautifulSoup(response.text, "html.parser"), "Batch has a different retention boundary"
+    )
+    assert [_words(entry) for entry in section.select("p")][:2] == [
+        "Batch is opt-in and retains encrypted artifacts. Each stored part becomes eligible for "
+        "automatic deletion 30 days after it was written. Batch does not have the same "
+        "zero-retention property as ordinary inference. For an unsealed batch, the storage "
+        "boundary depends on GCP KMS, Cloud Storage, and the project's IAM administration.",
+        "A sealed batch is end-to-end encrypted. The Python, JavaScript, Go, Java, Rust, or Swift "
+        "SDK encrypts each request on your machine, a confidential provider runs it by default, "
+        "and each answer comes back encrypted to your key. No cloud key service can release its "
+        "keys. A request can allow other providers. If it goes to one that is not confidential, "
+        "that provider sees the request and its answer, and TrustedRouter may be able to see them "
+        "through its account with that provider.",
+    ]
+
+
+def test_the_docs_index_and_the_page_descriptions_name_encrypted_batches(client: TestClient) -> None:
+    index = client.get("/docs").text
+    assert (
+        "Submit OpenRouter-compatible inline batches through the attested gateway, or send "
+        "end-to-end encrypted batches with an SDK."
+    ) in index
+    assert "limits, encrypted retention, and end-to-end encrypted batches" in index
+    page = client.get("/docs/batch").text
+    assert "TrustedRouter gateway, or send end-to-end encrypted batches with an SDK." in page
+    assert "Submit inline batches and poll their results, or send end-to-end encrypted batches." in page
+
+
 def test_public_privacy_and_legal_pages_scope_batch_retention(client: TestClient) -> None:
     security = client.get("/security")
     assert security.status_code == 200
@@ -424,54 +462,57 @@ def test_batch_docs_sealed_example_creates_waits_reads_and_opens(
     assert "# The job file opens the answers. Keep it safe." in soup.find(id="sealed-batches").text
 
 
-# The section on sealed batches as a reader sees it, whole: what is claimed, what
-# limits it, and what is promised. A clause that is right in one place can be wrong
-# in another, or without the one beside it, so a change here is a change of the promise.
+# The section on sealed batches as a reader sees it, whole: what is claimed and what is
+# promised. A clause that is right in one place can be wrong in another, or without the
+# one beside it, so a change here is a change of the promise. The owner decided that the
+# page calls them end-to-end encrypted without a qualification. That is so because a
+# request that sets no privacy level goes to confidential providers only.
 SEALED_INTRODUCTION = [
-    "Seal each request before it leaves your machine.",
-    "The Python SDK first checks the gateway's attestation against the signed public list of "
-    "releases. That shows a gateway running a listed release held the private sealing key when the "
-    "attestation was issued. The SDK then seals each request on your machine. The gateway processes "
-    "the batch and seals each answer, including errors, to your result key. The SDK also checks "
-    "signed evidence that the gateway accepted the batch, usually a receipt. Before it opens any "
-    "answer, it checks the batch's signed final summary and every answer's signature, and it opens "
-    "nothing that does not verify. While a batch runs, the gateway does not sign its live status or "
-    "the counts of completed and failed items.",
+    "End-to-end encrypted, from your machine and back.",
+    "Sealed batches are end-to-end encrypted. The Python SDK encrypts each request on your machine. "
+    "The attested gateway sends it, encrypted, to a confidential provider, which runs the model on "
+    "verified hardware and keeps nothing. Each answer, including errors, comes back encrypted to "
+    "your result key.",
+    "Before it encrypts anything, the SDK checks the gateway's attestation against the signed public "
+    "list of releases. That shows a gateway running a listed release held the private sealing key "
+    "when the attestation was issued. The SDK also checks signed evidence that the gateway accepted "
+    "the batch, usually a receipt. Before it opens any answer, it checks the batch's signed final "
+    "summary and every answer's signature, and it opens nothing that does not verify. While a batch "
+    "runs, the gateway does not sign its live status or the counts of completed and failed items.",
     "Nobody can read a sealed batch without first publishing a release of the gateway that does it, "
-    "and every release is published and can be checked. This claim covers sealed batches only. "
-    "Unsealed batches are protected at rest as described above, but they are not sealed. The claim "
-    "also has limits, listed below: the model provider still sees each request and its answer, some "
-    "details stay visible, and an unfinished batch can be lost with its key.",
+    "and every release is published and can be checked. Unsealed batches are protected at rest as "
+    "described above, but they are not sealed.",
     "Sealed batches have their own request format, so create and read them with the Python SDK, as "
-    "in the example, or with the JavaScript (0.13.0 or later) or Go (0.9.0 or later) SDK. To fetch "
+    "in the example, or with the JavaScript (0.13.0 or later), Go (0.9.0 or later), Java (0.5.0 or "
+    "later), Rust (0.6.0 or later), or Swift (0.10.0 or later, on Apple platforms) SDK. To fetch "
     "the answers you need the job file that your SDK writes and the API key that created the "
     "batch, so if you lose the file, you lose the answers. By default the file also holds the "
     "private key that opens them: anyone with the file can decrypt them, so keep it where your "
-    "secrets live. If you supply your own result key (in Python, result_key), the file does not "
-    "hold its private half; whoever has that half can decrypt the answers.",
+    "secrets live. It also lists your custom ids in plain text, unless you leave them out (in "
+    "Python, keep_custom_ids=False). If you supply your own result key (in Python, result_key), "
+    "the file does not hold its private half; whoever has that half can decrypt the answers.",
 ]
 SEALED_CARDS = {
-    "Limits": [
-        "What sealing does not hide",
-        "The model provider sees each request and its answer. A provider that does not run in an "
-        "enclave sees them in the clear, and TrustedRouter may be able to see them through its "
-        "account with that provider. For more protection, require confidential routes: set "
-        'provider.min_privacy to "confidential" in each request.',
-        "Confidential routes become the default at 00:00 UTC on December 27, 2026. In a sealed batch "
-        "created from then on, a request that sets no provider.min_privacy goes to confidential "
-        "providers only. If none of them can run its model, its answer is an error, and nothing is "
-        'charged for it. To allow any provider, set provider.min_privacy to "open" in the request.',
+    "Providers": [
+        "Confidential providers by default",
+        "By default, each request goes to a confidential provider. It runs the model on verified "
+        "hardware, takes the request encrypted end to end, and keeps nothing. The model list shows "
+        "which models have one. If none of them can run a request's model, its answer is an error, "
+        "and nothing is charged for it.",
+        'To allow other providers, set provider.min_privacy in the request\'s body: "zdr" for any '
+        'that keeps nothing, "open" for any at all. The request\'s other routing preferences still '
+        "apply. If a request goes to a provider that is not confidential, that provider sees the "
+        "request and its answer, and TrustedRouter may be able to see them through its account with "
+        "that provider. An encrypted Pool order takes no provider preferences. It always runs on "
+        "confidential routes.",
         "For now, Privatemode gets no encrypted request, and NEAR AI gets none for GLM 5.3 Flash. If "
-        "these exclusions leave no eligible provider for a request, its answer is an error with the "
-        "code sealed_route_unavailable, and nothing is charged for it. An encrypted Pool order takes "
-        "no provider preferences. It always runs on confidential routes.",
+        "these exclusions leave no eligible provider for a request outside Pool, its answer is an "
+        "error with the code sealed_route_unavailable, and nothing is charged for it.",
         "Details that stay visible include the batch id, the sealing key's id, a hash or tag that "
         "identifies the owning API key, the endpoint, the batch's status and timing, the number and "
         "size of its requests and which have answers, the model and fallback models, the provider "
         "chosen, routing preferences, service tier, parameter names, input types, token estimates "
-        "and counts, and costs. A sealing key is only as safe as every gateway release that has "
-        "held it. When a release is taken off the signed list, a gateway that already holds a key "
-        "keeps it until the key expires.",
+        "and counts, and costs.",
     ],
     "Routes": [
         "Managed execution, or Pool",
@@ -502,9 +543,10 @@ SEALED_CARDS = {
     ],
     "Key loss": [
         "When a sealing key is lost",
-        "Only running gateways hold private sealing keys. A key is lost when every gateway holding "
-        "it stops and no hand-off to another gateway can complete, or when its holders can no "
-        "longer report that they hold it. The gateway treats a key as lost no sooner than two hours "
+        "Only running gateways hold private sealing keys. When a release is taken off the signed "
+        "list, a gateway that already holds a key keeps it until the key expires. A key is lost when "
+        "every gateway holding it stops and no hand-off to another gateway can complete, or when its "
+        "holders can no longer report that they hold it. The gateway treats a key as lost no sooner than two hours "
         "after the last report, and it may give up a batch later than that. If it gives up your "
         "unfinished batch, a read answers 410 sealing_key_lost while the loss record is stored and "
         "there is no signed final summary. You get no answers, even for items that finished. If a "
@@ -551,12 +593,17 @@ def test_batch_docs_say_what_a_sealed_batch_is_and_promises(client: TestClient) 
         "can be checked": "https://trust.trustedrouter.com",
         "JavaScript": "https://github.com/Lore-Hex/trusted-router-js#encrypted-batches",
         "Go": "https://github.com/Lore-Hex/trusted-router-go#managed-encrypted-batches",
+        "Java": "https://github.com/Lore-Hex/trusted-router-java#encrypted-batches",
+        "Rust": "https://github.com/Lore-Hex/trusted-router-rust#encrypted-batches",
+        "Swift": "https://github.com/Lore-Hex/trusted-router-swift#encrypted-batches",
     }
     cards = {
         _words(card.find(class_="card-label")): _text(card)
         for card in section.select(".marketing-card")
     }
     assert cards == SEALED_CARDS
+    models = _card(section, "Providers").find("a", href="/models?filter=confidential")
+    assert models is not None and _words(models) == "model list"
     # The claim stands once, and for sealed batches.
     assert _words(soup).count("Nobody can read") == 1
     assert _card(section, "Key loss").find("a", href="/support") is not None
@@ -604,14 +651,21 @@ def test_batch_docs_scope_unsealed_only_statements(client: TestClient) -> None:
         "this way sends unsealed batches; sealed batches have their own request format, "
         "described under Sealed batches on this page."
     )
+    assert faq["Are batches end-to-end encrypted?"] == (
+        "Sealed batches are. The Python, JavaScript, Go, Java, Rust, or Swift SDK encrypts each "
+        "request on your machine, a confidential provider runs it by default, and each answer comes "
+        "back encrypted to your key. The Providers card on this page says how to allow other "
+        "providers, and what they can see. A batch that you send as plain JSON is unsealed: it "
+        "travels over TLS, and the attested gateway encrypts it before storing it."
+    )
     assert faq["Which endpoints can I use in a batch?"] == (
         "Batch items support Chat Completions, Responses, Anthropic Messages, and Embeddings. "
         "Streaming, file uploads, listing, and cancellation are not supported by this beta."
     )
     assert faq["Does the Batch API retain prompts and outputs?"] == (
         "Batch is an opt-in encrypted-retention mode. An unsealed batch's artifacts are "
-        "encrypted inside the attested gateway; a sealed batch's requests are sealed on your "
-        "machine and its answers to your key, as described under Sealed batches on this page. "
+        "encrypted inside the attested gateway; a sealed batch is end-to-end encrypted, as "
+        "described under Sealed batches on this page. "
         f"Each stored part of a batch {ELIGIBLE} Eligible provider-native execution, which is "
         "never sealed, has an additional provider retention boundary; review the retention and "
         "eligibility details on this page before submitting confidential content."

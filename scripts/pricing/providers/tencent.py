@@ -3,20 +3,32 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+import httpx
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, PriceTier, ProviderPricingResult, fetch_html
+from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.providers import tencent_cloud_api
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from trusted_router import refreshed_data
-from trusted_router.image_generation import HY_IMAGE, HY_IMAGE_NATIVE, HY_IMAGE_PRICES
+from trusted_router.image_generation import (
+    HY_IMAGE_NATIVE,
+    TENCENT_IMAGE_PRICES,
+    TENCENT_IMAGES,
+)
+from trusted_router.provider_contracts import (
+    TENCENT_KIMI_CACHE_MODELS,
+    TENCENT_KINFRA_DIMENSIONS,
+    TENCENT_KINFRA_VL,
+)
 from trusted_router.provider_lifecycle import (
     TENCENT_HY4_LIST_PRICE,
     TENCENT_HY4_PROMOTION_END_AT,
@@ -53,10 +65,13 @@ _MODEL_NAMES: dict[str, str] = {}
 # has a Tencent Cloud API credential; None means the documentation path.
 _API_PRICES: dict[str, ModelPrice] | None = None
 _EXPLICIT_MAP: dict[str, str] = {}
-_SCHEDULED_NAMES = {"deepseek-v4.1-flash", "deepseek-v4-flash 0731 ga", "deepseek-v4-pro 0813 ga"}
-# New in the November table, but not yet approved for Tencent scheduled billing.
-# Do not infer its runtime schedule from a similarly named DeepSeek route.
-_UNSUPPORTED_PRICE_NAMES = {"deepseek-v4.1-flash-1017"}
+_SCHEDULED_NAMES = {"deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "deepseek-v4-flash 0731 ga", "deepseek-v4-pro 0813 ga"}
+_UNSUPPORTED_PRICE_NAMES = {
+    # Unreviewed schedule; do not inherit a similarly named DeepSeek tariff.
+    "deepseek-v4.1-flash-1017",
+    # TokenHub classifies this input-only decision meter as Text. Not chat.
+    "hy-decision-v0.1-flash",
+}
 # The Singapore table labels these "Vendor Direct"; DescribeModelList omits
 # that label on their display names. Never borrow a Tencent-hosted tariff.
 _VENDOR_DIRECT_IDS = frozenset({
@@ -95,6 +110,8 @@ def _document(url: str) -> str:
 
 
 def canonical_model_id(native_id: str) -> str | None:
+    if native_id in TENCENT_KIMI_CACHE_MODELS:
+        return TENCENT_KIMI_CACHE_MODELS[native_id]
     if native_id.startswith("hy"):
         return f"tencent/{native_id.lower()}"
     if native_id.startswith("step-"):
@@ -316,10 +333,12 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
     scheduled = frozenset(
         native for native in (model_id.split("/", 1)[1] for model_id in TENCENT_OFF_PEAK_PRICES)
     )
+    models = tencent_cloud_api.fetch_model_list(*credentials)
     specs, prices = tencent_cloud_api.parse_model_list(
-        tencent_cloud_api.fetch_model_list(*credentials),
+        models,
         scheduled_ids=scheduled, excluded_ids=_VENDOR_DIRECT_IDS.union(_UNSUPPORTED_PRICE_NAMES),
         pre_offline_ids=_pre_offline_ids(),
+        sold_ids=frozenset(native for native, row in _committed_rows().items() if row.get("routable") is not False),
     )
     if "hy4" in prices:
         prices["hy4"] = _hy4_list_price(prices["hy4"])
@@ -327,7 +346,22 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
     # model's reviewed features and modalities; new models start text-only.
     committed = _committed_rows()
     documented: dict[str, dict[str, Any]] = {}
+    for native in TENCENT_IMAGES.values():
+        matches = [item for item in models if item.get("ModelId") == native]
+        if len(matches) == 1 and tencent_cloud_api.qualified_image_tariff(matches[0]):
+            documented[native] = {"model_type": "image"}
     for native_id, spec in specs.items():
+        if spec["model_type"] == "Embedding":
+            if native_id in TENCENT_KINFRA_DIMENSIONS and spec["context_length"] == 32768 and native_id in prices:
+                family = "VL" if native_id in TENCENT_KINFRA_VL else "Text"
+                documented[native_id] = {
+                    "id": f"tencent/{native_id}", "upstream_id": native_id,
+                    "display_name": f"Kinfra {family} Embedding " + native_id.split("-")[-1].upper(),
+                    "model_type": "embedding", "context_length": spec["context_length"],
+                    "endpoints": ["embeddings"], "input_modalities": ["text"],
+                    "output_modalities": ["embeddings"], "status": 1,
+                }
+            continue
         known = committed.get(native_id, {})
         documented[native_id] = {
             "price_name": native_id,
@@ -342,17 +376,24 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
 
 def _image_row(source: dict[str, Any]) -> dict[str, Any]:
     # Reviewed separately from DescribeModelList's chat tariffs. The enclave
-    # requires exactly one square 1K PNG and 15,000 metered tokens.
-    if source.get("id") != HY_IMAGE_NATIVE or source.get("status") != "online":
-        raise ValueError("tencent: HY Image is not available")
+    # requires one square 1K PNG and the exact meter for the chosen checkpoint.
+    native = str(source.get("id", ""))
+    if native not in TENCENT_IMAGES.values() or source.get("status") != "online":
+        raise ValueError("tencent: image model is not available")
     return {
-        "id": HY_IMAGE, "upstream_id": HY_IMAGE_NATIVE, "title": HY_IMAGE_NATIVE,
-        "display_name": "Hy-Image-3.5-preview", "model_type": "image",
+        "id": f"tencent/{native}", "upstream_id": native, "title": native,
+        "display_name": {
+            "seedream-image-v5.0-flash": "Seedream 5.0 Flash",
+            "seedream-image-v5.5": "Seedream 5.5",
+            "hy-image-v3.5-preview": "Hy-Image-3.5-preview",
+            "hy-image-v3.5": "Hy-Image-3.5",
+        }[native],
+        "model_type": "image",
         "endpoints": ["images"], "input_modalities": ["text"], "output_modalities": ["image"],
         "supported_features": ["image-generation"], "status": 1, "routable": True,
-        "fixed_output_price_microdollars": dict(HY_IMAGE_PRICES),
+        "fixed_output_price_microdollars": dict(TENCENT_IMAGE_PRICES[f"tencent/{native}"]),
         "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
-        "created": 1790035200,
+        **({"created": 1790035200} if native == HY_IMAGE_NATIVE else {}),
     }
 
 
@@ -371,9 +412,18 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     pre_offline = _pre_offline_ids()
     for source in rows:
         native_id = str(source.get("id", ""))
-        if native_id == HY_IMAGE_NATIVE:
-            if source.get("status") == "online":
-                _METADATA[HY_IMAGE] = _image_row(source)
+        if native_id in TENCENT_KINFRA_DIMENSIONS:
+            embedding = documented.get(native_id)
+            if source.get("status") == "online" and embedding and embedding.get("model_type") == "embedding":
+                if embedding["id"] in _METADATA:
+                    raise ValueError("tencent: duplicate text embedding")
+                _METADATA[embedding["id"]] = embedding
+            continue
+        if native_id in TENCENT_IMAGES.values():
+            if source.get("status") == "online" and (
+                native_id == HY_IMAGE_NATIVE or documented.get(native_id, {}).get("model_type") == "image"
+            ):
+                _METADATA[f"tencent/{native_id}"] = _image_row(source)
             continue
         model_id = canonical_model_id(native_id)
         metadata = documented.get(native_id)
@@ -412,7 +462,7 @@ CATALOG = DirectOpenAIProvider(
         # Published combo leaves have a pinned provider set in catalog_registry.
         operator_hold_reasons={"deepseek/deepseek-v4-pro-0813": "immutable-release-route-set"},
         canary_max_tokens=256, canary_expected_content="PONG",
-        canary_require_usage=True,
+        canary_require_usage=True, canary_require_model_match=True,
         canary_prompt="Reply exactly PONG",
         expected_models=("tencent/hy3", "z-ai/glm-5.3-flash"),
     ), manifest_path=MANIFEST_PATH,
@@ -420,23 +470,64 @@ CATALOG = DirectOpenAIProvider(
 UPSTREAM_ID_MAP = CATALOG.upstream_id_map
 
 
+def _probe_embedding(native: str, key: str) -> bool:
+    vl = native in TENCENT_KINFRA_VL
+    try:
+        response = httpx.post(
+            BASE_URL + ("/embeddings/multimodal" if vl else "/embeddings"),
+            headers={"Authorization": "Bearer " + key},
+            json={"model": native, "input": [{"type": "text", "text": "PONG"}] if vl else ["PONG"],
+                  "encoding_format": "float"},
+            follow_redirects=False, timeout=20,
+        )
+        if response.status_code != 200:
+            return False
+        body = response.json()
+        row, = body["data"]
+        vector = row["embedding"]
+        count, total = body["usage"]["prompt_tokens"], body["usage"]["total_tokens"]
+        details = body["usage"]["prompt_tokens_details"]
+        return ("error" not in body and body["model"] == native and type(row["index"]) is int and row["index"] == 0
+                and type(count) is int and type(total) is int and count == total and 0 < count <= 32768
+                and isinstance(details, dict) and type(details.get("text_tokens")) is int
+                and details["text_tokens"] == count and not details.get("image_tokens")
+                and not details.get("video_tokens") and not body["usage"].get("completion_tokens")
+                and isinstance(vector, list) and len(vector) == TENCENT_KINFRA_DIMENSIONS[native]
+                and all(type(v) in (float, int) and math.isfinite(v) for v in vector))
+    except (httpx.HTTPError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def fetch() -> ProviderPricingResult:
     result = CATALOG.fetch()
     if _API_PRICES is not None:
         result.fetched_url = tencent_cloud_api.SOURCE_URL
         result.notes.append("Singapore model tariffs from signed TokenHub DescribeModelList")
+        result.price_index_model_ids = frozenset(result.prices)
+        embeddings = {mid: row for mid, row in _METADATA.items() if row.get("model_type") == "embedding"}
+        for mid, row in embeddings.items():
+            native = row["upstream_id"]
+            result.prices[mid] = _API_PRICES[native]
+            UPSTREAM_ID_MAP[mid] = native
+        checked = models_requiring_canary(CATALOG.manifest_path, set(embeddings))
+        key = os.environ["TENCENT_API_KEY"]
+        healthy = {mid for mid in checked if _probe_embedding(embeddings[mid]["upstream_id"], key)}
+        apply_canary_results(embeddings, checked_model_ids=checked, healthy_model_ids=healthy)
+        CATALOG.discovered_rows.update(embeddings)
     for model_id, row in CATALOG.discovered_rows.items():
         row.update(_METADATA.get(model_id, {}))
-    if HY_IMAGE in _METADATA:
-        if HY_IMAGE in result.prices or HY_IMAGE in CATALOG.discovered_rows:
-            raise ValueError("tencent: conflicting HY Image chat route or tariff")
-        CATALOG.discovered_rows[HY_IMAGE] = _METADATA[HY_IMAGE]
-        UPSTREAM_ID_MAP[HY_IMAGE] = HY_IMAGE_NATIVE
+    for mid, native in TENCENT_IMAGES.items():
+        if mid not in _METADATA:
+            continue
+        if mid in result.prices or mid in CATALOG.discovered_rows:
+            raise ValueError("tencent: conflicting image chat route or tariff")
+        CATALOG.discovered_rows[mid] = _METADATA[mid]
+        UPSTREAM_ID_MAP[mid] = native
     return result
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     return CATALOG.write_provider_manifest(
         result, pricing_source_url=result.fetched_url,
-        qualified_fixed_image_prices={HY_IMAGE: HY_IMAGE_PRICES},
+        qualified_fixed_image_prices=TENCENT_IMAGE_PRICES,
     )

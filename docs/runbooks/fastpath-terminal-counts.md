@@ -461,9 +461,10 @@ counted in the same line under names of its own, `step=17 admitted=2026-12-28T14
 the rows of requests that do not stream, which had their prices frozen and would
 have been marked but for their id.
 
-A process keeps its last 72 names, by the hour that they say, and drops the ones
-before: the line stays under its limit however long the process lives. They are 72
-hours of one step's, and 36 or more of each step's when two are counted. A size that
+A process keeps its last 48 names, by the hour that they say, and drops the ones
+before: the line stays under its limit however long the process lives. While
+requests that do not stream have a share too (`TR_FASTPATH_NOT_STREAMING_PERCENT`),
+it keeps 72, which are 36 hours or more of each step's. A size that
 lasts longer than that counts too few of its first hours, and never too many. A row
 that says no time of admission is counted under no hour.
 

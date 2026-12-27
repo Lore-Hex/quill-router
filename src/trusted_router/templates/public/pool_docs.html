@@ -10,7 +10,7 @@
     <p>When a minute's auction matches work, it sets one price per grade, separately for confidential and open capacity. Your requests can run when that price is at or below your limit, as far as capacity goes; you pay the round's price, never more than your limit. In the auction every request runs on a confidential-compute route unless you choose <code>"open"</code>, and each successful result names the model that ran.</p>
     <p>If no round reaches your price before your deadline, your requests run at the ordinary price, or not at all if you choose <code>"cancel"</code>.</p>
     <p>Cannot wait a minute? <a href="#pool-instant">Pool Instant</a> tries to match your batch at once, at your own max price.</p>
-    <p>Want each request encrypted on your own machine? See <a href="#sealed-pool">Encrypted Pool orders</a>.</p>
+    <p>Want your batch end-to-end encrypted? See <a href="#sealed-pool">Encrypted Pool orders</a>.</p>
     <p>Do you run models? See <a href="/docs/pool/providers">Pool for providers</a>.</p>
     <p>This page is Pool's API reference. Pool's market page is on the <a href="https://nytokenexchange.com/pool">New York Token Exchange</a>. See <a href="https://nytokenexchange.com/pool#clearing-prices">minute clearing prices</a> for actual matches and the grade index at each round.</p>
   </div>
@@ -148,8 +148,8 @@ print(batch["results"])</code></pre>
   <div class="panel" id="sealed-pool">
     <div class="panel-head"><h2>Encrypted Pool orders</h2></div>
     <div class="panel-body">
-      <p>An encrypted Pool order is a <a href="/docs/batch#sealed-batches">sealed batch</a> with a <code>pool</code> block. The <a href="https://github.com/Lore-Hex/trusted-router-py">Python SDK</a> encrypts each request on your machine to a key that only attested gateway releases hold. The answers come back encrypted to you and signed. The <a href="https://github.com/Lore-Hex/trusted-router-js#sealed-pool-orders">JavaScript</a> (0.13.0 or later) and <a href="https://github.com/Lore-Hex/trusted-router-go#sealed-pool-orders">Go</a> (0.9.0 or later) SDKs take encrypted Pool orders as well.</p>
-      <p>Nobody can read a sealed batch without first publishing a release of the gateway that does it, and every release is published and <a href="https://trust.trustedrouter.com">can be checked</a>. This claim covers sealed batches only. The orders in the examples above are not sealed. The claim also has limits, listed under <a href="/docs/batch#sealed-batches">Sealed batches</a>.</p>
+      <p>An encrypted Pool order is a <a href="/docs/batch#sealed-batches">sealed batch</a> with a <code>pool</code> block. It is end-to-end encrypted. The <a href="https://github.com/Lore-Hex/trusted-router-py">Python SDK</a> encrypts each request on your machine to a key that only attested gateway releases hold. A confidential provider runs it, and the answers come back encrypted to you and signed. The <a href="https://github.com/Lore-Hex/trusted-router-js#sealed-pool-orders">JavaScript</a> (0.13.0 or later), <a href="https://github.com/Lore-Hex/trusted-router-go#sealed-pool-orders">Go</a> (0.9.0 or later), <a href="https://github.com/Lore-Hex/trusted-router-java#sealed-pool-orders">Java</a> (0.5.0 or later), <a href="https://github.com/Lore-Hex/trusted-router-rust#sealed-pool-orders">Rust</a> (0.6.0 or later), and <a href="https://github.com/Lore-Hex/trusted-router-swift#sealed-pool-orders">Swift</a> (0.10.0 or later, on Apple platforms) SDKs take encrypted Pool orders as well.</p>
+      <p>Nobody can read a sealed batch without first publishing a release of the gateway that does it, and every release is published and <a href="https://trust.trustedrouter.com">can be checked</a>. The orders in the examples above are not sealed.</p>
       <div class="copy-terminal" style="min-width:0">
         <div class="code-head"><span>Encrypt, wait, and read</span><span>Python SDK</span></div>
         <pre><code># pip install "trustedrouter[sealed]&gt;=0.14.0"
@@ -180,7 +180,7 @@ with TrustedRouter(api_key=key) as client:
             }
         ],
         # The job file opens the answers. Keep it safe.
-        job_file="summary.sealed.json",
+        job_file="pool-summary.sealed.json",
     )
     # What was matched in time can still run after the deadline.
     job.wait(timeout=30 * 3600)
@@ -194,7 +194,7 @@ with TrustedRouter(api_key=key) as client:
         <li><strong>The wait starts when the order is placed.</strong> <code>finish_within</code> counts from then, which can be up to an hour after the create.</li>
         <li><strong>Give a large order time.</strong> It can be matched in several rounds, and its requests run a few at a time. An error from a provider can also stop new Pool work there for 15 minutes. Choose a <code>finish_within</code> that leaves room for this.</li>
         <li><strong>Money works as for every Pool order.</strong> The hold, the price of the round, and the release when the order is final are described <a href="#pool-money">below</a>.</li>
-        <li><strong>Who sees what.</strong> The provider that runs a request sees that request and its answer. It is always a confidential provider. The exchange, which matches the orders, never sees the requests. Besides what stays visible for every sealed batch, it sees the grade, your <code>max_price</code> and <code>finish_within</code>, and for each request the length of its body in bytes and its output cap.</li>
+        <li><strong>Who sees what.</strong> Only confidential providers run the requests. The exchange, which matches the orders, never sees them. Besides <a href="/docs/batch#sealed-batches">what stays visible for every sealed batch</a>, it sees the grade, your <code>max_price</code> and <code>finish_within</code>, and for each request the length of its body in bytes and its output cap.</li>
         <li><strong>Privatemode gets no encrypted request</strong> for now, although it is a confidential provider. If no other provider offers capacity in the time you give, nothing is run and nothing is charged.</li>
         <li><strong>Disabling your API key does not cancel an order</strong> that was placed. That is so for every Pool order. Reading the results can then fail.</li>
         <li><strong>Finished results can be read for 25 days</strong> from the end time in the signed summary. That time can lie before you could first read the results, so save them early. Those of other sealed batches can be read for 28 days.</li>

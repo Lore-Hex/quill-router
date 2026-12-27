@@ -1,0 +1,8 @@
+{
+  "about": "The topics and subscriptions that a region's nodes open (fastpath/internal/settlelog, Names), and the auditor's that scripts/fastpath/close_off.py reads the age of. Tests of both read it.",
+  "regions": [
+    {"region": "us-central1", "settle_topic": "settle-log", "record_topic": "records", "auditor": "auditor", "stager": "stager"},
+    {"region": "us-east4", "settle_topic": "settle-log-us-east4", "record_topic": "records-us-east4", "auditor": "auditor-us-east4", "stager": "stager-us-east4"},
+    {"region": "europe-west4", "settle_topic": "settle-log-europe-west4", "record_topic": "records-europe-west4", "auditor": "auditor-europe-west4", "stager": "stager-europe-west4"}
+  ]
+}

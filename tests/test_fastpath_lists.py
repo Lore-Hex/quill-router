@@ -306,10 +306,10 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     each workspace marked is one that the pilot covers and async settle does not
     shadow (docs/design/fast-admission-terminals.md section 4.1)."""
     deployed, settings = _check_deployed_marks_and_step_sizes(monkeypatch)
-    # Step 11: the edge prices marked settles beside Python, and answers those of
-    # a half of the workspaces, none of them by name.
-    assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "50"
-    assert settings.fastpath_edge_settle_percent == 50
+    # Step 11: the edge answers the marked settles of every workspace, none of
+    # them by name, but for the hundredth that Python answers and it compares.
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "100"
+    assert settings.fastpath_edge_settle_percent == 100
     assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
     assert not settings.fastpath_edge_settle_not_streaming
 

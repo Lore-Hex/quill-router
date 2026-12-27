@@ -456,6 +456,103 @@ def test_every_emitted_case_is_replayed_with_matching_signature_and_distinct_met
         assert obs.case_index != base_obs.case_index
 
 
+def _observed_settles(
+    corpus: list[older.OlderCase], replay_bundle: older_replay.ReplayBundle,
+) -> list[tuple[older.OlderCase, older_replay.CaseObservation]]:
+    """The first settles that production counted, each with what it came to."""
+    return [(case, obs) for case, obs in zip(corpus, replay_bundle.observations, strict=True)
+            if case.tag.startswith("observed:") and case.kind == "settle" and not case.again]
+
+
+def test_every_observed_shape_is_settled_or_refunded(replay_bundle: older_replay.ReplayBundle) -> None:
+    """A shape that production counted runs with an authorization that fits it
+    (older._authorization_that_fits), so that its answer holds what it charges."""
+    observed = [obs for obs in replay_bundle.observations if obs.tag.startswith("observed:")]
+    assert len(observed) > 1_000 and not [obs.tag for obs in observed if obs.outcome_kind == "http_refusal"]
+
+
+def test_every_observed_additional_cost_is_charged(
+    corpus: list[older.OlderCase], replay_bundle: older_replay.ReplayBundle,
+) -> None:
+    """Whole, and beside what the same settle comes to without it. Audio at a
+    quote is charged that alone, and is refused without it."""
+    costly = [(case, obs, cost) for case, obs in _observed_settles(corpus, replay_bundle)
+              if (cost := case.body.get("additional_cost_microdollars") or 0)]
+    without = older_replay.replay_cases([
+        dataclasses.replace(case, body={**case.body, "additional_cost_microdollars": 0}) for case, _, _ in costly])
+    for (case, obs, cost), other in zip(costly, without.observations, strict=True):
+        quoted = obs.route_word in ("audio.speech", "audio.transcriptions")
+        assert other.outcome_kind == ("http_refusal" if quoted else "finalized_settle"), case.tag
+        assert obs.charge_microdollars == cost + (0 if quoted else other.charge_microdollars or 0), case.tag
+    assert {"audio.speech", "audio.transcriptions", "images", "messages", "videos"} < {
+        obs.route_word for _, obs, _ in costly}
+
+
+def _charge_by_tokens(case: older.OlderCase, input_rate: int, output_rate: int) -> int:
+    """What a settle's tokens cost: each kind is rounded by itself, and a charge
+    is a microdollar at least."""
+    reported = GatewaySettleRequest.model_validate(case.body)
+    return max(1, sum((tokens * rate + 500_000) // 1_000_000 for tokens, rate in (
+        (reported.input_count, input_rate), (reported.output_count, output_rate))))
+
+
+def test_every_observed_audio_and_video_token_is_charged(
+    corpus: list[older.OlderCase], replay_bundle: older_replay.ReplayBundle,
+) -> None:
+    metered = [(case, obs) for case, obs in _observed_settles(corpus, replay_bundle)
+               if case.authorization_requirement.pricing_fixture in ("speech_tokens", "transcription_tokens", "video_token_guard")
+               and not case.body.get("additional_cost_microdollars")]
+    for case, obs in metered:
+        endpoint = MODEL_ENDPOINTS[older_replay.primary_endpoint_id(case.authorization_requirement)]
+        assert obs.charge_microdollars == _charge_by_tokens(
+            case, endpoint.prompt_price_microdollars_per_million_tokens,
+            endpoint.completion_price_microdollars_per_million_tokens), case.tag
+    assert {obs.route_word for _, obs in metered} == {"audio.speech", "audio.transcriptions", "videos"}
+
+
+def test_observed_audio_is_charged_the_prices_of_its_admission(
+    corpus: list[older.OlderCase], replay_bundle: older_replay.ReplayBundle, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As production freezes them for audio that is billed by its tokens."""
+    metered = [(case, obs) for case, obs in _observed_settles(corpus, replay_bundle)
+               if case.authorization_requirement.pricing_fixture in ("speech_tokens", "transcription_tokens")]
+    built = {case.tag: older_replay.build_fixture(case, 0) for case, _ in metered}
+    assert {(obs.route_word, built[case.tag].authorization.stage_d_reason) for case, obs in metered} == {
+        ("audio.speech", stage_d.SPEECH_SNAPSHOT_REASON), ("audio.transcriptions", stage_d.TRANSCRIPTION_SNAPSHOT_REASON)}
+    for case, _ in metered:
+        name = older_replay.primary_endpoint_id(case.authorization_requirement)
+        monkeypatch.setitem(MODEL_ENDPOINTS, name, dataclasses.replace(
+            MODEL_ENDPOINTS[name], prompt_price_microdollars_per_million_tokens=90_002_000,
+            completion_price_microdollars_per_million_tokens=91_002_000))
+    cases = [case for case, _ in metered]
+    later = older_replay.replay_cases(cases, fixture_builder=lambda case, _index: built[case.tag])
+    assert [obs.charge_microdollars for obs in later.observations] == [obs.charge_microdollars for _, obs in metered]
+    # A hold made at the new prices is charged those: each kind of token at its
+    # own, rounded by itself. Together, or exchanged, they come to 45,342.
+    uneven = [dataclasses.replace(case, body={
+        **case.body, "actual_input_tokens": 250, "actual_output_tokens": 251}) for case in cases]
+    anew = [obs.charge_microdollars for obs in older_replay.replay_cases(uneven).observations]
+    assert anew == [_charge_by_tokens(case, 90_002_000, 91_002_000) for case in uneven] == [22_501 + 22_842] * len(metered)
+
+
+@pytest.mark.parametrize(("route", "body", "fixture"), [
+    ("audio.transcriptions", {"actual_input_tokens": 250, "actual_output_tokens": 0}, "transcription_tokens"),
+    ("audio.transcriptions", {"input_tokens": 250}, "transcription_tokens"),
+    ("audio.speech", {"output_tokens": 250}, "speech_tokens"),
+    ("audio.speech", {"actual_output_tokens": 250}, "speech_tokens"),
+    ("audio.speech", {"actual_input_tokens": 0, "output_tokens": None}, "speech_character_quote"),
+    ("audio.transcriptions", {}, "transcription_audio_quote"),
+    ("videos", {"output_tokens": 250}, "video_token_guard"),
+    ("videos", {"actual_input_tokens": 250}, "video_fixed_price"),
+    # What was counted goes before the estimate, also when it is nothing.
+    ("videos", {"actual_output_tokens": 0, "output_tokens": 250}, "video_fixed_price"),
+    ("audio.speech", {"actual_output_tokens": 0, "output_tokens": 250}, "speech_character_quote"),
+    ("audio.transcriptions", {"actual_input_tokens": 0, "input_tokens": 250}, "transcription_audio_quote"),
+])
+def test_tokens_are_seen_in_whichever_field_reports_them(route: str, body: dict[str, Any], fixture: str) -> None:
+    assert older._authorization_that_fits(route, body).pricing_fixture == fixture
+
+
 def test_schema_refused_cases_fail_before_reaching_handler() -> None:
     first = older.generate_refused_cases()
     second = older.generate_refused_cases()
@@ -1863,7 +1960,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "50d4af90a8e47003"),
     # Held chat routes, consulted only for an endpoint already found authorized
     # and absent: a refund may use one, a settle only with its frozen prices.
-    ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "4b72d2b32e424dc1"),
+    ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "84fc56c90fe70b19"),
     ("gateway._actual_service_tier_or_error", gateway._actual_service_tier_or_error, _GW, "_actual_service_tier_or_error", "d326d4337e31b884"),
     ("gateway._provider_price_tier_input_tokens", gateway._provider_price_tier_input_tokens, _GW, "_provider_price_tier_input_tokens", "168a2e85e8788cbe"),
     ("gateway._partner_billing_mode_or_error", gateway._partner_billing_mode_or_error, _GW, "_partner_billing_mode_or_error", "30b13eb09a0e9484"),
@@ -1877,7 +1974,8 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("catalog.effective_endpoint", catalog.effective_endpoint, "src/trusted_router/catalog.py", "effective_endpoint", "ff873214d154645c"),
     ("authorize_candidates.endpoint_cost_microdollars", authorize_candidates.endpoint_cost_microdollars, _AC, "endpoint_cost_microdollars", "0c4a78e55a92144c"),
     ("authorize_candidates.endpoint_cost_microdollars_from_document", authorize_candidates.endpoint_cost_microdollars_from_document, _AC, "endpoint_cost_microdollars_from_document", "cb1a331e28ee539f"),
-    ("stage_d.endpoint_pricing_candidate", stage_d.endpoint_pricing_candidate, _SD, "endpoint_pricing_candidate", "9724e9d0c3f78f5e"),
+    # The cache-write tariff now includes the model ID (Tencent Kimi K3.1).
+    ("stage_d.endpoint_pricing_candidate", stage_d.endpoint_pricing_candidate, _SD, "endpoint_pricing_candidate", "428a1dec5293eab8"),
     ("stage_d.endpoint_cost_microdollars_from_document", stage_d.endpoint_cost_microdollars_from_document, _SD, "endpoint_cost_microdollars_from_document", "e36ddd9a1234df22"),
     ("stage_d.pricing_candidate_for_endpoint", stage_d.pricing_candidate_for_endpoint, _SD, "pricing_candidate_for_endpoint", "7413574654d58964"),
     ("stage_d.endpoint_cost_microdollars_from_candidate", stage_d.endpoint_cost_microdollars_from_candidate, _SD, "endpoint_cost_microdollars_from_candidate", "e85ad191b3dc6c97"),

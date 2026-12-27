@@ -8,14 +8,13 @@ from dataclasses import replace
 from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.gateway_confidential_routes import (
     confidential_ai_managed_endpoint,
-    local_peanut_endpoint,
+    local_gateway_endpoint,
     phala_managed_embedding,
 )
 from trusted_router.image_generation import (
     ALIBABA_IMAGES,
     GOOGLE_SQUARE_IMAGES,
-    HY_IMAGE,
-    HY_IMAGE_NATIVE,
+    TENCENT_IMAGES,
     XAI_IMAGINE_2,
 )
 from trusted_router.provider_contracts import (
@@ -32,10 +31,10 @@ from trusted_router.provider_contracts import (
     FAL_SQUARE_IMAGES,
     GCP_METERED_ASR_ROUTES,
     GCP_NATIVE_SPEECH,
+    LOCAL_GATEWAY_MODELS,
     MINIMAX_SPEECH_28,
     MISTRAL_TYPED_MODELS,
     OPENAI_IMAGE_26,
-    PEANUT_ID,
     PHALA_QWEN_EMBED,
     QCP_1044_GCP_ROUTES,
     QCP_1066_ASR_ROUTES,
@@ -135,8 +134,8 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
         or endpoint.upstream_id != endpoint.model_id.removeprefix("google/")
     ):
         return False
-    if endpoint.model_id == HY_IMAGE and (
-        endpoint.provider != "tencent" or endpoint.usage_type != "Credits" or endpoint.upstream_id != HY_IMAGE_NATIVE
+    if endpoint.model_id in TENCENT_IMAGES and (
+        endpoint.provider != "tencent" or endpoint.usage_type != "Credits" or endpoint.upstream_id != TENCENT_IMAGES[endpoint.model_id]
     ):
         return False
     if endpoint.provider == "grok" and endpoint.model_id == XAI_IMAGINE_2:
@@ -155,7 +154,7 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
     if endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES:
         if endpoint.usage_type != "Credits" or endpoint.upstream_id != ALIBABA_IMAGES[endpoint.model_id][0]:
             return False
-    if endpoint.model_id == PEANUT_ID and not local_peanut_endpoint(endpoint):
+    if endpoint.model_id in LOCAL_GATEWAY_MODELS and not local_gateway_endpoint(endpoint):
         return False
     native = _QUALIFIED_NATIVE_ORIGINS.get((endpoint.provider, endpoint.model_id))
     if native is not None and (endpoint.usage_type != "Credits" or endpoint.upstream_id != native):
@@ -221,8 +220,8 @@ def apply_gateway_admission_holds(
             } or bedrock_runtime or google_decision
              or tinfoil_scoped or xai_image or endpoint.provider in DECISION_MODELS_PROVIDERS
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio or route in USAGE_TRAILER_ROUTES
-             or endpoint.model_id == PEANUT_ID or endpoint.model_id in SYSTEM_ONE_ROUTES
-             or endpoint.model_id == HY_IMAGE or endpoint.model_id in GOOGLE_SQUARE_IMAGES
+             or endpoint.model_id in LOCAL_GATEWAY_MODELS or endpoint.model_id in SYSTEM_ONE_ROUTES
+             or endpoint.model_id in TENCENT_IMAGES or endpoint.model_id in GOOGLE_SQUARE_IMAGES
              or endpoint.model_id in ATLAS_IMAGES
              or endpoint.model_id in GCP_NATIVE_SPEECH
              or endpoint.model_id in MINIMAX_SPEECH_28 or endpoint.model_id in OPENAI_IMAGE_26)
