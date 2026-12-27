@@ -60,8 +60,8 @@ class Reference:
     def billing_owners(self):
         return self._read('billing_owners', (), {})
 
-    def save(self, name, value, generation):
-        committed = self.source.save(name, value, generation)
+    def save(self, name, value, generation, *, now=None):
+        committed = self.source.save(name, value, generation, now=now)
         self.committed = committed
         return committed
 

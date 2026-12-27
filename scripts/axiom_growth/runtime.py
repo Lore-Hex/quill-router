@@ -235,7 +235,8 @@ def collect_gateway(state, io, now, end, journeys, daily, owners):
         if not isinstance(exc, gateway_attempts.AuditBudgetExceeded):
             status = 'unavailable'
         print(json.dumps({'event': 'growth.gateway_collection_failed',
-                          'error_class': type(exc).__name__}), flush=True)
+                          'error_class': type(exc).__name__,
+                          'failed_at': failed_at(exc)}), flush=True)
     return list(candidates.values()), status
 
 
@@ -306,7 +307,8 @@ def prepare_cycle(state, io, now):
             m.link_billing_accounts(daily_rows, owners, journeys)
             billing_status = 'stale' if owners else 'unavailable'
             print(json.dumps({'event': 'growth.billing_directory_failed',
-                              'error_class': type(exc).__name__}), flush=True)
+                              'error_class': type(exc).__name__,
+                              'failed_at': failed_at(exc)}), flush=True)
     gateway_status = 'disabled'
     attempts = []
     if os.environ.get('GROWTH_GATEWAY_ATTEMPTS_ENABLED') == 'true':
@@ -354,13 +356,13 @@ def cycle(state, io, now, *, generation):
     except windows.Capacity as exc:
         updated = {**state, 'source_windows': windows.narrower(state.get('source_windows'),
                                                                m.date(state['watermark']), exc)}
-        io.save('state.json.gz', updated, generation)
+        io.save('state.json.gz', updated, generation, now=now)
         print(json.dumps({'event': 'growth.source_replanned', 'source': exc.source,
                           'observed_through': state['watermark']}), flush=True)
         return updated, 0
     if heartbeat is None:
         return updated, 0
-    io.save('state.json.gz', updated, generation)
+    io.save('state.json.gz', updated, generation, now=now)
     io.ingest([heartbeat])
     return updated, heartbeat['changed_rows']
 
@@ -578,7 +580,7 @@ class Sources:
         pack_ms = round(1000 * (time.monotonic() - started))
         self._prepared = (value, data, raw_size, pack_ms)
 
-    def save(self, name, value, generation):
+    def save(self, name, value, generation, *, now=None):
         if name == 'state.json.gz':
             pending = getattr(self, '_prepared', None)
             if pending is None or pending[0] is not value:
@@ -603,6 +605,7 @@ class Sources:
             }
             limiting, utilization = max(ratios.items(), key=lambda item: item[1])
             watermark = m.date(value['watermark'])
+            run_at = dt.datetime.now(dt.UTC) if now is None else now
             record = {
                 'event': 'growth.checkpoint_committed',
                 'severity': 'WARNING' if utilization >= 0.7 else 'INFO',
@@ -614,8 +617,11 @@ class Sources:
                 'limiting_resource': limiting,
             }
             if os.environ.get('GROWTH_GATEWAY_ATTEMPTS_ENABLED') == 'true' and value.get('gateway_watermark'):
-                record['gateway_lag_seconds'] = max(
-                    0, round((watermark - m.date(value['gateway_watermark'])).total_seconds()))
+                gateway_mark = m.date(value['gateway_watermark'])
+                record['gateway_lag_seconds'] = (
+                    max(0, round((run_at - gateway_mark).total_seconds()))
+                    if gateway_mark < watermark else 0
+                )
             billing_status = value.get('billing_owner_status')
             if billing_status:
                 record['billing_owner_status'] = billing_status
@@ -630,7 +636,7 @@ class Sources:
                         stale_since = None
                     if stale_since is not None:
                         record['billing_directory_stale_seconds'] = max(
-                            0, round((watermark - stale_since).total_seconds()))
+                            0, round((run_at - stale_since).total_seconds()))
             print(json.dumps(record), flush=True)
         return version
 

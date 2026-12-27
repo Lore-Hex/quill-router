@@ -10,7 +10,9 @@ scrubs one sixteenth of unchanged slots. It separately selects four rotating
 source keys, follows their entire retained visitor/account/workspace graph, and
 independently reprojects facts, usage and journeys in memory against the
 legacy hashes. The first check verifies storage fidelity; only the second
-checks projection logic. Nothing but stable IDs, digests and cursors is written
+checks projection logic. The shadow compares results under limits derived from
+the saved state, while the writer trial is what runs under the incremental
+writer's own limits. Nothing but stable IDs, digests and cursors is written
 to the shadow bucket. A source-generation race or resource bound fails closed.
 
 The verifier also selects matched and unmatched daily usage when available.
@@ -334,10 +336,14 @@ checkpoint CAS. Neither event starts the independent 12-hour clock.
 5. If a segmented capacity replan (`growth.source_replanned`) or any other
    unreferenced primary checkpoint commit advances the primary past the
    generation the trial is waiting for, the trial's generation chain is broken.
-   Once a `growth.writer_reference_v1` from a higher generation is 15 minutes
-   old, the trial marks its manifest `phase=failed` (`passed=false`,
+   Once a `growth.writer_reference_v1` from a higher generation has been
+   visible in the log view for 15 minutes (counting from when the trial first
+   saw it) and a recheck still does not find the expected generation, the trial
+   marks its manifest `phase=failed` (`passed=false`,
    `reason=generation_chain_broken`), logs `growth.independent_writer_failed`
    with `stage=generation_chain_broken`, and exits 1 without accepting any gap
-   or relaxing any parity rule. Pause the trial schedule, wait for normal
-   advancing primary commits, stage a fresh verified seed, and start a new
-   trial.
+   or relaxing any parity rule. Each seed has its own manifest
+   (`trial-v1/manifest-<seed>`), so the failed trial stays as it is for the
+   record and a fresh seed starts a trial of its own. To restart: pause the
+   trial schedule, wait for normal advancing primary commits, stage a fresh
+   verified seed, set `trial_seed_generation` to it, and start the trial.

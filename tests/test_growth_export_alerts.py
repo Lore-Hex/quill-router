@@ -132,12 +132,13 @@ def test_each_limit_counts_as_the_nearest(
 
 def _save_state(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], checkpoint: dict,
+    *, now: dt.datetime | None = None,
 ) -> dict:
     worker = object.__new__(runtime.Sources)
     worker._prepared = None
     worker.compact_index = False
     monkeypatch.setattr(worker, "write_wire", lambda *_: "2", raising=False)
-    worker.save("state.json.gz", checkpoint, "1")
+    worker.save("state.json.gz", checkpoint, "1", now=now)
     return json.loads(capsys.readouterr().out)
 
 
@@ -165,12 +166,13 @@ def test_gateway_stalled_alert_fires_after_an_hour_and_not_for_one_slow_cycle(
     assert re.search(r'notification_rate_limit \{\s*period = "86400s"\s*\}', policy)
     assert re.search(r'^\s+auto_close = "86400s"$', policy, re.M)
     monkeypatch.setenv("GROWTH_GATEWAY_ATTEMPTS_ENABLED", enabled)
-    watermark = dt.datetime(2026, 12, 24, 5, 0, 0, tzinfo=dt.UTC)
+    run_at = dt.datetime(2026, 12, 24, 5, 0, 0, tzinfo=dt.UTC)
+    watermark = run_at
     logged = _save_state(monkeypatch, capsys, {
         "events": [], "daily": [], "hashes": {},
         "watermark": watermark.isoformat(),
-        "gateway_watermark": (watermark - dt.timedelta(seconds=lag_seconds)).isoformat(),
-    })
+        "gateway_watermark": (run_at - dt.timedelta(seconds=lag_seconds)).isoformat(),
+    }, now=run_at)
     if enabled == "true":
         assert logged["gateway_lag_seconds"] == lag_seconds
         assert (logged["gateway_lag_seconds"] >= int(threshold[1])) is mailed
@@ -205,18 +207,18 @@ def test_directory_stale_alert_fires_after_an_hour_and_not_when_current_or_disab
     assert match is not None and int(match[1]) == 3600
     assert re.search(r'notification_rate_limit \{\s*period = "86400s"\s*\}', policy)
     assert re.search(r'^\s+auto_close = "86400s"$', policy, re.M)
-    watermark = dt.datetime(2026, 12, 24, 5, 0, 0, tzinfo=dt.UTC)
+    run_at = dt.datetime(2026, 12, 24, 5, 0, 0, tzinfo=dt.UTC)
     checkpoint: dict = {
         "events": [], "daily": [], "hashes": {},
-        "watermark": watermark.isoformat(),
+        "watermark": (run_at - dt.timedelta(minutes=1)).isoformat(),
         "billing_owner_status": status,
     }
     if use_read_at:
-        checkpoint["billing_directory_read_at"] = (watermark - dt.timedelta(seconds=stale_seconds)).isoformat()
+        checkpoint["billing_directory_read_at"] = (run_at - dt.timedelta(seconds=stale_seconds)).isoformat()
     else:
-        observed = watermark - runtime.MAX_BILLING_DIRECTORY_AGE - dt.timedelta(seconds=stale_seconds)
+        observed = run_at - runtime.MAX_BILLING_DIRECTORY_AGE - dt.timedelta(seconds=stale_seconds)
         checkpoint["billing_owners"] = [{"billing_owner_observed_at": observed.isoformat()}]
-    logged = _save_state(monkeypatch, capsys, checkpoint)
+    logged = _save_state(monkeypatch, capsys, checkpoint, now=run_at)
     assert logged["billing_owner_status"] == status
     if status == "disabled":
         assert "billing_directory_stale_seconds" not in logged
@@ -228,6 +230,82 @@ def test_directory_stale_alert_fires_after_an_hour_and_not_when_current_or_disab
         )
         assert logged["billing_directory_stale_seconds"] == (0 if status == "current" else stale_seconds)
         assert matched is mailed
+
+
+def test_segmented_recovery_reports_outage_from_run_clock_and_healthy_catchup_never_pages(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GROWTH_GATEWAY_ATTEMPTS_ENABLED", "true")
+    monkeypatch.setenv("GROWTH_BILLING_OWNERS_ENABLED", "true")
+    outage_start = dt.datetime(2026, 12, 24, 5, 0, 0, tzinfo=dt.UTC)
+    run_at = outage_start + dt.timedelta(minutes=90)
+    # Segmented catch-up moved the export cursor only 546 seconds over 90 minutes.
+    export_cursor = outage_start + dt.timedelta(seconds=546)
+
+    # Simultaneous 90-minute gateway and billing-directory outages must both report 5400s.
+    logged = _save_state(monkeypatch, capsys, {
+        "events": [], "daily": [], "hashes": {},
+        "watermark": export_cursor.isoformat(),
+        "gateway_watermark": outage_start.isoformat(),
+        "billing_owner_status": "stale",
+        "billing_directory_read_at": outage_start.isoformat(),
+    }, now=run_at)
+    assert logged["gateway_lag_seconds"] == 5400
+    assert logged["billing_directory_stale_seconds"] == 5400
+
+    # Healthy catch-up: gateway matches the export cursor (still 81 minutes behind run_at).
+    # It must report 0 lag so a healthy export catch-up cannot page.
+    healthy = _save_state(monkeypatch, capsys, {
+        "events": [], "daily": [], "hashes": {},
+        "watermark": export_cursor.isoformat(),
+        "gateway_watermark": export_cursor.isoformat(),
+        "billing_owner_status": "current",
+        "billing_directory_read_at": run_at.isoformat(),
+    }, now=run_at)
+    assert healthy["gateway_lag_seconds"] == 0
+    assert healthy["billing_directory_stale_seconds"] == 0
+
+    # End-to-end through runtime.cycle with Reference wrapper passes the run's clock to save.
+    from scripts.axiom_growth import source_windows
+    from scripts.axiom_growth.writer_witness import Reference
+
+    class CatchupWorker(FakeIO):
+        compact_index = False
+        preflight_checkpoint = runtime.Sources.preflight_checkpoint
+        save = runtime.Sources.save
+
+        def usage(self, start, end, **kwargs):
+            return []
+
+        def write_wire(self, name, data, generation):
+            self.committed_through = runtime.unpack_checkpoint(data)["watermark"]
+            return "2"
+
+        def gateway_audits(self, start, end):
+            raise RuntimeError("gateway down")
+
+        def billing_owners(self):
+            raise RuntimeError("directory down")
+
+    segmented = {
+        **state(),
+        "watermark": outage_start.isoformat(),
+        "gateway_watermark": outage_start.isoformat(),
+        "billing_directory_read_at": outage_start.isoformat(),
+        "billing_owners": [{"workspace_fingerprint": "b" * 64, "billing_account_fingerprint": "a" * 64,
+                            "billing_owner_observed_at": outage_start.isoformat()}],
+        "source_windows": {**source_windows.begin(outage_start), "live_seconds": 1},
+    }
+    runtime.cycle(segmented, Reference(CatchupWorker()), run_at, generation="1")
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    committed = next(line for line in lines if line["event"] == "growth.checkpoint_committed")
+    assert committed["observed_through"] == (outage_start + dt.timedelta(seconds=1)).isoformat()
+    assert committed["gateway_lag_seconds"] == 5400
+    assert committed["billing_directory_stale_seconds"] == 5400
+    gw_fail = next(line for line in lines if line["event"] == "growth.gateway_collection_failed")
+    dir_fail = next(line for line in lines if line["event"] == "growth.billing_directory_failed")
+    assert gw_fail["error_class"] == "RuntimeError" and gw_fail["failed_at"]
+    assert dir_fail["error_class"] == "RuntimeError" and dir_fail["failed_at"]
 
 
 @pytest.mark.parametrize("overflow", ["audits", "milestones"])
@@ -286,15 +364,86 @@ def test_gateway_limit_overflow_reports_resource_and_lag_while_export_continues(
         incoming = [event(anonymous_fingerprint="3" * 64, account_fingerprint="e" * 64,
                           workspace_fingerprint=runtime.m.digest("ws-private"))]
 
-    # Run at t=NOW+60m so acquisition advances an hour ahead of the stuck gateway cursor.
+    # Run at t=start+1h01m so acquisition advances an hour ahead of the stuck gateway cursor.
     later = start + dt.timedelta(hours=1, minutes=1)
     updated, _ = cycle(checkpoint, Worker(incoming), later)
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     committed = next(line for line in lines if line["event"] == "growth.checkpoint_committed")
+    failed = next(line for line in lines if line["event"] == "growth.gateway_collection_failed")
     assert updated["gateway_watermark"] == start.isoformat()
-    assert committed["gateway_lag_seconds"] == 3600
+    assert committed["gateway_lag_seconds"] == 3660
     assert committed["limiting_resource"] == ("gateway_audits" if overflow == "audits" else "gateway_milestones")
     assert committed["max_limit_pct"] == (50.0 if overflow == "audits" else 100.0)
+    assert failed["error_class"] == "ValueError"
+    expected_fn = "collect" if overflow == "audits" else "preserve_milestones"
+    assert failed["failed_at"][-1].startswith("gateway_attempts.py:")
+    assert failed["failed_at"][-1].endswith(" " + expected_fn)
+
+
+def test_refused_collector_reads_name_failure_location_when_saved_limit_is_another_resource(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GROWTH_GATEWAY_ATTEMPTS_ENABLED", "true")
+    monkeypatch.setenv("GROWTH_BILLING_OWNERS_ENABLED", "true")
+    monkeypatch.setattr(gateway_attempts, "MAX_AUDITS", 5)
+    monkeypatch.setattr(runtime, "MAX_DAILY", 2)
+    monkeypatch.setattr(runtime, "MAX_BILLING_OWNERS", 1)
+
+    class Worker(FakeIO):
+        compact_index = False
+        preflight_checkpoint = runtime.Sources.preflight_checkpoint
+        save = runtime.Sources.save
+
+        def write_wire(self, name, data, generation):
+            self.committed_through = runtime.unpack_checkpoint(data)["watermark"]
+            return "2"
+
+        def gateway_audits(self, start, end):
+            stamp = (end - dt.timedelta(seconds=1)).isoformat()
+            return [gateway_attempts.project({**audit("start", instance=f"i-{n}"), "timestamp": stamp})
+                    for n in range(6)]
+
+        def billing_owners(self):
+            # Trigger the real cap check inside Sources.billing_owners via mock HTTP.
+            import httpx
+
+            rows = [
+                {"workspace_fingerprint": f"{i:064x}", "billing_account_fingerprint": "a" * 64,
+                 "billing_owner_observed_at": "2026-09-16 21:55:00"}
+                for i in range(2)
+            ]
+            src = object.__new__(runtime.Sources)
+            monkeypatch.setenv("GROWTH_CH_PASSWORD", "test-only")
+            with httpx.Client(transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, text="\n".join(json.dumps(r) for r in rows) + "\n")
+            )) as client:
+                src.http = client
+                return src.billing_owners()
+
+    start = NOW - dt.timedelta(minutes=5)
+    daily_rows = [{
+        "event_id": runtime.m.digest(f"u:{i}"), "event": "growth.daily_usage",
+        "_time": start.isoformat(), "workspace_fingerprint": "b" * 64,
+        "successful_calls": 1, "input_tokens": 5, "output_tokens": 2,
+    } for i in range(2)]
+    checkpoint = {
+        **state(), "watermark": start.isoformat(), "gateway_watermark": start.isoformat(),
+        "daily": daily_rows,
+        "gateway_audits": [gateway_attempts.project({**audit("start", instance="old"), "timestamp": start.isoformat()})],
+    }
+    cycle(checkpoint, Worker([event()], daily_rows), start + dt.timedelta(minutes=10))
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    committed = next(line for line in lines if line["event"] == "growth.checkpoint_committed")
+    gw_failed = next(line for line in lines if line["event"] == "growth.gateway_collection_failed")
+    dir_failed = next(line for line in lines if line["event"] == "growth.billing_directory_failed")
+    # Saved counts have usage at 100%, while refused reads never reach saved counts.
+    assert committed["limiting_resource"] == "usage"
+    assert gw_failed["error_class"] == "ValueError"
+    assert gw_failed["failed_at"][-1].startswith("gateway_attempts.py:")
+    assert gw_failed["failed_at"][-1].endswith(" collect")
+    assert dir_failed["error_class"] == "ValueError"
+    assert dir_failed["failed_at"][-1].startswith("runtime.py:")
+    assert dir_failed["failed_at"][-1].endswith(" billing_owners")
 
 
 def test_stopped_is_an_hour_without_a_saved_state() -> None:
@@ -344,3 +493,12 @@ def test_near_limit_text_names_limiting_resource_and_partial_collector_stops() -
     policy = _resource("google_monitoring_alert_policy", "growth_export_near_limit")
     assert "limiting_resource" in policy
     assert "gateway_audits" in policy and "gateway_milestones" in policy and "billing_owners" in policy
+    assert "what was saved" in policy and "failed_at" in policy
+
+
+def test_collector_alert_texts_distinguish_saved_limits_and_run_time_clocks() -> None:
+    gateway = _resource("google_monitoring_alert_policy", "growth_export_gateway_stalled")
+    assert "behind run time" in gateway and "not behind the export cursor" in gateway
+    assert "what was saved" in gateway and "failed_at" in gateway
+    directory = _resource("google_monitoring_alert_policy", "growth_export_directory_stale")
+    assert "run time" in directory and "failed_at" in directory

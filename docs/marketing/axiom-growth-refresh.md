@@ -95,12 +95,13 @@ UTC daily usage in Axiom. A successful lease skip is not a completed export.
 
 The committed-checkpoint log includes uncompressed and compressed bytes, the
 fraction of the highest limit (`max_limit_pct`), the short name of that nearest
-resource (`limiting_resource`), gateway cursor lag (`gateway_lag_seconds`), and
+resource (`limiting_resource`), gateway cursor lag (`gateway_lag_seconds`,
+counted from the run's time while behind the export cursor and 0 otherwise), and
 billing-owner directory freshness (`billing_owner_status` and
-`billing_directory_stale_seconds`). At 70% it logs a warning, and at 85% an
+`billing_directory_stale_seconds`, also counted from the run's time). At 70% it logs a warning, and at 85% an
 alert is mailed; separate alerts are mailed when nothing was committed for an
-hour, when the gateway cursor stands still or lags for an hour, or when the
-billing-owner directory has been stale or unavailable for an hour
+hour, when the gateway cursor is behind the export and an hour behind run time,
+or when the billing-owner directory has been stale or unavailable for an hour
 (`infra/growth_export_alerts.tf`). The limits are
 500,000 acquisition events, 150,000 usage rows, 300 MB of JSON, 130 MB of gzip,
 1,200,000 projection hashes, 20,000 retained gateway audits, 50,000 gateway
@@ -135,14 +136,14 @@ These go together, and each has a test:
 - the memory of each other job that reads the checkpoint: the partition shadow
   (`ops/growth-partition-shadow/main.tf` and the workflow), the seed inventory and the
   writer trial (`ops/growth-source-replay`, applied by hand). The shadow's
-  component ceiling is `MAX_EVENTS + MAX_DAILY` (650,000) and it projects large
-  components in per-transaction batches so a hot workspace up to 150,000 usage
-  rows verifies cleanly. On a full checkpoint near the limits with all 150,000
-  usage rows in one workspace (293.5 MB JSON, 499,001 events, 150,000 usage),
-  the shadow measured 2.39 GiB peak memory and 20.2 s local CPU (~71 s at 3.5x);
-  with 19,001 events plus 150,000 usage rows in one connected component and
-  50,000 billing owners (283.8 MB JSON), it measured 2.57 GiB peak memory and
-  36.2 s local CPU (~127 s at 3.5x), so 4 GiB and 240 s stay sufficient. The
+  component ceiling is `MAX_EVENTS + MAX_DAILY` (650,000) and it projects each
+  component in one transaction under working-set and store bounds derived from
+  `MAX_STATE_BYTES` (`4 * MAX_STATE_BYTES`). On a full checkpoint near all
+  limits with 500,000 events, 150,000 usage rows, 50,000 billing owners, and
+  50,000 gateway milestones in one connected component (292.0 MB JSON, 118.4 MB
+  gzip, 800,000 hashes), `component_receipt` measured 3.50 GiB peak memory and
+  41.4 s local CPU (~145 s at 3.5x), so the shadow job uses 2 CPUs, 8 GiB and
+  540 seconds. The
   trial makes the whole export and compares it, so a step of it takes about
   twice the export's time. With one of more than 140 seconds the trial wins
   back no backlog, since only one fits between two of its runs; one that takes
@@ -150,8 +151,12 @@ These go together, and each has a test:
   trial well before the limits, or make it faster first.
 
 `max_limit_pct` counts all eight limits, and `limiting_resource` names the
-highest one (`state_bytes`, `compressed_bytes`, `events`, `usage`, `hashes`,
-`gateway_milestones`, `gateway_audits`, or `billing_owners`). What stops, and
+nearest limit of what was saved (`state_bytes`, `compressed_bytes`, `events`,
+`usage`, `hashes`, `gateway_milestones`, `gateway_audits`, or
+`billing_owners`). A read refused for its size never reaches the saved counts,
+so the cause of a failure is in the failure's own line (`growth.sync_failed`,
+`growth.gateway_collection_failed`, or `growth.billing_directory_failed`, via
+its error class and `failed_at`). What stops, and
 what to do, depends on which resource is near or over its limit:
 
 - **`events`, `usage`, `state_bytes`, `compressed_bytes`, or `hashes`:** a run
@@ -162,10 +167,13 @@ what to do, depends on which resource is near or over its limit:
   inside `collect_gateway`; acquisition and daily usage keep committing, while
   the gateway collector stops advancing (`gateway_status=unavailable`) and the
   writer trial stops receiving reference receipts. When `gateway_lag_seconds`
-  reaches 3600 (one hour; one slow cycle does not fire it),
-  `growth_export_gateway_stalled` fires. Inspect `growth.gateway_collection_failed`,
-  `growth.gateway_replanned`, and `limiting_resource` in the job logs before
-  raising the audit or milestone bound or resolving the source stall.
+  reaches 3600 (one hour behind run time while behind the export cursor; one
+  slow cycle or a healthy export catch-up where both cursors match does not fire
+  it), `growth_export_gateway_stalled` fires. Inspect
+  `growth.gateway_collection_failed` (`error_class` and `failed_at`) and
+  `growth.gateway_replanned` for the failure cause, and `limiting_resource` for
+  the nearest saved limit, before raising the audit or milestone bound or
+  resolving the source stall.
 - **`billing_owners` (and `clickhouse/refresh_workspace_directory.py`):**
   exceeding the worker's 50,000-owner cap or failing to read ClickHouse is
   caught so acquisition and daily usage keep committing with
@@ -177,10 +185,10 @@ what to do, depends on which resource is near or over its limit:
   20 minutes of margin). `clickhouse/refresh_workspace_directory.py` logs
   `max_source_rows` and `limit_pct` on every run and writes a `WARNING` to
   stderr at 70%. When `billing_owner_status` stays `stale` or `unavailable` for
-  an hour (`billing_directory_stale_seconds>=3600`),
+  an hour (`billing_directory_stale_seconds>=3600`, counted from run time),
   `growth_export_directory_stale` fires. Check `growth.billing_directory_failed`
-  on the worker and `tr-clickhouse-workspace-directory.service` on the
-  ClickHouse host.
+  (`error_class` and `failed_at`) on the worker and
+  `tr-clickhouse-workspace-directory.service` on the ClickHouse host.
 
 The way on is the partitioned writer, whose steps are in
 [axiom-partition-shadow.md](axiom-partition-shadow.md#independent-writer-qualification).

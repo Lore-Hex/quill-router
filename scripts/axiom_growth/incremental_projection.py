@@ -28,18 +28,19 @@ def edges(row):
 
 class Overlay:
     """A bounded read-your-writes view. Flush only modified entries into touched partitions."""
-    def __init__(self, tx):
+    def __init__(self, tx, *, max_cache_bytes=None):
         self.tx = tx
+        self.max_cache_bytes = MAX_CACHE_BYTES if max_cache_bytes is None else max_cache_bytes
         self.cache, self.manifests, self.filters = OrderedDict(), {}, {}
         self.changed = defaultdict(dict)
         self.size = 0
 
     def charge(self, size):
         self.size += size
-        while self.cache and self.size > MAX_CACHE_BYTES:
+        while self.cache and self.size > self.max_cache_bytes:
             _, (_, released) = self.cache.popitem(last=False)
             self.size -= released
-        if self.size > MAX_CACHE_BYTES:
+        if self.size > self.max_cache_bytes:
             raise ValueError('incremental projection working set exceeded')
 
     @staticmethod
@@ -92,34 +93,36 @@ class Overlay:
             self.tx.apply(day, kind, self.changed[day, kind])
 
 
-def project(tx, changes, end, *, milestones=None):
+def project(tx, changes, end, *, milestones=None, max_component=None, max_cache_bytes=None):
     """Return replacements/tombstones by stable ID, never send from a candidate.
 
     Inputs are complete normalized fact/usage replacements, or None for expiry.
     Both sides of removed edges must be revisited, even months after an event.
     Commercial ownership and gateway milestones are not in this projector yet.
     """
+    component_limit = MAX_COMPONENT if max_component is None else max_component
+    cache_limit = MAX_CACHE_BYTES if max_cache_bytes is None else max_cache_bytes
     try:
-        return _project(tx, changes, end, milestones)
+        return _project(tx, changes, end, milestones, component_limit, cache_limit)
     except Exception:
         tx.failed = True
         tx.close()
         raise
 
 
-def _project(tx, changes, end, milestones):
-    view = Overlay(tx)
+def _project(tx, changes, end, milestones, max_component, max_cache_bytes):
+    view = Overlay(tx, max_cache_bytes=max_cache_bytes)
     # Preserve streamed input validation. Buffer at most one ordinary change window.
-    changes = list(_bounded(changes))
+    changes = list(_bounded(changes, max_component))
     changes = [(kind, key, {k: v for k, v in row.items() if k not in _DERIVED_DAILY}
                 if kind == 'usage' and row is not None else row) for kind, key, row in changes]
     counts = Counter(r.get('workspace_fingerprint') for kind, _, r in changes if kind == 'usage' and r)
-    grouped = grouped_usage.Groups(view, index, MAX_COMPONENT)
+    grouped = grouped_usage.Groups(view, index, max_component)
     graph = []
     for kind, key, row in changes:
         if kind != 'usage' or not grouped.replace(key, row, counts):
             graph.append((kind, key, row))
-    delta = _graph(tx, view, chain(graph, grouped.summaries()), end, milestones)
+    delta = _graph(tx, view, chain(graph, grouped.summaries()), end, milestones, max_component)
     grouped.expand(delta)
     if view.changed:
         tx.head['projection_epoch'] = tx.head.get('projection_epoch', 0) + 1
@@ -127,13 +130,13 @@ def _project(tx, changes, end, milestones):
     return delta
 
 
-def _bounded(changes):
+def _bounded(changes, max_component):
     for n, (kind, key, row) in enumerate(changes):
         if kind not in {'fact', 'usage'} or not ps.ID.fullmatch(key):
             raise ValueError('invalid incremental source key')
         if row is not None and (row['event_id'] != key or '_partition_usage_count' in row):
             raise ValueError('source row ID mismatch or reserved field')
-        if n >= MAX_COMPONENT:
+        if n >= max_component:
             raise ValueError('incremental change budget exceeded')
         yield kind, key, row
 
@@ -180,7 +183,7 @@ def resume_usage_rebuild(backend, *, pages=2):
         tx.close()
 
 
-def _graph(tx, view, changes, end, milestones):
+def _graph(tx, view, changes, end, milestones, max_component):
     sequence = tx.head.get('source_sequence', 0)
     dirty, dirty_edges, visitors = set(), set(), set()
     memberships = {}
@@ -210,11 +213,11 @@ def _graph(tx, view, changes, end, milestones):
                     members.discard(key)
                 else:
                     members.add(key)
-                if len(members) > MAX_COMPONENT:
+                if len(members) > max_component:
                     raise ValueError('identity fanout exceeds projection budget')
         dirty_edges.update(before | after)
         dirty.add(key)
-        if len(dirty) > MAX_COMPONENT:
+        if len(dirty) > max_component:
             raise ValueError('incremental change budget exceeded')
         for value in (old, row):
             if value and value.get('anonymous_fingerprint'):
@@ -241,7 +244,7 @@ def _graph(tx, view, changes, end, milestones):
         if key in visited:
             continue
         visited.add(key)
-        if len(visited) > MAX_COMPONENT:
+        if len(visited) > max_component:
             raise ValueError('identity component exceeds projection budget')
         loc = view.location(key)
         if not loc:

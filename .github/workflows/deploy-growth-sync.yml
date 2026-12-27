@@ -96,10 +96,12 @@ jobs:
           old_timeout=$(jq -r '.spec.template.spec.template.spec.timeoutSeconds' "$RUNNER_TEMP/growth-before.json")
           old_gateway=$(jq -r '[.spec.template.spec.template.spec.containers[0].env[]? | select(.name=="GROWTH_GATEWAY_ATTEMPTS_ENABLED") | .value][0] // "false"' "$RUNNER_TEMP/growth-before.json")
           old_owners=$(jq -r '[.spec.template.spec.template.spec.containers[0].env[]? | select(.name=="GROWTH_BILLING_OWNERS_ENABLED") | .value][0] // "false"' "$RUNNER_TEMP/growth-before.json")
-          test -n "$old_image" && test "$old_image" != null
-          test -n "$old_memory" && test "$old_memory" != null
-          test -n "$old_cpu" && test "$old_cpu" != null
+          [[ -n "$old_image" && "$old_image" != null ]]
+          [[ -n "$old_memory" && "$old_memory" != null ]]
+          [[ -n "$old_cpu" && "$old_cpu" != null ]]
           [[ "$old_timeout" =~ ^[0-9]+$ ]]
+          case "$old_gateway" in true|false) ;; *) exit 1 ;; esac
+          case "$old_owners" in true|false) ;; *) exit 1 ;; esac
           # A redeploy keeps the gateway and billing-owner collectors exactly as they
           # are unless the operator chose true or false for this run.
           new_gateway="$old_gateway"
@@ -125,5 +127,5 @@ jobs:
         run: |
           set -euo pipefail
           gcloud run jobs update "$SHADOW_JOB" --project "$PROJECT" --region "$REGION" \
-            --image "$GROWTH_IMAGE" --memory 4Gi
+            --image "$GROWTH_IMAGE" --cpu 2 --memory 8Gi --task-timeout 540s
           printf 'Partition shadow: %s\n' "$GROWTH_IMAGE" >> "$GITHUB_STEP_SUMMARY"

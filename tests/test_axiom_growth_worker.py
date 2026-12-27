@@ -47,7 +47,7 @@ class FakeIO:
         self.sent = []
         self.windows = []
 
-    def save(self, name, value, generation):
+    def save(self, name, value, generation, *, now=None):
         assert name == 'state.json.gz' and generation == 'test-generation'
         self.committed_through = value['watermark']
 
@@ -195,7 +195,7 @@ def test_failed_ingest_does_not_mutate_checkpoint_or_emit_success():
 
 def test_failed_checkpoint_never_publishes_success_and_replay_converges():
     class Conflict(FakeIO):
-        def save(self, name, value, generation):
+        def save(self, name, value, generation, *, now=None):
             raise RuntimeError('generation conflict')
 
     original = state()
@@ -754,7 +754,7 @@ def test_billing_directory_is_current_only_when_young_enough(monkeypatch, age, e
         def gateway_audits(self, start, end):
             return []
 
-        def save(self, name, value, generation):
+        def save(self, name, value, generation, *, now=None):
             self.committed_through = value['watermark']
             return '2'
 

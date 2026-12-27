@@ -339,9 +339,69 @@ def _parse_gcloud_flags(args: list[str]) -> dict[str, str | bool]:
     return flags
 
 
+def _parse_env_vars(value: str) -> dict[str, str]:
+    pairs = [item.split('=', 1) for item in value.split(',')]
+    assert all(len(pair) == 2 for pair in pairs), value
+    result = dict(pairs)
+    assert len(result) == len(pairs), f'duplicate env assignment: {value!r}'
+    return result
+
+
+def _eval_workflow_env(env_map: dict[str, object] | None, inputs: dict[str, str]) -> dict[str, str]:
+    resolved: dict[str, str] = {}
+    for key, raw in (env_map or {}).items():
+        text = str(raw)
+        text = re.sub(r'\$\{\{\s*inputs\.([A-Za-z0-9_]+)\s*\}\}', lambda m: inputs.get(m[1], ''), text)
+        text = re.sub(r'\$\{\{\s*github\.token\s*\}\}', 'test-token', text)
+        assert '${{' not in text, f'unevaluated expression in workflow env {key}: {text!r}'
+        resolved[key] = text
+    return resolved
+
+
+def _load_growth_deploy_workflow():
+    from pathlib import Path
+
+    import yaml
+
+    workflow = yaml.safe_load(Path('.github/workflows/deploy-growth-sync.yml').read_text())
+    return workflow, workflow['jobs']['deploy']
+
+
+def _before_job_fixture(
+    *, image: str, cpu: str, memory: str, timeout: int,
+    gateway: str | None = 'true', owners: str | None = 'false',
+    reverse_env: bool = False, with_decoy: bool = True,
+) -> dict:
+    env = []
+    if gateway is not None:
+        env.append({'name': 'GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'value': gateway})
+    if owners is not None:
+        env.append({'name': 'GROWTH_BILLING_OWNERS_ENABLED', 'value': owners})
+    if reverse_env:
+        env.reverse()
+    containers = [{
+        'image': image,
+        'resources': {'limits': {'cpu': cpu, 'memory': memory}},
+        'env': env,
+    }]
+    if with_decoy:
+        containers.append({
+            'image': 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/sidecar@sha256:' + '9' * 64,
+            'resources': {'limits': {'cpu': '9', 'memory': '1Gi'}},
+            'env': [
+                {'name': 'GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'value': 'false' if gateway == 'true' else 'true'},
+                {'name': 'GROWTH_BILLING_OWNERS_ENABLED', 'value': 'false' if owners == 'true' else 'true'},
+            ],
+        })
+    return {'spec': {'template': {'spec': {'template': {'spec': {
+        'timeoutSeconds': timeout,
+        'containers': containers,
+    }}}}}}
+
+
 def _run_workflow_steps(
-    tmp_path, steps, job_env, *, before_job, gateway_input='keep', owners_input='keep', execute_exit=0,
-    run_shadow=True,
+    tmp_path, job, *, before_job, inputs: dict[str, str] | None = None, execute_exit: int = 0,
+    run_shadow: bool = True,
 ):
     import os
     import shutil
@@ -390,16 +450,12 @@ def _run_workflow_steps(
     uv_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_uv_py}" "$@"\n')
     uv_bin.chmod(0o755)
 
+    workflow_inputs = {'confirmation': 'APPLY', 'gateway_attempts': 'keep', 'billing_owners': 'keep', **(inputs or {})}
     new_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'b' * 64
-    env = {
+    base_env = {
         **os.environ,
         'PATH': f'{bin_dir}:{os.environ["PATH"]}',
-        'PROJECT': job_env['PROJECT'],
-        'REGION': job_env['REGION'],
-        'JOB': job_env['JOB'],
-        'SHADOW_JOB': job_env['SHADOW_JOB'],
-        'GATEWAY_ENABLED': gateway_input,
-        'OWNERS_ENABLED': owners_input,
+        **_eval_workflow_env(job.get('env'), workflow_inputs),
         'GROWTH_IMAGE': new_image,
         'RUNNER_TEMP': str(runner_temp),
         'GITHUB_STEP_SUMMARY': str(summary),
@@ -409,13 +465,15 @@ def _run_workflow_steps(
         'FAKE_EXECUTE_EXIT': str(execute_exit),
     }
     bash = shutil.which('bash') or '/bin/bash'
-    preserve = next(s['run'] for s in steps if s.get('name', '').startswith('Preserve the existing'))
-    update = next(s['run'] for s in steps if s.get('name', '').startswith('Update image'))
-    shadow = steps[-1]['run']
+    steps = job['steps']
+    preserve = next(s for s in steps if s.get('name', '').startswith('Preserve the existing'))
+    update = next(s for s in steps if s.get('name', '').startswith('Update image'))
+    shadow = steps[-1]
 
     results = []
-    for script in (preserve, update, *([shadow] if run_shadow else [])):
-        proc = subprocess.run([bash, '-c', script], env=env, capture_output=True, text=True, timeout=60)  # noqa: S603
+    for step in (preserve, update, *([shadow] if run_shadow else [])):
+        step_env = {**base_env, **_eval_workflow_env(step.get('env'), workflow_inputs)}
+        proc = subprocess.run([bash, '-c', step['run']], env=step_env, capture_output=True, text=True, timeout=60)  # noqa: S603
         results.append(proc)
         if proc.returncode != 0:
             break
@@ -424,15 +482,12 @@ def _run_workflow_steps(
     return results, calls, uv_calls, new_image
 
 
-def test_worker_release_preserves_main_ci_gate_and_existing_configuration(tmp_path):
+def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
     from pathlib import Path
-
-    import yaml
 
     from scripts.axiom_growth import writer_trial
 
-    workflow = yaml.safe_load(Path('.github/workflows/deploy-growth-sync.yml').read_text())
-    job = workflow['jobs']['deploy']
+    workflow, job = _load_growth_deploy_workflow()
     assert "github.ref == 'refs/heads/main'" in job['if']
     steps = job['steps']
     gate = next(s['run'] for s in steps if s.get('name', '').startswith('Require confirmation'))
@@ -446,101 +501,10 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration(tmp_pa
         spec = workflow[True]['workflow_dispatch']['inputs'][field]
         assert spec['default'] == 'keep' and spec['options'] == ['keep', 'true', 'false']
 
-    old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64
-    # Include a decoy containers[1] so reading container 1 instead of 0 fails rollback checks.
-    before_job = {
-        'spec': {'template': {'spec': {'template': {'spec': {
-            'timeoutSeconds': 240,
-            'containers': [
-                {
-                    'image': old_image,
-                    'resources': {'limits': {'cpu': '1', 'memory': '4Gi'}},
-                    'env': [
-                        {'name': 'GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'value': 'true'},
-                        {'name': 'GROWTH_BILLING_OWNERS_ENABLED', 'value': 'false'},
-                    ],
-                },
-                {
-                    'image': 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/sidecar@sha256:' + '9' * 64,
-                    'resources': {'limits': {'cpu': '9', 'memory': '1Gi'}},
-                    'env': [
-                        {'name': 'GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'value': 'false'},
-                        {'name': 'GROWTH_BILLING_OWNERS_ENABLED', 'value': 'true'},
-                    ],
-                },
-            ],
-        }}}}}
-    }
-
-    # Happy path: updates worker, runs it with --wait, does not roll back, then updates shadow.
-    results, calls, uv_calls, new_image = _run_workflow_steps(
-        tmp_path / 'ok', steps, job['env'], before_job=before_job, execute_exit=0,
-    )
-    assert [r.returncode for r in results] == [0, 0, 0], [r.stderr for r in results]
-    assert len(uv_calls) == 1 and uv_calls[0][-2:] == ['scripts.axiom_growth.provision', 'source-filter']
-    assert len(calls) == 4
-    assert calls[0][:4] == ['run', 'jobs', 'describe', job['env']['JOB']]
-    assert calls[1][:4] == ['run', 'jobs', 'update', job['env']['JOB']]
-    forward_flags = _parse_gcloud_flags(calls[1][4:])
-    assert forward_flags == {
-        '--project': 'quill-cloud-proxy',
-        '--region': 'us-central1',
-        '--image': new_image,
-        '--cpu': '2',
-        '--memory': '8Gi',
-        '--task-timeout': '540s',
-        '--update-env-vars': 'GROWTH_GATEWAY_ATTEMPTS_ENABLED=true,GROWTH_BILLING_OWNERS_ENABLED=false',
-    }
-    timeout_s = int(str(forward_flags['--task-timeout']).removesuffix('s'))
-    assert timeout_s + 60 == runtime.LEASE.total_seconds()
-    assert calls[2][:4] == ['run', 'jobs', 'execute', job['env']['JOB']]
-    assert _parse_gcloud_flags(calls[2][4:]) == {
-        '--project': 'quill-cloud-proxy', '--region': 'us-central1', '--wait': True,
-    }
-    assert calls[3][:4] == ['run', 'jobs', 'update', job['env']['SHADOW_JOB']]
-    assert _parse_gcloud_flags(calls[3][4:]) == {
-        '--project': 'quill-cloud-proxy', '--region': 'us-central1',
-        '--image': new_image, '--memory': '4Gi',
-    }
-
-    # Failed execution path: rolls back worker to containers[0] image, cpu, memory, timeout, flags, and exits 1.
-    results, calls, _, new_image = _run_workflow_steps(
-        tmp_path / 'fail', steps, job['env'], before_job=before_job,
-        gateway_input='false', owners_input='true', execute_exit=1,
-    )
-    assert [r.returncode for r in results] == [0, 1], [r.stderr for r in results]
-    assert len(calls) == 4
-    assert _parse_gcloud_flags(calls[1][4:])['--update-env-vars'] == (
-        'GROWTH_GATEWAY_ATTEMPTS_ENABLED=false,GROWTH_BILLING_OWNERS_ENABLED=true'
-    )
-    assert calls[2][:4] == ['run', 'jobs', 'execute', job['env']['JOB']]
-    assert calls[3][:4] == ['run', 'jobs', 'update', job['env']['JOB']]
-    assert _parse_gcloud_flags(calls[3][4:]) == {
-        '--project': 'quill-cloud-proxy',
-        '--region': 'us-central1',
-        '--image': old_image,
-        '--cpu': '1',
-        '--memory': '4Gi',
-        '--task-timeout': '240s',
-        '--update-env-vars': 'GROWTH_GATEWAY_ATTEMPTS_ENABLED=true,GROWTH_BILLING_OWNERS_ENABLED=false',
-    }
-
-    # Single-container job without containers[1] also works and missing cpu fails before any update.
-    single = copy.deepcopy(before_job)
-    single['spec']['template']['spec']['template']['spec']['containers'].pop(1)
-    results, calls, _, _ = _run_workflow_steps(
-        tmp_path / 'single', steps, job['env'], before_job=single, execute_exit=0,
-    )
-    assert [r.returncode for r in results] == [0, 0, 0] and len(calls) == 4
-    missing_cpu = copy.deepcopy(single)
-    del missing_cpu['spec']['template']['spec']['template']['spec']['containers'][0]['resources']['limits']['cpu']
-    results, calls, _, _ = _run_workflow_steps(
-        tmp_path / 'missing-cpu', steps, job['env'], before_job=missing_cpu, execute_exit=0,
-    )
-    assert [r.returncode for r in results] == [0, 1] and len(calls) == 1
-
     # Terraform limits stay aligned with the workflow, lease, and trial run budget.
-    assert 'limits = { cpu = "1", memory = "4Gi" }' in Path('ops/growth-partition-shadow/main.tf').read_text()
+    shadow = Path('ops/growth-partition-shadow/main.tf').read_text()
+    assert 'limits = { cpu = "2", memory = "8Gi" }' in shadow
+    assert 'timeout         = "540s"' in shadow
     replay = Path('ops/growth-source-replay')
     seed = (replay / 'main.tf').read_text().split('"trusted-router-growth-seed-inventory"')[1]
     assert seed.count('limits = {') == 1 and 'limits = { cpu = "1", memory = "4Gi" }' in seed
@@ -553,11 +517,204 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration(tmp_pa
     assert job['env']['SHADOW_JOB'] == 'trusted-router-growth-partition-shadow'
     assert 'continue-on-error' not in steps[-1] and 'if' not in steps[-1]
     assert steps[-1]['run'].startswith('set -euo pipefail\n')  # A failed update fails the run.
-    shadow = Path('ops/growth-partition-shadow/main.tf').read_text()
     assert 'image   = local.image' in shadow and f'name     = "{job["env"]["JOB"]}"' in shadow
     assert 'data.google_cloud_run_v2_job.sync.template[0].template[0].containers[0].image' in shadow
     assert 'ignore_changes = [client, client_version]' in shadow  # What a gcloud update leaves behind.
     assert 'growth-sync@sha256:[0-9a-f]{64}$", local.image' in shadow
+
+
+@pytest.mark.parametrize(
+    ('tag', 'cpu', 'memory', 'timeout', 'gateway', 'owners', 'reverse_env', 'with_decoy'),
+    [
+        ('a', '1', '4Gi', 240, 'true', 'false', False, True),
+        ('c', '4', '16Gi', 480, 'false', 'true', True, True),
+        ('d', '2', '8Gi', 300, 'true', 'true', False, False),
+        ('e', '1', '2Gi', 180, 'false', 'false', True, False),
+    ],
+)
+def test_worker_release_updates_and_rolls_back_varied_configurations(
+    tmp_path, tag, cpu, memory, timeout, gateway, owners, reverse_env, with_decoy,
+):
+    _, job = _load_growth_deploy_workflow()
+    old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + tag * 64
+    before_job = _before_job_fixture(
+        image=old_image, cpu=cpu, memory=memory, timeout=timeout,
+        gateway=gateway, owners=owners, reverse_env=reverse_env, with_decoy=with_decoy,
+    )
+
+    # Happy path: updates worker, runs with --wait, does not roll back, updates shadow.
+    results, calls, uv_calls, new_image = _run_workflow_steps(
+        tmp_path / 'ok', job, before_job=before_job, execute_exit=0,
+    )
+    assert [r.returncode for r in results] == [0, 0, 0], [r.stderr for r in results]
+    assert len(uv_calls) == 1 and uv_calls[0][-2:] == ['scripts.axiom_growth.provision', 'source-filter']
+    assert len(calls) == 4
+    assert calls[0][:4] == ['run', 'jobs', 'describe', job['env']['JOB']]
+    assert calls[1][:4] == ['run', 'jobs', 'update', job['env']['JOB']]
+    forward_flags = _parse_gcloud_flags(calls[1][4:])
+    forward_env = _parse_env_vars(str(forward_flags.pop('--update-env-vars')))
+    assert forward_flags == {
+        '--project': 'quill-cloud-proxy',
+        '--region': 'us-central1',
+        '--image': new_image,
+        '--cpu': '2',
+        '--memory': '8Gi',
+        '--task-timeout': '540s',
+    }
+    assert forward_env == {
+        'GROWTH_GATEWAY_ATTEMPTS_ENABLED': gateway,
+        'GROWTH_BILLING_OWNERS_ENABLED': owners,
+    }
+    timeout_s = int(str(forward_flags['--task-timeout']).removesuffix('s'))
+    assert timeout_s + 60 == runtime.LEASE.total_seconds()
+    assert calls[2][:4] == ['run', 'jobs', 'execute', job['env']['JOB']]
+    assert _parse_gcloud_flags(calls[2][4:]) == {
+        '--project': 'quill-cloud-proxy', '--region': 'us-central1', '--wait': True,
+    }
+    assert calls[3][:4] == ['run', 'jobs', 'update', job['env']['SHADOW_JOB']]
+    assert _parse_gcloud_flags(calls[3][4:]) == {
+        '--project': 'quill-cloud-proxy', '--region': 'us-central1',
+        '--image': new_image, '--cpu': '2', '--memory': '8Gi', '--task-timeout': '540s',
+    }
+
+    # Failed execution path: rolls back to the exact previous image, CPU, memory, timeout, and flags.
+    flipped_gw = 'false' if gateway == 'true' else 'true'
+    flipped_ow = 'false' if owners == 'true' else 'true'
+    results, calls, _, _ = _run_workflow_steps(
+        tmp_path / 'fail', job, before_job=before_job,
+        inputs={'gateway_attempts': flipped_gw, 'billing_owners': flipped_ow}, execute_exit=1,
+    )
+    assert [r.returncode for r in results] == [0, 1], [r.stderr for r in results]
+    assert len(calls) == 4
+    attempt_flags = _parse_gcloud_flags(calls[1][4:])
+    assert _parse_env_vars(str(attempt_flags['--update-env-vars'])) == {
+        'GROWTH_GATEWAY_ATTEMPTS_ENABLED': flipped_gw,
+        'GROWTH_BILLING_OWNERS_ENABLED': flipped_ow,
+    }
+    assert calls[2][:4] == ['run', 'jobs', 'execute', job['env']['JOB']]
+    assert calls[3][:4] == ['run', 'jobs', 'update', job['env']['JOB']]
+    rollback_flags = _parse_gcloud_flags(calls[3][4:])
+    rollback_env = _parse_env_vars(str(rollback_flags.pop('--update-env-vars')))
+    assert rollback_flags == {
+        '--project': 'quill-cloud-proxy',
+        '--region': 'us-central1',
+        '--image': old_image,
+        '--cpu': cpu,
+        '--memory': memory,
+        '--task-timeout': f'{timeout}s',
+    }
+    assert rollback_env == {
+        'GROWTH_GATEWAY_ATTEMPTS_ENABLED': gateway,
+        'GROWTH_BILLING_OWNERS_ENABLED': owners,
+    }
+
+
+@pytest.mark.parametrize(('old_gateway', 'old_owners'), [('true', 'false'), ('false', 'true'), (None, None)])
+@pytest.mark.parametrize('gateway_input', ['keep', 'true', 'false'])
+@pytest.mark.parametrize('owners_input', ['keep', 'true', 'false'])
+def test_worker_release_wires_collector_flag_inputs(
+    tmp_path, old_gateway, old_owners, gateway_input, owners_input,
+):
+    _, job = _load_growth_deploy_workflow()
+    old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64
+    before_job = _before_job_fixture(
+        image=old_image, cpu='2', memory='8Gi', timeout=540,
+        gateway=old_gateway, owners=old_owners, with_decoy=True,
+    )
+    results, calls, _, _ = _run_workflow_steps(
+        tmp_path, job, before_job=before_job,
+        inputs={'gateway_attempts': gateway_input, 'billing_owners': owners_input},
+        execute_exit=0, run_shadow=False,
+    )
+    assert [r.returncode for r in results] == [0, 0], [r.stderr for r in results]
+    expected_old_gw = old_gateway if old_gateway is not None else 'false'
+    expected_old_ow = old_owners if old_owners is not None else 'false'
+    flags = _parse_gcloud_flags(calls[1][4:])
+    assert _parse_env_vars(str(flags['--update-env-vars'])) == {
+        'GROWTH_GATEWAY_ATTEMPTS_ENABLED': expected_old_gw if gateway_input == 'keep' else gateway_input,
+        'GROWTH_BILLING_OWNERS_ENABLED': expected_old_ow if owners_input == 'keep' else owners_input,
+    }
+
+
+@pytest.mark.parametrize(
+    ('defect', 'inputs'),
+    [
+        ('missing_image', None),
+        ('null_image', None),
+        ('empty_image', None),
+        ('missing_cpu', None),
+        ('null_cpu', None),
+        ('empty_cpu', None),
+        ('missing_memory', None),
+        ('null_memory', None),
+        ('empty_memory', None),
+        ('missing_timeout', None),
+        ('null_timeout', None),
+        ('empty_timeout', None),
+        ('malformed_timeout_suffix', None),
+        ('malformed_timeout_negative', None),
+        ('malformed_old_gateway', None),
+        ('empty_old_gateway', None),
+        ('malformed_old_owners', None),
+        ('empty_old_owners', None),
+        ('none', {'gateway_attempts': 'maybe'}),
+        ('none', {'gateway_attempts': ''}),
+        ('none', {'billing_owners': 'maybe'}),
+        ('none', {'billing_owners': ''}),
+    ],
+)
+def test_worker_release_stops_before_update_on_missing_or_malformed_field(tmp_path, defect, inputs):
+    _, job = _load_growth_deploy_workflow()
+    old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64
+    before_job = _before_job_fixture(
+        image=old_image, cpu='2', memory='8Gi', timeout=300,
+        gateway='true', owners='false', with_decoy=False,
+    )
+    spec = before_job['spec']['template']['spec']['template']['spec']
+    container = spec['containers'][0]
+    limits = container['resources']['limits']
+    if defect == 'missing_image':
+        del container['image']
+    elif defect == 'null_image':
+        container['image'] = None
+    elif defect == 'empty_image':
+        container['image'] = ''
+    elif defect == 'missing_cpu':
+        del limits['cpu']
+    elif defect == 'null_cpu':
+        limits['cpu'] = None
+    elif defect == 'empty_cpu':
+        limits['cpu'] = ''
+    elif defect == 'missing_memory':
+        del limits['memory']
+    elif defect == 'null_memory':
+        limits['memory'] = None
+    elif defect == 'empty_memory':
+        limits['memory'] = ''
+    elif defect == 'missing_timeout':
+        del spec['timeoutSeconds']
+    elif defect == 'null_timeout':
+        spec['timeoutSeconds'] = None
+    elif defect == 'empty_timeout':
+        spec['timeoutSeconds'] = ''
+    elif defect == 'malformed_timeout_suffix':
+        spec['timeoutSeconds'] = '300s'
+    elif defect == 'malformed_timeout_negative':
+        spec['timeoutSeconds'] = -1
+    elif defect == 'malformed_old_gateway':
+        container['env'][0]['value'] = 'yes'
+    elif defect == 'empty_old_gateway':
+        container['env'][0]['value'] = ''
+    elif defect == 'malformed_old_owners':
+        container['env'][1]['value'] = 'yes'
+    elif defect == 'empty_old_owners':
+        container['env'][1]['value'] = ''
+
+    results, calls, _, _ = _run_workflow_steps(
+        tmp_path, job, before_job=before_job, inputs=inputs, execute_exit=0,
+    )
+    assert [r.returncode for r in results] == [0, 1]
+    assert len(calls) == 1 and calls[0][:3] == ['run', 'jobs', 'describe']
 
 
 @pytest.mark.parametrize('cell,label', [('run_request', 'Run my first API request'),

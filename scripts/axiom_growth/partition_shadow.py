@@ -6,7 +6,6 @@ import json
 import os
 from collections import defaultdict, deque
 from heapq import nsmallest
-from itertools import islice
 from urllib.parse import quote
 
 import google.auth
@@ -21,6 +20,7 @@ from scripts.axiom_growth.runtime import (
     MAX_COMPRESSED_BYTES,
     MAX_DAILY,
     MAX_EVENTS,
+    MAX_STATE_BYTES,
     content_hash,
     failed_at,
     unpack_checkpoint,
@@ -28,8 +28,10 @@ from scripts.axiom_growth.runtime import (
 
 PREFIX = 'partition-shadow-v1/'
 # One connected component in a committed legacy checkpoint can hold at most all
-# retained events and daily usage rows. Derive the verifier's guard from them.
+# retained events and daily usage rows. Derive the verifier's bounds from the
+# saved-state limits so a valid checkpoint verifies in one transaction.
 MAX_COMPONENT = MAX_EVENTS + MAX_DAILY
+MAX_WORKING_SET = 4 * MAX_STATE_BYTES
 
 
 class ShadowObjects:
@@ -180,18 +182,9 @@ def component_receipt(snapshot):
     class Scratch:
         def __init__(self):
             self.objects = {}
-            self.version = 0
-            self.root = None
 
         def head(self):
-            return self.version, self.root
-
-        def swap(self, expected, blob):
-            if self.version != expected:
-                raise ValueError('scratch generation conflict')
-            self.version += 1
-            self.root = blob
-            return self.version
+            return 0, None
 
         def put(self, ref, blob):
             self.objects[ref] = blob
@@ -199,26 +192,20 @@ def component_receipt(snapshot):
         def get(self, ref):
             return self.objects[ref]
 
-    # Project in per-transaction batches so a hot workspace up to MAX_DAILY groups
-    # cleanly without tripping incremental_projection's working-set guard.
+    # The shadow already holds the checkpoint in memory and verifies results
+    # against a private store, so give it saved-state bounds in one transaction.
+    # The writer trial is what runs under the writer's own transaction limits.
     changes = ((kind, key, {k: v for k, v in row.items() if k not in _BILLING_FIELDS}
                 if kind == 'usage' and owners is not None else row)
                for key, (kind, row) in rows.items() if key in selected)
-    scratch = Scratch()
-    delta = {}
-    milestones = snapshot.get('gateway_milestones', {})
-    while batch := list(islice(changes, incremental.MAX_COMPONENT)):
-        tx = ps.Transaction(scratch)
-        try:
-            delta.update(incremental.project(tx, batch, end, milestones=milestones))
-            tx.commit({})
-        finally:
-            tx.close()
-        _, blob = scratch.head()
-        if ps.decode(blob).get('schema') == 'pending-reattribution-v1':
-            while incremental.resume_usage_rebuild(scratch)['remaining_groups']:
-                pass
-            ps.Transaction(scratch).drain(lambda rebuilt: delta.update({r['event_id']: r for r in rebuilt}))
+    tx = ps.Transaction(Scratch(), max_io_bytes=MAX_WORKING_SET, page_bytes=MAX_WORKING_SET)
+    try:
+        delta = incremental.project(
+            tx, changes, end, milestones=snapshot.get('gateway_milestones', {}),
+            max_component=MAX_COMPONENT, max_cache_bytes=MAX_WORKING_SET,
+        )
+    finally:
+        tx.close()
     expected = set(selected)
     expected.update(m.digest('journey:' + rows[key][1]['anonymous_fingerprint']) for key in selected
                     if rows[key][0] == 'fact' and rows[key][1]['event'].startswith('acquisition.')

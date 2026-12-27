@@ -400,3 +400,200 @@ def test_component_receipt_verifies_hot_workspace_above_per_transaction_ceiling(
     monkeypatch.setattr(shadow, 'MAX_COMPONENT', n_usage)
     with pytest.raises(ValueError, match='qualification budget'):
         shadow.component_receipt(snapshot)
+
+
+def test_project_and_transaction_keep_default_guards_and_accept_explicit_bounds(store, monkeypatch):
+    from scripts.axiom_growth import incremental_projection as inc
+    from scripts.axiom_growth import model as m
+
+    end = m.date(MARK)
+    ws, owner, visitor = m.digest('lim-ws'), m.digest('lim-owner'), m.digest('lim-vis')
+    signup = m.project_event({
+        'event': 'acquisition.signup_completed', '_time': MARK,
+        'anonymous_fingerprint': visitor, 'account_fingerprint': owner,
+        'workspace_fingerprint': ws, 'utm_source': 'google',
+    }, source='axiom')
+    usage_rows = [{
+        'event_id': m.digest(f'lim-u:{i}'), 'event': 'growth.daily_usage',
+        '_time': f'2026-11-{(i % 20) + 1:02d}T00:00:00Z',
+        'workspace_fingerprint': ws, 'marketing_workspace_fingerprint': ws,
+        'model': f'm{i}', 'provider': 'p',
+        'successful_calls': 1, 'input_tokens': 10, 'output_tokens': 2,
+    } for i in range(12)]
+    changes = [('fact', signup['event_id'], signup), *(('usage', r['event_id'], r) for r in usage_rows)]
+
+    # Default callers still enforce incremental_projection's guards.
+    with monkeypatch.context() as mp:
+        mp.setattr(inc, 'MAX_COMPONENT', 5)
+        with pytest.raises(ValueError, match='budget exceeded'):
+            inc.project(p.Transaction(store), changes, end)
+        tx = p.Transaction(store)
+        try:
+            delta = inc.project(tx, changes, end, max_component=20)
+            assert len(delta) == len(changes) + 1
+        finally:
+            tx.close()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(inc, 'MAX_CACHE_BYTES', 500)
+        with pytest.raises(ValueError, match='working set exceeded'):
+            inc.project(p.Transaction(store), changes, end)
+        tx = p.Transaction(store)
+        try:
+            delta = inc.project(tx, changes, end, max_cache_bytes=1024 * 1024)
+            assert len(delta) == len(changes) + 1
+        finally:
+            tx.close()
+
+    # Default Transaction still enforces MAX_IO_BYTES and PAGE_BYTES unless overridden.
+    big_patch = {m.digest(f'k:{i}'): 'x' * 64 for i in range(40)}
+    with monkeypatch.context() as mp:
+        mp.setattr(p, 'PAGE_BYTES', 500)
+        tx = p.Transaction(store)
+        try:
+            with pytest.raises(ValueError, match='raw budget'):
+                tx.apply(DAY, 'fact', big_patch)
+        finally:
+            tx.close()
+        tx = p.Transaction(store, page_bytes=64 * 1024)
+        try:
+            tx.apply(DAY, 'fact', big_patch)
+            tx.flush_pack()
+        finally:
+            tx.close()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(p, 'MAX_IO_BYTES', 100)
+        tx = p.Transaction(store)
+        try:
+            tx.apply(DAY, 'fact', big_patch)
+            with pytest.raises(ValueError, match='IO budget'):
+                tx.flush_pack()
+        finally:
+            tx.close()
+        tx = p.Transaction(store, max_io_bytes=64 * 1024)
+        try:
+            tx.apply(DAY, 'fact', big_patch)
+            tx.flush_pack()
+        finally:
+            tx.close()
+
+
+def test_component_receipt_verifies_interleaved_days_multi_workspace_and_few_days_in_one_tx(monkeypatch):
+    from scripts.axiom_growth import grouped_usage as g
+    from scripts.axiom_growth import incremental_projection as inc
+    from scripts.axiom_growth import model as m
+    from scripts.axiom_growth import runtime
+
+    assert shadow.MAX_WORKING_SET == 4 * runtime.MAX_STATE_BYTES
+    end = m.date(MARK)
+
+    def build_snapshot(events, daily, owners):
+        journeys = m.build_journeys(events, daily, end)
+        m.link_billing_accounts(daily, owners, journeys)
+        hashes = {r['event_id']: runtime.content_hash(r) for r in [*events, *daily, *journeys]}
+        return runtime.checkpoint_facts({
+            'watermark': MARK, 'events': events, 'daily': daily, 'hashes': hashes,
+            'billing_owner_status': 'current', 'billing_directory_read_at': MARK,
+            'billing_owners': owners,
+        }), hashes
+
+    # Tight production-writer guards: every case below overflows them, proving
+    # component_receipt runs in one transaction under its own saved-state bounds.
+    monkeypatch.setattr(g, 'GROUP_AT', 10)
+    monkeypatch.setattr(inc, 'MAX_COMPONENT', 40)
+    monkeypatch.setattr(inc, 'MAX_CACHE_BYTES', 8_000)
+    monkeypatch.setattr(p, 'MAX_IO_BYTES', 8_000)
+    monkeypatch.setattr(p, 'PAGE_BYTES', 4_000)
+
+    tx_opens = []
+    real_tx = p.Transaction
+
+    class CountingTransaction(real_tx):
+        def __init__(self, *args, **kwargs):
+            tx_opens.append(kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(p, 'Transaction', CountingTransaction)
+
+    # Case 1 (review finding 1): one signup and interleaved daily usage across many days.
+    ws1, owner1, vis1 = m.digest('c1-ws'), m.digest('c1-owner'), m.digest('c1-vis')
+    signup1 = m.project_event({
+        'event': 'acquisition.signup_completed', '_time': MARK,
+        'anonymous_fingerprint': vis1, 'account_fingerprint': owner1,
+        'workspace_fingerprint': ws1, 'utm_source': 'google',
+    }, source='axiom')
+    daily1 = [{
+        'event_id': m.digest(f'c1-u:{i}'), 'event': 'growth.daily_usage',
+        '_time': f'2026-{(i % 10) + 1:02d}-{(i % 25) + 1:02d}T00:00:00Z',
+        'workspace_fingerprint': ws1, 'marketing_workspace_fingerprint': ws1,
+        'model': f'm{i}', 'provider': 'p',
+        'successful_calls': 1, 'input_tokens': 10, 'output_tokens': 2,
+    } for i in range(180)]
+    owners1 = [{'workspace_fingerprint': ws1, 'billing_account_fingerprint': owner1,
+                'billing_owner_observed_at': MARK}]
+    snap1, hashes1 = build_snapshot([signup1], daily1, owners1)
+    tx_opens.clear()
+    receipt1 = shadow.component_receipt(snap1)
+    assert receipt1['component_projections_checked'] == 182
+    assert len(tx_opens) == 1
+    with pytest.raises(ValueError, match='oracle'):
+        shadow.component_receipt({**snap1, 'hashes': {**hashes1, daily1[-1]['event_id']: m.digest('bad')}})
+
+    # Case 2 (review finding 2): multi-workspace account whose usage summaries exceed inc.MAX_COMPONENT.
+    owner2 = m.digest('c2-owner')
+    events2, daily2, owners2 = [], [], []
+    for w in range(6):
+        ws = m.digest(f'c2-ws:{w}')
+        events2.append(m.project_event({
+            'event': 'acquisition.signup_completed', '_time': MARK,
+            'anonymous_fingerprint': m.digest(f'c2-vis:{w}'), 'account_fingerprint': owner2,
+            'workspace_fingerprint': ws, 'utm_source': 'google',
+        }, source='axiom'))
+        owners2.append({'workspace_fingerprint': ws, 'billing_account_fingerprint': owner2,
+                        'billing_owner_observed_at': MARK})
+        for d in range(15):
+            daily2.append({
+                'event_id': m.digest(f'c2-u:{w}:{d}'), 'event': 'growth.daily_usage',
+                '_time': f'2026-11-{d + 1:02d}T00:00:00Z',
+                'workspace_fingerprint': ws, 'marketing_workspace_fingerprint': ws,
+                'model': 'm0', 'provider': 'p',
+                'successful_calls': 1, 'input_tokens': 10, 'output_tokens': 2,
+            })
+    snap2, hashes2 = build_snapshot(events2, daily2, owners2)
+    tx_opens.clear()
+    receipt2 = shadow.component_receipt(snap2)
+    assert receipt2['component_projections_checked'] == 6 + 90 + 6
+    assert len(tx_opens) == 1
+    with pytest.raises(ValueError, match='oracle'):
+        shadow.component_receipt({**snap2, 'hashes': {**hashes2, daily2[0]['event_id']: m.digest('bad')}})
+
+    # Case 3: hot workspace on few days plus wide event edge exceeding PAGE_BYTES.
+    ws3, owner3, vis3 = m.digest('c3-ws'), m.digest('c3-owner'), m.digest('c3-vis')
+    events3 = [m.project_event({
+        'event': 'acquisition.signup_completed' if i == 0 else 'acquisition.landing_viewed',
+        '_time': f'2026-11-27T12:{i // 60:02d}:{i % 60:02d}Z',
+        'anonymous_fingerprint': vis3, 'account_fingerprint': owner3,
+        'workspace_fingerprint': ws3, 'utm_source': 'google',
+    }, source='axiom' if i == 0 else 'cloud_logging') for i in range(80)]
+    daily3 = [{
+        'event_id': m.digest(f'c3-u:{i}'), 'event': 'growth.daily_usage',
+        '_time': f'2026-11-{26 + (i % 2):02d}T00:00:00Z',
+        'workspace_fingerprint': ws3, 'marketing_workspace_fingerprint': ws3,
+        'model': f'm{i}', 'provider': 'p',
+        'successful_calls': 1, 'input_tokens': 10, 'output_tokens': 2,
+    } for i in range(180)]
+    owners3 = [{'workspace_fingerprint': ws3, 'billing_account_fingerprint': owner3,
+                'billing_owner_observed_at': MARK}]
+    snap3, hashes3 = build_snapshot(events3, daily3, owners3)
+    tx_opens.clear()
+    receipt3 = shadow.component_receipt(snap3)
+    assert receipt3['component_projections_checked'] == 80 + 180 + 1
+    assert len(tx_opens) == 1
+    with pytest.raises(ValueError, match='oracle'):
+        shadow.component_receipt({**snap3, 'hashes': {**hashes3, events3[-1]['event_id']: m.digest('bad')}})
+
+    # The shadow's own working-set ceiling still fails closed if exceeded.
+    monkeypatch.setattr(shadow, 'MAX_WORKING_SET', 1_000)
+    with pytest.raises(ValueError, match='working set exceeded'):
+        shadow.component_receipt(snap1)

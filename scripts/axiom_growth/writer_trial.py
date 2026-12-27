@@ -26,6 +26,7 @@ SEED_BATCH = 2048
 # 600-second lease (runtime.LEASE), while allowing two 2-minute steps per run.
 RUN_SECONDS = 280
 _GEN = re.compile(r'[1-9][0-9]{9,19}\Z')
+_LOG_VIEW = 'projects/quill-cloud-proxy/locations/global/buckets/tr-growth-source/views/_AllLogs'
 # How long the log view may take to show a reference that was written before
 # another one it shows already.
 LOG_DELAY = dt.timedelta(minutes=15)
@@ -33,6 +34,10 @@ LOG_DELAY = dt.timedelta(minutes=15)
 
 class NoNextCut(Exception):
     """The primary has not published the next exact generation in the log view yet."""
+
+    def __init__(self, observed=None):
+        super().__init__()
+        self.observed = observed
 
 
 class BrokenGenerationChain(ValueError):
@@ -52,6 +57,12 @@ def step_reader(io):
         reader.__dict__.pop('gateway_pages', None)
         return reader
     return io
+
+
+def manifest_name(seed):
+    if not _GEN.fullmatch(seed):
+        raise ValueError('invalid original seed generation')
+    return 'manifest-' + seed
 
 
 class PrivateData(ShadowObjects):
@@ -100,17 +111,17 @@ class PrivateData(ShadowObjects):
             raise ValueError('immutable trial write failed')
         return ref
 
-    def manifest(self):
-        gen, blob = self.read_version(self.prefix+'manifest', 65536)
+    def manifest(self, seed):
+        gen, blob = self.read_version(self.prefix + manifest_name(seed), 65536)
         return gen, json.loads(blob) if blob else {}
 
-    def publish(self, gen, manifest):
-        status, _ = self.write('manifest', gen, json.dumps(manifest, separators=(',', ':')).encode())
+    def publish(self, seed, gen, manifest):
+        status, _ = self.write(manifest_name(seed), gen, json.dumps(manifest, separators=(',', ':')).encode())
         if status != 200:
             raise ValueError('trial manifest generation conflict')
 
     def seed(self, generation):
-        if not re.fullmatch('[1-9][0-9]{9,19}', generation):
+        if not _GEN.fullmatch(generation):
             raise ValueError('invalid original seed generation')
         version, data = self.read_version('seed/' + generation + '.json.gz', runtime.MAX_COMPRESSED_BYTES)
         if data is None:
@@ -133,40 +144,47 @@ class Destination:
             yield from json.loads(self.store.get_wire(ref))
 
 
-def next_cut(io, previous, now):
+def _log_base(now):
+    since = (now - dt.timedelta(hours=48)).isoformat()
+    return ('resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-growth-sync" '
+            'AND jsonPayload.event="growth.writer_reference_v1" AND timestamp>="' + since + '"')
+
+
+def find_cut(io, previous, now):
     if not _GEN.fullmatch(previous):
         raise ValueError('invalid generation')
-    view = 'projects/quill-cloud-proxy/locations/global/buckets/tr-growth-source/views/_AllLogs'
-    since = (now - dt.timedelta(hours=48)).isoformat()
-    base = ('resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-growth-sync" '
-            'AND jsonPayload.event="growth.writer_reference_v1" AND timestamp>="' + since + '"')
-    query = base + ' AND jsonPayload.source_generation="' + previous + '"'
+    query = _log_base(now) + ' AND jsonPayload.source_generation="' + previous + '"'
     reply = io.google('POST', 'https://logging.googleapis.com/v2/entries:list', json={
-        'resourceNames': [view], 'filter': query, 'pageSize': 2, 'orderBy': 'timestamp asc'}).json()
+        'resourceNames': [_LOG_VIEW], 'filter': query, 'pageSize': 2, 'orderBy': 'timestamp asc'}).json()
     entries = reply.get('entries', [])
     if not entries and not reply.get('nextPageToken'):
-        # A capacity replan or other unreferenced commit moves the primary to a
-        # higher generation. A reference that starts past `previous`, and has been
-        # in the view long enough for an earlier one to be there too, says that the
-        # expected cut will not come.
-        settled = base + ' AND timestamp<="' + (now - LOG_DELAY).isoformat() + '"'
-        latest = io.google('POST', 'https://logging.googleapis.com/v2/entries:list', json={
-            'resourceNames': [view], 'filter': settled, 'pageSize': 1, 'orderBy': 'timestamp desc'}).json()
-        newer = latest.get('entries', [])
-        if newer:
-            source = str(newer[0].get('jsonPayload', {}).get('source_generation', ''))
-            if not _GEN.fullmatch(source):
-                raise ValueError('invalid generation')
-            if int(source) > int(previous):
-                raise BrokenGenerationChain(previous, source)
-        raise NoNextCut
+        return None
     if len(entries) != 1 or reply.get('nextPageToken'):
         raise ValueError('ambiguous next primary generation')
     return entries[0]['jsonPayload']
 
 
+def next_cut(io, previous, now):
+    ref = find_cut(io, previous, now)
+    if ref is not None:
+        return ref
+    # A capacity replan or other unreferenced commit moves the primary to a
+    # higher generation. Report any visible later reference so the caller can
+    # time the grace period from first visibility instead of event timestamp.
+    latest = io.google('POST', 'https://logging.googleapis.com/v2/entries:list', json={
+        'resourceNames': [_LOG_VIEW], 'filter': _log_base(now), 'pageSize': 1, 'orderBy': 'timestamp desc'}).json()
+    newer = latest.get('entries', [])
+    if newer:
+        source = str(newer[0].get('jsonPayload', {}).get('source_generation', ''))
+        if not _GEN.fullmatch(source):
+            raise ValueError('invalid generation')
+        if int(source) > int(previous):
+            raise NoNextCut(source)
+    raise NoNextCut
+
+
 def next_step(store, io, seed, now, *, frozen=None):
-    version, meta = store.manifest()
+    version, meta = store.manifest(seed)
     if meta:
         if meta['schema'] != 1 or meta['seed'] != seed:
             raise ValueError('trial lineage changed')
@@ -210,17 +228,30 @@ def next_step(store, io, seed, now, *, frozen=None):
             state.update(gateway, hashes=hashes)
             physical = checkpoint_index.compact_rows(runtime.checkpoint_facts(state))
             meta.update(phase='active', generation=seed, control=store.put_wire(runtime.pack_checkpoint(physical)[0]))
-        store.publish(version, meta)
+        store.publish(seed, version, meta)
         return {'event': 'growth.trial_bootstrap', 'phase': meta['phase'], 'seed_rows': last,
                 'total_rows': len(events)+len(usage), 'full_writer_parity': False}
     reader = step_reader(io)
     try:
         ref = next_cut(reader, meta['generation'], now)
-    except BrokenGenerationChain as exc:
-        meta.update(phase='failed', passed=False, reason='generation_chain_broken',
-                    observed_source_generation=exc.observed)
-        store.publish(version, meta)
-        raise
+    except NoNextCut as waiting:
+        if waiting.observed is None:
+            raise
+        seen_at = meta.get('later_reference_seen_at')
+        if not seen_at:
+            meta.update(later_reference_seen_at=now.isoformat(),
+                        observed_source_generation=waiting.observed)
+            store.publish(seed, version, meta)
+            raise
+        if now - model.date(seen_at) < LOG_DELAY:
+            raise
+        # Ask for the expected generation once more after seeing the later one.
+        ref = find_cut(reader, meta['generation'], now)
+        if ref is None:
+            meta.update(phase='failed', passed=False, reason='generation_chain_broken',
+                        observed_source_generation=waiting.observed)
+            store.publish(seed, version, meta)
+            raise BrokenGenerationChain(meta['generation'], waiting.observed) from None
     if ref['source_generation'] != meta['generation'] or int(ref['committed_generation']) <= int(meta['generation']):
         raise ValueError('non-advancing writer reference')
     control = checkpoint_index.expand(runtime.unpack_checkpoint(store.get_wire(meta['control'])))
@@ -230,9 +261,11 @@ def next_step(store, io, seed, now, *, frozen=None):
                                                            cut_at, ref, dest.send, dest.read)
     after.update(gateway, hashes=hashes)
     physical = checkpoint_index.compact_rows(runtime.checkpoint_facts(after))
+    meta.pop('later_reference_seen_at', None)
+    meta.pop('observed_source_generation', None)
     meta.update(generation=ref['committed_generation'], root=store.put_wire(branch.root),
                 control=store.put_wire(runtime.pack_checkpoint(physical)[0]))
-    store.publish(version, meta)
+    store.publish(seed, version, meta)
     lag = (now - model.date(ref['acquisition_through'])).total_seconds()
     return {'event': 'growth.independent_writer_verified', **receipt, 'seed_generation': seed,
             'source_generation': ref['source_generation'],
