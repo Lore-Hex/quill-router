@@ -32,8 +32,18 @@ TARGET = SyntheticTarget("canonical", "https://api.trustedrouter.com/v1", "us-ce
 JPEG = b"\xff\xd8\xff" + bytes(2048) + b"\xff\xd9"
 _WEBP_BODY = b"WEBPVP8L" + b"\x01" * 2048
 WEBP = b"RIFF" + len(_WEBP_BODY).to_bytes(4, "little") + _WEBP_BODY
-# A stream's lengths are unknown, and an encoder may leave its name.
-WAV_HEADER = b"RIFF" + bytes(4) + b"WAVEfmt \x10" + bytes(19) + b"LIST\x0eLavf62.1.100data" + bytes(4)
+
+
+def _wav(sound: bytes, *, size: int | None = None, after: bytes = b"") -> bytes:
+    """A WAV with an encoder's note before the sound, which names it "data"."""
+    note = b"LIST" + (12).to_bytes(4, "little") + b"INFOmetadata"
+    length = len(sound) if size is None else size
+    return (
+        b"RIFF" + bytes(4) + b"WAVEfmt " + (16).to_bytes(4, "little") + b"\x01" * 16
+        + note + b"data" + length.to_bytes(4, "little") + sound + after
+    )
+
+
 # 00:17 UTC, when both an image model and an audio model have their turn.
 MIDNIGHT_RUN = datetime(2026, 12, 28, 0, 17, tzinfo=UTC)
 
@@ -234,7 +244,10 @@ def test_the_speech_sentence_suits_every_model() -> None:
 @pytest.mark.parametrize(
     ("model", "audio_format", "audio"),
     [
-        ("fish-audio/s2-pro", "wav", WAV_HEADER + b"\x01" * 20_000),
+        ("fish-audio/s2-pro", "wav", _wav(b"\x01" * 20_000)),
+        # A stream does not know its length.
+        ("fish-audio/s2-pro", "wav", _wav(b"\x01" * 20_000, size=0)),
+        ("fish-audio/s2-pro", "wav", _wav(b"\x01" * 20_000, size=0xFFFFFFFF)),
         ("elevenlabs/eleven-v4", "pcm", b"\x01" * 20_000),
         ("minimax/speech-2.8-hd", "mp3", b"ID3" + b"\x01" * 5_000),
     ],
@@ -260,9 +273,12 @@ async def test_speech_route_probe_uses_the_model_own_voice_and_format(
     ("audio_format", "audio"),
     [
         ("wav", b""),
-        ("wav", WAV_HEADER + bytes(20_000)),  # silence, after the encoder's name
+        ("wav", _wav(bytes(20_000))),  # silence
+        ("wav", _wav(bytes(20_000), after=b"LIST\x04\x00\x00\x00name")),
+        ("wav", _wav(b"")),
+        ("wav", b"RIFF" + bytes(4) + b"WAVEfmt "),
         ("wav", b"\x01" * 20_000),
-        ("wav", WAV_HEADER + b"\x01" * 9_000),  # a click, not a sentence
+        ("wav", _wav(b"\x01" * 9_000)),  # a click, not a sentence
         ("pcm", bytes(20_000)),
         ("pcm", b"\x01" * 9_000),
         ("mp3", b'{"error":"no"}' * 500),
@@ -433,7 +449,9 @@ async def test_the_public_row_is_red_when_no_provider_makes_a_picture(
     run = Run(monkeypatch)
     await run(images=[MediaRoute("broken", "a"), *others], audio=[])
     last = (others or [MediaRoute("broken", "a")])[-1].model
-    assert run.results()[-2:] == [("image_generation", last, "down")] * 2
+    # One result for the row, whatever it took to find out.
+    assert run.results()[-2:] == [("image_route", last, "down"), ("image_generation", last, "down")]
+    assert [kind for kind, _, _ in run.results()].count("image_generation") == 1
 
     # Red at once, not only when the hourly totals take over.
     now = datetime.now(UTC)

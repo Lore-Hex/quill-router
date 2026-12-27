@@ -13,7 +13,9 @@ from trusted_router.catalog import MODEL_ENDPOINTS, endpoints_for_model
 from trusted_router.config import Settings
 from trusted_router.media_discovery import VIDEO_MODEL_IDS, media_discovery
 from trusted_router.storage_models import SyntheticProbeSample
+from trusted_router.synthetic import video_generation
 from trusted_router.synthetic.media_probes import media_file
+from trusted_router.synthetic.media_routes import MediaRoute
 from trusted_router.synthetic.probes import (
     VIDEO_GENERATION_DURATION_SECONDS,
     VIDEO_GENERATION_MODEL,
@@ -60,19 +62,36 @@ def test_every_daily_video_request_is_within_the_published_limits() -> None:
         assert media is not None
         parameters = media["parameters"]
         duration = parameters["duration"]
-        if "values" in duration:
-            assert profile.duration_seconds == min(duration["values"])
-        else:
-            assert profile.duration_seconds == duration["min"]
         assert profile.resolution in parameters["resolution"]["values"]
+        least = parameters["resolution"].get("requires_duration_seconds", {}).get(profile.resolution, 0)
+        if "values" in duration:
+            assert profile.duration_seconds == min(v for v in duration["values"] if v >= least)
+        else:
+            assert profile.duration_seconds == max(duration["min"], least)
         # Sound costs more, so it is on only for a model that always makes it.
         always_sound = parameters.get("generate_audio", {}).get("values") == [True]
         assert profile.generate_audio is always_sound
         assert profile.aspect_ratio in parameters.get("aspect_ratio", {"values": [None]})["values"]
-        least = parameters["resolution"].get("requires_duration_seconds", {})
-        assert profile.duration_seconds >= least.get(profile.resolution, 0)
         # One day's video stays a small expense.
         assert (profile.expected_cost_microdollars or 0) <= 2_000_000
+
+
+@pytest.mark.parametrize(
+    ("duration", "seconds"), [({"values": [4, 5, 10]}, 10), ({"min": 3, "max": 12}, 8)]
+)
+def test_a_video_request_keeps_to_a_new_model_limits(
+    monkeypatch: pytest.MonkeyPatch, duration: dict[str, object], seconds: int
+) -> None:
+    parameters = {
+        "duration": duration,
+        "resolution": {"values": ["1080p"], "requires_duration_seconds": {"1080p": 8}},
+        "aspect_ratio": {"values": ["1:1", "9:16"]},
+    }
+    monkeypatch.setattr(video_generation, "media_discovery", lambda *_: {
+        "parameters": parameters, "pricing": {"routes": {"maker": {}}},
+    })
+    profile = video_generation._cheapest_profile(MediaRoute("new/video", "maker"))
+    assert (profile.duration_seconds, profile.resolution, profile.aspect_ratio) == (seconds, "1080p", "1:1")
 
 
 def test_daily_video_requests_of_each_kind() -> None:
@@ -210,7 +229,7 @@ async def test_video_probe_failure_never_retries_generation_or_copies_error_body
         nonlocal create_calls
         if request.method == "POST" and request.url.path == "/v1/videos":
             create_calls += 1
-            return httpx.Response(502, json={"error": {"message": private_error}})
+            return httpx.Response(502, json={"error": {"message": private_error, "type": private_error}})
         return httpx.Response(404)
 
     target = SyntheticTarget("canonical", "https://api.trustedrouter.com/v1", "us-central1")

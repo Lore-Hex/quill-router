@@ -64,8 +64,11 @@ async def run() -> int:
                             headers={"x-trustedrouter-internal-token": internal_token},
                             json={"samples": [item.public_dict() for item in items]},
                         )
-                except (TimeoutError, httpx.HTTPError):
+                except (httpx.ConnectError, httpx.ConnectTimeout):
                     status = 0
+                except (TimeoutError, httpx.HTTPError):
+                    # They may have arrived: a second copy would count twice.
+                    return 0
                 else:
                     status = response.status_code
                     # The control plane takes two batches at a time, and the

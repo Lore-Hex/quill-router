@@ -58,11 +58,14 @@ def _cheapest_profile(route: MediaRoute) -> DailyVideoProfile:
     if media is None:
         raise RuntimeError(f"{route.model} has no published video request limits")
     parameters = media["parameters"]
-    duration = parameters["duration"]
-    seconds = min(duration["values"]) if "values" in duration else duration["min"]
     # Listed from smallest to largest.
     resolution = parameters["resolution"]["values"][0]
-    seconds = max(seconds, parameters["resolution"].get("requires_duration_seconds", {}).get(resolution, 0))
+    least = parameters["resolution"].get("requires_duration_seconds", {}).get(resolution, 0)
+    duration = parameters["duration"]
+    seconds = (
+        min(value for value in duration["values"] if value >= least)
+        if "values" in duration else max(duration["min"], least)
+    )
     shapes = parameters.get("aspect_ratio", {}).get("values", [None])
     # Sound is off wherever the model allows that; some always make it.
     audio = parameters.get("generate_audio", {}).get("values") == [True]

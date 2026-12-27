@@ -6,8 +6,8 @@ model about every nine days.
 
 The image turns also feed the public "Image Generation" status row. One small
 provider's bad day must not turn that row red, so when a model fails twice,
-another provider's model is tried and the row takes that result. A first try
-that failed and then worked never reaches the row. Audio feeds no row.
+another provider's model is tried and the row takes that result. A check gives
+the row one result, its last try. Audio feeds no row.
 """
 
 from __future__ import annotations
@@ -88,12 +88,7 @@ async def run_media_rotation(
         other = next((route for route in routes if route.provider != routes[0].provider), None)
         if checked[0][-1].status != "up" and other is not None:
             checked.append(await check("image", other))
-        worked = checked[-1][-1].status == "up"
-        checked[-1] = [
-            replace(sample, probe_type="image_generation")
-            if sample.status == "up" or not worked else sample
-            for sample in checked[-1]
-        ]
+        checked[-1][-1] = replace(checked[-1][-1], probe_type="image_generation")
         return checked
 
     async def check_audio() -> list[list[SyntheticProbeSample]]:

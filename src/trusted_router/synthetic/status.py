@@ -986,8 +986,8 @@ def _components(
             if not current_samples:
                 status = _fresh_image_rollup_status(component_hour_rollups, now=now)
             elif current_samples[0].status == "down":
-                # The job stores a picture as down only when a second try
-                # failed too (media_rotation.py): no other sample confirms it.
+                # A check stores its last try only (media_rotation.py), so one
+                # sample is a confirmed failure.
                 status = "down"
         if not current_samples and component_samples:
             status = "unknown"
@@ -1086,7 +1086,10 @@ def _fresh_image_rollup_status(
     )
     if latest is None:
         return "unknown"
-    return _aggregate_status_counts(_rollup_status_counts(latest))
+    counts = _rollup_status_counts(latest)
+    if counts.get("down", 0) and not counts.get("up", 0):
+        return "down"
+    return _aggregate_status_counts(counts)
 
 
 def _latency_breakdown(samples: list[SyntheticProbeSample]) -> list[dict[str, Any]]:

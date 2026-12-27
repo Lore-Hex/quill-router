@@ -3377,7 +3377,7 @@ async def test_media_job_stores_its_results_and_waits_when_told_to(
         posts.append(request)
         if len(posts) <= busy:
             if told is None:
-                raise httpx.ReadTimeout("no answer")
+                raise httpx.ConnectError("no connection")
             return httpx.Response(429, headers={"retry-after": told})
         return httpx.Response(200, json={"data": {"recorded": 1}})
 
@@ -3417,6 +3417,43 @@ async def test_media_job_stores_its_results_and_waits_when_told_to(
     assert slowest + 6 * image_job._INGEST_TIMEOUT_SECONDS + 5 * image_job._MAX_INGEST_WAIT_SECONDS < 850
     assert {post.headers["x-trustedrouter-internal-token"] for post in posts} == {"observer-test"}
     assert json.loads(posts[-1].content)["samples"][0]["id"] == "syn_media"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["stalled", "dropped"])
+async def test_media_job_never_sends_results_twice_that_may_have_arrived(
+    monkeypatch: pytest.MonkeyPatch, broken: str,
+) -> None:
+    from trusted_router.synthetic import image_generation as image_job
+
+    posts: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(request)
+        if broken == "dropped":
+            raise httpx.RemoteProtocolError("closed without an answer")
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def rotation(_client: Any, _target: Any, *, ingest: Any, **_kwargs: Any) -> bool:
+        return await ingest([_sample(id="syn_media", probe_type="speech_route", status="up")]) == 200
+
+    settings = Settings(
+        environment="test",
+        observer_internal_token="observer-test",  # noqa: S106 - test placeholder.
+        synthetic_monitor_api_key="sk-tr-test",
+    )
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(image_job, "get_settings", lambda: settings)
+    monkeypatch.setattr(image_job, "run_media_rotation", rotation)
+    # The limit is reached at the first wait.
+    monkeypatch.setattr(image_job, "_INGEST_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(
+        image_job.httpx, "AsyncClient",
+        lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    assert await image_job.run() == 1
+    assert len(posts) == 1
 
 
 # ---------------------------------------------------------------------------
