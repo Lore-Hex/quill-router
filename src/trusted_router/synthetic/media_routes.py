@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from trusted_router import tencent_media
 from trusted_router.catalog import endpoints_for_model
 from trusted_router.image_generation import IMAGE_MODEL_IDS, image_supported_parameters
 from trusted_router.speech import SPEECH_MODELS
@@ -61,15 +62,15 @@ def spread_by_provider(routes: Iterable[MediaRoute]) -> list[MediaRoute]:
 
 
 def image_routes() -> list[MediaRoute]:
-    """Image models on sale that draw from text alone. A model that only edits
-    a picture would need one sent with the request; none is on sale today."""
+    """On-sale text-to-image routes and edits with an available test fixture."""
     return prepaid_media_routes(
         model_id
         for model_id in IMAGE_MODEL_IDS
-        if not image_supported_parameters(model_id).get("input_references", {}).get("min")
+        if model_id == tencent_media.HIDREAM_EDIT
+        or not image_supported_parameters(model_id).get("input_references", {}).get("min")
     )
 
 
 def audio_routes() -> list[MediaRoute]:
-    """Speech and transcription models on sale, in one list of turns."""
+    """Speech, instrumental music and transcription share one rotation."""
     return prepaid_media_routes([*SPEECH_MODELS, *TRANSCRIPTION_MODELS])

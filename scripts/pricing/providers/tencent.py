@@ -18,7 +18,7 @@ from scripts.pricing.manifest import apply_canary_results, models_requiring_cana
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.providers import tencent_cloud_api
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
-from trusted_router import refreshed_data
+from trusted_router import refreshed_data, tencent_media
 from trusted_router.image_generation import (
     HY_IMAGE_NATIVE,
     TENCENT_IMAGE_PRICES,
@@ -346,6 +346,11 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
     # model's reviewed features and modalities; new models start text-only.
     committed = _committed_rows()
     documented: dict[str, dict[str, Any]] = {}
+    for mid in (*tencent_media.METERED, tencent_media.MUREKA):
+        native = mid.removeprefix("tencent/")
+        matches = [m for m in models if m.get("ModelId") == native]
+        if len(matches) == 1 and tencent_cloud_api.qualified_media_tariff(matches[0]):
+            documented[native] = _media_row(mid)
     for native in TENCENT_IMAGES.values():
         matches = [item for item in models if item.get("ModelId") == native]
         if len(matches) == 1 and tencent_cloud_api.qualified_image_tariff(matches[0]):
@@ -372,6 +377,29 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
             "output_modalities": list(known.get("output_modalities", ["text"])),
         }
     return documented, prices
+
+
+def _media_row(mid: str) -> dict[str, Any]:
+    native = mid.removeprefix("tencent/")
+    common: dict[str, Any] = {
+        "id": mid, "upstream_id": native, "status": 1, "routable": True,
+        "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
+    }
+    if mid == tencent_media.MUREKA:
+        return {**common, "display_name": "Mureka Music 9.5", "model_type": "music",
+                "endpoints": ["audio/music"], "billing_unit": "request",
+                "input_modalities": ["text"], "output_modalities": ["audio"],
+                "fixed_request_price_microdollars": tencent_media.INSTRUMENTAL_MICROS}
+    product = tencent_media.METERED[mid]
+    video = mid in tencent_media.VIDEO
+    kind = "video" if video else "image"
+    return {
+        **common, "display_name": product.name, "model_type": kind,
+        "endpoints": [kind + "s"], "billing_unit": "output_tokens",
+        "input_modalities": ["text", "image"] if product.source_image else ["text"],
+        "output_modalities": [kind], "max_output_tokens": product.limit,
+        **({"output_token_price_per_m_by_resolution": {product.resolution: tencent_media.RATE}} if video else {}),
+    }
 
 
 def _image_row(source: dict[str, Any]) -> dict[str, Any]:
@@ -412,6 +440,13 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     pre_offline = _pre_offline_ids()
     for source in rows:
         native_id = str(source.get("id", ""))
+        mid = f"tencent/{native_id}"
+        if mid in tencent_media.METERED or mid == tencent_media.MUREKA:
+            if source.get("status") == "online" and native_id in documented:
+                if mid in _METADATA:
+                    raise ValueError("tencent: duplicate media product")
+                _METADATA[mid] = documented[native_id]
+            continue
         if native_id in TENCENT_KINFRA_DIMENSIONS:
             embedding = documented.get(native_id)
             if source.get("status") == "online" and embedding and embedding.get("model_type") == "embedding":
@@ -516,6 +551,15 @@ def fetch() -> ProviderPricingResult:
         CATALOG.discovered_rows.update(embeddings)
     for model_id, row in CATALOG.discovered_rows.items():
         row.update(_METADATA.get(model_id, {}))
+    for mid in (*tencent_media.METERED, tencent_media.MUREKA):
+        if mid not in _METADATA:
+            continue
+        if mid in result.prices or mid in CATALOG.discovered_rows:
+            raise ValueError("tencent: conflicting media product")
+        CATALOG.discovered_rows[mid] = _METADATA[mid]
+        UPSTREAM_ID_MAP[mid] = _METADATA[mid]["upstream_id"]
+        if mid != tencent_media.MUREKA:
+            result.prices[mid] = ModelPrice(tiers=[PriceTier(None, 0, tencent_media.RATE, None)])
     for mid, native in TENCENT_IMAGES.items():
         if mid not in _METADATA:
             continue

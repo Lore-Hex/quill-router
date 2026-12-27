@@ -1454,22 +1454,24 @@ for _speech in SPEECH_MODELS.values():
         id=_speech.id, name=_speech.name, provider=_speech.provider,
         upstream_id=_speech.upstream_id, context_length=8192 if _speech.token_billed else 0,
         supports_chat=False, supports_messages=False,
-        output_modalities=("speech",), prepaid_available=True, byok_available=False,
-        supported_parameters=("voice", "response_format", "speed"),
+        output_modalities=("audio",) if _speech.music else ("speech",), prepaid_available=True, byok_available=False,
+        supported_parameters=("response_format",) if _speech.music else ("voice", "response_format", "speed"),
         prompt_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_speech.input_token_cost),
         completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_speech.output_token_cost),
         published_prompt_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_speech.input_token_cost),
         published_completion_price_microdollars_per_million_tokens=customer_fixed_price_microdollars(_speech.output_token_cost),
         documentation=ModelDocumentation(
             description=(
-                "Text-to-speech, billed from reported text input and audio output tokens." if _speech.token_billed
+                "Generate one original instrumental track. Billed per track, not per second." if _speech.music
+                else "Text-to-speech, billed from reported text input and audio output tokens." if _speech.token_billed
                 else "Text-to-speech, billed per UTF-8 input byte." if _speech.cost_microdollars_per_million_bytes
                 else "Text-to-speech, billed per request over an attested connection." if _speech.request_cost_microdollars
                 else "Text-to-speech, billed per input character, not per token."
             ),
-            input_format="POST /v1/audio/speech with model, input (text), voice, and response_format.",
+            input_format="POST /v1/audio/music with model and input (a music description)." if _speech.music else "POST /v1/audio/speech with model, input (text), voice, and response_format.",
             output_format="Raw audio bytes. Errors are JSON. See supported response_formats.",
-            example_input='{"model":"' + _speech.id + '","input":"Hello!","voice":"' + _speech.voices[0] + '","response_format":"' + _speech.formats[0] + '"}',
+            example_input=('{"model":"' + _speech.id + '","input":"Original ambient piece with sparse glass percussion."}' if _speech.music
+                           else '{"model":"' + _speech.id + '","input":"Hello!","voice":"' + _speech.voices[0] + '","response_format":"' + _speech.formats[0] + '"}'),
             example_output="Binary audio, not a JSON envelope.",
         ),
     )

@@ -6,6 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from trusted_router import tencent_media
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.image_generation import (
     IMAGE_MODEL_ID_SET,
@@ -30,6 +31,8 @@ def video_maker_provider(model_id: str) -> str:
 def _video(model_id: str, prepaid: list[ModelEndpoint]) -> dict[str, Any]:
     spec = _VIDEO[model_id]
     params = deepcopy(spec["parameters"])
+    if (product := tencent_media.VIDEO.get(model_id)) and product.source_image:
+        params["frame_images"] = {"min": 1, "max": 1, "required": True, "frame_types": ["first_frame"]}
     duration = params["duration"]
     if "max" in duration:
         # The job preparation API caps duration at 60, even for source video edits.
@@ -89,6 +92,13 @@ def media_discovery(
         }
     if model_id in SPEECH_MODELS:
         voice = SPEECH_MODELS[model_id]
+        if voice.music:
+            return {
+                "endpoint": "/v1/audio/music", "parameters": {
+                    "input": {"type": "string", "required": True, "max_characters": voice.max_characters},
+                    "response_format": {"values": ["mp3"], "default": "mp3"},
+                }, "pricing": {"currency": "USD", "rates": prices},
+            }
         fmt = voice.default_response_format
         return {
             "endpoint": "/v1/audio/speech", "parameters": {

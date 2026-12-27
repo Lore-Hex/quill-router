@@ -279,6 +279,24 @@ async def test_speech_route_probe_uses_the_model_own_voice_and_format(
     assert "fox" not in json.dumps(sample.public_dict())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("price", "status"), [("0.15825", "up"), ("0.15000", "down")])
+async def test_music_check_uses_audio_turn_and_checks_track_price(price: str, status: str) -> None:
+    model = "tencent/mureka-music-v9.5"
+    assert MediaRoute(model, "tencent") in media_routes.audio_routes()
+    sample, sent = await _probe(
+        media_probes.music_route_probe, model, "tencent",
+        httpx.Response(
+            200, content=b"\xff\xfb" + bytes(6000),
+            headers={"content-type": "audio/mpeg", "x-usage-cost": price, "x-generation-id": "gen-m"},
+        ),
+    )
+    assert sent["path"] == "/v1/audio/music"
+    assert sent["response_format"] == "mp3"
+    assert (sample.probe_type, sample.status) == ("music_route", status)
+    assert sent["input"] not in json.dumps(sample.public_dict())
+
+
 @pytest.mark.parametrize(
     ("audio_format", "audio"),
     [
