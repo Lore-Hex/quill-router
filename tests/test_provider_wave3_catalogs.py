@@ -480,8 +480,10 @@ class _Sail:
         return self.serve(request)
 
     def _probe(self, url: str, *, headers: dict[str, str], json: dict[str, Any], **_kwargs: object) -> httpx.Response:
-        """A chat as Sail answers it: of its own address, with our key, and not cut to nothing."""
+        """A chat as Sail answers it: of its own address, with our key, not cut to nothing,
+        and with no word of a tier or of a time to wait, as a customer's has none."""
         self.probed.append((url, json["model"]))
+        assert (headers.keys(), json.keys()) == ({"Authorization", "Content-Type", "User-Agent"}, {"model", "messages", "max_tokens", "stream"})
         if url != "https://api.sailresearch.com/v1/chat/completions":
             return httpx.Response(404)
         if headers["Authorization"] != "Bearer test-secret":
@@ -944,6 +946,24 @@ def test_sail_model_without_a_price_or_out_of_the_list_leaves_sale_at_the_second
     assert sail.on_sale()["z-ai/glm-5.3"] == _paid(100_000, 30_000, 200_000)
     sail.publish(silent)
     assert "z-ai/glm-5.3" not in sail.on_sale() and len(sail.on_sale()) == 3
+    # Its row stays, held. Back with a price it is asked in each list until it
+    # answers, also after one that it was not in, and is not sold before that.
+    back = [*kept, _sail_row("zai-org/GLM-5.3", _sail_rates(0.11, 0.04, 0.22))]
+    assert sail.models()["z-ai/glm-5.3"]["routable"] is False
+    for rows in (back, back, silent, back, silent, silent, back):
+        sail.refuses = "zai-org/GLM-5.3"
+        sail.publish(rows)
+        row = sail.models()["z-ai/glm-5.3"]
+        assert "z-ai/glm-5.3" not in sail.on_sale() and len(sail.on_sale()) == 3
+        if rows is back:
+            assert [name for _url, name in sail.probed] == ["zai-org/GLM-5.3"]
+            assert (row["routable"], row["routable_reason"]) == (False, "provider-canary-failed")
+    sail.refuses = ""
+    sail.publish(back)
+    assert [name for _url, name in sail.probed] == ["zai-org/GLM-5.3"]
+    assert sail.on_sale()["z-ai/glm-5.3"] == _paid(110_000, 40_000, 220_000)
+    sail.publish(back)
+    assert sail.probed == []
 
 
 @pytest.mark.parametrize("name", ["zai-org/GLM-5.2-FP8", "z-ai/GLM-5.2-FP8", "zai-org/glm-5.2", "z-ai/GLM-5.2"])
