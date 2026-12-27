@@ -294,7 +294,7 @@ func TestTheStrictDecodersRefuse(t *testing.T) {
 		},
 		{
 			name:      "TerminalAnswer",
-			base:      jsonObj{{"Status", `"settled"`}, {"Kind", `""`}, {"Charge", "0"}, {"Outcome", `"reaped_snapshot"`}, {"Cost", "31"}, {"CostKnown", "true"}, {"SnapshotSeq", "2"}, {"Snapshot", snapJSON}, {"Digest", digestJSON}},
+			base:      jsonObj{{"Status", `"settled"`}, {"Kind", `""`}, {"Charge", "0"}, {"Outcome", `"reaped_snapshot"`}, {"Cost", "31"}, {"CostKnown", "true"}, {"SnapshotSeq", "2"}, {"Snapshot", snapJSON}, {"Digest", digestJSON}, {"Unpublished", "false"}},
 			known:     terminalAnswerKeys,
 			noNull:    terminalAnswerKeys,
 			foldKeys:  map[string]string{"Cost": `Co\u017ft`, "Kind": `\u212aind`, "CostKnown": `Cost\u212anown`, "SnapshotSeq": `\u017fnapshotSeq`, "Digest": `Dige\u017ft`},
