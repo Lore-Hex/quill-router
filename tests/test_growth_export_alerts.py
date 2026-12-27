@@ -193,7 +193,8 @@ def test_gateway_stalled_alert_fires_after_an_hour_and_not_for_one_slow_cycle(
     logged = _save_state(monkeypatch, capsys, {
         "events": [], "daily": [], "hashes": {},
         "watermark": watermark.isoformat(),
-        "gateway_watermark": (run_at - dt.timedelta(seconds=lag_seconds)).isoformat(),
+        # Of a second that has begun, none is counted.
+        "gateway_watermark": (run_at - dt.timedelta(seconds=lag_seconds, microseconds=999_999)).isoformat(),
     }, now=run_at)
     assert logged.get("gateway_lag_seconds") == (lag_seconds if enabled == "true" else None)
     for line in (logged, {**logged, "replanned": True}):
@@ -226,9 +227,9 @@ def test_directory_stale_alert_fires_after_an_hour_and_not_when_current_or_disab
         "billing_owner_status": status,
     }
     if use_read_at:
-        checkpoint["billing_directory_read_at"] = (run_at - dt.timedelta(seconds=stale_seconds)).isoformat()
+        checkpoint["billing_directory_read_at"] = (run_at - dt.timedelta(seconds=stale_seconds, microseconds=999_999)).isoformat()
     else:
-        observed = run_at - runtime.MAX_BILLING_DIRECTORY_AGE - dt.timedelta(seconds=stale_seconds)
+        observed = run_at - runtime.MAX_BILLING_DIRECTORY_AGE - dt.timedelta(seconds=stale_seconds, microseconds=999_999)
         checkpoint["billing_owners"] = [{"billing_owner_observed_at": observed.isoformat()}]
     logged = _save_state(monkeypatch, capsys, checkpoint, now=run_at)
     assert logged["billing_owner_status"] == status
@@ -461,9 +462,9 @@ def test_stopped_is_an_hour_without_a_saved_state() -> None:
     policy = _policy("growth_export_stopped")
     [(kind, absent)] = policy.only("conditions").blocks
     assert kind == ("condition_absent",) and absent.given.keys() == {"filter", "duration"}
-    assert sorted(_joined(absent.given["filter"])) == [
-        'metric.type = "logging.googleapis.com/user/${google_logging_metric.growth_checkpoint_committed.name}"',
-        'resource.type = "cloud_run_job"',
+    assert sorted(map(terraform_text.tokens, _joined(absent.given["filter"]))) == [
+        ["metric.type", "=", '"logging.googleapis.com/user/${google_logging_metric.growth_checkpoint_committed.name}"'],
+        ["resource.type", "=", '"cloud_run_job"'],
     ]
     assert absent.string("duration") == "3600s" and len(absent.blocks) == 2
     assert absent.only("trigger").given == {"count": "1"}
@@ -546,7 +547,7 @@ def test_capacity_replans_recalculate_directory_staleness_and_exclude_stopped_me
     checkpoints = [
         (t0 + dt.timedelta(minutes=35), "current", 0),
         (t0 + dt.timedelta(minutes=40), "current", 0),
-        (t0 + dt.timedelta(minutes=40, seconds=1), "stale", 1),
+        (t0 + dt.timedelta(minutes=40, seconds=1, microseconds=999_999), "stale", 1),
         (t0 + dt.timedelta(minutes=104), "stale", 3840),
     ]
     for run_at, expected_status, expected_stale in checkpoints:

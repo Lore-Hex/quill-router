@@ -778,6 +778,40 @@ def test_billing_directory_is_current_only_when_young_enough(monkeypatch, age, e
             ref.receipt('1', updated)
 
 
+def test_usage_has_its_billing_owner_however_old_the_directory_is(monkeypatch):
+    """The same directory, read while it counts as current, or as stale, or not
+    read, so that the kept one stands in: the same rows go out, and are kept."""
+    monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'false')
+    observed = (NOW - dt.timedelta(minutes=40)).isoformat()
+    owners = [{'workspace_fingerprint': 'b' * 64, 'billing_account_fingerprint': 'c' * 64,
+               'billing_owner_observed_at': observed}]
+    signup = event(workspace_fingerprint='b' * 64, account_fingerprint='c' * 64)
+    unowned = usage(event_id='unowned', workspace_fingerprint='e' * 64)
+    came = {}
+    for status, of_what in (('current', 'read'), ('stale', 'read'), ('stale', 'kept')):
+        class IO(FakeIO):
+            def billing_owners(self, of_what=of_what):
+                if of_what == 'kept':
+                    raise RuntimeError('test directory outage')
+                return copy.deepcopy(owners)
+
+        monkeypatch.setattr(runtime, 'MAX_BILLING_DIRECTORY_AGE', dt.timedelta(minutes=60 if status == 'current' else 30))
+        io = IO([signup], [usage(event_id='owned'), unowned])
+        checkpoint = {**state(), **({'billing_owners': copy.deepcopy(owners)} if of_what == 'kept' else {})}
+        kept, _ = cycle(checkpoint, io, NOW)
+        assert kept['billing_owner_status'] == status
+        came[status, of_what] = ([row for row in io.sent if row.get('event') != 'growth.sync_completed'], kept['hashes'], kept['daily'])
+    fresh = came['current', 'read']
+    assert came['stale', 'read'] == came['stale', 'kept'] == fresh
+    named = {row['event_id']: [row[name] for name in (
+        'billing_account_fingerprint', 'billing_identity_basis', 'billing_owner_observed_at', 'billing_source')]
+        for row in fresh[0] if row.get('event_id') in ('owned', 'unowned')}
+    assert named == {'owned': ['c' * 64, 'current_workspace_owner', observed, 'google'],
+                     'unowned': ['', 'unresolved', None, '(unattributed)']}
+    assert fresh[1].keys() >= named.keys()
+
+
 @pytest.mark.parametrize('reverse', [False, True])
 def test_billing_directory_observed_at_uses_newest_row_not_oldest(monkeypatch, reverse):
     """The newest row counts: tr.workspace_directory FINAL can retain older rows

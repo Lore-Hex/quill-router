@@ -2,6 +2,7 @@ import copy
 import datetime as dt
 import gzip
 import json
+import re
 import runpy
 import sys
 
@@ -21,6 +22,7 @@ from scripts.axiom_growth import partition_store as ps
 from scripts.axiom_growth.partition_bench import LocalObjects
 from scripts.axiom_growth.writer_witness import Reference, collection
 from tests import terraform_text
+from tests.test_logging_sampling import matches
 
 NOW = dt.datetime(2026, 11, 29, 1, tzinfo=dt.UTC)
 
@@ -271,7 +273,7 @@ def test_each_catch_up_step_gets_its_own_gateway_deadline_and_page_budget(tmp_pa
             filt = kwargs['json']['filter']
             if 'growth.writer_reference_v1' in filt:
                 for src_gen, payload in refs.items():
-                    if f'source_generation="{src_gen}"' in filt:
+                    if f'"{src_gen}"' in filt:
                         return httpx.Response(200, json={'entries': [{'jsonPayload': payload}]})
                 return httpx.Response(200, json={'entries': []})
             # Paginated gateway_audits response: 15 pages per step.
@@ -329,7 +331,7 @@ def test_broken_generation_chain_waits_from_first_visibility_and_rechecks_before
         def google(self, method, url, **kwargs):
             body = kwargs['json']
             self.queries.append(body['filter'])
-            if f'source_generation="{g0}"' in body['filter']:
+            if f'"{g0}"' in body['filter']:
                 return httpx.Response(200, json={'entries': []})
             assert body['pageSize'] == 1
             assert 'timestamp<=' not in body['filter']
@@ -381,9 +383,9 @@ def test_broken_generation_chain_waits_from_first_visibility_and_rechecks_before
     with pytest.raises(writer_trial.BrokenGenerationChain, match='primary generation chain broken'):
         writer_trial.catch_up(store, broken_log, g0, emit=lambda _: None, clock=lambda: 0.0, utcnow=lambda: expired)
     assert len(broken_log.queries) == 3
-    assert f'source_generation="{g0}"' in broken_log.queries[0]
-    assert f'source_generation="{g0}"' not in broken_log.queries[1]
-    assert f'source_generation="{g0}"' in broken_log.queries[2]
+    assert f'"{g0}"' in broken_log.queries[0]
+    assert f'"{g0}"' not in broken_log.queries[1]
+    assert f'"{g0}"' in broken_log.queries[2]
     assert store.manifest_data['phase'] == 'failed'
     assert store.manifest_data['passed'] is False
     assert store.manifest_data['reason'] == 'generation_chain_broken'
@@ -450,7 +452,7 @@ def test_first_sight_and_log_delay_account_for_slow_lookups(tmp_path, monkeypatc
 
         def google(self, method, url, **kwargs):
             filt = kwargs['json']['filter']
-            if f'source_generation="{g0}"' in filt:
+            if f'"{g0}"' in filt:
                 clock_now[0] += dt.timedelta(seconds=20)
                 return httpx.Response(200, json={'entries': []})
             clock_now[0] += dt.timedelta(seconds=25)
@@ -487,23 +489,44 @@ def test_first_sight_and_log_delay_account_for_slow_lookups(tmp_path, monkeypatc
 
 
 class PagedLog:
-    """The log view of a trial at G0: how many pages without an entry come before what each search finds."""
+    """The log view of a trial at G0, with what the primary job wrote there and
+    much that is none of it, of which a search gives what its own filter has: how
+    many pages without an entry come before what each search finds."""
+
+    VIEW = 'projects/quill-cloud-proxy/locations/global/buckets/tr-growth-source/views/_AllLogs'
 
     def __init__(self, inp, *, exact=(), later=(), empty=0, split=False):
         self.inp, self.found = inp, {'exact': list(exact), 'later': list(later)}
         self.empty, self.split = {'exact': empty, 'later': empty}, split
         self.pages = {'exact': [], 'later': []}
 
+    def _entries(self, body):
+        """The references by when they were written, each a second after the one before."""
+        def entry(at, payload, kind='cloud_run_job', job='trusted-router-growth-sync'):
+            return {'resource': {'type': kind, 'labels': {'job_name': job}}, 'timestamp': at.isoformat(), 'jsonPayload': payload}
+
+        began = NOW + dt.timedelta(minutes=5)
+        there = [entry(began + dt.timedelta(seconds=n), ref) for n, ref in enumerate([*self.found['exact'], *self.found['later']])]
+        other = {'event': 'growth.writer_reference_v1', 'source_generation': G0, 'committed_generation': '1'}
+        there += [entry(began, other, job=job) for job in ('trusted-router-growth-writer-trial', 'trusted-router-growth-partition-shadow')]
+        there += [entry(began, {**other, 'event': 'growth.sync_success'}), entry(began, other, kind='cloud_run_revision'),
+                  entry(began - dt.timedelta(days=3), other)]
+        by, _, way = body['orderBy'].partition(' ')
+        assert by == 'timestamp' and way in ('', 'asc', 'desc')
+        return sorted((one for one in there if matches(body['filter'], one)), key=lambda one: one[by], reverse=way == 'desc')
+
     def __getattr__(self, name):
         return getattr(self.inp, name)
 
     def google(self, method, url, **kwargs):
+        assert (method, url) == ('POST', 'https://logging.googleapis.com/v2/entries:list')
         body = kwargs['json']
-        search = 'exact' if f'source_generation="{G0}"' in body['filter'] else 'later'
+        assert body['resourceNames'] == [self.VIEW]
+        search = 'exact' if G0 in body['filter'] else 'later'
         token = body.get('pageToken')
         self.pages[search].append(token)
         at = 0 if token is None else int(token.removeprefix(f'{search}-'))
-        entries = [{'jsonPayload': ref} for ref in self.found[search]]
+        entries = self._entries(body)
         # A page after the empty ones holds all that is left, or a single entry.
         pages = [[]] * self.empty[search] + ([[entry] for entry in entries] + [[]] if self.split else [entries])
         reply = {'entries': pages[at]} if pages[at] else {}
@@ -650,7 +673,7 @@ def _directory_day(tmp_path, monkeypatch, *versions, cuts=(5, 10, 15)):
     def google(method, url, **kwargs):
         # Each reference is in the log view from its own cycle on.
         found = [ref for source, ref in refs.items()
-                 if f'source_generation="{source}"' in kwargs['json']['filter'] and model.date(ref['cycle_at']) <= io.at]
+                 if f'"{source}"' in kwargs['json']['filter'] and model.date(ref['cycle_at']) <= io.at]
         return httpx.Response(200, json={'entries': [{'jsonPayload': ref} for ref in found]})
 
     io.google, io.reads = google, 0
@@ -959,7 +982,7 @@ def test_late_expected_reference_clears_gap_fields_and_completes_trial(
 
         def google(self, method, url, **kwargs):
             filt = kwargs['json']['filter']
-            if f'source_generation="{g0}"' in filt:
+            if f'"{g0}"' in filt:
                 self.g0_queries += 1
                 if self.expected_visible or (self.reveal_on_recheck and self.g0_queries >= 2):
                     return httpx.Response(200, json={'entries': [{'jsonPayload': ref_g0}]})
@@ -1162,13 +1185,27 @@ def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch
 
     # Terraform IAM conditions cover trial-v1/ data and trial-v1/<seed>/manifest pointer.
     tf = (Path(__file__).resolve().parents[1] / 'ops/growth-source-replay/trial.tf').read_text()
-    trial = terraform_text.read(tf)
-    allowed = {name: trial.only('resource', 'google_storage_bucket_iam_member', name).only('condition').given['expression']
-               for name in ('trial_data', 'trial_pointer')}
-    assert allowed == {
-        'trial_data': '"resource.name.startsWith(\'${local.trial_obj}trial-v1/\')"',
-        'trial_pointer': '"resource.name == \'${local.trial_obj}trial-v1/${var.trial_seed_generation}/manifest\'"',
-    }
+    # Whose each grant is, on which bucket, as what, and on which of its objects: a manifest
+    # that is replaced needs more than one that is made.
+    grants = {}
+    for (_, kind, name), grant in (one for one in terraform_text.read(tf).blocks if one[0][0] == 'resource' and 'iam' in one[0][1]):
+        given = {what: said.replace('trial[each.key]', 'trial["private"]') for what, said in grant.given.items() if what != 'for_each'}
+        roles = re.findall(r'"(object\w+)"', grant.given['for_each']) or ['']
+        given['role'] = {given['role'].replace('${each.key}', role) for role in roles}
+        only = [terraform_text.tokens(json.loads(body.given['expression'])) for of, body in grant.blocks if of == ('condition',)]
+        grants[kind, name] = {**given, 'only': only}
+    reader = {'bucket': 'google_storage_bucket.trial["private"].name', 'member': 'google_service_account.reader.member'}
+    # The schedule may start the trial's job, and that is all it may.
+    assert grants.pop(('google_cloud_run_v2_job_iam_member', 'trial_invoke')) == {
+        'name': 'google_cloud_run_v2_job.trial["private"].name', 'location': 'local.region',
+        'role': {'"roles/run.invoker"'}, 'member': 'google_service_account.trigger.member', 'only': []}
+    assert grants == {('google_storage_bucket_iam_member', name): {**reader, 'role': {f'"roles/storage.{role}"' for role in roles}, 'only': [only]}
+                      for name, roles, only in (
+        ('trial_seed_reader', ['objectViewer'], ['resource.name', '=', '=', "'${local.trial_obj}seed/${var.trial_seed_generation}.json.gz'"]),
+        ('trial_data', ['objectViewer', 'objectCreator'], ['resource.name.startsWith', '(', "'${local.trial_obj}trial-v1/'", ')']),
+        ('trial_pointer', ['objectUser'],
+         ['resource.name', '=', '=', "'${local.trial_obj}trial-v1/${var.trial_seed_generation}/manifest'"]),
+    )}
 
 
 def test_single_trial_stops_at_36_hour_horizon_before_bucket_expiry(tmp_path, monkeypatch):

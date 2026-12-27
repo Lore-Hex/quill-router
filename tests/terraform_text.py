@@ -131,3 +131,8 @@ def _body(parts: list[str], at: int) -> tuple[Body, int]:
 
 def read(text: str) -> Body:
     return _body(_parts(text), 0)[0]
+
+
+def tokens(text: str) -> list[str]:
+    """What a condition or a filter is made of, without the space around it: that within quotes counts."""
+    return re.findall(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'|[\w.]+|[^\w\s]', text)

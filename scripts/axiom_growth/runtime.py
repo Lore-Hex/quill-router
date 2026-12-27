@@ -201,7 +201,7 @@ def _billing_directory_log(value, run_at):
             stale_since = observed + MAX_BILLING_DIRECTORY_AGE
             return {
                 'billing_owner_status': 'stale',
-                'billing_directory_stale_seconds': max(0, round((run_at - stale_since).total_seconds())),
+                'billing_directory_stale_seconds': max(0, int((run_at - stale_since).total_seconds())),
             }
         return {'billing_owner_status': 'current', 'billing_directory_stale_seconds': 0}
     fields = {'billing_owner_status': status}
@@ -213,7 +213,7 @@ def _billing_directory_log(value, run_at):
         else:
             stale_since = None
         if stale_since is not None:
-            fields['billing_directory_stale_seconds'] = max(0, round((run_at - stale_since).total_seconds()))
+            fields['billing_directory_stale_seconds'] = max(0, int((run_at - stale_since).total_seconds()))
     return fields
 
 
@@ -654,7 +654,7 @@ class Sources:
             if os.environ.get('GROWTH_GATEWAY_ATTEMPTS_ENABLED') == 'true' and value.get('gateway_watermark'):
                 gateway_mark = m.date(value['gateway_watermark'])
                 record['gateway_lag_seconds'] = (
-                    max(0, round((run_at - gateway_mark).total_seconds()))
+                    max(0, int((run_at - gateway_mark).total_seconds()))
                     if gateway_mark < watermark else 0
                 )
             record.update(_billing_directory_log(value, run_at))

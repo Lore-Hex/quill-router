@@ -414,7 +414,7 @@ class _Ran(NamedTuple):
     failed: str | None  # The id of the step that failed, and with it the job.
     output: str
     calls: list[list[str]]  # Of gcloud, for Cloud Run jobs.
-    others: list[list[str]]  # The other commands, their names first.
+    others: list[list[str]]  # The other commands, their names first, but for how often the clock was read.
     new_image: str
 
 
@@ -440,6 +440,18 @@ def answer(what, usual=""):
     if isinstance(one, int):
         raise SystemExit(one)
     return one
+clock = pathlib.Path(os.environ["FAKE_LOG"] + ".clock")
+now = int(clock.read_text()) if clock.exists() else 1_800_000_000
+if name == "sleep":
+    # What time passes is the time that is slept, and a build is asked for in no time.
+    clock.write_text(str(now + int(args[0])))
+    # One that would wait for ever ends here.
+    raise SystemExit(now > 1_800_000_000 + 3600)
+if name == "date":
+    if args != ["+%s"]:
+        raise SystemExit(2)
+    print(now)
+    raise SystemExit(0)
 if name == "gh":
     runs = answer("gh", [{"status": "completed", "conclusion": "success", "event": "push"}])
     raise SystemExit(subprocess.run(["jq", "-c", option("--jq") or "."], input=json.dumps(runs), text=True).returncode)
@@ -467,11 +479,20 @@ def _made_ready(step):
     code gives this commit alone, also to a release that is run once more after main moved."""
     name, ref = step['uses'].split('@')
     assert re.fullmatch('[0-9a-f]{40}', ref), step
+    assert step.keys() <= {'name', 'id', 'if', 'continue-on-error', 'uses', 'with'}, step
+    given = {what: str(said).replace(' ', '') for what, said in (step.get('with') or {}).items()}
     if name == 'actions/checkout':
         # Which is what it takes when nothing is said.
-        given = step.get('with') or {}
-        assert given.get('ref', '${{ github.sha }}').replace(' ', '') == '${{github.sha}}', step
-        assert not given.keys() & {'repository', 'path', 'sparse-checkout'}, step
+        given.setdefault('ref', '${{github.sha}}')
+        assert given.pop('ref') == '${{github.sha}}', step
+        for what in ('fetch-depth', 'persist-credentials'):  # What of it is taken, and what stays there of it.
+            given.pop(what, None)
+    if name.endswith('/gcp-auth'):
+        # Without either it refuses, and as another it may not deploy.
+        assert given.pop('workload_identity_provider', '') == (
+            'projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github'), step
+        assert given.pop('service_account', '') == 'tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com', step
+    assert not given, step
     return name.rsplit('/', 1)[-1]
 
 
@@ -488,6 +509,9 @@ def _run_release(
     workflow, job = _load_growth_deploy_workflow()
     # Nothing beside a step's own text says how it runs, or that the job may go on without it.
     assert not (job.keys() | workflow.keys()) & {'defaults', 'continue-on-error', 'container', 'strategy', 'services'}
+    # To check out, to ask what CI said, and to sign in.
+    may = job.get('permissions', workflow.get('permissions'))
+    assert may == {'contents': 'read', 'actions': 'read', 'id-token': 'write'}
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir(parents=True)
     log, github_env, summary = (tmp_path / name for name in ('commands.jsonl', 'github-env', 'summary.md'))
@@ -495,7 +519,7 @@ def _run_release(
         path.write_text('')
     (tmp_path / 'before.json').write_text(json.dumps(before_job))
     (tmp_path / 'commands.py').write_text(_COMMANDS)
-    for name in ('gcloud', 'gh', 'git', 'sleep', 'uv'):
+    for name in ('date', 'gcloud', 'gh', 'git', 'sleep', 'uv'):
         command = bin_dir / name
         command.write_text(f'#!/bin/sh\nFAKE_NAME={name} exec "{sys.executable}" "{tmp_path / "commands.py"}" "$@"\n')
         command.chmod(0o755)
@@ -540,7 +564,7 @@ def _run_release(
         env.update(line.split('=', 1) for line in github_env.read_text().splitlines())
     commands = [json.loads(line) for line in log.read_text().splitlines()]
     of_jobs = [command[1:] for command in commands if command[:3] == ['gcloud', 'run', 'jobs']]
-    return _Ran(failed, output, of_jobs, [command for command in commands if command[1:] not in of_jobs],
+    return _Ran(failed, output, of_jobs, [command for command in commands if command[0] != 'date' and command[1:] not in of_jobs],
                 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@' + digest)
 
 
@@ -763,6 +787,28 @@ def test_worker_release_waits_for_its_build_and_takes_a_run_of_ci_by_hand(tmp_pa
     assert ran.failed is None, ran.output
     assert [command[0] for command in ran.others].count('sleep') == 3
     assert [call[2] for call in ran.calls] == ['describe', 'update', 'execute', 'update']
+
+
+def test_worker_release_waits_a_quarter_of_an_hour_for_its_build_and_no_longer(tmp_path):
+    """By the clock of the sleeps, and without asking more than some times a minute."""
+    def waited(answers):
+        before_job = _before_job_fixture(
+            image='us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64,
+            cpu='1', memory='4Gi', timeout=240,
+        )
+        ran = _run_release(tmp_path / str(len(answers)), before_job=before_job, answers={'build': answers})
+        slept = [int(command[1]) for command in ran.others if command[0] == 'sleep']
+        asked = [command for command in ran.others if command[:3] == ['gcloud', 'builds', 'describe']]
+        assert len(asked) in (len(slept), len(slept) + 1)
+        return ran, slept
+
+    ran, slept = waited(['WORKING'])
+    assert ran.failed == _BUILD and [call[2] for call in ran.calls] == ['describe']
+    assert min(slept) >= 5 and 900 <= sum(slept) < 900 + 60
+    # One that ends just before that is taken.
+    enough = 899 // slept[0]
+    ran, slept = waited(['WORKING'] * enough + ['SUCCESS'])
+    assert ran.failed is None and len(slept) == enough
 
 
 @pytest.mark.parametrize('confirmation', ['', 'apply', 'APPLY '])
