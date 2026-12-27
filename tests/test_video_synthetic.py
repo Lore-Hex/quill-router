@@ -68,8 +68,9 @@ def test_every_daily_video_request_is_within_the_published_limits() -> None:
         # Sound costs more, so it is on only for a model that always makes it.
         always_sound = parameters.get("generate_audio", {}).get("values") == [True]
         assert profile.generate_audio is always_sound
-        if profile.aspect_ratio is None:
-            assert "aspect_ratio" not in parameters
+        assert profile.aspect_ratio in parameters.get("aspect_ratio", {"values": [None]})["values"]
+        least = parameters["resolution"].get("requires_duration_seconds", {})
+        assert profile.duration_seconds >= least.get(profile.resolution, 0)
         # One day's video stays a small expense.
         assert (profile.expected_cost_microdollars or 0) <= 2_000_000
 

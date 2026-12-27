@@ -6,6 +6,7 @@ import base64
 import json
 import re
 import wave
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
@@ -15,6 +16,7 @@ import httpx
 import pytest
 
 from trusted_router.catalog import MODEL_ENDPOINTS
+from trusted_router.config import Settings
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
 from trusted_router.speech import SPEECH_MODELS
 from trusted_router.storage_models import SyntheticProbeSample
@@ -22,6 +24,7 @@ from trusted_router.synthetic import media_probes, media_rotation, media_routes
 from trusted_router.synthetic.media_routes import MediaRoute
 from trusted_router.synthetic.probes import SyntheticTarget
 from trusted_router.synthetic.route_health import report_media_route_failures
+from trusted_router.synthetic.status import status_snapshot
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +32,8 @@ TARGET = SyntheticTarget("canonical", "https://api.trustedrouter.com/v1", "us-ce
 JPEG = b"\xff\xd8\xff" + bytes(2048) + b"\xff\xd9"
 _WEBP_BODY = b"WEBPVP8L" + b"\x01" * 2048
 WEBP = b"RIFF" + len(_WEBP_BODY).to_bytes(4, "little") + _WEBP_BODY
+# A stream's lengths are unknown, and an encoder may leave its name.
+WAV_HEADER = b"RIFF" + bytes(4) + b"WAVEfmt \x10" + bytes(19) + b"LIST\x0eLavf62.1.100data" + bytes(4)
 # 00:17 UTC, when both an image model and an audio model have their turn.
 MIDNIGHT_RUN = datetime(2026, 12, 28, 0, 17, tzinfo=UTC)
 
@@ -229,7 +234,7 @@ def test_the_speech_sentence_suits_every_model() -> None:
 @pytest.mark.parametrize(
     ("model", "audio_format", "audio"),
     [
-        ("fish-audio/s2-pro", "wav", b"RIFF\x00\x00\x00\x00WAVE" + b"\x01" * 20_000),
+        ("fish-audio/s2-pro", "wav", WAV_HEADER + b"\x01" * 20_000),
         ("elevenlabs/eleven-v4", "pcm", b"\x01" * 20_000),
         ("minimax/speech-2.8-hd", "mp3", b"ID3" + b"\x01" * 5_000),
     ],
@@ -255,9 +260,9 @@ async def test_speech_route_probe_uses_the_model_own_voice_and_format(
     ("audio_format", "audio"),
     [
         ("wav", b""),
-        ("wav", b"RIFF\x00\x00\x00\x00WAVE" + bytes(20_000)),  # silence
+        ("wav", WAV_HEADER + bytes(20_000)),  # silence, after the encoder's name
         ("wav", b"\x01" * 20_000),
-        ("wav", b"RIFF\x00\x00\x00\x00WAVE" + b"\x01" * 9_000),  # a click, not a sentence
+        ("wav", WAV_HEADER + b"\x01" * 9_000),  # a click, not a sentence
         ("pcm", bytes(20_000)),
         ("pcm", b"\x01" * 9_000),
         ("mp3", b'{"error":"no"}' * 500),
@@ -299,6 +304,8 @@ async def test_transcription_route_probe_needs_the_right_words(text: Any, status
     ("answer", "http_status", "error_type"),
     [
         (httpx.Response(502, json={"error": {"message": "private detail"}}), 502, "speech_http_502"),
+        (httpx.Response(502, json={"error": {"type": "private detail"}}), 502, "speech_http_502"),
+        (httpx.Response(429, json={"error": {"type": "rate_limited"}}), 429, "speech_rate_limited"),
         (httpx.ConnectError("private detail"), None, "ConnectError"),
         (httpx.ReadTimeout("private detail"), None, "ReadTimeout"),
     ],
@@ -394,7 +401,7 @@ async def test_a_picture_feeds_the_public_row_and_all_results_are_one_batch(
         images=[MediaRoute("flaky", "a"), MediaRoute("good", "b")], audio=[MediaRoute(SPEECH, "fish-audio")],
     ) is (ingest_status == 200)
     assert run.results() == [
-        ("image_generation", "flaky", "down"), ("image_generation", "flaky", "up"),
+        ("image_route", "flaky", "down"), ("image_generation", "flaky", "up"),
         ("speech_route", SPEECH, "down"), ("speech_route", SPEECH, "down"),
     ]
     printed = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
@@ -428,6 +435,15 @@ async def test_the_public_row_is_red_when_no_provider_makes_a_picture(
     last = (others or [MediaRoute("broken", "a")])[-1].model
     assert run.results()[-2:] == [("image_generation", last, "down")] * 2
 
+    # Red at once, not only when the hourly totals take over.
+    now = datetime.now(UTC)
+    snapshot = status_snapshot(
+        [replace(sample, created_at=now.isoformat()) for sample in reversed(run.stored[0])],
+        settings=Settings(environment="test", sentry_dsn=None), now=now,
+    )
+    [row] = [row for row in snapshot["components"] if row["id"] == "image_generation"]
+    assert row["status"] == "down"
+
 
 @pytest.mark.asyncio
 async def test_a_run_between_turns_asks_for_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -455,7 +471,8 @@ A, B, C = (MediaRoute(f"{name}/1", name) for name in "abc")
 
 def test_a_route_that_failed_both_tries_is_one_alert(alerts: list[tuple[str, list[str]]]) -> None:
     report_media_route_failures([
-        _sample(A, kind="image"),
+        # Its second try worked, and is stored as "image_generation".
+        _sample(A, "down", kind="image"),
         _sample(B, "down"), _sample(B, "up"),
         _sample(C, "down"), _sample(C, "down", error_type="speech_http_502", http_status=502),
     ])
@@ -476,14 +493,12 @@ def test_other_samples_never_raise_a_media_alert(alerts: list[tuple[str, list[st
 def test_a_route_result_changes_nothing_public(kind: str) -> None:
     """One small provider's failure must not turn a status row red, and a
     success must not hide a monitor that stopped."""
-    from trusted_router.config import Settings
     from trusted_router.synthetic.alerts import alert_on_failure_streak
     from trusted_router.synthetic.components import (
         OPS_PROBE_TYPES,
         sample_component_ids,
         sample_slo_class_ids,
     )
-    from trusted_router.synthetic.status import status_snapshot
 
     sample = _sample(A, "down", kind=kind)
     assert sample.probe_type in OPS_PROBE_TYPES
@@ -498,10 +513,12 @@ def test_a_route_result_changes_nothing_public(kind: str) -> None:
 
     settings = Settings(environment="test", sentry_dsn=None)
     now = datetime.now(UTC)
-    without = status_snapshot([], settings=settings, now=now)
-    assert json.dumps(status_snapshot([sample], settings=settings, now=now), default=str) == (
-        json.dumps(without, default=str)
+    # The time of the answer is the wall clock's.
+    without, with_sample = (
+        {**status_snapshot(samples, settings=settings, now=now), "generated_at": None}
+        for samples in ([], [sample])
     )
+    assert json.dumps(with_sample, default=str) == json.dumps(without, default=str)
 
 
 def test_text_checks_leave_image_models_to_the_image_check() -> None:

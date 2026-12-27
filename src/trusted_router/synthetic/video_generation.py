@@ -62,6 +62,8 @@ def _cheapest_profile(route: MediaRoute) -> DailyVideoProfile:
     seconds = min(duration["values"]) if "values" in duration else duration["min"]
     # Listed from smallest to largest.
     resolution = parameters["resolution"]["values"][0]
+    seconds = max(seconds, parameters["resolution"].get("requires_duration_seconds", {}).get(resolution, 0))
+    shapes = parameters.get("aspect_ratio", {}).get("values", [None])
     # Sound is off wherever the model allows that; some always make it.
     audio = parameters.get("generate_audio", {}).get("values") == [True]
     per_second = [
@@ -79,7 +81,7 @@ def _cheapest_profile(route: MediaRoute) -> DailyVideoProfile:
         resolution,
         round(Decimal(per_second[0]) * seconds * 1_000_000) if per_second else None,
         audio,
-        aspect_ratio="16:9" if "aspect_ratio" in parameters else None,
+        aspect_ratio="16:9" if "16:9" in shapes else shapes[0],
         edits_video=references.get("required_reference_type") == "video",
     )
 

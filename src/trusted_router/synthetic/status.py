@@ -982,8 +982,13 @@ def _components(
             if _parse_time(sample.created_at) >= five_minute_cutoff
         ]
         status = _aggregate_status([sample.status for sample in current_samples])
-        if not current_samples and component_id == "image_generation":
-            status = _fresh_image_rollup_status(component_hour_rollups, now=now)
+        if component_id == "image_generation":
+            if not current_samples:
+                status = _fresh_image_rollup_status(component_hour_rollups, now=now)
+            elif current_samples[0].status == "down":
+                # The job stores a picture as down only when a second try
+                # failed too (media_rotation.py): no other sample confirms it.
+                status = "down"
         if not current_samples and component_samples:
             status = "unknown"
         latencies = [

@@ -180,7 +180,7 @@ if ! gc scheduler jobs update http "$media_scheduler" \
   --location us-central1 \
   --schedule "$MEDIA_CHECK_SCHEDULE" \
   --quiet >/dev/null; then
-  echo "::warning::${media_scheduler} keeps its old hours: speech and transcription models are checked less often"
+  echo "::warning::${media_scheduler} keeps its old hours: most speech and transcription models go unchecked until a release sets them"
 fi
 
 # The deploy takes this path for every release until the split billing

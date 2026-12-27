@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import time
 from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
@@ -44,6 +45,7 @@ _SYNTHETIC_METADATA = {"trustedrouter_synthetic": "true"}
 _MIN_PCM_BYTES = 16_000
 _MIN_MP3_BYTES = 4_000
 _MIN_WEBP_BYTES = 1_024
+_ERROR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 
 # (is the answer good, what it cost in USD)
 Verdict = tuple[bool, Any]
@@ -131,7 +133,8 @@ def valid_speech(audio: bytes, audio_format: str) -> bool:
     if audio_format == "wav":
         if audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
             return False
-        audio = audio[44:]
+        # The sound follows the "data" mark and its length; text may come before.
+        audio = audio.partition(b"data")[2][4:]
     # Silence is as broken as no audio at all.
     return len(audio) >= _MIN_PCM_BYTES and any(audio)
 
@@ -200,6 +203,9 @@ async def _probe(
             error_type = None if good else f"invalid_{kind}_payload"
         else:
             error_type = _probe_response_error(response, operation=kind)
+            # Some answers carry the provider's own words here.
+            if not _ERROR_CODE.fullmatch(error_type):
+                error_type = f"{kind}_http_{response.status_code}"
     except (TimeoutError, httpx.HTTPError) as exc:
         error_type = exc.__class__.__name__
     return _sample(

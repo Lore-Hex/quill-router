@@ -1635,7 +1635,8 @@ def report_media_route_failures(samples: list[SyntheticProbeSample]) -> None:
             key = (sample.provider or "unknown", sample.probe_type, sample.model or "unknown")
             by_route.setdefault(key, []).append(sample)
     for (provider, probe_type, model), tries in by_route.items():
-        if any(sample.status == "up" for sample in tries):
+        # One failed try alone: the second worked and feeds the public row.
+        if len(tries) < 2 or any(sample.status == "up" for sample in tries):
             continue
         ops_alert(
             f"media-route-check: {provider} {probe_type} failed twice: {model} "

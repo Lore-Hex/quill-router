@@ -3364,8 +3364,9 @@ def test_synthetic_deploy_targets_public_api_and_private_internal_ingest() -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("busy", [0, 5, 6])
+@pytest.mark.parametrize(("told", "waited"), [("7", 7.0), ("60", 30.0), (None, 1.0)])
 async def test_media_job_stores_its_results_and_waits_when_told_to(
-    monkeypatch: pytest.MonkeyPatch, busy: int,
+    monkeypatch: pytest.MonkeyPatch, busy: int, told: str | None, waited: float,
 ) -> None:
     from trusted_router.synthetic import image_generation as image_job
 
@@ -3375,7 +3376,9 @@ async def test_media_job_stores_its_results_and_waits_when_told_to(
     def handler(request: httpx.Request) -> httpx.Response:
         posts.append(request)
         if len(posts) <= busy:
-            return httpx.Response(429, headers={"retry-after": "7"})
+            if told is None:
+                raise httpx.ReadTimeout("no answer")
+            return httpx.Response(429, headers={"retry-after": told})
         return httpx.Response(200, json={"data": {"recorded": 1}})
 
     async def rotation(_client: Any, target: Any, *, ingest: Any, **kwargs: Any) -> bool:
@@ -3405,7 +3408,13 @@ async def test_media_job_stores_its_results_and_waits_when_told_to(
 
     # Six tries, then the run fails: results that nobody stored are no check.
     assert await image_job.run() == (0 if busy < 6 else 1)
-    assert waits == [7.0] * min(busy, 5)
+    assert waits == [waited] * min(busy, 5)
+    # Every try and wait at its longest, after the slowest checks (four images
+    # and two pauses), ends inside the job's 900 seconds.
+    from trusted_router.synthetic import media_rotation
+
+    slowest = 4 * media_rotation._TIMEOUT_SECONDS["image"] + 2 * media_rotation._RETRY_DELAY_SECONDS
+    assert slowest + 6 * image_job._INGEST_TIMEOUT_SECONDS + 5 * image_job._MAX_INGEST_WAIT_SECONDS < 850
     assert {post.headers["x-trustedrouter-internal-token"] for post in posts} == {"observer-test"}
     assert json.loads(posts[-1].content)["samples"][0]["id"] == "syn_media"
 

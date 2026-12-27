@@ -15,12 +15,16 @@ from trusted_router.synthetic.internal_auth import synthetic_observer_token
 from trusted_router.synthetic.media_rotation import run_media_rotation
 from trusted_router.synthetic.probes import SyntheticTarget
 
+# The slowest checks take 520 of the job's 900 seconds (--task-timeout in
+# scripts/deploy/synthetic.sh). Six tries of 20 seconds with five waits of 30
+# still end in time.
 _INGEST_ATTEMPTS = 6
-
+_INGEST_TIMEOUT_SECONDS = 20.0
+_MAX_INGEST_WAIT_SECONDS = 30.0
 
 def _retry_after_seconds(response: httpx.Response) -> float:
     try:
-        return min(60.0, max(0.0, float(response.headers["retry-after"])))
+        return min(_MAX_INGEST_WAIT_SECONDS, max(0.0, float(response.headers["retry-after"])))
     except (KeyError, ValueError):
         return 1.0
 
@@ -50,21 +54,28 @@ async def run() -> int:
     async with httpx.AsyncClient(timeout=httpx.Timeout(120)) as client:
 
         async def ingest(items: list[SyntheticProbeSample]) -> int:
-            for _ in range(_INGEST_ATTEMPTS - 1):
-                response = await post_samples(items)
-                # The control plane takes two batches at a time, and the
-                # every-minute monitors post there too.
-                if response.status_code != 429:
-                    return response.status_code
-                await asyncio.sleep(_retry_after_seconds(response))
-            return (await post_samples(items)).status_code
-
-        async def post_samples(items: list[SyntheticProbeSample]) -> httpx.Response:
-            return await client.post(
-                ingest_url,
-                headers={"x-trustedrouter-internal-token": internal_token},
-                json={"samples": [item.public_dict() for item in items]},
-            )
+            status = 0
+            for attempt in range(1, _INGEST_ATTEMPTS + 1):
+                wait = 1.0
+                try:
+                    async with asyncio.timeout(_INGEST_TIMEOUT_SECONDS):
+                        response = await client.post(
+                            ingest_url,
+                            headers={"x-trustedrouter-internal-token": internal_token},
+                            json={"samples": [item.public_dict() for item in items]},
+                        )
+                except (TimeoutError, httpx.HTTPError):
+                    status = 0
+                else:
+                    status = response.status_code
+                    # The control plane takes two batches at a time, and the
+                    # every-minute monitors post there too.
+                    if status != 429:
+                        return status
+                    wait = _retry_after_seconds(response)
+                if attempt < _INGEST_ATTEMPTS:
+                    await asyncio.sleep(wait)
+            return status
 
         stored = await run_media_rotation(
             client,
