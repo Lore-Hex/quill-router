@@ -22,6 +22,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response, Streamin
 
 from trusted_router import pool_portal
 from trusted_router.auth import SESSION_COOKIE_NAME
+from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_registry import MODELS, PROVIDERS
 from trusted_router.config import Settings
 from trusted_router.request_limits import enforce_authenticated_rate_limit
@@ -339,7 +340,7 @@ def _offer_view(
     management_workspace_ids: frozenset[str],
 ) -> dict[str, Any]:
     model_info = MODELS.get(offer.model)
-    display_name = model_info.name if model_info is not None else offer.model
+    display_name = model_display_name(model_info) if model_info is not None else offer.model
     grade_label = pool_portal.grade_title(offer.grade)
     index_grade_label = pool_portal.grade_title(plain_grade(offer.grade))
     owner_ws = workspace_by_id.get(offer.owner)

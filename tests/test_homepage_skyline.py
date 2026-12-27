@@ -83,7 +83,23 @@ def test_live_levels_match_the_models_page() -> None:
         if view.get("prepaid") and not view["is_meta"]:
             key = homepage_skyline._same_name_key(model.name)
             best[key] = max(best.get(key, 0), ranks.index(str(dashboard._catalog_row_facts(view)["privacy_level"])))
-    assert levels == {name: best[homepage_skyline._same_name_key(name)] for name in levels}
+    # The label is the cleaned name; the grouping uses the raw one.
+    shown = {
+        homepage_skyline._display_name(str(dashboard._model_view(model)["name"])): model.name
+        for _, model_id in skyline_model_ids()
+        if (model := homepage_skyline.MODELS.get(model_id))
+    }
+    assert levels == {name: best[homepage_skyline._same_name_key(shown[name])] for name in levels}
+
+
+def test_a_seller_label_never_splits_a_model_from_its_other_hosts(
+    routes: dict[str, list[SimpleNamespace]],
+) -> None:
+    homepage_skyline.MODELS["regolo/model-a"] = SimpleNamespace(name="model-a")
+    routes["lab/a"] = [_route("Cheap", 0, 100_000)]
+    routes["regolo/model-a"] = [_route("Regolo", 1, 200_000)]
+    model = homepage_skyline._build(routes)[0]
+    assert (model["name"], [row["level"] for row in model["rows"]]) == ("Model A", [1, 0])
 
 
 def test_an_uncensored_copy_never_counts_as_the_original(routes: dict[str, list[SimpleNamespace]]) -> None:

@@ -1099,14 +1099,16 @@ def test_model_detail_snippet_drops_a_name_too_long_to_quote() -> None:
 def test_model_snippets_quote_a_long_name_whole_or_leave_it_out(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dashboard, "_headline_prompt_scope", lambda model, endpoints: SCOPES[1])
     for name in LONG_NAMES:
-        texts = [dashboard._model_detail_description(name)] + [
-            dashboard._model_section_description(_model(name, rerank=rerank), section)
-            for section in dashboard.MODEL_SEO_SECTIONS
-            for rerank in (False, True)
-        ]
-        for text in texts:
-            assert_whole(text)
-            assert_name_whole_or_absent(text, name)
+        detail = dashboard._model_detail_description(name)
+        assert_whole(detail)
+        assert_name_whole_or_absent(detail, name)
+        for rerank in (False, True):
+            model = _model(name, rerank=rerank)
+            shown = dashboard.model_display_name(model)
+            for section in dashboard.MODEL_SEO_SECTIONS:
+                text = dashboard._model_section_description(model, section)
+                assert_whole(text)
+                assert_name_whole_or_absent(text, shown)
 
 
 def test_provider_snippets_quote_a_long_name_whole_or_leave_it_out() -> None:
@@ -1172,7 +1174,7 @@ def _assert_comparison_snippets_quote_names_whole_or_leave_them_out(left_name: s
         assert_whole(text)
         assert_no_space_before_punctuation(text)
         for model in (left, right):
-            assert_name_whole_or_absent(text, model.name)
+            assert_name_whole_or_absent(text, dashboard.model_display_name(model))
 
 
 SHORT_OTHER = "Wkp 2"
@@ -1464,4 +1466,4 @@ def test_featured_comparison_snippets_quote_long_names_whole_or_leave_them_out(
         assert_whole(text)
         assert routes or not any(claim in text for claim in KEY_CLAIMS), text
         for model in (left, right):
-            assert_name_whole_or_absent(text, model.name)
+            assert_name_whole_or_absent(text, dashboard.model_display_name(model))

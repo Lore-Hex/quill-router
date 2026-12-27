@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from trusted_router.brand_theme import brand_theme
 from trusted_router.catalog import MODELS, PRIVACY_TIER_LABELS
+from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL
 from trusted_router.homepage_skyline import skyline_models
 from trusted_router.provider_branding import provider_logo_url
@@ -253,7 +254,7 @@ def _hero_models(public_ids: set[str]) -> list[dict[str, str]]:
         models.append({
             "id": model_id,
             "lab": _BRAND_DISPLAY_NAMES.get(publisher, publisher),
-            "name": _hero_model_name(MODELS[model_id].name),
+            "name": _hero_model_name(model_display_name(MODELS[model_id])),
             "icon": icons.get(publisher, "/static/homepage/mark.svg"),
         })
     return models
@@ -371,7 +372,7 @@ def _pricing_comparison(public_ids: set[str]) -> dict[str, Any] | None:
     low, high = min(prices), max(prices)
     ratio = Decimal(high) / Decimal(low) if low > 0 and high > low else None
     return {
-        "name": MODELS[model_id].name,
+        "name": model_display_name(MODELS[model_id]),
         "href": f"/models/{model_id}",
         "low": _price(low, include_zero=True).replace("/1M", ""),
         "high": _price(high, include_zero=True).replace("/1M", ""),

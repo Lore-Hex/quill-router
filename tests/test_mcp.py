@@ -1017,3 +1017,21 @@ def test_mcp_auth_store_failure_is_cached_for_the_batch(
     assert response.json()["error"]["message"] == (
         "TrustedRouter API key authentication is unavailable"
     )
+
+
+def test_mcp_models_list_matches_raw_provider_name_via_description(
+    client: TestClient,
+    inference_headers: dict[str, str],
+) -> None:
+    raw_query = "@cf/meta/llama-3.2-11b-vision-instruct"
+    payload = _mcp_call(
+        client,
+        "models-list",
+        {"query": raw_query},
+        headers=inference_headers,
+    )
+    data = _tool_json(payload)["data"]
+    matched = [row for row in data if row["id"] == "meta-llama/llama-3.2-11b-vision-instruct"]
+    assert len(matched) == 1
+    assert matched[0]["name"] == "Llama 3.2 11B Vision Instruct"
+    assert raw_query in matched[0]["description"]

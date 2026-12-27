@@ -164,8 +164,8 @@
           {% for m in w.models %}
           <tr>
             <td>{{ loop.index }}</td>
-            <td><a class="eai-name" href="/models/{{ m.id | urlencode }}">{{ m.name }}</a>
-              <button type="button" class="eai-toggle" aria-expanded="false" aria-label="Model ID for {{ m.name }}" aria-controls="{{ w.name }}-model-{{ loop.index }}"></button>
+            <td><a class="eai-name" href="/models/{{ m.id | urlencode }}">{{ model_display_name(m) }}</a>
+              <button type="button" class="eai-toggle" aria-expanded="false" aria-label="Model ID for {{ model_display_name(m) }}" aria-controls="{{ w.name }}-model-{{ loop.index }}"></button>
             </td>
             <td class="eai-detail" id="{{ w.name }}-model-{{ loop.index }}"><code>{{ m.id }}</code></td>
           </tr>
