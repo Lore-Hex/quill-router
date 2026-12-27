@@ -190,6 +190,12 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # lifted on December 18. Require a successful canary on this exact ID.
         # Other hosts serve the model, and Nebius's other models work.
         ("nebius", "minimax/minimax-m3.1-flash"),
+        # QUILL-ROUTER-R6: Fireworks lists GLM 5.3 Spot, with a price, but has
+        # answered every request for it with HTTP 404 "Model not found" since
+        # December 21, 2026, under its router and its model name. It worked
+        # until December 20. Require a successful canary on this exact ID. No
+        # other host has this half-price tier; Fireworks's own GLM 5.3 works.
+        ("fireworks", "z-ai/glm-5.3-spot"),
         # QUILL-ROUTER-PD: Atlas still lists this ID but rejects minimal JSON
         # and streaming chat with HTTP 400, even without temperature. Require
         # both canaries on this exact ID before restoring it. Other hosts and
