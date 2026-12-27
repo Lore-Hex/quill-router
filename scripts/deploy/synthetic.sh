@@ -484,8 +484,10 @@ done
 # (2026-09); see _retired_soak.sh. Absence is the goal state.
 remove_retired_spend_lease_soak
 
-# Image generation is materially more expensive than text PONG probes. Keep it
-# isolated and run one canonical end-to-end request every six hours.
+# Paid media checks (synthetic/image_generation.py, media_rotation.py): the next
+# image model every six hours and the next speech or transcription model every
+# four, about $0.04 a picture and $0.001 a recording, or some $6 per 30 days at
+# our own prices. The schedule's name is older than its hours.
 image_region="us-central1"
 image_ingest_base="$(synthetic_ingest_base_for_region "$image_region")"
 image_job_name="trusted-router-image-generation-${image_region}"
@@ -494,10 +496,6 @@ image_env_vars=(
   "${BASE_ENV_VARS[@]}"
   "TR_SYNTHETIC_MONITOR_REGION=${image_region}"
   "TR_SYNTHETIC_INGEST_URL=${image_ingest_base}/v1/internal/synthetic/samples"
-  "TR_SYNTHETIC_IMAGE_MODEL=google/gemini-3.1-flash-image-preview"
-  "TR_SYNTHETIC_IMAGE_PROVIDER=google-ai-studio"
-  "TR_SYNTHETIC_IMAGE_TIMEOUT_SECONDS=120"
-  "TR_SYNTHETIC_IMAGE_CONFIRMATION_DELAY_SECONDS=2"
 )
 image_set_env_vars="$(IFS='|'; echo "^|^${image_env_vars[*]}")"
 
@@ -513,7 +511,7 @@ redact_addresses --stderr gc run jobs deploy "$image_job_name" \
   --set-env-vars "$image_set_env_vars" \
   "$JOB_SECRET_FLAG" "$JOB_SECRETS" \
   --max-retries 0 \
-  --task-timeout 300s \
+  --task-timeout 900s \
   --cpu 1 \
   --memory 512Mi \
   --quiet >/dev/null
@@ -522,12 +520,12 @@ upsert_scheduler \
   "$image_scheduler_name" \
   "$image_job_name" \
   "$image_region" \
-  "17 */6 * * *"
+  "$MEDIA_CHECK_SCHEDULE"
 
 # Video generation is the most expensive synthetic. Run exactly one shortest-
-# valid direct generation per day and rotate through direct video providers.
-# The current eight-day total is $2.827276 including TrustedRouter's 20% fee,
-# or about $10.60 per 30 days. max-retries=0 plus a date-scoped idempotency key
+# valid generation per day and rotate through every video model on sale (17 in
+# December 2026, about $7.30 a cycle or $13 per 30 days at our own prices; one
+# video costs $0.01 to $1.92). max-retries=0 plus a date-scoped idempotency key
 # prevents duplicate billing.
 video_region="us-central1"
 video_ingest_base="$(synthetic_ingest_base_for_region "$video_region")"

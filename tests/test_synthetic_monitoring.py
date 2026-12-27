@@ -52,8 +52,6 @@ from trusted_router.storage_models import (
 from trusted_router.synthetic.components import sample_slo_class_ids
 from trusted_router.synthetic.inference_sdk import build_inference_sdk, close_inference_sdk
 from trusted_router.synthetic.probes import (
-    IMAGE_GENERATION_MODEL,
-    IMAGE_GENERATION_PROVIDER,
     SyntheticTarget,
     _remaining_probe_seconds,
     _rotation_max_tokens,
@@ -69,7 +67,6 @@ from trusted_router.synthetic.probes import (
     gateway_billing_probe,
     gateway_fallback_probe,
     gateway_latency_phase_probes,
-    image_generation_probe,
     openai_chat_pong_probe,
     provider_rotation_probe,
     responses_pong_probe,
@@ -95,6 +92,8 @@ from trusted_router.synthetic.status import history_payload, status_snapshot
 # reserved and can never be a listening service, so the reporter's close-time
 # flush fails instantly without an import-time socket bind or a port race.
 _NO_CONTROL_PLANE = "http://127.0.0.1:0"
+IMAGE_GENERATION_MODEL = "google/gemini-3.1-flash-image-preview"
+IMAGE_GENERATION_PROVIDER = "google-ai-studio"
 
 
 @contextlib.asynccontextmanager
@@ -1766,136 +1765,6 @@ async def test_attestation_http_error_is_availability_failure_not_format_failure
 
 
 @pytest.mark.asyncio
-async def test_image_generation_probe_validates_binary_and_records_only_metadata() -> None:
-    image = b"\xff\xd8\xff" + (b"\x00" * 2048) + b"\xff\xd9"
-    data_url = f"data:image/jpeg;base64,{base64.b64encode(image).decode()}"
-    requests: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(json.loads(request.content))
-        return httpx.Response(
-            200,
-            json={
-                "id": "chatcmpl-image",
-                "model": IMAGE_GENERATION_MODEL,
-                "choices": [{"message": {"content": data_url}}],
-                "trustedrouter": {
-                    "routing": {
-                        "selected_provider": IMAGE_GENERATION_PROVIDER,
-                        "selected_model": IMAGE_GENERATION_MODEL,
-                    }
-                },
-                "usage": {
-                    "cost_microdollars": 88_207,
-                    "provider_usage": {"generation_id": "gen-image"},
-                },
-            },
-        )
-
-    target = SyntheticTarget("canonical", "https://api.trustedrouter.com/v1", "us-central1")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        sample = await image_generation_probe(
-            client,
-            target,
-            monitor_region="us-central1",
-            api_key="sk-test",  # noqa: S106 - test placeholder.
-        )
-
-    assert sample.status == "up"
-    assert sample.output_match is True
-    assert sample.selected_provider == IMAGE_GENERATION_PROVIDER
-    assert sample.selected_model == IMAGE_GENERATION_MODEL
-    assert sample.generation_id == "gen-image"
-    assert sample.cost_microdollars == 88_207
-    assert requests == [
-        {
-            "model": IMAGE_GENERATION_MODEL,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": (
-                        "Generate and return an actual square image now, not a textual "
-                        "description. Show one solid red circle centered on a white "
-                        "background."
-                    ),
-                }
-            ],
-            "provider": {
-                "only": [IMAGE_GENERATION_PROVIDER],
-                "allow_fallbacks": False,
-            },
-            "max_tokens": 2048,
-            "metadata": {
-                "trustedrouter_synthetic": "true",
-                "probe": "image_generation",
-            },
-        }
-    ]
-    public = json.dumps(sample.public_dict())
-    assert "solid red circle" not in public
-    assert data_url not in public
-    assert "base64" not in public
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("content", "expected_error"),
-    [
-        ("plain text instead of an image", "invalid_image_payload"),
-        ("data:image/jpeg;base64,not-base64!", "invalid_image_payload"),
-        (
-            "data:image/jpeg;base64,"
-            + base64.b64encode(b"\xff\xd8\xff" + b"\x00" * 2048).decode(),
-            "invalid_image_payload",
-        ),
-    ],
-)
-async def test_image_generation_probe_rejects_missing_or_invalid_images(
-    content: str,
-    expected_error: str,
-) -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={"choices": [{"message": {"content": content}}]},
-        )
-
-    target = SyntheticTarget("canonical", "https://api.trustedrouter.com/v1", "us-central1")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        sample = await image_generation_probe(
-            client,
-            target,
-            monitor_region="us-central1",
-            api_key="sk-test",  # noqa: S106 - test placeholder.
-        )
-
-    assert sample.status == "down"
-    assert sample.output_match is False
-    assert sample.error_type == expected_error
-
-
-@pytest.mark.asyncio
-async def test_image_generation_probe_does_not_copy_provider_error_body() -> None:
-    provider_error_marker = "provider response body must not be retained"
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(502, json={"error": {"message": provider_error_marker}})
-
-    target = SyntheticTarget("canonical", "https://api.trustedrouter.com/v1", "us-central1")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        sample = await image_generation_probe(
-            client,
-            target,
-            monitor_region="us-central1",
-            api_key="sk-test",  # noqa: S106 - test placeholder.
-        )
-
-    assert sample.status == "down"
-    assert sample.error_type == "image_generation_http_error"
-    assert provider_error_marker not in json.dumps(sample.public_dict())
-
-
-@pytest.mark.asyncio
 async def test_pong_probe_accepts_reasoning_model_shapes() -> None:
     """Reasoning models (kimi-k2.6, glm-4.6, deepseek-v4) sometimes
     emit the visible answer inside `reasoning_content` while
@@ -3484,48 +3353,41 @@ def test_synthetic_deploy_targets_public_api_and_private_internal_ingest() -> No
         '"TR_SYNTHETIC_INGEST_URL=${image_ingest_base}/v1/internal/synthetic/samples"'
         in body
     )
-    # The low-cost image canary (#315): its model and six-hour cadence are its cost.
-    assert '"TR_SYNTHETIC_IMAGE_MODEL=google/gemini-3.1-flash-image-preview"' in body
-    assert '"TR_SYNTHETIC_IMAGE_PROVIDER=google-ai-studio"' in body
-    assert '"17 */6 * * *"' in body
     assert '--args="-m,trusted_router.synthetic.image_generation"' in body
+    image_job, image_schedule = body.split('gc run jobs deploy "$image_job_name"', 1)[1].split(
+        "upsert_scheduler", 1
+    )
+    assert "--task-timeout 900s" in image_job
+    # How often a picture is made is what the job costs (hours: test_media_rotation.py).
+    assert '"$MEDIA_CHECK_SCHEDULE"' in image_schedule.split("# Video generation", 1)[0]
 
 
 @pytest.mark.asyncio
-async def test_image_generation_job_runs_one_probe_and_ingests_metadata(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("busy", [0, 5, 6])
+@pytest.mark.parametrize(("told", "waited"), [("7", 7.0), ("60", 30.0), (None, 1.0)])
+async def test_media_job_stores_its_results_and_waits_when_told_to(
+    monkeypatch: pytest.MonkeyPatch, busy: int, told: str | None, waited: float,
 ) -> None:
     from trusted_router.synthetic import image_generation as image_job
 
-    image = b"\xff\xd8\xff" + (b"\x00" * 2048) + b"\xff\xd9"
-    data_url = f"data:image/jpeg;base64,{base64.b64encode(image).decode()}"
-    seen_paths: list[str] = []
-    ingested: list[dict[str, Any]] = []
+    posts: list[httpx.Request] = []
+    waits: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen_paths.append(request.url.path)
-        if request.url.path == "/v1/chat/completions":
-            return httpx.Response(
-                200,
-                json={
-                    "id": "chatcmpl-image",
-                    "model": IMAGE_GENERATION_MODEL,
-                    "choices": [{"message": {"content": data_url}}],
-                    "trustedrouter": {
-                        "routing": {"selected_provider": IMAGE_GENERATION_PROVIDER}
-                    },
-                    "usage": {"provider_usage": {"generation_id": "gen-image-job"}},
-                },
-            )
-        if request.url.path == "/v1/internal/synthetic/samples":
-            assert (
-                request.headers["x-trustedrouter-internal-token"]
-                == "observer-test"
-            )
-            ingested.append(json.loads(request.content))
-            return httpx.Response(200, json={"data": {"recorded": 1}})
-        return httpx.Response(404)
+        posts.append(request)
+        if len(posts) <= busy:
+            if told is None:
+                raise httpx.ConnectError("no connection")
+            return httpx.Response(429, headers={"retry-after": told})
+        return httpx.Response(200, json={"data": {"recorded": 1}})
+
+    async def rotation(_client: Any, target: Any, *, ingest: Any, **kwargs: Any) -> bool:
+        assert target.name == "canonical", "the public row reads this target only"
+        assert kwargs["api_key"] == "sk-tr-test"
+        return await ingest([_sample(id="syn_media", probe_type="speech_route", status="up")]) == 200
+
+    async def wait(seconds: float) -> None:
+        waits.append(seconds)
 
     settings = Settings(
         environment="test",
@@ -3535,106 +3397,63 @@ async def test_image_generation_job_runs_one_probe_and_ingests_metadata(
         synthetic_monitor_api_key="sk-tr-test",
     )
     real_async_client = httpx.AsyncClient
-    transport = httpx.MockTransport(handler)
-
-    def client_factory(**kwargs: Any) -> httpx.AsyncClient:
-        return real_async_client(transport=transport, **kwargs)
-
     monkeypatch.setattr(image_job, "get_settings", lambda: settings)
-    monkeypatch.setattr(image_job.httpx, "AsyncClient", client_factory)
-    monkeypatch.setenv(
-        "TR_SYNTHETIC_INGEST_URL",
-        "https://trustedrouter.com/v1/internal/synthetic/samples",
+    monkeypatch.setattr(image_job, "run_media_rotation", rotation)
+    monkeypatch.setattr(image_job.asyncio, "sleep", wait)
+    monkeypatch.setattr(
+        image_job.httpx, "AsyncClient",
+        lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs),
     )
+    monkeypatch.setenv("TR_SYNTHETIC_INGEST_URL", "https://trustedrouter.com/v1/internal/synthetic/samples")
 
-    result = await image_job.run()
+    # Six tries, then the run fails: results that nobody stored are no check.
+    assert await image_job.run() == (0 if busy < 6 else 1)
+    assert waits == [waited] * min(busy, 5)
+    # Every try and wait at its longest, after the slowest checks (four images
+    # and two pauses), ends inside the job's 900 seconds.
+    from trusted_router.synthetic import media_rotation
 
-    assert result == 0
-    assert seen_paths == ["/v1/chat/completions", "/v1/internal/synthetic/samples"]
-    assert len(ingested) == 1
-    sample = ingested[0]["samples"][0]
-    assert sample["probe_type"] == "image_generation"
-    assert sample["status"] == "up"
-    assert data_url not in json.dumps(ingested)
-    output = json.loads(capsys.readouterr().out)
-    assert output["status"] == "up"
-    assert output["generation_id"] == "gen-image-job"
+    slowest = 4 * media_rotation._TIMEOUT_SECONDS["image"] + 2 * media_rotation._RETRY_DELAY_SECONDS
+    assert slowest + 6 * image_job._INGEST_TIMEOUT_SECONDS + 5 * image_job._MAX_INGEST_WAIT_SECONDS < 850
+    assert {post.headers["x-trustedrouter-internal-token"] for post in posts} == {"observer-test"}
+    assert json.loads(posts[-1].content)["samples"][0]["id"] == "syn_media"
 
 
 @pytest.mark.asyncio
-async def test_image_generation_job_confirms_a_text_only_response(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("broken", ["stalled", "dropped"])
+async def test_media_job_never_sends_results_twice_that_may_have_arrived(
+    monkeypatch: pytest.MonkeyPatch, broken: str,
 ) -> None:
     from trusted_router.synthetic import image_generation as image_job
 
-    image = b"\xff\xd8\xff" + (b"\x00" * 2048) + b"\xff\xd9"
-    data_url = f"data:image/jpeg;base64,{base64.b64encode(image).decode()}"
-    chat_calls = 0
-    ingested: list[dict[str, Any]] = []
+    posts: list[httpx.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal chat_calls
-        if request.url.path == "/v1/chat/completions":
-            chat_calls += 1
-            if chat_calls == 1:
-                return httpx.Response(
-                    200,
-                    json={
-                        "id": "chatcmpl-text-only",
-                        "choices": [{"message": {"content": "I cannot create an image."}}],
-                        "usage": {"cost_microdollars": 82},
-                    },
-                )
-            return httpx.Response(
-                200,
-                json={
-                    "id": "chatcmpl-image-confirmed",
-                    "choices": [{"message": {"content": data_url}}],
-                    "usage": {"cost_microdollars": 90_000},
-                },
-            )
-        if request.url.path == "/v1/internal/synthetic/samples":
-            assert (
-                request.headers["x-trustedrouter-internal-token"]
-                == "observer-test"
-            )
-            ingested.append(json.loads(request.content))
-            return httpx.Response(200, json={"data": {"recorded": 2}})
-        return httpx.Response(404)
+    async def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(request)
+        if broken == "dropped":
+            raise httpx.RemoteProtocolError("closed without an answer")
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def rotation(_client: Any, _target: Any, *, ingest: Any, **_kwargs: Any) -> bool:
+        return await ingest([_sample(id="syn_media", probe_type="speech_route", status="up")]) == 200
 
     settings = Settings(
         environment="test",
-        api_base_url="https://api.trustedrouter.com/v1",
-        internal_gateway_token="billing-test",  # noqa: S106 - test placeholder.
         observer_internal_token="observer-test",  # noqa: S106 - test placeholder.
         synthetic_monitor_api_key="sk-tr-test",
     )
     real_async_client = httpx.AsyncClient
-    transport = httpx.MockTransport(handler)
-
-    def client_factory(**kwargs: Any) -> httpx.AsyncClient:
-        return real_async_client(transport=transport, **kwargs)
-
     monkeypatch.setattr(image_job, "get_settings", lambda: settings)
-    monkeypatch.setattr(image_job.httpx, "AsyncClient", client_factory)
-    monkeypatch.setenv(
-        "TR_SYNTHETIC_INGEST_URL",
-        "https://trustedrouter.com/v1/internal/synthetic/samples",
+    monkeypatch.setattr(image_job, "run_media_rotation", rotation)
+    # The limit is reached at the first wait.
+    monkeypatch.setattr(image_job, "_INGEST_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(
+        image_job.httpx, "AsyncClient",
+        lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs),
     )
-    monkeypatch.setenv("TR_SYNTHETIC_IMAGE_CONFIRMATION_DELAY_SECONDS", "0")
-
-    result = await image_job.run()
-
-    assert result == 0
-    assert chat_calls == 2
-    assert len(ingested) == 1
-    assert [sample["status"] for sample in ingested[0]["samples"]] == ["down", "up"]
-    assert data_url not in json.dumps(ingested)
-    output = json.loads(capsys.readouterr().out)
-    assert output["status"] == "up"
-    assert output["attempts"] == 2
-    assert output["generation_id"] == "chatcmpl-image-confirmed"
+    assert await image_job.run() == 1
+    assert len(posts) == 1
 
 
 # ---------------------------------------------------------------------------
