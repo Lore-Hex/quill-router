@@ -2,7 +2,6 @@ import copy
 import datetime as dt
 import gzip
 import json
-import re
 import runpy
 import sys
 
@@ -21,7 +20,7 @@ from scripts.axiom_growth import (
 from scripts.axiom_growth import partition_store as ps
 from scripts.axiom_growth.partition_bench import LocalObjects
 from scripts.axiom_growth.writer_witness import Reference, collection
-from tests import terraform_text
+from tests import terraform_eval, terraform_text
 from tests.test_logging_sampling import matches
 
 NOW = dt.datetime(2026, 11, 29, 1, tzinfo=dt.UTC)
@@ -1183,29 +1182,34 @@ def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch
         with pytest.raises(ValueError, match='invalid original seed generation'):
             writer_trial.seed_prefix(bad)
 
-    # Terraform IAM conditions cover trial-v1/ data and trial-v1/<seed>/manifest pointer.
-    tf = (Path(__file__).resolve().parents[1] / 'ops/growth-source-replay/trial.tf').read_text()
     # Whose each grant is, on which bucket, as what, and on which of its objects: a manifest
     # that is replaced needs more than one that is made.
-    grants = {}
-    for (_, kind, name), grant in (one for one in terraform_text.read(tf).blocks if one[0][0] == 'resource' and 'iam' in one[0][1]):
-        given = {what: said.replace('trial[each.key]', 'trial["private"]') for what, said in grant.given.items() if what != 'for_each'}
-        roles = re.findall(r'"(object\w+)"', grant.given['for_each']) or ['']
-        given['role'] = {given['role'].replace('${each.key}', role) for role in roles}
-        only = [terraform_text.tokens(json.loads(body.given['expression'])) for of, body in grant.blocks if of == ('condition',)]
-        grants[kind, name] = {**given, 'only': only}
-    reader = {'bucket': 'google_storage_bucket.trial["private"].name', 'member': 'google_service_account.reader.member'}
+    folder = Path(__file__).resolve().parents[1] / 'ops/growth-source-replay'
+    names = ['.'.join(names[1:]) for names, _ in terraform_text.read((folder / 'trial.tf').read_text()).blocks if names[0] == 'resource']
+    # Without a seed there is no trial, and nobody is given anything.
+    assert names and not any(terraform_eval.Infra(folder=folder).of(name) for name in names)
+    trial = terraform_eval.Infra(folder=folder, var={'trial_seed_generation': g_new})
+    grants = []
+    for name in (name for name in names if '_iam_' in name):
+        for grant in trial.of(name).values():
+            given = {what: grant.get(what) for what in grant.body.given if what != 'for_each'}
+            grants.append((name.split('.')[0], given, [terraform_text.tokens(only.get('expression')) for only in grant.blocks('condition')]))
+    bucket = 'quill-cloud-proxy-growth-writer-parity'
+    objects_of = f'projects/_/buckets/{bucket}/objects/'
+    exactly = ['resource.name', '=', '=']
+    data = ['resource.name.startsWith', '(', f"'{objects_of}trial-v1/'", ')']
+    wanted = [('google_storage_bucket_iam_member',
+               {'bucket': bucket, 'role': f'roles/storage.{role}', 'member': 'google_service_account.reader.member'}, [only])
+              for role, only in (
+                  ('objectViewer', [*exactly, f"'{objects_of}seed/{g_new}.json.gz'"]),
+                  ('objectViewer', data),
+                  ('objectCreator', data),
+                  ('objectUser', [*exactly, f"'{objects_of}trial-v1/{g_new}/manifest'"]))]
     # The schedule may start the trial's job, and that is all it may.
-    assert grants.pop(('google_cloud_run_v2_job_iam_member', 'trial_invoke')) == {
-        'name': 'google_cloud_run_v2_job.trial["private"].name', 'location': 'local.region',
-        'role': {'"roles/run.invoker"'}, 'member': 'google_service_account.trigger.member', 'only': []}
-    assert grants == {('google_storage_bucket_iam_member', name): {**reader, 'role': {f'"roles/storage.{role}"' for role in roles}, 'only': [only]}
-                      for name, roles, only in (
-        ('trial_seed_reader', ['objectViewer'], ['resource.name', '=', '=', "'${local.trial_obj}seed/${var.trial_seed_generation}.json.gz'"]),
-        ('trial_data', ['objectViewer', 'objectCreator'], ['resource.name.startsWith', '(', "'${local.trial_obj}trial-v1/'", ')']),
-        ('trial_pointer', ['objectUser'],
-         ['resource.name', '=', '=', "'${local.trial_obj}trial-v1/${var.trial_seed_generation}/manifest'"]),
-    )}
+    wanted.append(('google_cloud_run_v2_job_iam_member', {
+        'name': 'trusted-router-growth-writer-trial', 'location': 'us-central1',
+        'role': 'roles/run.invoker', 'member': 'google_service_account.trigger.member'}, []))
+    assert sorted(grants, key=repr) == sorted(wanted, key=repr)
 
 
 def test_single_trial_stops_at_36_hour_horizon_before_bucket_expiry(tmp_path, monkeypatch):

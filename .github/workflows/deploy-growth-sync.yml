@@ -88,7 +88,7 @@ jobs:
           image="$REGION-docker.pkg.dev/$PROJECT/trusted-router/growth-sync"
           digest=$(gcloud artifacts docker images describe "$image:$GITHUB_SHA" \
             --project "$PROJECT" --format='value(image_summary.digest)')
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
           echo "GROWTH_IMAGE=$image@$digest" >> "$GITHUB_ENV"
       - name: Update image and export memory, preserve flags, rollback on failure
         id: update

@@ -1,4 +1,5 @@
 """Regression contracts for off-path attempt and commercial-account linkage."""
+import ast
 import copy
 import datetime as dt
 import json
@@ -362,11 +363,56 @@ def _eval_workflow_env(env_map: dict[str, object] | None, inputs: dict[str, str]
     resolved: dict[str, str] = {}
     for key, raw in (env_map or {}).items():
         text = str(raw)
-        text = re.sub(r'\$\{\{\s*inputs\.([A-Za-z0-9_]+)\s*\}\}', lambda m: inputs.get(m[1], ''), text)
-        text = re.sub(r'\$\{\{\s*github\.token\s*\}\}', 'test-token', text)
+        text = re.sub(r'\$\{\{\s*(?:github\.event\.)?inputs\.([A-Za-z0-9_]+)\s*\}\}', lambda m: inputs.get(m[1], ''), text)
+        text = re.sub(r'\$\{\{\s*(?:github\.token|secrets\.GITHUB_TOKEN)\s*\}\}', 'test-token', text)
         assert '${{' not in text, f'unevaluated expression in workflow env {key}: {text!r}'
         resolved[key] = text
     return resolved
+
+
+def _dispatched(workflow, given: dict[str, str]) -> dict[str, str]:
+    """The inputs that a run has which is started by hand with these. One that does
+    not fit what the workflow declares is not started."""
+    declared = workflow[True]['workflow_dispatch']['inputs']
+    assert given.keys() <= declared.keys(), f'unexpected inputs: {given.keys() - declared.keys()}'
+    inputs = {}
+    for name, spec in declared.items():
+        inputs[name] = given.get(name, str(spec.get('default', '')))
+        assert inputs[name] or name in given or not spec.get('required'), f'{name} is not given'
+    return inputs
+
+
+_ON_MAIN = {'repository': 'Lore-Hex/quill-router', 'ref': 'refs/heads/main', 'event_name': 'workflow_dispatch'}
+
+
+def _holds(condition: str, github: dict[str, str], *, succeeded: bool = True) -> bool:
+    """Whether an `if:` lets its job or step run, for a run of this commit and as what is before it went."""
+    text = re.sub(r'^\s*\$\{\{(.*)\}\}\s*$', r'\1', str(condition), flags=re.S)
+    text = re.sub(r"('[^']*')|&&|\|\||!(?!=)|\s+", lambda m: m[1] or {'&&': ' and ', '||': ' or ', '!': ' not '}.get(m[0], ' '), text)
+    states = {'success': succeeded, 'failure': not succeeded, 'always': True, 'cancelled': False}
+    asked = []
+
+    def worth(node: ast.expr):
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.BoolOp):
+            values = [worth(value) for value in node.values]
+            assert all(isinstance(value, bool) for value in values), condition
+            return all(values) if isinstance(node.op, ast.And) else any(values)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return not worth(node.operand)
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq | ast.NotEq):
+            return (worth(node.left) == worth(node.comparators[0])) is isinstance(node.ops[0], ast.Eq)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == 'github':
+            return github[node.attr]
+        assert isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.args, condition
+        asked.append(node.func.id)
+        return states[node.func.id]
+
+    said = worth(ast.parse(text.strip(), mode='eval').body)
+    assert isinstance(said, bool), condition
+    # Where it does not ask how what is before it went, that has to have succeeded.
+    return said and (succeeded or bool(asked))
 
 
 def _load_growth_deploy_workflow():
@@ -453,6 +499,9 @@ if name == "date":
     print(now)
     raise SystemExit(0)
 if name == "gh":
+    if (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")) != "test-token":
+        print("gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable.", file=sys.stderr)
+        raise SystemExit(4)
     runs = answer("gh", [{"status": "completed", "conclusion": "success", "event": "push"}])
     raise SystemExit(subprocess.run(["jq", "-c", option("--jq") or "."], input=json.dumps(runs), text=True).returncode)
 if name != "gcloud":
@@ -500,8 +549,8 @@ def _run_release(
     tmp_path, *, before_job, inputs: dict[str, str] | None = None,
     answers: dict[str, list[object]] | None = None,
 ) -> _Ran:
-    """The job as GitHub runs it: each step in its order, until one fails."""
-    import os
+    """The job as GitHub runs it, for one who has confirmed it if the inputs say no
+    other: each step in its order, until one fails."""
     import shutil
     import subprocess
     import sys
@@ -512,6 +561,7 @@ def _run_release(
     # To check out, to ask what CI said, and to sign in.
     may = job.get('permissions', workflow.get('permissions'))
     assert may == {'contents': 'read', 'actions': 'read', 'id-token': 'write'}
+    workflow_inputs = _dispatched(workflow, {'confirmation': 'APPLY'} if inputs is None else inputs)
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir(parents=True)
     log, github_env, summary = (tmp_path / name for name in ('commands.jsonl', 'github-env', 'summary.md'))
@@ -523,12 +573,15 @@ def _run_release(
         command = bin_dir / name
         command.write_text(f'#!/bin/sh\nFAKE_NAME={name} exec "{sys.executable}" "{tmp_path / "commands.py"}" "$@"\n')
         command.chmod(0o755)
+    # Beside those, what reads and writes text: any other command is one that no test has seen.
+    for name in ('awk', 'bash', 'cat', 'cp', 'cut', 'env', 'grep', 'head', 'jq', 'mkdir', 'mktemp', 'mv', 'rm', 'sed', 'sort', 'tail', 'tee', 'tr', 'wc'):
+        (bin_dir / name).symlink_to(shutil.which(name) or name)
 
-    workflow_inputs = {'confirmation': 'APPLY', 'gateway_attempts': 'keep', 'billing_owners': 'keep', **(inputs or {})}
     digest = 'sha256:' + 'b' * 64
     env = {
-        **os.environ,
-        'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+        # Nothing that whoever runs the tests has: a run has what is said here.
+        'PATH': str(bin_dir),
+        'HOME': str(tmp_path),
         **_eval_workflow_env(job.get('env'), workflow_inputs),
         'GITHUB_REPOSITORY': 'Lore-Hex/quill-router',
         'GITHUB_SHA': _SHA,
@@ -544,7 +597,9 @@ def _run_release(
     ready = set()
     for step in job['steps']:
         # A step runs when, and only when, all before it have succeeded, and ends the job when it fails.
-        assert step.get('if', 'success()') == 'success()' and step.get('continue-on-error', False) is False, step
+        assert [_holds(step.get('if', 'success()'), _ON_MAIN, succeeded=went) for went in (True, False)] == [True, False], step
+        assert step.get('continue-on-error', False) is False, step
+        assert step.get('timeout-minutes', 360) >= _RELEASE_MINUTES, step
         if 'run' not in step:
             ready.add(_made_ready(step))
             continue
@@ -569,6 +624,8 @@ def _run_release(
 
 
 _SHA = '1234567890' * 4
+# A quarter of an hour for the build and as long as the worker may run, and a minute to begin each.
+_RELEASE_MINUTES = 15 + 9 + 2
 
 
 def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
@@ -579,17 +636,14 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
 
     workflow, job = _load_growth_deploy_workflow()
     assert set(workflow[True]) == {'workflow_dispatch'}
-    assert {part.strip() for part in job['if'].split('&&')} == {
-        "github.repository == 'Lore-Hex/quill-router'", "github.ref == 'refs/heads/main'",
-    }
+    assert _holds(job['if'], _ON_MAIN)
+    for other in ({'repository': 'someone/quill-router'}, {'ref': 'refs/heads/other'}, {'ref': 'refs/tags/main'},
+                  {'repository': 'someone/quill-router', 'ref': 'refs/heads/other'}):
+        assert not _holds(job['if'], {**_ON_MAIN, **other}), other
+    assert job.get('timeout-minutes', 360) >= _RELEASE_MINUTES
     # Two releases never run beside each other, and one that has begun is not stopped half way.
     assert workflow['concurrency'] == {'group': 'deploy-growth-sync', 'cancel-in-progress': False}
     assert 'concurrency' not in job
-    steps = job['steps']
-    run = '\n'.join(s.get('run', '') for s in steps)
-    assert 'sha256:' in run
-    for forbidden in ('--set-env-vars', '--set-secrets', '--service-account', 'add-iam-policy-binding', '--hotfix'):
-        assert forbidden not in run
     # A plain redeploy must not switch a collector off; only an explicit choice changes it.
     for field in ('gateway_attempts', 'billing_owners'):
         spec = workflow[True]['workflow_dispatch']['inputs'][field]
@@ -708,7 +762,7 @@ def test_worker_release_updates_and_rolls_back_varied_configurations(
     flipped_ow = 'false' if owners == 'true' else 'true'
     ran = _run_release(
         tmp_path / 'fail', before_job=before_job,
-        inputs={'gateway_attempts': flipped_gw, 'billing_owners': flipped_ow},
+        inputs={'confirmation': 'APPLY', 'gateway_attempts': flipped_gw, 'billing_owners': flipped_ow},
         answers={f'execute {job["env"]["JOB"]}': [1]},
     )
     calls = ran.calls
@@ -804,7 +858,7 @@ def test_worker_release_waits_a_quarter_of_an_hour_for_its_build_and_no_longer(t
 
     ran, slept = waited(['WORKING'])
     assert ran.failed == _BUILD and [call[2] for call in ran.calls] == ['describe']
-    assert min(slept) >= 5 and 900 <= sum(slept) < 900 + 60
+    assert min(slept) >= 5 and max(slept) <= 60 and 900 <= sum(slept) < 900 + 60
     # One that ends just before that is taken.
     enough = 899 // slept[0]
     ran, slept = waited(['WORKING'] * enough + ['SUCCESS'])
@@ -815,6 +869,29 @@ def test_worker_release_waits_a_quarter_of_an_hour_for_its_build_and_no_longer(t
 def test_worker_release_needs_its_confirmation(tmp_path, confirmation):
     ran = _run_release(tmp_path, before_job={}, inputs={'confirmation': confirmation})
     assert ran.failed == _GATE and not ran.calls and not ran.others
+
+
+def test_worker_release_is_not_confirmed_by_who_says_nothing(tmp_path):
+    """Whether GitHub does not start such a run or its first step ends it."""
+    workflow = _load_growth_deploy_workflow()[0]
+    assert workflow[True]['workflow_dispatch']['inputs']['confirmation'].get('default', '') == ''
+    try:
+        ran = _run_release(tmp_path, before_job={}, inputs={})
+    except AssertionError as refused:
+        assert str(refused).startswith('confirmation is not given')
+    else:
+        assert ran.failed == _GATE and not ran.calls and not ran.others
+
+
+def test_worker_release_asks_what_ci_said_as_the_run_that_it_is(tmp_path, monkeypatch):
+    """A developer's own token is none that a run has."""
+    monkeypatch.setenv('GH_TOKEN', 'of-a-developer')
+    before_job = _before_job_fixture(
+        image='us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64,
+        cpu='1', memory='4Gi', timeout=240,
+    )
+    ran = _run_release(tmp_path, before_job=before_job)
+    assert ran.failed is None, ran.output
 
 
 @pytest.mark.parametrize(('old_gateway', 'old_owners'), [('true', 'false'), ('false', 'true'), (None, None)])
@@ -830,7 +907,7 @@ def test_worker_release_wires_collector_flag_inputs(
     )
     ran = _run_release(
         tmp_path, before_job=before_job,
-        inputs={'gateway_attempts': gateway_input, 'billing_owners': owners_input},
+        inputs={'confirmation': 'APPLY', 'gateway_attempts': gateway_input, 'billing_owners': owners_input},
     )
     assert ran.failed is None, ran.output
     expected_old_gw = old_gateway if old_gateway is not None else 'false'
@@ -1029,7 +1106,7 @@ def test_worker_release_stops_before_update_on_missing_or_malformed_field(tmp_pa
         else:
             pytest.fail(f'unhandled defect: {defect}')
 
-    ran = _run_release(tmp_path, before_job=before_job, inputs=inputs)
+    ran = _run_release(tmp_path, before_job=before_job, inputs={'confirmation': 'APPLY', **(inputs or {})})
     assert ran.failed == _UPDATE, ran.output
     assert [call[2] for call in ran.calls] == ['describe']
 

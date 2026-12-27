@@ -211,7 +211,12 @@ def test_gateway_stalled_alert_fires_after_an_hour_and_not_for_one_slow_cycle(
         ("stale", 3599, True, False),
         ("stale", 3600, True, True),
         ("stale", 3600, False, True),
+        ("stale", 3601, True, True),
+        ("stale", 90_000, False, True),
+        ("unavailable", 3599, True, False),
         ("unavailable", 3600, True, True),
+        ("unavailable", 3601, False, True),
+        ("unavailable", 90_000, True, True),
     ],
 )
 def test_directory_stale_alert_fires_after_an_hour_and_not_when_current_or_disabled(
