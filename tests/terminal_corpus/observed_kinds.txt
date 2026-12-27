@@ -894,6 +894,7 @@ wire=async-v1 kind=settle mode=async candidates=s route=responses stream=t raw=m
 wire=async-v1 kind=settle mode=async candidates=s route=responses stream=t raw=mss0s usage=mmss0s charge=m observed=tppptn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=s route=responses stream=t raw=ss000 usage=sss000 charge=s observed=tppptp0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=s route=responses stream=t raw=ss00s usage=sss00s charge=s observed=tppptn0000ffffffffffff
+wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f raw=lm00m usage=llm00m charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f raw=lmm0m usage=llmm0m charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f raw=ls000 usage=lls000 charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=sync candidates=1 route=chat.completions stream=f raw=lsl00 usage=mlsl00 charge=m observed=tpppfn0000ffffffffffff
