@@ -983,7 +983,12 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
   `scripts/fastpath/comparison_day.py --of edge_heartbeat`.
 - `fastpath.heartbeat_differs authorization_id=<id> seq=<n> what=<class> edge_status=<n> edge_reason=<word> python_status=<n> python_reason=<word> trace=<id>[ reread=failed]`:
   one ERROR line per heartbeat where the edge's pre-owner verdict differed
-  from Python's after row-change reconciliation. No per-heartbeat apart lines
+  from Python's after row-change reconciliation. With `what=owner_answer` it is
+  of step 14 instead: the lease's owner gave an answer that the edge's rules do
+  not expect, Python was asked and is not compared (`python_status=0
+  python_reason=owner.<status>`), and the line ends with
+  `owner_before=<number|unsaid> owner_rule=<rule|->`, the number that the owner
+  had before this one and the rule that it named. No per-heartbeat apart lines
   are written: owner refusals (`owner_refused`, by
   `X-TR-Heartbeat-Refusal-By: owner`), retries (`owner_retry`, `retry`),
   reconciled row races (`row_changed`), and `unanswered` are counted on the

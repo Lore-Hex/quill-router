@@ -191,8 +191,9 @@ def _no_least_forgives_nothing_but_the_numbers(monkeypatch: pytest.MonkeyPatch) 
                 real(lines, of, start, end, served, explained, size=True, no_least=no) for no in (False, True))
             assert (none["no_least"], none["served_least"], none["held_back_least"]) == (True, 0, 0)
             assert none["counts"] is (none["whole"] and not none["wrong"])
-            told = {name: said for name, said in none.items() if name not in ("no_least", "served_least", "held_back_least", "counts")}
-            assert told == {name: least[name] for name in told} and told.keys() | {"no_least"} <= least.keys() and too == whose
+            needed, asked = ({name: said for name, said in one.items() if name not in ("no_least", "served_least", "held_back_least", "counts")}
+                             for one in (least, none))
+            assert asked == needed and none.keys() == least.keys() and too == whose
         return found
 
     monkeypatch.setattr(comparison_day, "day", day)

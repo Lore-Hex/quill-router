@@ -102,9 +102,14 @@ def test_the_look_shows_the_one_region_that_is_not_as_the_others(tmp_path: Path,
         f"{at} {revision} [[], [], [], ['true'], [], ['{'100' if at == region else '0'}']]" for at, revision in ROUTERS.items()]
 
 
-def test_the_look_has_each_setting_that_withholds_the_answers() -> None:
-    """A router with one of them answers nobody, and only this look tells of it."""
-    shown = re.findall(r'"(TR_\w+)"', _block("TR_READ_ONLY"))
+def test_the_look_has_each_setting_that_withholds_the_answers(tmp_path: Path) -> None:
+    """A router with one of them answers nobody, and only this look tells of it.
+    Each setting that a router has says its own name here, so what is printed
+    says which of them the look reads."""
+    every = {f"TR_{name.upper()}": f"<TR_{name.upper()}>" for name in Settings.model_fields}
+    done = _look_at_the_routers(tmp_path, _env_of(**every), block=_block("TR_READ_ONLY"))
+    [line] = {line.split(" ", 2)[2] for line in done.stdout.splitlines()}
+    shown = re.findall(r"<(TR_\w+)>", line)
     assert sorted(shown) == sorted(settings_of_the_heartbeats_answers() | {"TR_FASTPATH_EDGE_HEARTBEATS", "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT"})
 
 

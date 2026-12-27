@@ -51,13 +51,17 @@ def _value(words: list[str], flag: str) -> str:
 
 
 def _reads_of(section: str, *names: str) -> list[list[str]]:
-    """A section's python3 commands that have these words. A shell runs each of
-    its blocks as an operator's does, under no option that the block does not
-    set, with stand-ins that tell what they were given, and has no other program:
-    a line that lost its end is an error there. A block in which any one of its
-    commands fails, fails."""
+    """A section's python3 commands that have these words. A shell runs each
+    block that says them all as an operator's does, under no option that the block
+    does not set, with stand-ins that tell what they were given, and has no other
+    program: a line that lost its end is an error there. A block in which any one
+    of its commands fails, fails. The stand-ins answer nothing, so a block that
+    reads their answers has a test, and stand-ins, of its own."""
     commands = []
     for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, flags=re.M | re.S):
+        if not all(name in block for name in names):
+            continue
+
         def run(fails: str, block: str = block) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
             stand_ins = """exec 3>&1 >/dev/null
                 python3() { printf '%s\\0' "$#" "$@" >&3; [[ "$*" != "$FAILS" ]] || return 3; }
