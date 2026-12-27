@@ -128,6 +128,88 @@ def test_api_known_model_that_gains_a_peak_price_leaves_sale() -> None:
     assert "hy3" not in prices and "deepseek-v4.1-flash" in prices
 
 
+UNUSABLE = pytest.mark.parametrize("name,price", [("Input", "0"), ("Output", "0"), ("Cache", "99")])
+
+
+def _set_price(row: dict[str, Any], name: str, price: str) -> None:
+    item, = (i for i in row["ModelChargingInfo"][0]["ChargingItems"] if i["PriceName"] == name)
+    item["Price"] = price
+
+
+@UNUSABLE
+def test_api_new_model_with_an_unusable_price_is_unpriced_and_holds_back_no_other(
+    name: str, price: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 2026-12-27: one such model stopped the refresh of all of Tencent's prices.
+    rows = models()
+    sold = frozenset(row["ModelId"] for row in rows)
+    _, before = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    new = {**copy.deepcopy(model("hy3", rows)), "ModelId": "hy-new", "ExtraModelIds": []}
+    _set_price(new, name, price)
+    caplog.clear()
+    with caplog.at_level("INFO", logger="pricing"):
+        specs, prices = tencent_cloud_api.parse_model_list([*rows, new], scheduled_ids=SCHEDULED, sold_ids=sold)
+    assert "hy-new" in specs
+    assert prices == before
+    message, = (r.getMessage() for r in caplog.records if "pricing.unpriced" in r.getMessage())
+    assert "hy-new" in message.split("models=")[1].split(",")
+
+
+@UNUSABLE
+@pytest.mark.parametrize("native", ["hy3", "hy4"])
+def test_an_unusable_price_of_a_model_on_sale_holds_the_list_and_names_it(
+    api_mode: dict[str, Any], native: str, name: str, price: str,
+) -> None:
+    """Unpriced, it would stay on sale at its old price for another refresh."""
+    committed = json.loads(MANIFEST.read_text())
+    for row in committed["models"]:
+        row["routable"] = True
+    _set_price(model(native, api_mode["Response"]["ModelSet"]), name, price)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tencent, "_committed_rows", lambda: {row["upstream_id"]: row for row in committed["models"]})
+        with pytest.raises(ValueError, match=f"invalid token price for {native}$"):
+            tencent._api_models(("id", "key"))
+
+
+def test_an_unusable_price_of_a_model_off_sale_holds_back_no_other(
+    monkeypatch: pytest.MonkeyPatch, api_mode: dict[str, Any],
+) -> None:
+    monkeypatch.setattr(tencent, "_committed_rows", lambda: {"hy3": {"upstream_id": "hy3", "routable": False}})
+    _set_price(model("hy3", api_mode["Response"]["ModelSet"]), "Input", "0")
+    _, prices = tencent._api_models(("id", "key"))
+    assert "hy3" not in prices and "hy4" in prices
+
+
+def test_an_unusable_price_holds_the_list_when_an_alias_is_on_sale() -> None:
+    rows = models()
+    new = {**copy.deepcopy(model("hy3", rows)), "ModelId": "hy-new", "ExtraModelIds": ["hy-sold"]}
+    _set_price(new, "Input", "0")
+    with pytest.raises(ValueError, match="invalid token price for hy-new$"):
+        tencent_cloud_api.parse_model_list([*rows, new], scheduled_ids=SCHEDULED, sold_ids=frozenset({"hy-sold"}))
+
+
+def test_a_free_embedding_holds_the_list_only_when_it_is_on_sale() -> None:
+    rows = models()
+    native = "kinfra-text-embedding-4b"
+    info = {"ChargeUnit": "TOKEN", "Type": "Uniform", "ChargingItems": [
+        {"PriceName": "TextInput", "Price": "0", "PriceUnit": "USD/million tokens"}]}
+    rows.append({**copy.deepcopy(model("hy3", rows)), "ModelId": native, "ModelType": "Embedding",
+                 "ExtraModelIds": [], "ModelChargingInfo": [info]})
+    _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    assert native not in prices and "hy4" in prices
+    with pytest.raises(ValueError, match=f"invalid token price for {native}$"):
+        tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED, sold_ids=frozenset({native}))
+
+
+def test_an_unusable_price_of_a_scheduled_model_always_holds_the_list() -> None:
+    rows = models()
+    items = model("deepseek-v4.1-flash", rows)["ModelChargingInfo"][0]["ChargingItems"]
+    cache, = (i for i in items if i["PriceName"] == "Cache")
+    cache.update(Price="9", PeakPrice="18")
+    with pytest.raises(ValueError, match="invalid token price for deepseek-v4.1-flash$"):
+        tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+
+
 def test_1214_schedule_requires_its_own_signed_tariff(api_mode: dict[str, Any]) -> None:
     response = api_mode["Response"]
     rows = response["ModelSet"]
@@ -371,8 +453,8 @@ def test_input_only_decision_tariff_does_not_break_chat_refresh(api_mode: dict[s
     assert native not in specs and native not in prices
     assert "hy4" in specs and "hy4" in prices
     decision["ModelId"] = "hy-other-chat"
-    with pytest.raises(ValueError, match="invalid token price"):
-        tencent._api_models(("test-id", "test-key"))
+    _, others = tencent._api_models(("test-id", "test-key"))
+    assert others == prices
 
 
 def test_refresh_uses_the_signed_api_instead_of_challenged_docs(
