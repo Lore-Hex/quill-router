@@ -64,6 +64,17 @@ def test_fireworks_listed_but_missing_glm_53_spot_stays_out_of_the_catalog() -> 
 
 
 @pytest.mark.live_catalog
+def test_nvidia_placeholder_price_does_not_set_the_hold_of_glm_53_flash() -> None:
+    model = "z-ai/glm-5.3-flash"
+    assert not [key for key in MODEL_ENDPOINTS if key.startswith(f"{model}@nvidia-nim/")]
+    assert provider_route_reviewed_hold("nvidia-nim", model)
+    assert model not in rotation_candidates().get("nvidia-nim", [])
+    # Only this pair: other hosts keep the model, NVIDIA keeps its others.
+    assert not provider_route_reviewed_hold("nvidia-nim", "poolside/laguna-xs-2.1")
+    assert [key for key in MODEL_ENDPOINTS if key.startswith(f"{model}@")]
+
+
+@pytest.mark.live_catalog
 def test_nebius_listed_but_missing_minimax_stays_out_of_the_catalog() -> None:
     for usage in ("prepaid", "byok"):
         assert f"{MINIMAX_M31_FLASH}@nebius/{usage}" not in MODEL_ENDPOINTS

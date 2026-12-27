@@ -198,6 +198,13 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # until December 20. Require a successful canary on this exact ID. No
         # other host has this half-price tier; Fireworks's own GLM 5.3 works.
         ("fireworks", "z-ai/glm-5.3-spot"),
+        # NVIDIA publishes no price for its hosted models, so the price reader
+        # books a $2 / $10 per million placeholder. Every request reserves
+        # credit at its dearest candidate's price: for each output token this
+        # route alone raised the reservation about tenfold for GLM 5.3 Flash
+        # and threefold for trustedrouter/auto. Held on December 27, 2026;
+        # dozens of priced hosts serve the model. To lift: a real price.
+        ("nvidia-nim", "z-ai/glm-5.3-flash"),
         # QUILL-ROUTER-PD: Atlas still lists this ID but rejects minimal JSON
         # and streaming chat with HTTP 400, even without temperature. Require
         # both canaries on this exact ID before restoring it. Other hosts and
