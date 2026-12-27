@@ -210,10 +210,14 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
             routes.remove(gateway_route)
             routes.append([f"{prefix}/rerank", ["POST"], "register_compat_stub_routes.<locals>.rerank"])
     routes.sort()
-    # Only the reviewed billing-lookup and Pool orders API aliases may extend
-    # this inventory; keep the frozen lifecycle and all other route identities
-    # unchanged.
+    # Pin each new control-plane API alias and its absence elsewhere. Keep
+    # the frozen lifecycle and all other route identities unchanged.
     for prefix in ("", "/v1"):
+        disable_route = [f"{prefix}/keys/self/disable", ["POST"],
+                         "register_key_routes.<locals>.disable_current_key"]
+        assert routes.count(disable_route) == int(management_key)
+        if management_key:
+            routes.remove(disable_route)
         billing_route = [f"{prefix}/requests/{{gateway_request_id}}/billing", ["GET"],
                          "register_activity_routes.<locals>.request_billing"]
         assert routes.count(billing_route) == int(request_billing)
