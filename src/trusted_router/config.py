@@ -2014,8 +2014,9 @@ class Settings(BaseSettings):
     # Monthly self-funding for the monitor workspace, applied lazily on its
     # own gateway-authorize path (synthetic/funding.py). Each deployment has
     # its own database, so each cloud's monitor funds itself from config —
-    # no cron, no per-cloud manual grant to forget. 0 disables.
-    synthetic_monitor_monthly_grant_dollars: float = 200.0
+    # no cron, no per-cloud manual grant to forget. 0 disables. It has to
+    # cover the paid media checks too (costs in scripts/deploy/synthetic.sh).
+    synthetic_monitor_monthly_grant_dollars: float = 300.0
     synthetic_status_sample_limit: int = 5000
     synthetic_status_raw_retention_days: int = 14
     synthetic_status_rollup_retention_months: int = 24

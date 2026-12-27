@@ -228,6 +228,8 @@ from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.request_capabilities import normalize_request_capabilities
 from trusted_router.speech import SPEECH_MODELS
 from trusted_router.transcription import TRANSCRIPTION_MODELS
+from trusted_router.venice_videos import VIDEO_UPSTREAM_IDS as _VENICE_VIDEO_UPSTREAM_IDS
+from trusted_router.venice_videos import unlisted_videos
 from trusted_router.web_fetch import FETCH_MODEL_ID, FETCH_PRICE_MICRODOLLARS, FETCH_PRICING_SOURCE
 
 # Catalog seed — only TR's Auto meta-model is hand-coded. Every other
@@ -1772,25 +1774,6 @@ def _settle_deepseek_v4_pro_0423_leaf(host_windows: dict[str, int]) -> None:
 
 _DEEPSEEK_V4_PRO_0423_HOST_WINDOWS = _install_deepseek_v4_pro_release_routes()
 
-_VIDEO_UPSTREAM_IDS = {
-    "bytedance/seedance-2.5": "seedance-2-5-text-to-video-basic",
-    "bytedance/seedance-2.0": "seedance-2-0-text-to-video",
-    "bytedance/seedance-2.0-fast": "seedance-2-0-fast-text-to-video",
-    "lightricks/ltx-2.3": "ltx-2-v2-3-full-text-to-video",
-    "lightricks/ltx-2.3-fast": "ltx-2-v2-3-fast-text-to-video",
-    "google/gemini-omni-flash": "gemini-omni-flash-text-to-video",
-    "minimax/hailuo-3": "minimax-h3-text-to-video",
-    "google/veo-3.1": "veo3.1-full-text-to-video",
-    "google/veo-3.1-fast": "veo3.1-fast-text-to-video",
-    "openai/sora-2": "sora-2-text-to-video",
-    "openai/sora-2-pro": "sora-2-pro-text-to-video",
-    "runway/gen-4.5": "runway-gen4-5-text",
-    "kling/v3-pro": "kling-v3-pro-text-to-video",
-    "kling/o3-pro": "kling-o3-pro-text-to-video",
-    "alibaba/wan-2.7": "wan-2-7-text-to-video",
-    "shengshu/vidu-q3": "vidu-q3-text-to-video",
-    "pixverse/c1": "pixverse-c1-text-to-video",
-}
 _NATIVE_VIDEO_UPSTREAM_IDS = {
     "lightricks/ltx-2.3": (("ltx", "ltx-2-3-pro"),),
     "lightricks/ltx-2.3-fast": (("ltx", "ltx-2-3-fast"),),
@@ -1820,24 +1803,28 @@ _NATIVE_VIDEO_UPSTREAM_IDS = {
     "decart/lucy-vton-3.5": (("decart", "lucy-vton-3.5"),),
     "decart/lucy-restyle-2": (("decart", "lucy-restyle-2"),),
 }
+# A video takes minutes to make, so a job can finish on a release that no longer
+# sells its route. It settles or refunds with these.
+_WITHDRAWN_VIDEO_ENDPOINTS: dict[str, ModelEndpoint] = {}
 for _model_id, _native_routes in _NATIVE_VIDEO_UPSTREAM_IDS.items():
     for _provider_slug, _upstream_id in _native_routes:
         # Video routes honor scheduled retirements like every other route.
-        if provider_model_retired(_provider_slug, _model_id, _upstream_id, at=CATALOG_RESOLVED_AT):
-            continue
+        _withdrawn = provider_model_retired(_provider_slug, _model_id, _upstream_id, at=CATALOG_RESOLVED_AT)
         _endpoint_id = f"{_model_id}@{_provider_slug}/prepaid"
-        MODEL_ENDPOINTS[_endpoint_id] = ModelEndpoint(
+        (_WITHDRAWN_VIDEO_ENDPOINTS if _withdrawn else MODEL_ENDPOINTS)[_endpoint_id] = ModelEndpoint(
             id=_endpoint_id,
             model_id=_model_id,
             provider=_provider_slug,
             usage_type="Credits",
             upstream_id=_upstream_id,
         )
-for _model_id, _upstream_id in _VIDEO_UPSTREAM_IDS.items():
-    if provider_model_retired("venice", _model_id, _upstream_id, at=CATALOG_RESOLVED_AT):
-        continue
+_unlisted_venice_videos = unlisted_videos()
+for _model_id, _upstream_id in _VENICE_VIDEO_UPSTREAM_IDS.items():
+    _withdrawn = _upstream_id in _unlisted_venice_videos or provider_model_retired(
+        "venice", _model_id, _upstream_id, at=CATALOG_RESOLVED_AT
+    )
     _endpoint_id = f"{_model_id}@venice/prepaid"
-    MODEL_ENDPOINTS[_endpoint_id] = ModelEndpoint(
+    (_WITHDRAWN_VIDEO_ENDPOINTS if _withdrawn else MODEL_ENDPOINTS)[_endpoint_id] = ModelEndpoint(
         id=_endpoint_id,
         model_id=_model_id,
         provider="venice",
@@ -1935,6 +1922,7 @@ HELD_PREPAID_SETTLEMENT_ENDPOINTS = {
     if endpoint.usage_type == "Credits" and endpoint.provider in PREPAID_PROVIDER_HOLD_REASONS
 }
 HELD_PREPAID_SETTLEMENT_ENDPOINTS.update(_HELD_DECISION_ENDPOINTS)
+HELD_PREPAID_SETTLEMENT_ENDPOINTS.update(_WITHDRAWN_VIDEO_ENDPOINTS)
 # Closed-weight reseller routes are refused at admission for every usage type.
 # Requests authorized by a control plane that still listed one must settle or
 # refund at the tariff they were quoted, so archive them settlement-only. This
