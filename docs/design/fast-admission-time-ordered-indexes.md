@@ -1,12 +1,11 @@
 # The indexes that are ordered by time
 
-Status: the first index is under way. Steps 1 and 2 of section 4 are in the code:
+Status: the first index is under way, at step 1 of section 4:
 `scripts/deploy/migrate_generation_records.sh` makes `tr_generation_by_end` and waits
-for it, and `clickhouse/verify_spanner_delivery.py` reads it. Steps 3 and 4 are not
-done, so `tr_generation_by_terminal_at` is still written. The others are not built,
-and today's load needs none of them. Each change below is one to production's schema
-and is asked for by itself. The limit is described in `fast-admission-load-20000.md`,
-section 2.
+for it. Nothing reads it yet, and `tr_generation_by_terminal_at` is still written. The
+others are not built, and today's load needs none of them. Each change below is one to
+production's schema and is asked for by itself. The limit is described in
+`fast-admission-load-20000.md`, section 2.
 
 ## 1. The limit
 
@@ -151,7 +150,7 @@ comparison. That needs the models to be read again and a full review.
 
 1. The columns and the new index are added by the script that made the old one, and
    the deploy waits until the index can be read, as `migrate_typed_counters.sh` does
-   (`wait_index_read_write`; two of the scripts have no such wait yet). No running
+   (`wait_index_read_write`; one of the scripts has no such wait yet). No running
    code reads it. From here on both indexes are written.
 2. The readers move to the new index. A test on the emulator holds the old and the
    new statement to the same rows in the same order, with equal times, empty times

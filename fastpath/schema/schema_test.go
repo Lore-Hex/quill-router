@@ -315,9 +315,9 @@ func TestGatewayAuthorizationIsProductions(t *testing.T) {
 // TestGenerationIsProductions holds fastpath.sql's tr_generation and its index
 // by end to what scripts/deploy/migrate_generation_records.sh makes (without
 // the row deletion policy), up to whitespace, checks that every column the
-// script adds to tr_generation is in fastpath.sql's table, checks no other
-// deploy script adds a column to it, and checks the script waits until the
-// index is read-write.
+// script adds to tr_generation is in fastpath.sql's table, and checks no other
+// deploy script adds a column to it. tests/test_migrate_generation_records.py
+// runs the script.
 func TestGenerationIsProductions(t *testing.T) {
 	const scriptName = "migrate_generation_records.sh"
 	script := deployScript(t, scriptName)
@@ -338,7 +338,7 @@ func TestGenerationIsProductions(t *testing.T) {
 	}
 	for _, m := range added {
 		col := string(m[1]) + " " + words(string(m[2]))
-		if !strings.Contains(ours, col) {
+		if !strings.Contains(ours, " "+col+",") {
 			t.Errorf("production adds %q to tr_generation, and fastpath.sql lacks it", col)
 		}
 	}
@@ -365,9 +365,6 @@ func TestGenerationIsProductions(t *testing.T) {
 	wantIndex := words(string(madeIndex[0][1]))
 	if got := ourStatement(t, "CREATE INDEX tr_generation_by_end "); got != wantIndex {
 		t.Errorf("fastpath.sql's tr_generation_by_end:\n%s\nproduction's:\n%s", got, wantIndex)
-	}
-	if wait := []byte("\n  wait_index_read_write tr_generation_by_end\n"); bytes.Count(script, wait) != 1 {
-		t.Errorf("the script does not wait once for tr_generation_by_end, after making it or finding it")
 	}
 }
 

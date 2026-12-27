@@ -2,20 +2,12 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import re
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from clickhouse.verify_spanner_delivery import (
-    END_SHARDS,
-    SpannerGenerationSource,
-    verify_delivery,
-)
-from tests.conformance.spanner_ddl import DDL
-from trusted_router.storage_gcp_generation_records import generation_record_body
+from clickhouse.verify_spanner_delivery import verify_delivery
 from trusted_router.storage_gcp_operational_analytics_outbox import activity_payload
 from trusted_router.storage_models import Generation
 from trusted_router.types import UsageType
@@ -323,89 +315,3 @@ def test_the_projection_migration_leaves_lightweight_deletes_refused(variant: st
     sql = "\n".join(line for line in migration.splitlines() if not line.lstrip().startswith("--"))
     assert "lightweight_mutation_projection_mode" not in sql
     assert "ALTER TABLE ... DELETE" in migration
-
-
-def test_the_readers_shards_are_those_of_the_column() -> None:
-    pattern = (
-        r"end_shard\s+INT64\s+AS\s*\(\s*"
-        r"MOD\(\s*MOD\(\s*FARM_FINGERPRINT\(generation_id\),\s*(\d+)\s*\)\s*"
-        r"\+\s*(\d+),\s*(\d+)\s*\)\s*\)"
-    )
-    root = Path(__file__).resolve().parents[1]
-
-    (table_ddl,) = [stmt for stmt in DDL if stmt.startswith("CREATE TABLE tr_generation ")]
-    ddl_match = re.search(pattern, table_ddl)
-    assert ddl_match is not None
-    assert {int(value) for value in ddl_match.groups()} == {END_SHARDS}
-
-    fastpath_sql = (root / "fastpath/schema/fastpath.sql").read_text(encoding="utf-8")
-    fastpath_match = re.search(pattern, fastpath_sql)
-    assert fastpath_match is not None
-    assert {int(value) for value in fastpath_match.groups()} == {END_SHARDS}
-
-    migration_sh = (root / "scripts/deploy/migrate_generation_records.sh").read_text(encoding="utf-8")
-    migration_matches = re.findall(pattern, migration_sh)
-    assert len(migration_matches) == 2
-    for groups in migration_matches:
-        assert {int(value) for value in groups} == {END_SHARDS}
-
-
-def test_spanner_generation_source_reads_each_shard_once_via_new_index() -> None:
-    recorded: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
-    first = _generation("gen-a")
-    second = _generation("gen-b")
-
-    class _FakeSnapshot:
-        def execute_sql(
-            self,
-            sql: str,
-            *,
-            params: dict[str, Any],
-            param_types: dict[str, Any],
-        ) -> list[tuple[str]]:
-            recorded.append((sql, params, param_types))
-            return [(generation_record_body(first),), (generation_record_body(second),)]
-
-    class _FakeDatabase:
-        @contextmanager
-        def snapshot(self) -> Any:
-            yield _FakeSnapshot()
-
-    start = dt.datetime(2025, 1, 15, 10, 0, tzinfo=dt.UTC)
-    end = dt.datetime(2025, 1, 15, 11, 0, tzinfo=dt.UTC)
-    source = SpannerGenerationSource.from_database(_FakeDatabase())
-
-    got = source.fetch(start=start, end=end, limit=25)
-
-    assert [item.id for item in got] == ["gen-a", "gen-b"]
-    assert len(recorded) == 1
-    sql, params, types = recorded[0]
-    assert params == {"start": start, "end": end, "limit": 25}
-    assert types == {
-        "start": source._pt.TIMESTAMP,
-        "end": source._pt.TIMESTAMP,
-        "limit": source._pt.INT64,
-    }
-    assert "tr_generation_by_terminal_at" not in sql
-
-    # Parse the union arms inside WITH shards AS (...).
-    shards_cte = re.search(r"WITH\s+shards\s+AS\s*\((.*)\),\s*recent\s+AS\s*\(", sql, re.S)
-    assert shards_cte is not None
-    arms = shards_cte.group(1).split(" UNION ALL ")
-    assert len(arms) == END_SHARDS
-
-    seen_shards: list[int] = []
-    for arm in arms:
-        assert "tr_generation@{FORCE_INDEX=tr_generation_by_end}" in arm
-        assert "terminal_at >= @start AND terminal_at < @end" in arm
-        assert "ORDER BY terminal_at DESC, generation_id LIMIT @limit" in arm
-        match = re.search(r"\bend_shard\s*=\s*(\d+)\b", arm)
-        assert match is not None, arm
-        seen_shards.append(int(match.group(1)))
-    assert len(seen_shards) == END_SHARDS
-    assert sorted(seen_shards) == list(range(END_SHARDS))
-
-    # Outer merge limits across all shards, then reads payloads by primary key.
-    tail = sql[shards_cte.end():]
-    assert "SELECT generation_id, terminal_at FROM shards ORDER BY terminal_at DESC, generation_id LIMIT @limit" in tail
-    assert "SELECT g.payload FROM recent JOIN@{JOIN_METHOD=APPLY_JOIN, FORCE_JOIN_ORDER=TRUE} tr_generation AS g ON g.generation_id = recent.generation_id ORDER BY recent.terminal_at DESC, recent.generation_id" in tail

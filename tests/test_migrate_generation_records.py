@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +17,13 @@ PROJECT = "test-project"
 INSTANCE = "test-instance"
 DATABASE = "test-database"
 
-EXPECTED_TABLE_DDL = (
+
+def _words(text: str) -> str:
+    """A statement's words, however it is laid out."""
+    return " ".join(re.findall(r"\w+|[^\w\s]", text))
+
+
+EXPECTED_TABLE_DDL = _words(
     "CREATE TABLE tr_generation ( "
     "generation_id STRING(128) NOT NULL, "
     "workspace_id STRING(64) NOT NULL, "
@@ -28,14 +35,14 @@ EXPECTED_TABLE_DDL = (
     ") PRIMARY KEY (generation_id), "
     "ROW DELETION POLICY (OLDER_THAN(terminal_at, INTERVAL 30 DAY))"
 )
-EXPECTED_COLUMN_DDL = (
+EXPECTED_COLUMN_DDL = _words(
     "ALTER TABLE tr_generation ADD COLUMN end_shard INT64 "
     "AS (MOD(MOD(FARM_FINGERPRINT(generation_id), 16) + 16, 16))"
 )
-EXPECTED_OLD_INDEX_DDL = (
+EXPECTED_OLD_INDEX_DDL = _words(
     "CREATE INDEX tr_generation_by_terminal_at ON tr_generation(terminal_at DESC) STORING (payload)"
 )
-EXPECTED_END_INDEX_DDL = (
+EXPECTED_END_INDEX_DDL = _words(
     "CREATE INDEX tr_generation_by_end ON tr_generation(end_shard, terminal_at DESC)"
 )
 
@@ -102,25 +109,25 @@ if [ "$3" = "spanner" ] && [ "$4" = "databases" ] && [ "${5:-}" = "execute-sql" 
   [ "$seen_instance" -eq 1 ] && [ "$seen_sql" -eq 1 ] && [ "$seen_format" -eq 1 ] || refuse "missing execute-sql flags: $*"
   [ "$format" = "value(rows[0])" ] || refuse "unsupported format: $format"
 
-  norm="$(printf '%s' "$sql" | tr '\n\t' '  ' | sed 's/  */ /g; s/^ //; s/ $//')"
+  norm="$(printf '%s' "$sql" | tr '\n\t' '  ' | tr '[:lower:]' '[:upper:]' | sed 's/  */ /g; s/ *= */=/g; s/^ //; s/ $//')"
   case "$norm" in
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE table_name='tr_generation'")
+    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='TR_GENERATION'")
       [ "${FAKE_FAIL_QUERY:-}" != "table" ] || { printf 'ERROR: table query failed\n' >&2; exit 1; }
       if [ -e "$state/table" ]; then echo 1; else echo 0; fi
       ;;
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE table_name='tr_generation' AND column_name='end_shard'")
+    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='TR_GENERATION' AND COLUMN_NAME='END_SHARD'")
       [ "${FAKE_FAIL_QUERY:-}" != "column" ] || { printf 'ERROR: column query failed\n' >&2; exit 1; }
       if [ -e "$state/column" ]; then echo 1; else echo 0; fi
       ;;
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE index_name='tr_generation_by_terminal_at'")
+    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='TR_GENERATION_BY_TERMINAL_AT'")
       [ "${FAKE_FAIL_QUERY:-}" != "old_index" ] || { printf 'ERROR: old_index query failed\n' >&2; exit 1; }
       if [ -e "$state/old_index" ]; then echo 1; else echo 0; fi
       ;;
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE index_name='tr_generation_by_end'")
+    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='TR_GENERATION_BY_END'")
       [ "${FAKE_FAIL_QUERY:-}" != "end_index" ] || { printf 'ERROR: end_index query failed\n' >&2; exit 1; }
       if [ -e "$state/end_index" ]; then echo 1; else echo 0; fi
       ;;
-    "SELECT INDEX_STATE FROM INFORMATION_SCHEMA.INDEXES WHERE index_name='tr_generation_by_end'")
+    "SELECT INDEX_STATE FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='TR_GENERATION_BY_END'")
       if [ "${FAKE_FAIL_QUERY:-}" = "state" ]; then
         if [ -n "${FAKE_FAIL_STATE_STDOUT:-}" ]; then
           printf '%s\n' "$FAKE_FAIL_STATE_STDOUT"
@@ -136,14 +143,12 @@ if [ "$3" = "spanner" ] && [ "$4" = "databases" ] && [ "${5:-}" = "execute-sql" 
       if [ ! -e "$state/end_index" ]; then
         exit 0
       fi
-      if [ -e "$state/write_only_polls" ]; then
-        rem="$(cat "$state/write_only_polls")"
-        if [ "$rem" = "always" ]; then
-          printf 'WRITE_ONLY\n'
-          exit 0
-        elif [ "$rem" -gt 0 ]; then
-          printf '%s\n' "$((rem - 1))" > "$state/write_only_polls"
-          printf 'WRITE_ONLY\n'
+      if [ -e "$state/not_ready_polls" ]; then
+        rem="$(cat "$state/not_ready_polls")"
+        if [ "$rem" = "always" ] || [ "$rem" -gt 0 ]; then
+          [ "$rem" = "always" ] || printf '%s\n' "$((rem - 1))" > "$state/not_ready_polls"
+          # A read of no row prints nothing and succeeds.
+          [ -z "${FAKE_NOT_READY:-}" ] || printf '%s\n' "$FAKE_NOT_READY"
           exit 0
         fi
       fi
@@ -210,7 +215,7 @@ if [ "$3" = "spanner" ] && [ "$4" = "databases" ] && [ "${5:-}" = "ddl" ] && [ "
       [ ! -e "$state/end_index" ] || refuse "tr_generation_by_end already exists"
       : > "$state/end_index"
       if [ -n "${FAKE_BACKFILL_ON_CREATE:-}" ]; then
-        printf '%s\n' "$FAKE_BACKFILL_ON_CREATE" > "$state/write_only_polls"
+        printf '%s\n' "$FAKE_BACKFILL_ON_CREATE" > "$state/not_ready_polls"
       fi
       ;;
     *)
@@ -244,7 +249,7 @@ class MigrationRun:
         for argv in self.argvs:
             if len(argv) >= 6 and argv[2:6] == ["spanner", "databases", "ddl", "update"]:
                 raw = next(arg.removeprefix("--ddl=") for arg in argv if arg.startswith("--ddl="))
-                statements.append(" ".join(raw.split()))
+                statements.append(_words(raw))
         return statements
 
     @property
@@ -276,7 +281,8 @@ def _run_migration(
     *,
     apply: bool = True,
     present: tuple[str, ...] = (),
-    write_only_polls: int | str | None = None,
+    not_ready: str = "WRITE_ONLY",
+    not_ready_polls: int | str | None = None,
     backfill_on_create: int | str | None = None,
     fail_query: str = "",
     fail_state_stdout: str = "",
@@ -299,8 +305,8 @@ def _run_migration(
         (state / log_name).unlink(missing_ok=True)
     for item in present:
         (state / item).touch()
-    if write_only_polls is not None:
-        (state / "write_only_polls").write_text(f"{write_only_polls}\n", encoding="utf-8")
+    if not_ready_polls is not None:
+        (state / "not_ready_polls").write_text(f"{not_ready_polls}\n", encoding="utf-8")
     if fail_state_once:
         (state / "fail_state_once").touch()
 
@@ -321,6 +327,7 @@ def _run_migration(
         "FAKE_FAIL_QUERY": fail_query,
         "FAKE_FAIL_STATE_STDOUT": fail_state_stdout,
         "FAKE_FAIL_DDL": fail_ddl,
+        "FAKE_NOT_READY": not_ready,
         "FAKE_BACKFILL_ON_CREATE": "" if backfill_on_create is None else str(backfill_on_create),
     }
     args = ["/bin/bash", str(SCRIPT), *(["--apply"] if apply else [])]
@@ -387,7 +394,6 @@ def test_nothing_there_creates_table_with_column_both_indexes_and_waits(tmp_path
     ]
     assert len(run.state_polls) == 1
     assert run.sleeps == []
-    assert "tr_generation_by_end is read-write" in run.stderr
     # Every recorded call carried the configured project and database.
     spanner_calls = [argv for argv in run.argvs if len(argv) > 2 and argv[2] == "spanner"]
     assert spanner_calls
@@ -429,33 +435,35 @@ def test_repeated_run_when_all_there_applies_nothing_and_still_checks_read_write
     assert second.ddl_statements == []
     assert len(second.state_polls) == 1
     assert second.sleeps == []
-    assert "tr_generation_by_end is read-write" in second.stderr
 
 
+# What Spanner says of an index that can not be read yet, and nothing at all, which is what a
+# read prints that finds no row.
+NOT_READY = ["", "PREPARE", "WRITE_ONLY", "WRITE_ONLY_CLEANUP", "WRITE_ONLY_VALIDATE_UNIQUE"]
+
+
+@pytest.mark.parametrize("not_ready", NOT_READY)
 @pytest.mark.parametrize("resumed", [False, True], ids=["first-run", "rerun-after-interrupt"])
-def test_waits_while_write_only_then_returns_when_read_write(tmp_path: Path, resumed: bool) -> None:
+def test_waits_until_the_index_can_be_read(tmp_path: Path, resumed: bool, not_ready: str) -> None:
+    there = ("table", "column", "old_index")
     if resumed:
-        run = _run_migration(
-            tmp_path,
-            apply=True,
-            present=("table", "column", "old_index", "end_index"),
-            write_only_polls=3,
-        )
-        assert run.ddl_statements == []
+        run = _run_migration(tmp_path, present=(*there, "end_index"), not_ready=not_ready, not_ready_polls=3)
     else:
-        run = _run_migration(
-            tmp_path,
-            apply=True,
-            present=("table", "column", "old_index"),
-            backfill_on_create=3,
-        )
-        assert run.ddl_statements == [EXPECTED_END_INDEX_DDL]
-
+        run = _run_migration(tmp_path, present=there, not_ready=not_ready, backfill_on_create=3)
     assert run.returncode == 0, run.stderr
+    assert run.ddl_statements == ([] if resumed else [EXPECTED_END_INDEX_DDL])
     assert len(run.state_polls) == 4
     assert run.sleeps == ["5", "5", "5"]
-    assert run.stderr.count("waiting for tr_generation_by_end backfill (state=WRITE_ONLY)") == 3
-    assert "tr_generation_by_end is read-write" in run.stderr
+
+
+@pytest.mark.parametrize("not_ready", ["", "WRITE_ONLY"], ids=["no-row", "write-only"])
+def test_an_index_that_is_never_ready_ends_the_deploy(tmp_path: Path, not_ready: str) -> None:
+    run = _run_migration(
+        tmp_path, present=("table", "column", "old_index", "end_index"), not_ready=not_ready, not_ready_polls="always")
+    assert run.returncode == 1, run.stderr
+    assert run.ddl_statements == []
+    assert len(run.state_polls) == 360
+    assert run.sleeps == ["5"] * 360
 
 
 @pytest.mark.parametrize("which", ["table", "column", "old_index", "end_index"])
@@ -489,9 +497,6 @@ def test_failed_index_state_read_is_never_read_write_and_hits_bound(tmp_path: Pa
     assert run.ddl_statements == []
     assert len(run.state_polls) == 360
     assert run.sleeps == ["5"] * 360
-    assert "tr_generation_by_end is read-write" not in run.stderr
-    assert "waiting for tr_generation_by_end backfill (state=unknown)" in run.stderr
-    assert "timed out waiting for tr_generation_by_end to become read-write" in run.stderr
 
 
 def test_transient_state_read_failure_retries_then_succeeds(tmp_path: Path) -> None:
@@ -504,8 +509,6 @@ def test_transient_state_read_failure_retries_then_succeeds(tmp_path: Path) -> N
     assert run.returncode == 0, run.stderr
     assert len(run.state_polls) == 2
     assert run.sleeps == ["5"]
-    assert "waiting for tr_generation_by_end backfill (state=unknown)" in run.stderr
-    assert "tr_generation_by_end is read-write" in run.stderr
 
 
 @pytest.mark.parametrize(
@@ -529,54 +532,22 @@ def test_failed_ddl_update_stops_immediately(
 
 
 @pytest.mark.parametrize(
-    ("present", "expected_snippets", "absent_snippets"),
+    ("present", "planned"),
     [
-        (
-            (),
-            [
-                "CREATE TABLE tr_generation (",
-                "end_shard INT64 AS (MOD(MOD(FARM_FINGERPRINT(generation_id), 16) + 16, 16))",
-                EXPECTED_OLD_INDEX_DDL,
-                EXPECTED_END_INDEX_DDL,
-                "would wait for tr_generation_by_end to become read-write",
-            ],
-            ["ALTER TABLE tr_generation ADD COLUMN"],
-        ),
-        (
-            ("table", "old_index"),
-            [
-                EXPECTED_COLUMN_DDL,
-                EXPECTED_END_INDEX_DDL,
-                "would wait for tr_generation_by_end to become read-write",
-            ],
-            ["CREATE TABLE tr_generation", EXPECTED_OLD_INDEX_DDL],
-        ),
-        (
-            ("table", "column", "old_index", "end_index"),
-            [
-                "tr_generation exists",
-                "tr_generation.end_shard exists",
-                "tr_generation_by_terminal_at exists",
-                "tr_generation_by_end exists",
-                "would wait for tr_generation_by_end to become read-write",
-            ],
-            ["dry-run DDL:"],
-        ),
+        ((), [EXPECTED_TABLE_DDL, EXPECTED_OLD_INDEX_DDL, EXPECTED_END_INDEX_DDL]),
+        (("table", "old_index"), [EXPECTED_COLUMN_DDL, EXPECTED_END_INDEX_DDL]),
+        (("table", "column", "old_index", "end_index"), []),
     ],
     ids=["nothing-there", "table-and-old-index", "all-there"],
 )
-def test_dry_run_without_apply_prints_plan_and_mutates_nothing(
-    tmp_path: Path,
-    present: tuple[str, ...],
-    expected_snippets: list[str],
-    absent_snippets: list[str],
+def test_dry_run_prints_the_statements_and_changes_nothing(
+    tmp_path: Path, present: tuple[str, ...], planned: list[str],
 ) -> None:
     run = _run_migration(tmp_path, apply=False, present=present)
     assert run.returncode == 0, run.stderr
     assert run.ddl_statements == []
     assert run.state_polls == []
     assert run.sleeps == []
-    for snippet in expected_snippets:
-        assert snippet in run.stderr
-    for snippet in absent_snippets:
-        assert snippet not in run.stderr
+    told = _words(run.stdout + run.stderr)
+    every = [EXPECTED_TABLE_DDL, EXPECTED_COLUMN_DDL, EXPECTED_OLD_INDEX_DDL, EXPECTED_END_INDEX_DDL]
+    assert [statement for statement in every if statement in told] == planned

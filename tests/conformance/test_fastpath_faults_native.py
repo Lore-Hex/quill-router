@@ -989,6 +989,13 @@ class Harness:
             rows = list(snap.execute_sql(sql, params=params, param_types=types))
         return [dict(zip(columns, row, strict=True)) for row in rows]
 
+    def end_shard(self, generation_id: str) -> int:
+        """Where tr_generation_by_end has a generation: one of 16 places, by its id."""
+        with self.database.snapshot() as snap:
+            [(shard,)] = snap.execute_sql(
+                "SELECT MOD(MOD(FARM_FINGERPRINT(@id), 16) + 16, 16)", params={"id": generation_id}, param_types={"id": pt.STRING})
+        return int(shard)
+
 @pytest.fixture(params=["spanner-emulator"])
 def harness(
     request: pytest.FixtureRequest,
@@ -1125,6 +1132,10 @@ def _normalize_row(
         elif col in {"lease_mark", "settle_origins"}:
             out[col] = "<MARK_ONLY>"
         elif col == "shard" and table in {"tr_operational_analytics_outbox", "tr_analytics_outbox", "tr_key_limit"}:
+            out[col] = "<SHARD>"
+        elif col == "end_shard" and table == "tr_generation":
+            # By the generation's own id, which the two rows do not share; held to it where the row is read.
+            assert val in range(16), row
             out[col] = "<SHARD>"
         elif col == "payload":
             out[col] = norm_payload(val)
@@ -1496,6 +1507,7 @@ def _collect_and_validate_settled_rows(
 
     assert gen_row["workspace_id"] == tenant.workspace_id, gen_row
     assert gen_row["key_hash"] == tenant.api_key.hash, gen_row
+    assert gen_row["end_shard"] == h.end_shard(gen_id), gen_row
     gen_payload = json.loads(gen_row["payload"])
     assert gen_payload["workspace_id"] == tenant.workspace_id, gen_payload
     assert gen_payload["key_hash"] == tenant.api_key.hash, gen_payload
