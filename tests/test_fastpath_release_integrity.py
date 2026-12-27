@@ -16,6 +16,7 @@ import itertools
 import re
 import shutil
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -616,6 +617,34 @@ def test_the_workflow_builds_outside_the_checkout_and_checks_each_binary() -> No
     assert "vcs.modified=false" in build and "vcs.revision=%s" in build
 
 
+# As go: it builds in the module, asks git whether the tree is changed as it is then, and says of
+# each binary, or of those below a folder, how it was built. What is no binary it refuses.
+_AS_GO = r'''
+import os, subprocess, sys
+from pathlib import Path
+
+commit, words = os.environ["COMMIT"], sys.argv[1:]
+if words[0] == "build":
+    if not Path("go.mod").is_file():
+        sys.exit("go: no go.mod here")
+    out = Path(words[words.index("-o") + 1])
+    changed = subprocess.run(["git", "-C", os.environ["CHECKOUT"], "status", "--porcelain"], capture_output=True, text=True, check=True).stdout
+    out.write_text(f"{out.name} of {commit}\n" + "modified\n" * bool(changed))
+elif words[:2] == ["version", "-m"] and words[2:]:
+    refused = False
+    for of in map(Path, words[2:]):
+        for file in sorted(one for one in of.rglob("*") if one.is_file()) if of.is_dir() else [of]:
+            if file.is_file() and f" of {commit}\n" in (text := file.read_text()):
+                print(f"{file}: go1.26.10\n\tbuild\tvcs.revision={commit}\n\tbuild\tvcs.modified={str('modified' in text).lower()}")
+            elif not of.is_dir():
+                print(f"{file}: no binary", file=sys.stderr)
+                refused = True
+    sys.exit(refused)
+else:
+    sys.exit(f"go: {words}")
+'''
+
+
 def test_the_build_steps_sums_are_the_same_for_the_same_files(tmp_path: Path) -> None:
     """A release that is made again is compared with what the bucket has byte
     for byte, SHA256SUMS too: it has each file once and no other, in the order
@@ -634,39 +663,15 @@ def test_the_build_steps_sums_are_the_same_for_the_same_files(tmp_path: Path) ->
         step, *(one.get("defaults", {}).get("run", {}) for one in (workflow["jobs"]["release"], workflow)))
         if "working-directory" in of] or ["."]
     env = _env(tmp_path, RUNNER_TEMP=str(runner), CHECKOUT=str(checkout), COMMIT=RELEASE,
+               PYTHON=sys.executable, AS_GO=str(tmp_path / "go.py"),
                GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
     for words in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "one"]):
         subprocess.run(["git", *words], cwd=checkout, env=env, check=True)  # noqa: S603, S607
 
-    # As go: it builds in the module, asks git whether the tree is changed as it is then, and says
-    # of each binary, or of those in a folder, how it was built. What is no binary it refuses.
-    stub = '''go() {
-        case "$1" in
-            build)
-                [ -f go.mod ] || return 2
-                while [ "$1" != "-o" ]; do shift; done
-                printf '%s of %s\\n' "${2##*/}" "$COMMIT" > "$RUNNER_TEMP/made"
-                [ -z "$(git -C "$CHECKOUT" status --porcelain)" ] || echo modified >> "$RUNNER_TEMP/made"
-                mv "$RUNNER_TEMP/made" "$2" ;;
-            version)
-                [ "$2" = -m ] && [ "$#" -gt 2 ] || return 2
-                shift 2
-                local IFS=$'\\n' of file modified failed=0
-                for of in "$@"; do
-                    for file in $(if [ -d "$of" ]; then grep -l " of $COMMIT\$" "$of"/*; else echo "$of"; fi); do
-                        grep -q " of $COMMIT\$" "$file" || { failed=1; continue; }
-                        modified=false; ! grep -q modified "$file" || modified=true
-                        printf '%s: go1.26.10\\n\\tbuild\\tvcs.revision=%s\\n\\tbuild\\tvcs.modified=%s\\n' "$file" "$COMMIT" "$modified"
-                    done
-                done
-                return "$failed" ;;
-            *) return 2 ;;
-        esac
-    }
-    '''
+    (tmp_path / "go.py").write_text(_AS_GO)
     ran = subprocess.run(  # noqa: S603 - bash on the repository's own workflow step
-        [_bash(), "-c", "set -eo pipefail\n" + stub + str(step["run"])], capture_output=True, text=True, cwd=checkout / where,
-        env=env, check=False)
+        [_bash(), "-c", 'set -eo pipefail\ngo() { "$PYTHON" "$AS_GO" "$@"; }\n' + str(step["run"])],
+        capture_output=True, text=True, cwd=checkout / where, env=env, check=False)
     assert ran.returncode == 0, ran.stdout + ran.stderr
     made = {path.name: path.read_bytes() for path in (runner / "release").iterdir()}
     assert made == {**files, "SHA256SUMS": _sums(files)}
