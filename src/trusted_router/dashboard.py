@@ -136,7 +136,7 @@ from trusted_router.fortanix_launch import (
     fortanix_launch_offer,
     launch_offer_facts,
 )
-from trusted_router.gateway_confidential_routes import listing_provider, local_peanut_endpoint
+from trusted_router.gateway_confidential_routes import listing_provider, local_gateway_endpoint
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
 from trusted_router.gift_catalog import gift_products
 from trusted_router.image_generation import IMAGE_JOB_COUNTS
@@ -181,11 +181,13 @@ from trusted_router.provider_contracts import (
     CONFIDENTIAL_AI_MODEL,
     DEEPSEEK_FLASH_1214,
     INPUT_ONLY_PROVIDER_MODELS,
+    LOCAL_GATEWAY_MODELS,
     MAPLE_UNCENSORED_1214_MODEL_ID,
     PEANUT_ID,
     PHALA_QWEN_EMBED,
     SPONSORED_PROVIDER_MODELS,
     TINFOIL_DECISIONS,
+    WALNUT_ID,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
 from trusted_router.provider_locations import (
@@ -3383,6 +3385,9 @@ def _model_page(
         if model.id == PEANUT_ID:
             first = "Low latency and high throughput for testing streaming clients."
             reach = "Peanut runs inside the TrustedRouter gateway, with no extra network hop."
+        elif model.id == WALNUT_ID:
+            first = "TinyBrainBot 53M in pure 4-bit Q4_0, for testing text chat and streaming."
+            reach = "Walnut runs inside the TrustedRouter gateway without a remote provider."
         if model.id in {"stepfun-ai/step-5-preview", "stepfun/step-5-preview"}:
             reach = (
                 f"{route['provider']} serves Step 5 Preview through TrustedRouter "
@@ -3485,9 +3490,9 @@ def _provider_hero(provider: Provider, credits_model_count: int) -> tuple[str, s
             f"{_HERO_STARTER}reaches every model in the catalog."
         )
     name = provider.name
-    if credits_model_count and _has_trusted_peanut(provider):
+    if credits_model_count and _trusted_local_models(provider):
         return HERO_FREE_TO_START, (
-            "Test streaming with Hixtube Peanut, a low-latency, high-throughput text model "
+            "Test streaming with Hixtube Peanut and Walnut, small text models "
             "running inside TrustedRouter's GCP gateway."
         )
     if credits_model_count >= 2:
@@ -6434,6 +6439,11 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             "Test streaming with Hixtube Peanut, a low-latency, high-throughput 15M text model "
             "running inside TrustedRouter's GCP gateway."
         )
+    if model.id == WALNUT_ID:
+        description = (
+            "Test chat and streaming with Hixtube Walnut, the 4-bit TinyBrainBot 53M text model "
+            "running inside TrustedRouter's attested GCP gateway."
+        )
     if model.id == FETCH_MODEL_ID:
         title = "DeepSeek Fetch API for Web Pages | Pricing and Examples"
         description = (
@@ -8129,7 +8139,7 @@ def _sells_only_decisions(model: Model | None) -> bool:
 
 
 def _model_publisher(model: Model) -> _ModelPublisher:
-    if model.id == PEANUT_ID:
+    if model.id in LOCAL_GATEWAY_MODELS:
         return _ModelPublisher(PROVIDERS["hixtube"].name, PROVIDERS["hixtube"])
     if model.id in TINFOIL_DECISIONS:
         # Tinfoil's alias for somebody else's published checkpoint.
@@ -8441,11 +8451,15 @@ def _endpoint_provider_views(
     )
 
 
-def _has_trusted_peanut(provider: Provider) -> bool:
+def _trusted_local_models(provider: Provider) -> tuple[str, ...]:
     # Local execution is not evidence about the remote provider's security.
-    return provider.slug == "hixtube" and any(
-        local_peanut_endpoint(ep) and endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_TRUSTED)
-        for ep in endpoints_for_model(PEANUT_ID)
+    if provider.slug != "hixtube":
+        return ()
+    return tuple(
+        model_id for model_id in LOCAL_GATEWAY_MODELS if any(
+            local_gateway_endpoint(ep) and endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_TRUSTED)
+            for ep in endpoints_for_model(model_id)
+        )
     )
 
 
@@ -8538,7 +8552,7 @@ def _provider_detail_view(
     served_models: list[dict[str, object]],
 ) -> dict[str, object]:
     view = _provider_view(provider)
-    view["trusted_peanut"] = _has_trusted_peanut(provider)
+    view["trusted_local_models"] = _trusted_local_models(provider)
     view["served_model_count"] = len(served_models)
     view["credits_model_count"] = len(served_models)
     view["profile"] = PROVIDER_BRANDS.get(provider.slug)
@@ -8599,10 +8613,10 @@ def _provider_faq_items(
             "provider. Check the selected provider's verified confidential inference status "
             "and require provider.min_privacy=confidential for the full provider path."
         )
-    elif _has_trusted_peanut(provider):
+    elif _trusted_local_models(provider):
         e2ee_answer = (
-            "For Hixtube Peanut, TLS terminates in the same attested GCP gateway that runs the model. "
-            "No remote Hixtube server receives the text. This applies only to hixtube/peanut."
+            "For gateway-local Hixtube models, TLS terminates in the same attested GCP gateway that runs the model. "
+            "No remote Hixtube server receives the text."
         )
     elif verified_route_model == PHALA_QWEN_EMBED:
         e2ee_answer = (

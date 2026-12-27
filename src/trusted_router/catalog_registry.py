@@ -217,11 +217,11 @@ from trusted_router.pricing import (  # noqa: F401 - re-exported for back-compat
 )
 from trusted_router.provider_contracts import (
     GCP_NATIVE_SPEECH,
-    PEANUT_ENDPOINT,
+    LOCAL_GATEWAY_MODELS,
     PEANUT_ID,
-    PEANUT_NATIVE,
     PREPAID_PROVIDER_HOLD_REASONS,
     STEALTH_RED_DOLPHIN,
+    WALNUT_ID,
 )
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.request_capabilities import normalize_request_capabilities
@@ -1902,32 +1902,41 @@ for _model_id, _upstream_id in _VIDEO_UPSTREAM_IDS.items():
 
 # The weights are part of the measured GCP gateway, not the remote Hixtube
 # pilot. Never merge a discovered provider into this first-party ID.
-for _key in [key for key, ep in MODEL_ENDPOINTS.items() if ep.model_id == PEANUT_ID]:
+for _key in [key for key, ep in MODEL_ENDPOINTS.items() if ep.model_id in LOCAL_GATEWAY_MODELS]:
     del MODEL_ENDPOINTS[_key]
-MODELS[PEANUT_ID] = Model(
-    id=PEANUT_ID, name="Hixtube Peanut", provider="trustedrouter",
-    upstream_id=PEANUT_NATIVE, context_length=2048, max_completion_tokens=1024,
-    supported_parameters=("max_tokens",), prepaid_available=True, byok_available=False,
-    prompt_price_microdollars_per_million_tokens=_customer_price(0),
-    completion_price_microdollars_per_million_tokens=_customer_price(0),
-    published_prompt_price_microdollars_per_million_tokens=_customer_price(0),
-    published_completion_price_microdollars_per_million_tokens=_customer_price(0),
-    documentation=ModelDocumentation(
-        description=(
+for _local_id, (_native, _local_endpoint) in LOCAL_GATEWAY_MODELS.items():
+    _local_name, _description = {
+        PEANUT_ID: ("Hixtube Peanut", (
             "Hixtube Peanut is a low-latency, high-throughput 15M-parameter model for testing "
             "API clients and streaming. It runs inside the TrustedRouter GCP gateway, without "
             "a network call to another provider. It is not reliable for factual answers or instructions."
+        )),
+        WALNUT_ID: ("Hixtube Walnut", (
+            "Hixtube Walnut runs TinyBrainBot 53M Hybrid Instruct, a text model in pure 4-bit Q4_0, "
+            "inside the TrustedRouter GCP gateway. It is intended for testing chat clients and "
+            "streaming, not reliable factual answers or complex instructions."
+        )),
+    }[_local_id]
+    MODELS[_local_id] = Model(
+        id=_local_id, name=_local_name, provider="trustedrouter",
+        upstream_id=_native, context_length=2048, max_completion_tokens=1024,
+        supported_parameters=("max_tokens",), prepaid_available=True, byok_available=False,
+        prompt_price_microdollars_per_million_tokens=_customer_price(0),
+        completion_price_microdollars_per_million_tokens=_customer_price(0),
+        published_prompt_price_microdollars_per_million_tokens=_customer_price(0),
+        published_completion_price_microdollars_per_million_tokens=_customer_price(0),
+        documentation=ModelDocumentation(
+            description=_description,
+            input_format="Plain text chat messages. Input and output share 2,048 tokens.",
+            output_format="Text only, up to 1,024 tokens. No tools or structured output.",
+            example_input="Once upon a time",
+            example_output="There was a little house.",
         ),
-        input_format="Plain text chat messages. Input and output share 2,048 tokens.",
-        output_format="Text only, up to 1,024 tokens. No tools or structured output.",
-        example_input="Once upon a time",
-        example_output="There was a little house.",
-    ),
-)
-MODEL_ENDPOINTS[PEANUT_ENDPOINT] = replace(
-    _endpoint(MODELS[PEANUT_ID], usage_type="Credits"),
-    input_modalities=("text",), supported_parameters=("max_tokens",), max_completion_tokens=1024,
-)
+    )
+    MODEL_ENDPOINTS[_local_endpoint] = replace(
+        _endpoint(MODELS[_local_id], usage_type="Credits"),
+        input_modalities=("text",), supported_parameters=("max_tokens",), max_completion_tokens=1024,
+    )
 MODEL_ENDPOINTS = _apply_provider_manifest_expiry(MODEL_ENDPOINTS)
 # Operator holds block new admissions, not settlement of already-authorized
 # calls. Keep their last published tariffs outside every routable registry.

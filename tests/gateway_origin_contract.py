@@ -144,6 +144,7 @@ _GCP_ROUTES = {
     ("tinfoil", "tinfoil/decision-small"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
     ("trustedrouter", "hixtube/peanut"),
+    ("trustedrouter", "hixtube/walnut"),
     ("upstage", "upstage/solar-decide"),
     ("upstage", "upstage/solar-decide-flash"),
 }
