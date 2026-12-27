@@ -194,7 +194,7 @@ def _places_in(text: str) -> list[str]:
 def _table(heading: str) -> dict[str, dict[str, str]]:
     """A part's one table: what each row has under each column's name, by its first cell."""
     part = SECTION.split(heading, 1)[1].split("\n**", 1)[0]
-    head, under, *rows = [[cell.strip() for cell in line.strip().strip("|").split("|")]
+    head, under, *rows = [[" ".join(cell.split()) for cell in line.strip().strip("|").split("|")]
                           for line in part.splitlines() if line.startswith("|")]
     assert all(re.fullmatch(":?-+:?", cell) for cell in under) and all(len(row) == len(head) for row in (under, *rows))
     found = {row[0]: dict(zip(head[1:], row[1:], strict=True)) for row in rows}
@@ -468,7 +468,7 @@ def _ci_refuses(settings: dict[str, str]) -> list[str]:
 
 def test_the_table_of_the_stops_is_what_each_sets() -> None:
     """Cell by cell, for each is a rule. The text around the table is free, and
-    has no whole line, and no place of one but the images' without theirs."""
+    has no line of a look, whole or in part."""
     table = _table("**To stop**")
     assert {stop: (row["For a fault in"], row["Made by"]) for stop, row in table.items()} == {
         "images": ("the tickets of requests with an image", "this section"),
@@ -476,12 +476,12 @@ def test_the_table_of_the_stops_is_what_each_sets() -> None:
         "full": ("the marks, or what reads them", "this section"),
         "step 11's": ("the edge's answers to streams, with an image or without", '"To stop" in "Answering settles"'),
     }
-    shown = {IMAGES: "`['false']` or `[]`", ANSWERS: "`['false']`", PERCENT: "`['0']`", STREAMS_PERCENT: "`['0']`"}
+    shown = {IMAGES: "`['false']`, or `[]` with its line out", ANSWERS: "`['false']`", PERCENT: "`['0']`", STREAMS_PERCENT: "`['0']`"}
     assert {stop: {name: row[f"`{name}`"] for name in shown} for stop, row in table.items()} == {
         stop: {name: shown[name] if name in values else "as it was" for name in shown} for stop, values in STOPS.items()}
     prose = SECTION.split("**To stop**", 1)[1].split("**The releases do not go back.**", 1)[0]
     prose = "\n".join(line for line in prose.splitlines() if not line.startswith("|"))
-    assert not _lines_in(prose) and set(_places_in(prose)) <= {"[]"}
+    assert not _lines_in(prose) and not _places_in(prose)
 
 
 @pytest.mark.parametrize("before", [
@@ -496,12 +496,12 @@ def test_a_stop_ends_as_its_table_has_it_whatever_was_stopped_before(
     """Its values are put on routers that have the rest on, or some of it off
     already. A router starts with them, CI takes them, the edge is told of what is
     left alone, and the look shows the table's values in their places and the
-    other places as they were."""
+    other places as they were. Images are off as "false", or without their line."""
     was = {**LIVE, **ALL_ON, **before}
-    _start_settings(monkeypatch, **was)
     now = {**was, **STOPS[stop]}
-    if line_out and now[IMAGES] == "false":
-        del now[IMAGES]
+    if line_out:
+        was, now = ({name: value for name, value in one.items() if (name, value) != (IMAGES, "false")} for one in (was, now))
+    _start_settings(monkeypatch, **was)
     published = _published(_start_settings(monkeypatch, **now))
     assert not _ci_refuses(was) and not _ci_refuses(now)
     assert published == {member: value for member, value, on in (
@@ -516,7 +516,7 @@ def test_a_stop_ends_as_its_table_has_it_whatever_was_stopped_before(
         said = _places_in(row.get(f"`{name}`", ""))
         if name in STOPS[stop]:
             assert str(shown) in said, name
-        elif not (name == IMAGES and line_out and shown_was == ["false"]):
+        else:
             assert not said and shown == shown_was, name
     percent = NAMED.index(PERCENT)
     assert drain[percent] == router[percent] and [*drain[:percent], *drain[percent + 1:]] == [*drain_was[:percent], *drain_was[percent + 1:]]

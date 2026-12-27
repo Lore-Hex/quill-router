@@ -4997,8 +4997,10 @@ design):
    `scripts/deploy/rollout.sh` once every workspace is marked so (it is absent
    there today and defaults to `false`): a chat or responses request with an image
    can get a ticket, marked or not, as one without an image can. What keeps a ticket
-   from that one, a replay, say, keeps it from this one too. A ticket lets a settle
-   come as `async-v1`, and most then do. One that does goes the way of any other of its
+   from that one, a replay, say, keeps it from this one too. A ticket that
+   says the request is eligible lets its settle come as `async-v1`, and most then do;
+   one that says it is not (the settle drain's health was unknown at admission, say)
+   does not. A settle that comes so goes the way of any other of its
    kind: a marked stream's is answered by the edge at once, as step 11 has it, that of a
    marked request that does not stream is compared, and that of an unmarked one (its
    workspace has no lease, say) is Python's to write, in more commits than on the older
@@ -5177,9 +5179,9 @@ table has:
 
 | Stop | For a fault in | Made by | `TR_FASTPATH_EDGE_SETTLE_PERCENT` | `TR_FASTPATH_NOT_STREAMING_PERCENT` | `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` | `TR_ASYNC_SETTLE_IMAGE_INPUT` |
 |---|---|---|---|---|---|---|
-| images | the tickets of requests with an image | this section | as it was | as it was | as it was | `['false']` or `[]` |
+| images | the tickets of requests with an image | this section | as it was | as it was | as it was | `['false']`, or `[]` with its line out |
 | answers | the edge's answers to requests that do not stream | this section | as it was | as it was | `['false']` | as it was |
-| full | the marks, or what reads them | this section | as it was | `['0']` | `['false']` | `['false']` or `[]` |
+| full | the marks, or what reads them | this section | as it was | `['0']` | `['false']` | `['false']`, or `[]` with its line out |
 | step 11's | the edge's answers to streams, with an image or without | "To stop" in "Answering settles" | `['0']` | as it was | `['false']` | as it was |
 
 The other places of a line are as they were before the stop too, whatever was stopped
@@ -5187,8 +5189,8 @@ earlier. The settle drain's line has the routers' `TR_FASTPATH_NOT_STREAMING_PER
 and is otherwise as it was.
 
 In a stop of this section each setting goes to its value in the file that 1 to 3 at the
-top name for it, the answers' also where `tests/test_fastpath_lists.py` has it. The images' `[]`
-is their line taken out of `ENV_VARS`. No deploy may have images on with the marks off
+top name for it, the answers' also where `tests/test_fastpath_lists.py` has it. With its
+line out: taken out of `ENV_VARS`. No deploy may have images on with the marks off
 (section 5 of the design), and CI refuses one: if a full stop has to be more than one
 deploy, images go off first.
 
