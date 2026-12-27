@@ -1716,8 +1716,7 @@
       "input_token_price_per_m": 2200000,
       "output_token_price_per_m": 11000000,
       "cached_input_token_price_per_m": 110000,
-      "routable": true,
-      "canary_failures": 1
+      "routable": true
     },
     {
       "display_name": "gpt-6.1-terra",
@@ -1826,7 +1825,7 @@
   ],
   "source": "https://bedrock-mantle.us-east-1.api.aws/v1/models",
   "pricing_source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json",
-  "generated_at": "2026-12-27T15:47:50Z",
+  "generated_at": "2026-12-27T16:46:45Z",
   "price_scale": "microdollars_per_million",
   "model_count": 69
 }
