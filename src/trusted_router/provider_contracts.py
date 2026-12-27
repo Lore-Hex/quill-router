@@ -418,6 +418,7 @@ SUBQ_MODELS = {
 RIVER_MODELS = {
     "GLM-5.3": "z-ai/glm-5.3",
     "zai-org/GLM-5.3-Flash": "z-ai/glm-5.3-flash",
+    "zai-org/GLM-5.4": "z-ai/glm-5.4",
     "Qwen/Qwen3.8-27B-FP8": "qwen/qwen3.8-27b",
     "Qwen/Qwen4-35B-A3B-FP8": "qwen/qwen4-35b-a3b",
     "deepseek-ai/DeepSeek-V4.1-Flash": "deepseek/deepseek-v4.1-flash",
