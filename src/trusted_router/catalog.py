@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
@@ -91,6 +91,7 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     ORCHESTRATION_PRIMITIVE_BY_MODEL_ID,
     ORCHESTRATION_PRIMITIVE_MODEL_IDS,
     ORCHESTRATION_PRIMITIVE_NAMES,
+    ORCHESTRATION_PRIMITIVE_REQUIRED_CONFIGURATION,
     ORCHESTRATION_ROLLING_ALIAS_MODEL_IDS,
     PARASAIL_LIBERTY_2_0_MODEL_ID,
     PLATO_1_0_MODEL_ID,
@@ -184,7 +185,6 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
 )
 from trusted_router.catalog_energy import (
     GREEN_MODEL_ID,
-    provider_has_renewable_inference,
     renewable_provider_slugs,
 )
 from trusted_router.catalog_ingest import (  # noqa: F401 - used by import-time build below
@@ -531,56 +531,50 @@ def default_endpoint_for_model(model: Model) -> ModelEndpoint | None:
     return endpoints[0]
 
 
-def _meta_price_range(
-    model_id: str,
-    attr: str,
-) -> tuple[int, int]:
-    """Return (min, max) of the requested price attribute across the
-    Auto model's candidate set. Auto itself has no intrinsic price —
-    the request lands on whatever model the router picks — so we
-    surface the range so /v1/models doesn't show a misleading $0."""
-    candidates = meta_candidate_models(model_id)
-    if model_id == TRUSTED_MODEL_ID:
-        values = [
-            getattr(endpoint, attr)
-            for candidate in candidates
-            for endpoint in endpoints_for_model(candidate.id)
-            if endpoint.usage_type == "Credits"
-            and endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_TRUSTED)
-        ]
-        return (min(values), max(values)) if values else (0, 0)
+def meta_price_offers(model_id: str) -> list[Model | ModelEndpoint]:
+    """Everything a request naming this meta model can be billed at.
+
+    A routing pool: the routes its own filters keep, so that a host the pool
+    refuses cannot set its price. A composition: the models it calls."""
     if model_id == POLYPHEMUS_MODEL_ID:
         # Generation is separate from the selector's prompt-token charge.
-        # Publish its price envelope, with the selector rate exposed below.
-        values = [
-            getattr(endpoint, attr)
+        return [
+            endpoint
             for candidate in MODELS.values()
             if candidate.id not in META_MODEL_IDS and offers_chat(candidate)
             for endpoint in endpoints_for_model(candidate.id)
-            if endpoint.usage_type == "Credits" and getattr(endpoint, attr, 0) > 0
-        ]
-        return (min(values), max(values)) if values else (0, 0)
-    if model_id in {CHEAP_MODEL_ID, GREEN_MODEL_ID}:
-        values = [
-            getattr(endpoint, attr)
-            for candidate in candidates
-            for endpoint in endpoints_for_model(candidate.id)
             if endpoint.usage_type == "Credits"
-            and (model_id != GREEN_MODEL_ID or provider_has_renewable_inference(PROVIDERS[endpoint.provider]))
-            and getattr(endpoint, attr, 0) > 0
         ]
-        return (min(values), max(values)) if values else (0, 0)
-    values = [getattr(c, attr) for c in billed_member_models(model_id) if getattr(c, attr, 0) > 0]
-    if not values:
-        return (0, 0)
-    return (min(values), max(values))
+    if orchestration_role(model_id) == "routing_pool":
+        return list(routing_pool_endpoints(model_id))
+    return list(billed_member_models(model_id))
+
+
+def routing_pool_endpoints(model_id: str) -> list[ModelEndpoint]:
+    """The routes a pool's own filters keep, at their standard prices; routing
+    itself gives the price of the hour."""
+    from trusted_router.routing import routing_pool_routes
+
+    return [
+        MODEL_ENDPOINTS.get(endpoint.id, endpoint)
+        for _model, endpoint in routing_pool_routes(model_id)
+    ]
+
+
+def meta_price_range(offers: Iterable[Model | ModelEndpoint], attr: str) -> tuple[int, int]:
+    """The lowest and the highest price above zero, or (0, 0). Without it a
+    meta model, which has no price of its own, would read as free."""
+    prices = [price for offer in offers if (price := getattr(offer, attr)) > 0]
+    return (min(prices), max(prices)) if prices else (0, 0)
 
 
 # Orchestration primitives with no fixed members: the caller must choose the
-# panel (analysis_models or a preset), judge and final models, any of which
-# may be any catalog model. No sound bound exists, so they publish
-# OpenRouter's variable-price sentinel instead of a misleading $0.
-VARIABLE_PRICE_META_MODEL_IDS = frozenset({SYNTH_MODEL_ID, SYNTH_CODE_MODEL_ID})
+# panel (analysis_models or a preset), workers, controller, judge or final
+# models, any of which may be any catalog model. No sound bound exists, so they
+# publish OpenRouter's variable-price sentinel instead of a misleading $0.
+VARIABLE_PRICE_META_MODEL_IDS = frozenset(
+    model_id for model_id, required in ORCHESTRATION_PRIMITIVE_REQUIRED_CONFIGURATION.items() if required
+)
 VARIABLE_PRICE = "-1"
 # The same sentinel in microdollars per million tokens, so the microdollar
 # fields still convert exactly to the decimal strings beside them.
@@ -994,17 +988,18 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         pub_prompt_max = pub_prompt_min
         pub_completion_max = pub_completion_min
     elif is_meta and ((prompt_min == 0 and completion_min == 0) or model.id == POLYPHEMUS_MODEL_ID):
-        prompt_min, prompt_max = _meta_price_range(
-            model.id, "prompt_price_microdollars_per_million_tokens"
+        offers = meta_price_offers(model.id)
+        prompt_min, prompt_max = meta_price_range(
+            offers, "prompt_price_microdollars_per_million_tokens"
         )
-        completion_min, completion_max = _meta_price_range(
-            model.id, "completion_price_microdollars_per_million_tokens"
+        completion_min, completion_max = meta_price_range(
+            offers, "completion_price_microdollars_per_million_tokens"
         )
-        pub_prompt_min, pub_prompt_max = _meta_price_range(
-            model.id, "published_prompt_price_microdollars_per_million_tokens"
+        pub_prompt_min, pub_prompt_max = meta_price_range(
+            offers, "published_prompt_price_microdollars_per_million_tokens"
         )
-        pub_completion_min, pub_completion_max = _meta_price_range(
-            model.id, "published_completion_price_microdollars_per_million_tokens"
+        pub_completion_min, pub_completion_max = meta_price_range(
+            offers, "published_completion_price_microdollars_per_million_tokens"
         )
     if model.id == POLYPHEMUS_MODEL_ID:
         # Standard price previews need both stages. Actual selector and model

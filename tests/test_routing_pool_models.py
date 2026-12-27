@@ -30,6 +30,7 @@ from trusted_router.enclave_regions import ENCLAVE_REGIONS
 from trusted_router.routing import chat_route_endpoint_candidates
 from trusted_router.routing_candidates import (
     FAST_MODEL_ORDER,
+    auto_candidate_models,
     cheap_candidate_models,
     fast_candidate_models,
 )
@@ -179,8 +180,8 @@ def test_cheap_publishes_the_prices_of_its_dearest_and_cheapest_host() -> None:
     routes = [route for model in cheap_candidate_models() for route in _routes(model.id)]
     prices = [route.completion_price_microdollars_per_million_tokens for route in routes]
     lowest, highest = min(price for price in prices if price), max(prices)
-    assert catalog._meta_price_range(
-        CHEAP_MODEL_ID, attr="completion_price_microdollars_per_million_tokens"
+    assert catalog.meta_price_range(
+        catalog.meta_price_offers(CHEAP_MODEL_ID), "completion_price_microdollars_per_million_tokens"
     ) == (lowest, highest)
     shown = dashboard._model_view(MODELS[CHEAP_MODEL_ID])["completion_price"]
     assert shown == dashboard._price_values_range([lowest, highest])
@@ -237,6 +238,14 @@ def test_auto_routes_and_advertises_its_order(floor: str | None) -> None:
         )
     advertised = model_to_openrouter_shape(MODELS["trustedrouter/auto"])
     assert advertised["trustedrouter"]["auto_candidates"][:2] == expected
+
+
+@pytest.mark.catalog_as_built
+@pytest.mark.live_catalog
+def test_auto_spans_labs() -> None:
+    """The models on sale, not the configured list. Checked here and not only
+    against production, where a change showed only after its deploy."""
+    assert len({model.id.split("/")[0] for model in auto_candidate_models()}) >= 5
 
 
 AUTO_MAX_COMPLETION_MICRODOLLARS_PER_MILLION = 5_000_000

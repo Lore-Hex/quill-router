@@ -1,4 +1,5 @@
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=lm000 usage=llm000 charge=m observed=tpppfn0000ffffffffffff
+wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=lm001 usage=llm001 charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=lm00m usage=llm00m charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=lm00s usage=llm00s charge=m observed=tpppfn0000ffffffffffff
 wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f raw=lml00 usage=mlml00 charge=m observed=tpppfn0000ffffffffffff

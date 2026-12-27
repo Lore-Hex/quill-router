@@ -982,9 +982,14 @@ def _components(
             if _parse_time(sample.created_at) >= five_minute_cutoff
         ]
         status = _aggregate_status([sample.status for sample in current_samples])
-        if not current_samples and component_id == "image_generation":
-            status = _fresh_image_rollup_status(component_hour_rollups, now=now)
-        if not current_samples and component_samples:
+        if component_id == "image_generation":
+            if not current_samples:
+                status = _fresh_image_rollup_status(component_hour_rollups, now=now)
+            elif current_samples[0].status == "down":
+                # A check stores its last try only (media_rotation.py), so one
+                # sample is a confirmed failure.
+                status = "down"
+        elif not current_samples and component_samples:
             status = "unknown"
         latencies = [
             sample.latency_milliseconds
@@ -1081,7 +1086,10 @@ def _fresh_image_rollup_status(
     )
     if latest is None:
         return "unknown"
-    return _aggregate_status_counts(_rollup_status_counts(latest))
+    counts = _rollup_status_counts(latest)
+    if counts.get("down", 0) and not counts.get("up", 0):
+        return "down"
+    return _aggregate_status_counts(counts)
 
 
 def _latency_breakdown(samples: list[SyntheticProbeSample]) -> list[dict[str, Any]]:

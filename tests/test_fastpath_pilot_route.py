@@ -36,12 +36,13 @@ def _pilot(**overrides: Any) -> Settings:
     options: dict[str, Any] = {
         "environment": "test",
         "service_surface": "internal",
+        "serving_region": "us-central1",
         "fastpath_pilot_enabled": True,
         "fastpath_pilot_workspaces": WORKSPACE,
         "settle_outbox_enabled": True,
     }
     options.update(overrides)
-    return Settings(**options)
+    return Settings(_env_file=None, **options)
 
 
 def _seed() -> tuple[Any, Any, Any]:
@@ -121,9 +122,15 @@ def _settle_body(authorized: dict[str, Any], *, success: bool = True) -> Gateway
     )
 
 
-def test_a_request_in_the_cohort_is_held_under_a_lease_and_reserves_nothing(door: _Door) -> None:
+@pytest.mark.parametrize("cells", [
+    {}, {"fastpath_cells": "us-central1=10.128.0.0/20"},
+    {"fastpath_cells": "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20", "fastpath_pilot_regions": "us-central1,us-east4"},
+    {"fastpath_cells": "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20", "fastpath_pilot_regions": "us-central1,us-east4",
+     "serving_region": "us-east4", "primary_region": "us-central1"},
+], ids=["no list", "its own", "of two", "of two, not the primary one"])
+def test_a_request_in_the_cohort_is_held_under_a_lease_and_reserves_nothing(door: _Door, cells: dict[str, str]) -> None:
     store, database, key = _seed()
-    data = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    data = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot(**cells))["data"]
     authorization = store.get_gateway_authorization(data["authorization_id"])
     assert authorization is not None
     assert authorization.fastpath_envelope == "sealed-pilot"
@@ -219,10 +226,18 @@ def test_turning_the_pilot_off_keeps_replay_protection_for_leased_keys(door: _Do
         (_pilot(fastpath_pilot_enabled=False), {}, True),
         (_pilot(fastpath_pilot_workspaces="ws-other"), {}, True),
         (_pilot(fastpath_pilot_regions="europe-west4"), {}, True),
+        # Its edge admits, and its own cell is on trial.
+        (_pilot(fastpath_pilot_regions="us-central1,us-east4", fastpath_cells="us-east4=10.150.0.0/20"), {}, True),
+        # No region has both.
+        (_pilot(fastpath_pilot_regions="us-central1", fastpath_cells="us-east4=10.150.0.0/20"), {}, True),
+        # The primary region is on trial, and this control plane is another's.
+        (_pilot(serving_region="us-east4", primary_region="us-central1"), {}, True),
+        (_pilot(serving_region="us-east4", primary_region="us-central1",
+                fastpath_cells="us-central1=10.128.0.0/20,us-east4=10.150.0.0/20"), {}, True),
         (_pilot(), {"stream": True}, True),
         (_pilot(), {}, False),
     ],
-    ids=["disabled", "workspace", "region", "stream", "no_boot"],
+    ids=["disabled", "workspace", "region", "no_cell", "no_region", "not_primary", "not_primary_with_cells", "stream", "no_boot"],
 )
 def test_a_request_outside_the_cohort_reserves_as_today(
     door: _Door, settings: Settings, body_overrides: dict[str, Any], request_boot: bool,
