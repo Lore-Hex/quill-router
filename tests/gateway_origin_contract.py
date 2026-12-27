@@ -160,6 +160,7 @@ _GCP_ROUTES = {
     ("tencent", "tencent/wand-vega-image-2.0-flash"),
     ("tencent", "tencent/wand-vega-motion-1.0-lite"),
     ("tencent", "tencent/wand-vega-video-1.0-lite"),
+    ("tencent", "tencent/wand-vega-video-1.0-rtc"),
     ("tencent", "tencent/wand-vega-video-1.5-lite"),
     ("tencent", "tencent/wand-vega-video-1.8-flash"),
     ("tencent", "tencent/wand-vega-video-1.8-flash-hw"),

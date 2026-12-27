@@ -1416,12 +1416,11 @@ def _authorize_gateway_sync_impl(
     a thin wrapper; behavior is byte-identical to the prior inline handler."""
     require_internal_gateway(request, settings)
     video_allowed_providers = _video_allowed_providers_header(request, body.route_type, validate_catalog=False)
-    hub_video = tencent_media.VIDEO.get(body.model)
-    if body.video_resolution is not None and (
-        body.route_type != "videos" or (body.video_resolution not in {"480p", "720p", "1080p"}
-                                        and (hub_video is None or hub_video.resolution != body.video_resolution))
-    ):
-        raise api_error(400, "video_resolution requires route_type videos and 480p, 720p, or 1080p", ErrorType.BAD_REQUEST)
+    if body.video_resolution is not None:
+        hub_video = tencent_media.VIDEO.get(body.model) if body.route_type == "videos" else None
+        allowed = {hub_video.resolution} if hub_video else {"480p", "720p", "1080p"}
+        if body.route_type != "videos" or body.video_resolution not in allowed:
+            raise api_error(400, "video_resolution requires a supported video profile", ErrorType.BAD_REQUEST)
     # key_lookup_ms covers the single folded auth snapshot: key, workspace, the
     # workspace's BYOK range and the boot row (#1428).
     gateway_timing_phase("key_lookup_ms")

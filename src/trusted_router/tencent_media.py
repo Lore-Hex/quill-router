@@ -34,6 +34,7 @@ VIDEO = {
     "tencent/vidu-video-q3": Product("Vidu Q3", "540p", 65625, 3, source_image=True),
     "tencent/vidu-video-q4-preview": Product("Vidu Q4 Preview", "540p", 90000, 3, source_image=True),
     "tencent/wand-vega-video-1.0-lite": Product("WAND Vega 1.0 lite", "480p", 114250, 4),
+    "tencent/wand-vega-video-1.0-rtc": Product("WAND Vega 1.0 RTC", "480p", 125000, 4),
     "tencent/wand-vega-video-1.5-lite": Product("WAND Vega 1.5 lite", "480p", 112500, 4),
     "tencent/wand-vega-video-1.8-flash": Product("WAND Vega 1.8 flash", "480p", 112500, 4),
     "tencent/wand-vega-video-1.8-flash-hw": Product("WAND Vega 1.8 flash hw", "480p", 112500, 4),

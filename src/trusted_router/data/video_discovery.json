@@ -1,5 +1,5 @@
 {
-  "gateway_commit": "2465d301c94db62eac3866ca3f0ef3294cab9fd8",
+  "gateway_commit": "8af0b666977def17e1764f350e2c9b4226366e8e",
   "models": {
     "alibaba/wan-2.7": {
       "examples": {
@@ -3509,6 +3509,70 @@
           ]
         },
         "description": "WAND Vega 1.0 lite via Tencent TokenHub.",
+        "trustedrouter": {
+          "attested_gateway": true,
+          "audio_mode": "none",
+          "provider": "tencent",
+          "provider_e2ee": false,
+          "provider_routes": [
+            "tencent"
+          ],
+          "provider_temporarily_stores_generated_media": true,
+          "provider_zero_data_retention": false,
+          "stores_content": false
+        }
+      },
+      "parameters": {
+        "aspect_ratio": {
+          "default": "16:9",
+          "type": "string",
+          "values": [
+            "16:9"
+          ]
+        },
+        "duration": {
+          "default": 4,
+          "type": "integer",
+          "unit": "second",
+          "values": [
+            4
+          ]
+        },
+        "prompt": {
+          "max_characters": 512,
+          "required": true,
+          "type": "string"
+        },
+        "resolution": {
+          "default": "480p",
+          "type": "string",
+          "values": [
+            "480p"
+          ]
+        },
+        "size": {
+          "alternative_to": [
+            "resolution",
+            "aspect_ratio"
+          ],
+          "format": "WIDTHxHEIGHT",
+          "type": "string"
+        }
+      },
+      "seed_providers": []
+    },
+    "tencent/wand-vega-video-1.0-rtc": {
+      "examples": {},
+      "legacy": {
+        "architecture": {
+          "input_modalities": [
+            "text"
+          ],
+          "output_modalities": [
+            "video"
+          ]
+        },
+        "description": "WAND Vega 1.0 RTC via Tencent TokenHub.",
         "trustedrouter": {
           "attested_gateway": true,
           "audio_mode": "none",

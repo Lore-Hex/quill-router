@@ -1825,11 +1825,37 @@
       "input_token_price_per_m": 0,
       "output_token_price_per_m": 1600000,
       "routable": true
+    },
+    {
+      "display_name": "WAND Vega 1.0 RTC",
+      "title": "wand-vega-video-1.0-rtc",
+      "model_type": "video",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "video"
+      ],
+      "endpoints": [
+        "videos"
+      ],
+      "status": 1,
+      "id": "tencent/wand-vega-video-1.0-rtc",
+      "upstream_id": "wand-vega-video-1.0-rtc",
+      "routable": true,
+      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
+      "billing_unit": "output_tokens",
+      "max_output_tokens": 125000,
+      "output_token_price_per_m_by_resolution": {
+        "480p": 1600000
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 1600000
     }
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
   "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
-  "generated_at": "2026-12-27T14:39:23Z",
+  "generated_at": "2026-12-27T14:47:30Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 67
+  "model_count": 68
 }

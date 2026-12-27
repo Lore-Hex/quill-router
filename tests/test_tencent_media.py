@@ -29,6 +29,7 @@ UNITS = {
     "vidu-video-q3": 65_625,
     "vidu-video-q4-preview": 90_000,
     "wand-vega-video-1.0-lite": 114_250,
+    "wand-vega-video-1.0-rtc": 125_000,
     "wand-vega-video-1.5-lite": 112_500,
     "wand-vega-video-1.8-flash": 112_500,
     "wand-vega-video-1.8-flash-hw": 112_500,
