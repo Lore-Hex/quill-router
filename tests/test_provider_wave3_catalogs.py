@@ -385,36 +385,81 @@ def test_sail_requires_a_gateway_with_the_rotated_credential(monkeypatch: pytest
         ) == (region in rule.only)
 
 
-def test_sail_parser_uses_asap_not_discounted_completion_windows() -> None:
-    source = (FIXTURE_DIR / "sail-research.html").read_text(encoding="utf-8")
-    prices = sail_research._parse_pricing(source)
-    assert prices["deepseek/deepseek-v4-flash-0731"] == ModelPrice(
-        90_000,
-        180_000,
-        prompt_cached_micro_per_m=20_000,
-    )
+def _sail_tiers(asap: object, **others: object) -> dict[str, object]:
+    """A row's prices as Sail's list has them, a price for each service tier."""
+    cheap = {"input": 0.01, "cached_input": 0.001, "output": 0.02}
+    return {"asap": asap, "balanced": cheap, "flex": cheap, **others}
 
 
-def test_sail_new_models_discover_from_named_asap_prices_not_allowlist() -> None:
-    source = """
-    <table><tbody data-model="zai-org/GLM-5.3"><tr>
-    <td data-axis="Input" data-window="asap">$0.98</td>
-    <td data-axis="Cached" data-window="asap">$0.182</td>
-    <td data-axis="Output" data-window="asap">$3.08</td>
-    </tr><tr><td data-axis="Input" data-window="flex">$0.40</td></tr></tbody>
-    <tbody data-model="Qwen/Qwen3.6-35B-A3B"><tr>
-    <td data-axis="Input" data-window="flex">$0.05</td>
-    </tr></tbody></table>
-    """
-    assert sail_research._parse_pricing(source) == {
-        "z-ai/glm-5.3": ModelPrice(980_000, 3_080_000, prompt_cached_micro_per_m=182_000)
+def _sail_rates(prompt: object, cached: object, completion: object) -> dict[str, object]:
+    return {"input": prompt, "cached_input": cached, "output": completion}
+
+
+def _sail_fetch(monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]]) -> object:
+    monkeypatch.setenv("SAIL_RESEARCH_API_KEY", "test-secret")
+    asked = []
+
+    def fetch_json(url: str, **_kwargs: object) -> object:
+        asked.append(url)
+        return {"object": "list", "data": rows}
+
+    monkeypatch.setattr(_direct_openai, "fetch_json", fetch_json)
+    monkeypatch.setattr(_direct_openai, "models_requiring_canary", lambda *_args: set())
+    result = sail_research.fetch()
+    assert asked == ["https://api.sailresearch.com/v1/models"]
+    return result
+
+
+def test_sail_prices_are_its_lists_for_the_default_tier(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _sail_fetch(monkeypatch, [
+        {"id": "deepseek-ai/DeepSeek-V4-Flash-0731", "context_window": 163_840,
+         "pricing_usd_per_million_tokens": _sail_tiers(_sail_rates(0.09, 0.02, 0.18))},
+        # As text, and to a thousandth of a cent.
+        {"id": "zai-org/GLM-5.3", "pricing_usd_per_million_tokens": _sail_tiers(_sail_rates("0.98", "0.182", "3.08"))},
+        # No price of the default tier: its own discount is not an ordinary request's.
+        {"id": "Qwen/Qwen3.6-35B-A3B", "pricing_usd_per_million_tokens": {"flex": _sail_rates(0.05, 0.02, 0.40)}},
+        {"id": "google/gemma-4-12B-it", "pricing_usd_per_million_tokens": _sail_tiers(None)},
+        {"id": "moonshotai/Kimi-K3", "pricing_usd_per_million_tokens": None},
+        {"id": "moonshotai/Kimi-K2.6"},
+    ])
+    assert result.prices == {
+        "deepseek/deepseek-v4-flash-0731": ModelPrice(90_000, 180_000, prompt_cached_micro_per_m=20_000),
+        "z-ai/glm-5.3": ModelPrice(980_000, 3_080_000, prompt_cached_micro_per_m=182_000),
     }
+    assert sail_research.CATALOG.discovered_rows["deepseek/deepseek-v4-flash-0731"]["context_length"] == 163_840
+    assert result.fetched_url == "https://api.sailresearch.com/v1/models"
 
 
-def test_sail_conflicting_asap_prices_fail_closed() -> None:
-    source = (FIXTURE_DIR / "sail-research.html").read_text(encoding="utf-8")
-    with pytest.raises(RuntimeError, match="conflicting"):
-        sail_research._parse_pricing(source + source.replace(">0.09<", ">0.10<"))
+@pytest.mark.parametrize("prices", [
+    _sail_tiers(_sail_rates(0.09, 0.02, None)), _sail_tiers(_sail_rates("$0.09", 0.02, 0.18)),
+    _sail_tiers(_sail_rates(0.09, -0.02, 0.18)), _sail_tiers(_sail_rates(True, 0.02, 0.18)),
+    _sail_tiers(_sail_rates("NaN", 0.02, 0.18)), _sail_tiers({"input": 0.09, "output": 0.18}),
+    _sail_tiers(0.09), _sail_tiers([]), [_sail_rates(0.09, 0.02, 0.18)], 0.09, "",
+])
+def test_sail_malformed_prices_hold_the_whole_list(monkeypatch: pytest.MonkeyPatch, prices: object) -> None:
+    good = {"id": "zai-org/GLM-5.3", "pricing_usd_per_million_tokens": _sail_tiers(_sail_rates(0.98, 0.18, 3.08))}
+    with pytest.raises(RuntimeError, match="malformed .*deepseek-ai/DeepSeek-V4-Flash-0731"):
+        _sail_fetch(monkeypatch, [
+            good, {"id": "deepseek-ai/DeepSeek-V4-Flash-0731", "pricing_usd_per_million_tokens": prices}])
+
+
+def test_sail_conflicting_prices_hold_the_whole_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [{"id": native, "pricing_usd_per_million_tokens": _sail_tiers(_sail_rates(0.8, 0.16, rate))}
+            for native, rate in (("zai-org/GLM-5.2-FP8", 3), ("zai-org/GLM-5.2", 3.1))]
+    with pytest.raises(RuntimeError, match="conflicting prices for z-ai/glm-5.2"):
+        _sail_fetch(monkeypatch, rows)
+
+
+@pytest.mark.parametrize("prices", [
+    {}, {"pricing_usd_per_million_tokens": {}},
+    {"pricing_usd_per_million_tokens": {"default": _sail_rates(0.98, 0.18, 3.08)}},
+])
+def test_sail_list_without_prices_holds_what_was_published(
+    monkeypatch: pytest.MonkeyPatch, prices: dict[str, object],
+) -> None:
+    """The field left out, or the tier called something else: neither empties the list."""
+    with pytest.raises(RuntimeError, match="no asap price"):
+        _sail_fetch(monkeypatch, [{"id": "zai-org/GLM-5.3", **prices}])
 
 
 def test_mancer_parser_uses_live_token_credits_and_least_discounted_pack() -> None:
@@ -762,15 +807,6 @@ def test_price_parsers_survive_documented_model_retirement() -> None:
     """
     assert set(upstage._parse_pricing(upstage_source)) == {"upstage/solar-pro4"}
 
-    sail_source = """
-      <table><tbody data-model="zai-org/GLM-5.2-FP8"><tr>
-        <td data-axis="Input" data-window="asap">$0.80</td>
-        <td data-axis="Cached" data-window="asap">$0.16</td>
-        <td data-axis="Output" data-window="asap">$3.00</td>
-      </tr></tbody></table>
-    """
-    assert set(sail_research._parse_pricing(sail_source)) == {"z-ai/glm-5.2"}
-
     mancer_source = """
       <table>
         <thead><tr><th>Model</th><th>Context</th><th>Price (credits)</th></tr></thead>
@@ -1057,7 +1093,6 @@ def test_wave3_pricing_fixtures_are_captured_from_first_party_sources() -> None:
     expected_sources = {
         "upstage.html": "https://www.upstage.ai/pricing/api",
         "reka.md": "https://docs.reka.ai/pricing.md",
-        "sail-research.html": "https://docs.sailresearch.com/pricing",
         "mancer.html": "https://mancer.tech/models",
     }
     for filename, source_url in expected_sources.items():
