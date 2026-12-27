@@ -745,49 +745,51 @@ func (f *peersFixture) withTopics(t *testing.T) (settle, records *lostTopic) {
 // TestAFrontDoorWithdrawsWhileATopicIsLost: either of its topics, or its owners
 // too. Its row says so and it takes no new request, until it has all of them.
 func TestAFrontDoorWithdrawsWhileATopicIsLost(t *testing.T) {
-	ctx := context.Background()
-	f := newPeers(t)
-	settle, records := f.withTopics(t)
-	_, sealed := envelope(t)
-	f.owners.admitted[pick("r", 1)] = OwnerAdmitted{Status: Admitted, Envelope: sealed}
-	var row []string
-	check := func(when string, withdrawn bool) {
-		t.Helper()
-		f.door.write(ctx)
-		status, state := Admitted, store.Serving
-		if withdrawn {
-			status, state = Busy, store.Withdrawn
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := newPeers(t)
+		settle, records := f.withTopics(t)
+		_, sealed := envelope(t)
+		f.owners.admitted[pick("r", 1)] = OwnerAdmitted{Status: Admitted, Envelope: sealed}
+		var row []string
+		check := func(when string, withdrawn bool) {
+			t.Helper()
+			f.door.write(ctx)
+			status, state := Admitted, store.Serving
+			if withdrawn {
+				status, state = Busy, store.Withdrawn
+			}
+			if n := len(row); n == 0 && withdrawn || n > 0 && row[n-1] != state {
+				row = append(row, state)
+			}
+			got := f.door.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 1, Boot: []byte("b")})
+			if f.door.Withdrawn() != withdrawn || got.Status != status || !slices.Equal(f.node.written(), row) {
+				t.Errorf("%s: withdrawn %v, an authorize %s, the row %q; want %v, %s, %q", when, f.door.Withdrawn(), got.Status,
+					f.node.written(), withdrawn, status, row)
+			}
 		}
-		if n := len(row); n == 0 && withdrawn || n > 0 && row[n-1] != state {
-			row = append(row, state)
-		}
-		got := f.door.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 1, Boot: []byte("b")})
-		if f.door.Withdrawn() != withdrawn || got.Status != status || !slices.Equal(f.node.written(), row) {
-			t.Errorf("%s: withdrawn %v, an authorize %s, the row %q; want %v, %s, %q", when, f.door.Withdrawn(), got.Status,
-				f.node.written(), withdrawn, status, row)
-		}
-	}
-	check("both topics take records", false)
-	settle.set(errTopic)
-	check("the settle log lost", true)
-	records.set(errTopic)
-	check("both lost", true)
-	settle.set(nil)
-	check("the records lost", true)
-	records.set(nil)
-	check("both back", false)
-	// Two owners that only a peer reaches, and a topic: it serves with neither.
-	f.door.unreachedHere("node-b")
-	f.door.unreachedHere("node-c")
-	settle.set(errTopic)
-	check("owners and a topic lost", true)
-	settle.set(nil)
-	check("the topic back, the owners not", true)
-	settle.set(errTopic)
-	f.door.probe(ctx)
-	check("the owners back, the topic not", true)
-	settle.set(nil)
-	check("both back", false)
+		check("both topics take records", false)
+		settle.set(errTopic)
+		check("the settle log lost", true)
+		records.set(errTopic)
+		check("both lost", true)
+		settle.set(nil)
+		check("the records lost", true)
+		records.set(nil)
+		check("both back", false)
+		// Two owners that only a peer reaches, and a topic: it serves with neither.
+		f.door.unreachedHere("node-b")
+		f.door.unreachedHere("node-c")
+		settle.set(errTopic)
+		check("owners and a topic lost", true)
+		settle.set(nil)
+		check("the topic back, the owners not", true)
+		settle.set(errTopic)
+		f.door.probe(ctx)
+		check("the owners back, the topic not", true)
+		settle.set(nil)
+		check("both back", false)
+	})
 }
 
 // TestRunFollowsATopicAtOnce: the row says that the node withdrew, and that it

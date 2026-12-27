@@ -52,6 +52,7 @@ from trusted_router.provider_manifest_policy import (
 )
 from trusted_router.routes.internal import gateway
 from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
     endpoint_pricing_document,
@@ -332,12 +333,16 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
     # read. Only a recorded endpoint, or a sole authorized one, is settled.
     stored = STORE.get_gateway_authorization(aid)
     assert stored is not None
-    for recorded, candidates, settles in (
-        (other, [endpoint_id, other], False), (endpoint_id, [endpoint_id, other], True),
-        (None, [endpoint_id, other], False), (None, [endpoint_id], True), (other, [endpoint_id], False),
+    # A request that does not stream has none, so its settle has only the name to go by.
+    streams, whole = "ok", NOT_STREAMING_SNAPSHOT_REASON
+    for reason, recorded, candidates, settles in (
+        (streams, other, [endpoint_id, other], False), (streams, endpoint_id, [endpoint_id, other], True),
+        (streams, None, [endpoint_id, other], False), (streams, None, [endpoint_id], True),
+        (streams, other, [endpoint_id], False),
+        (whole, None, [endpoint_id, other], True), (whole, None, [endpoint_id], True),
     ):
         seen = replace(
-            stored, selected_endpoint_id=recorded, candidate_endpoint_ids=candidates,
+            stored, stage_d_reason=reason, selected_endpoint_id=recorded, candidate_endpoint_ids=candidates,
             pricing_snapshot=canonical_pricing_snapshot(endpoint_pricing_document(
                 replace(live, id=candidate) for candidate in candidates
             )),
@@ -345,11 +350,56 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
         assert billing_pricing_snapshot(seen) is not None
         held = gateway._held_settlement_endpoint(seen, named, endpoint_id, success=True)
         assert (held is not None) is settles
+        # The primary is not necessarily the one, whatever the request.
+        assert gateway._held_settlement_endpoint(seen, unnamed, endpoint_id, success=True) is None
         # A refund charges nothing, whichever route served.
         assert gateway._held_settlement_endpoint(seen, named, endpoint_id, success=False) is not None
     data = gateway._settle_gateway_authorization(named, success=True, settings=INTERNAL)["data"]
     assert data["cost_microdollars"] == 49  # the price at authorize, as test_snapshot_billing has it
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
+
+
+@pytest.mark.parametrize(("reason", "status"), [(NOT_STREAMING_SNAPSHOT_REASON, 200), ("ok", 503)])
+def test_a_held_fallback_settles_a_request_that_does_not_stream_at_its_own_price(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    reason: str, status: int,
+) -> None:
+    """No heartbeat records which route served it, so its settle's name is enough.
+    A stream's settle waits for its heartbeat. (The leased settle of a whole
+    request is in test_fastpath_pilot_route.py.)"""
+    streamed = reason != NOT_STREAMING_SNAPSHOT_REASON
+    serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
+    primary = serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
+    authorized, charges = [], {}
+    for name in ("primary", "fallback", "held"):
+        prior = _authorize(client, inference_key, name, model=SERVED_MODEL, models=[SERVED_MODEL, LYCEUM_MODEL])
+        stored = STORE.get_gateway_authorization(prior["authorization_id"])
+        assert stored is not None and stored.endpoint_id == primary.id and stored.selected_endpoint_id is None
+        stored.candidate_endpoint_ids = [primary.id, LYCEUM_ENDPOINT]
+        stored.stage_d_reason = reason
+        stored.pricing_snapshot = canonical_pricing_snapshot(
+            endpoint_pricing_document((primary, catalog.MODEL_ENDPOINTS[LYCEUM_ENDPOINT]))
+        )
+        assert billing_pricing_snapshot(stored) is not None
+        authorized.append(prior)
+    # What each route charges while the catalog has it.
+    for prior, endpoint_id, model_id in (
+        (authorized[0], primary.id, SERVED_MODEL), (authorized[1], LYCEUM_ENDPOINT, LYCEUM_MODEL),
+    ):
+        settled = _terminal(client, prior, endpoint_id=endpoint_id, model_id=model_id, streamed=streamed)
+        assert settled.status_code == 200, settled.text
+        charges[endpoint_id] = settled.json()["data"]["cost_microdollars"]
+    assert 0 < charges[primary.id] != charges[LYCEUM_ENDPOINT] > 0
+
+    _hold(monkeypatch, tmp_path, **CANARY, **REPRICED)
+    before = _billing_state(inference_key, authorized[2])
+    held = _terminal(client, authorized[2], **ARGS, streamed=streamed)
+    assert held.status_code == status, held.text
+    if status == 200:
+        data = held.json()["data"]
+        assert (data["endpoint_id"], data["cost_microdollars"]) == (LYCEUM_ENDPOINT, charges[LYCEUM_ENDPOINT])
+    else:
+        assert _billing_state(inference_key, authorized[2]) == before
 
 
 @pytest.mark.parametrize(("tier", "status"), [("priority", 503), ("default", 200), (None, 200)])

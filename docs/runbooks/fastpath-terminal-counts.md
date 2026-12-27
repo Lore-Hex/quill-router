@@ -456,9 +456,10 @@ says that the server had drained:
 INFO trusted_router.services.shape_counts metric=settle_held_back process=<hex> last=<0|1> at_ms=<epoch> totals={"step=8 admitted=2026-12-21T14":<n>,"step=8 admitted=2026-12-21T15":<n>}
 ```
 
-A process keeps its last 72 names, by the hour that they say, and drops the ones
-before: the line stays under its limit however long the process lives. They are 72
-hours of one step's, and 36 or more of each step's when two are counted. A size that
+A process keeps its last 48 names, by the hour that they say, and drops the ones
+before: the line stays under its limit however long the process lives. While
+requests that do not stream have a share too (`TR_FASTPATH_NOT_STREAMING_PERCENT`),
+it keeps 72, which are 36 hours or more of each step's. A size that
 lasts longer than that counts too few of its first hours, and never too many. A row
 that says no time of admission is counted under no hour.
 

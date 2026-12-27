@@ -1274,7 +1274,8 @@ func startCall[T any](p *parts, cfg Config, what string, f func(context.Context)
 // readsItsTopics refuses a node with a RegionRange whose auditor would read
 // other topics than it publishes to: with two regions, a subscription made on
 // the other's topic has its name right and leaves its own region's records
-// unread (docs/design/fast-admission-regions.md, section 5, point 3). It asks
+// unread (docs/design/fast-admission-regions.md, section 5, point 3); and one
+// made with no message ordering gives a lease's records in any order. It asks
 // before the edge serves and the node takes its ring row, both of its
 // questions under StartDeadline.
 func (p *parts) readsItsTopics(cfg Config, client *pubsub.Client) error {
@@ -1282,10 +1283,10 @@ func (p *parts) readsItsTopics(cfg Config, client *pubsub.Client) error {
 		return nil
 	}
 	_, err := startCall(p, cfg, "asking what its subscriptions read", func(ctx context.Context) (struct{}, error) {
-		if err := settlelog.Reads(ctx, client, cfg.SettleSubscription, cfg.SettleTopic); err != nil {
+		if err := settlelog.Reads(ctx, client, cfg.SettleSubscription, cfg.SettleTopic, true); err != nil {
 			return struct{}{}, err
 		}
-		return struct{}{}, settlelog.Reads(ctx, client, cfg.RecordSubscription, cfg.RecordTopic)
+		return struct{}{}, settlelog.Reads(ctx, client, cfg.RecordSubscription, cfg.RecordTopic, false)
 	})
 	return err
 }

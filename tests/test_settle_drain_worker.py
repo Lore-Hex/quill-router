@@ -210,10 +210,14 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
             routes.remove(gateway_route)
             routes.append([f"{prefix}/rerank", ["POST"], "register_compat_stub_routes.<locals>.rerank"])
     routes.sort()
-    # Only the reviewed billing-lookup and Pool orders API aliases may extend
-    # this inventory; keep the frozen lifecycle and all other route identities
-    # unchanged.
+    # Pin each new control-plane API alias and its absence elsewhere. Keep
+    # the frozen lifecycle and all other route identities unchanged.
     for prefix in ("", "/v1"):
+        disable_route = [f"{prefix}/keys/self/disable", ["POST"],
+                         "register_key_routes.<locals>.disable_current_key"]
+        assert routes.count(disable_route) == int(management_key)
+        if management_key:
+            routes.remove(disable_route)
         billing_route = [f"{prefix}/requests/{{gateway_request_id}}/billing", ["GET"],
                          "register_activity_routes.<locals>.request_billing"]
         assert routes.count(billing_route) == int(request_billing)
@@ -483,7 +487,7 @@ def test_the_worker_writes_its_held_back_totals_from_its_start():
     start, = [n for n in ast.walk(source) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_start_settle_drain"]
     said = [ast.unparse(statement) for statement in start.body]
     at = said.index("shape_counts.start()")
-    assert said[at - 1] == "shape_counts.HELD_BACK.on = settings.fastpath_marked_settles"
+    assert said[at - 1] == "shape_counts.start_held_back(settings)"
     # After the idle worker has returned: one that drains nothing counts nothing.
     assert any("settle_outbox_fast_drain_enabled" in statement for statement in said[:at - 1])
 
@@ -908,7 +912,7 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
         "    async def _start_shape_counts() -> None:\n"
         "        from trusted_router.services import shape_counts\n"
         "        shape_counts.HEARTBEAT_RULES.on = settings.fastpath_heartbeat_rules\n"
-        "        shape_counts.HELD_BACK.on = settings.fastpath_marked_settles\n"
+        "        shape_counts.start_held_back(settings)\n"
         "        shape_counts.start()\n").body[0])
     node.body.remove(shape_counts_start)
     # And New York Token Exchange's 404 relay, on the public surfaces only.

@@ -11,6 +11,7 @@ from tests.pinned_manifests import serve_manifest_rows
 from tests.test_decide_models import _assert_no_financial_side_effects, _authorize
 from trusted_router import catalog
 from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED
+from trusted_router.catalog_ingest import _merged_output_modalities
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
 from trusted_router.request_capabilities import endpoint_capabilities
@@ -36,6 +37,7 @@ def serve(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def test_managed_only() -> None:
     model = catalog.MODELS[MODEL]
     assert model.supports_embeddings and not model.supports_chat and model.context_length == 32768
+    assert model.output_modalities == ("embeddings",)
     endpoint, = catalog.endpoints_for_model(MODEL)
     assert endpoint.id == MODEL + "@phala/prepaid" and endpoint.upstream_id == NATIVE
     assert endpoint.prompt_price_microdollars_per_million_tokens == 10_550
@@ -55,6 +57,15 @@ def test_managed_only() -> None:
     ):
         assert not gateway_supports_floor(other, {PRIVACY_TIER_CONFIDENTIAL})
         assert not catalog.endpoint_meets_privacy_requirement(other, PRIVACY_TIER_CONFIDENTIAL)
+
+
+def test_a_shared_id_never_makes_a_chat_model_output_embeddings() -> None:
+    embedding = catalog.MODELS[MODEL]
+    chat = replace(embedding, supports_chat=True, supports_embeddings=False, output_modalities=("text",))
+    image = replace(chat, output_modalities=("image", "text"))
+    assert _merged_output_modalities(chat, embedding) == ("text",)
+    assert _merged_output_modalities(embedding, chat) == ("embeddings",)
+    assert _merged_output_modalities(chat, image) == ("text", "image")
 
 
 def test_only_the_verified_embedding_earns_a_scoped_badge(client: TestClient) -> None:

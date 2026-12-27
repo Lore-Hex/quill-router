@@ -51,6 +51,8 @@ from trusted_router.stage_d import (
     NOT_STREAMING_SNAPSHOT_REASON,
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
+    endpoint_cost_microdollars_from_candidate,
+    endpoint_pricing_document,
 )
 from trusted_router.storage_codec import fits_a_row, json_body
 from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreError
@@ -2133,22 +2135,23 @@ def test_leased_not_streaming_marked_older_wire_settle_and_refund(
     marked = Marked()
     _seed_leased_not_streaming(marked, mark="settle")
     endpoint_id = marked.authorized["endpoint_id"]
-    # Reprice the endpoint in the live catalog to confirm settle uses frozen prices.
+    # Reprice the endpoint in the live catalog to confirm settle uses frozen
+    # prices: its headline prices, and the tiers that a charge is made of.
     live = catalog.MODEL_ENDPOINTS[endpoint_id]
-    expected_frozen = (
-        90 * live.prompt_price_microdollars_per_million_tokens
-        + 40 * live.completion_price_microdollars_per_million_tokens
-        + 500_000
-    ) // 1_000_000
-    monkeypatch.setitem(
-        catalog.MODEL_ENDPOINTS,
-        endpoint_id,
-        replace(
-            live,
-            prompt_price_microdollars_per_million_tokens=live.prompt_price_microdollars_per_million_tokens * 10,
-            completion_price_microdollars_per_million_tokens=live.completion_price_microdollars_per_million_tokens * 10,
-        ),
-    )
+    prompt, completion = "prompt_price_microdollars_per_million_tokens", "completion_price_microdollars_per_million_tokens"
+    expected_frozen = (90 * getattr(live, prompt) + 40 * getattr(live, completion) + 500_000) // 1_000_000
+
+    def dearer(priced: Any) -> Any:
+        return replace(priced, **{name: getattr(priced, name) * 10 for name in (prompt, completion)})
+
+    repriced = replace(dearer(live), price_tiers=tuple(dearer(tier) for tier in live.price_tiers))
+    monkeypatch.setitem(catalog.MODEL_ENDPOINTS, endpoint_id, repriced)
+
+    def charge_of(endpoint: Any) -> int:
+        (candidate,) = endpoint_pricing_document([endpoint])["candidates"]
+        return endpoint_cost_microdollars_from_candidate(candidate, 90, 40)
+
+    assert charge_of(live) == expected_frozen < charge_of(repriced)
 
     data = marked.settle(streamed=False)
     (sent,) = lease.settles()

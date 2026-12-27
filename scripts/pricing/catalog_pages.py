@@ -16,14 +16,16 @@ from bs4 import BeautifulSoup
 log = logging.getLogger("pricing")
 
 _MAX_PAGES = 256
+_MAX_FIELD_NODES = 50_000  # objects and lists of a reply that price_fields looks into
 _ROW_KEYS = ("data", "models", "result", "items", "endpoints", "publisherModels")
 _CURSORS = {"next_cursor": "cursor", "nextCursor": "cursor",
             "nextPageToken": "pageToken", "next_page_token": "page_token"}
 _PRICE_WORDS = frozenset(("price", "prices", "pricing", "cost", "costs", "rate", "rates", "tariff", "usd"))
 _PLAIN_WORDS = frozenset(
-    "1k 1m audio base by cache cached character characters completion currency discounted hour image images input "
-    "k list long m million minute output page per prompt read request retail second text tier tiered tiers token "
-    "tokens unit video write".split()
+    "1k 1m amount asap audio base batch by cache cached character characters completion context creation currency "
+    "default discounted flex hour image images input k list long m max million min minute offpeak on output page peak "
+    "per priority prompt read request retail second standard text threshold tier tiered tiers token tokens type unit "
+    "value video write".split()
 )
 _PAGE_PARAMS = {"page", "offset", "after", "after_id", "cursor", "pageToken", "page_token"}
 
@@ -173,19 +175,38 @@ def _page_contract(payload: Any) -> tuple[str, Any, Any] | None:
     return None
 
 
-def price_fields(reply: bytes) -> list[str]:
-    """The price-like field names in the first 200 kB of a JSON reply.
+def price_fields(payload: Any) -> list[str]:
+    """The price-like field names in a JSON reply, each with the fields in it: "pricing.input".
 
     The refresh's log is public, and a reply can use a private name as a key.
-    So only a name made wholly of the words above is returned, never a value.
+    So a name is returned only if it is made wholly of the words above, and
+    within a price field another one is a "?". A value never is.
     """
-    names = {name.decode() for name in re.findall(rb'"([A-Za-z0-9_]{1,40})"\s{0,9}:', reply[:200_000])}
-    found = []
-    for name in sorted(names):
-        words = set(re.sub(r"(?<=[a-z])(?=[A-Z0-9])", "_", name).lower().split("_"))
-        if words & _PRICE_WORDS and words <= _PRICE_WORDS | _PLAIN_WORDS:
-            found.append(name)
-    return found[:12]
+    allowed = _PRICE_WORDS | _PLAIN_WORDS
+    found: set[str] = set()
+    todo: list[tuple[Any, str]] = [(payload, "")]
+    for _ in range(_MAX_FIELD_NODES):
+        if not todo:
+            break
+        value, inside = todo.pop()
+        if isinstance(value, list):
+            todo.extend((item, inside) for item in reversed(value) if isinstance(item, dict | list))
+        if not isinstance(value, dict):
+            continue
+        for name, item in value.items():
+            words = set(re.sub(r"(?<=[a-z])(?=[A-Z0-9])", "_", name).lower().split("_"))
+            plain = re.fullmatch(r"[A-Za-z0-9_]{1,40}", name) is not None and words <= allowed
+            path = ""
+            if inside or (plain and words & _PRICE_WORDS):
+                path = inside + (name if plain else "?")
+                if not item or not isinstance(item, dict | list) or path.count(".") == 3:
+                    found.add(path)
+                    continue
+                if isinstance(item, list) and not isinstance(item[0], dict | list):
+                    found.add(path)
+            if isinstance(item, dict | list):
+                todo.append((item, path and path + "."))
+    return sorted(found)[:20]
 
 
 @lru_cache(maxsize=1024)
@@ -213,7 +234,7 @@ def collect_catalog(
         payload = response.json()
         if page == 1:
             # So that a person can see which lists carry prices that we still read from a page.
-            _say_price_fields(urlsplit(url).hostname, tuple(price_fields(getattr(response, "content", b""))))
+            _say_price_fields(urlsplit(url).hostname, tuple(price_fields(payload)))
             contract = _page_contract(payload)
         elif _page_contract(payload) != contract:
             raise ValueError("catalog pagination contract changed between pages")

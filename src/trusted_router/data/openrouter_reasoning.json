@@ -576,6 +576,12 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "deepseek/deepseek-v3.2:tee": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "deepseek/deepseek-v4-flash": {
       "mandatory": false,
       "default_enabled": false,
@@ -1292,6 +1298,17 @@
       "default_effort": "max"
     },
     "meta/muse-glimmer-1.5": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "meta/muse-glimmer-1.5:tee": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
@@ -2512,6 +2529,16 @@
       "default_effort": "medium"
     },
     "openai/gpt-oss-120b:batch": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-oss-120b:tee": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
