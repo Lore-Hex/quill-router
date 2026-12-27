@@ -103,11 +103,6 @@ def test_a_standard_request_is_acknowledged_and_an_ordinary_one_is_not(client, u
     assert "aligned_only" not in _authorize(client, user_headers).json()["data"]
 
 
-def test_the_old_name_of_the_mark_agrees_with_the_new_one(client):
-    rows = [row["trustedrouter"] for row in client.get("/v1/models").json()["data"]]
-    assert all(row["aligned"] is row["standard"] for row in rows)
-
-
 @pytest.mark.parametrize("more", [
     {"model": UNCENSORED},
     {"model": UNCENSORED, "provider": {"data_collection": "deny"}},

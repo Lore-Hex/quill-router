@@ -19,7 +19,7 @@ from trusted_router.clickhouse_endpoints import (
     request_timeout,
     send_with_failover_async,
 )
-from trusted_router.provider_contracts import PEANUT_ID
+from trusted_router.provider_contracts import PEANUT_ID, WALNUT_ID
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_PROVIDER_EXPORT_DAYS = 60
@@ -129,12 +129,13 @@ class ProviderAnalyticsClient:
     async def summary(self, provider: str, *, days: int = 7) -> dict[str, Any]:
         days = _validated_days(days)
         table = self.qualified_table
-        # The gateway records the operator on Peanut receipts. Attribute only
+        # The gateway records the operator on local model receipts. Attribute only
         # its aggregate metrics to the Hixtube listing, never raw CSV access.
         match = "provider = {provider:String}"
         if provider in {"hixtube", "trustedrouter"}:
             local = (
-                f"(provider = 'trustedrouter' AND model = '{PEANUT_ID}' AND usage_type = 'Credits' "
+                f"(provider = 'trustedrouter' AND (model = '{PEANUT_ID}' OR model = '{WALNUT_ID}') "
+                "AND usage_type = 'Credits' "
                 "AND region IN ('us-central1','us-west1','us-east4','europe-west4'))"
             )
             match = f"({match} OR {local})" if provider == "hixtube" else f"({match} AND NOT {local})"

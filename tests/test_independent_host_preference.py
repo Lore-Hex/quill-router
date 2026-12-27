@@ -6,7 +6,7 @@ import pytest
 
 from trusted_router import catalog, routing_candidates
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, PROVIDERS
-from trusted_router.catalog_data import DEEPSEEK_V4_1_FLASH_1017_MODEL_ID
+from trusted_router.catalog_data import DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
 from trusted_router.routing import RoutePreferences, _sort_endpoint_candidates
 
 
@@ -65,8 +65,8 @@ def test_does_not_promote_another_model_or_open_weight_host(monkeypatch):
 
 @pytest.mark.parametrize("build", [routing_candidates.zdr_candidate_models,
     routing_candidates.e2e_candidate_models, routing_candidates.trusted_candidate_models])
-def test_privacy_ladders_prefer_1017_only_when_eligible(monkeypatch, build):
-    target = DEEPSEEK_V4_1_FLASH_1017_MODEL_ID
+def test_privacy_ladders_prefer_1214_only_when_eligible(monkeypatch, build):
+    target = DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
     monkeypatch.setattr(routing_candidates, "endpoint_meets_privacy_requirement", lambda *args: True)
     assert build(limit=1)[0].id == target
     assert build(limit=0) == []
@@ -79,7 +79,7 @@ def test_privacy_ladders_prefer_1017_only_when_eligible(monkeypatch, build):
 
 
 def test_preferred_model_cannot_bypass_provider_allowlist(monkeypatch):
-    target = DEEPSEEK_V4_1_FLASH_1017_MODEL_ID
+    target = DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
     monkeypatch.setattr(routing_candidates, "endpoint_meets_privacy_requirement", lambda *args: True)
     assert routing_candidates._privacy_candidate_models(
         requirement=2, preferred_models=(target,), allowed_providers=frozenset(),

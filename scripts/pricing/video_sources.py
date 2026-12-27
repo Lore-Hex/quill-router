@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -209,11 +209,20 @@ def _audit_kling(fetch_text: Callable[[str], str]) -> VideoPriceAudit:
     return VideoPriceAudit(info=("kling: official fixed-cost video prices match production ✓",))
 
 
-def audit_video_price_sources(fetch_text: Callable[[str], str]) -> VideoPriceAudit:
+def audit_video_price_sources(
+    fetch_text: Callable[[str], str], *, on_sale: Collection[str] = VIDEO_PRICE_PROVIDER_SLUGS,
+) -> VideoPriceAudit:
+    """Compare our fixed prices with each provider's page, for the providers in ON_SALE.
+
+    A mismatch stops the whole refresh, so a provider we sell nothing from is
+    not asked: its prices charge nobody.
+    """
     warnings: list[str] = []
     info: list[str] = []
     hard_failures: list[str] = []
-    for audit_provider in (_audit_kling, _audit_ltx, _audit_runway):
+    for slug, audit_provider in (("kling", _audit_kling), ("ltx", _audit_ltx), ("runway", _audit_runway)):
+        if slug not in on_sale:
+            continue
         result = audit_provider(fetch_text)
         warnings.extend(result.warnings)
         info.extend(result.info)

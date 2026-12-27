@@ -115,16 +115,32 @@ def test_tencent_manifest_credits_route_only_priced_canary_successes() -> None:
     ]
     assert eligible
     assert {e.model_id for e in endpoints} == set(eligible)
+    image_prices = {
+        "tencent/hy-image-v3.5-preview": 24_000,
+        "tencent/hy-image-v3.5": 24_000,
+        "tencent/seedream-image-v5.0-flash": 18_000,
+        "tencent/seedream-image-v5.5": 20_000,
+    }
     for endpoint in endpoints:
         row = eligible[endpoint.model_id]
         assert endpoint.upstream_id == row["upstream_id"]
-        if endpoint.model_id == "tencent/hy-image-v3.5-preview":
+        if endpoint.model_id in image_prices:
             assert row["endpoints"] == ["images"]
-            assert row["fixed_output_price_microdollars"] == {"1k": 24000}
+            assert row["fixed_output_price_microdollars"] == {"1k": image_prices[endpoint.model_id]}
             assert endpoint.prompt_price_microdollars_per_million_tokens == 0
             assert endpoint.completion_price_microdollars_per_million_tokens == 0
             continue
         assert endpoint.prompt_price_microdollars_per_million_tokens > 0
+        if endpoint.upstream_id in {
+            "kinfra-text-embedding-0.6b", "kinfra-text-embedding-4b",
+            "kinfra-vl-embedding-2b", "kinfra-vl-embedding-8b",
+        }:
+            from trusted_router.catalog import MODELS
+            model = MODELS[endpoint.model_id]
+            assert row["endpoints"] == ["embeddings"] and row["model_type"] == "embedding"
+            assert model.supports_embeddings and not model.supports_chat and not model.supports_messages
+            assert endpoint.completion_price_microdollars_per_million_tokens == 0
+            continue
         assert endpoint.completion_price_microdollars_per_million_tokens > 0
     provider = PROVIDERS["tencent"]
     assert provider.supports_prepaid and provider.supports_byok

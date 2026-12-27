@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for FriendliAI serverless Model API routes. Verified against https://api.friendli.ai/serverless/v1/models on 2026-06-22.",
   "provider": "friendli",
   "source": "https://api.friendli.ai/serverless/v1/models",
-  "generated_at": "2026-12-27T04:46:26Z",
+  "generated_at": "2026-12-27T14:46:26Z",
   "model_count": 14,
   "models": [
     {
@@ -392,9 +392,9 @@
         "reasoning"
       ],
       "context_length": 1048576,
-      "input_token_price_per_m": 1400000,
-      "output_token_price_per_m": 4400000,
-      "cached_input_token_price_per_m": 260000
+      "input_token_price_per_m": 1260000,
+      "output_token_price_per_m": 3960000,
+      "cached_input_token_price_per_m": 234000
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",

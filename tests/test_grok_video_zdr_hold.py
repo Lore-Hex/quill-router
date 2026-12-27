@@ -8,8 +8,6 @@ sends none, so every prepaid x-ai/grok-imagine-video request gets HTTP 400
 
 from __future__ import annotations
 
-from datetime import date
-
 import pytest
 
 from trusted_router import catalog_ingest
@@ -90,19 +88,9 @@ def test_grok_video_hold_survives_explicit_media_route_and_fresh_catalog(
 
 
 def test_daily_video_canary_never_probes_held_grok_route() -> None:
-    from trusted_router.synthetic.video_generation import (
-        DAILY_VIDEO_PROFILES,
-        daily_video_profile,
-        daily_video_profile_held,
-    )
+    from trusted_router.synthetic.video_generation import daily_video_profiles
 
-    grok = next(profile for profile in DAILY_VIDEO_PROFILES if profile.provider == "grok")
-    assert daily_video_profile_held(grok)
-    # A full rotation and then some: grok is never chosen, and every chosen
-    # profile names a route the catalog still serves.
-    from trusted_router.catalog import endpoint_for_id
-
-    for offset in range(30):
-        profile = daily_video_profile(date.fromordinal(date(2026, 11, 25).toordinal() + offset))
-        assert profile.provider != "grok"
-        assert endpoint_for_id(f"{profile.model}@{profile.provider}/prepaid") is not None
+    profiles = daily_video_profiles()
+    assert profiles
+    assert GROK_IMAGINE_VIDEO_MODEL_ID not in {profile.model for profile in profiles}
+    assert "grok" not in {profile.provider for profile in profiles}

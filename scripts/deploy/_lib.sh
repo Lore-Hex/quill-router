@@ -217,6 +217,12 @@ TRUST_FILE_URL="${TRUST_FILE_URL:-https://trust.trustedrouter.com/trust/gcp-rele
 log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
 gc() { gcloud --project "$PROJECT_ID" "$@"; }
 
+# When the job behind synthetic/media_rotation.py starts (UTC): an image model has
+# its turn in hours divisible by six, a speech or transcription model in hours
+# divisible by four.
+# shellcheck disable=SC2034 # used by the scripts that source this file
+MEDIA_CHECK_SCHEDULE="17 0,4,6,8,12,16,18,20 * * *"
+
 # Cloud Monitoring can take an update of an alert policy, answer success, and
 # leave the policy switched off with its old condition and a validity error (on
 # 2026-12-24 for a documentation text over its limit of 4,000 characters). So

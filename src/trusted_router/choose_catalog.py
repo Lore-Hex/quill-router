@@ -90,7 +90,7 @@ _ROUTE_DESCRIPTIONS = {
         "No upstream privacy floor is implied."
     ),
     FAST_MODEL_ID: (
-        "Prefers healthy candidates with low measured time to first token and keeps fallback. "
+        "A short list of fast models, ordered by measured output speed, with fallback. "
         "No upstream privacy floor is implied."
     ),
     CHEAP_MODEL_ID: (

@@ -5,6 +5,13 @@ import re
 PEANUT_ID = "hixtube/peanut"
 PEANUT_NATIVE = "vertex-0.6-15m-instruct-q4-0"
 PEANUT_ENDPOINT = f"{PEANUT_ID}@trustedrouter/prepaid"
+WALNUT_ID = "hixtube/walnut"
+WALNUT_NATIVE = "nkthebass/tinybrainbot-53m-a9m-hybrid-instruct-pure-q4-0"
+WALNUT_ENDPOINT = f"{WALNUT_ID}@trustedrouter/prepaid"
+LOCAL_GATEWAY_MODELS = {
+    PEANUT_ID: (PEANUT_NATIVE, PEANUT_ENDPOINT),
+    WALNUT_ID: (WALNUT_NATIVE, WALNUT_ENDPOINT),
+}
 
 DEEPSEEK_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
 TINFOIL_FLASH_1214_NATIVE = "deepseek-v4-1-flash-1214"
@@ -291,6 +298,17 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(
     }
 )
 
+# TokenHub Singapore: five-minute cache writes at input price, one hour at 2x.
+# Only the signed, exact native IDs with both rates verified may use this contract.
+TENCENT_KIMI_CACHE_MODELS = {
+    "kimi-k3.1-pro": "moonshotai/kimi-k3.1-pro",
+    "kimi-k3.1-pro-highspeed": "moonshotai/kimi-k3.1-pro-highspeed",
+}
+
+TENCENT_KINFRA_TEXT = {"kinfra-text-embedding-0.6b": 1024, "kinfra-text-embedding-4b": 2560}
+TENCENT_KINFRA_VL = {"kinfra-vl-embedding-2b": 2048, "kinfra-vl-embedding-8b": 4096}
+TENCENT_KINFRA_DIMENSIONS = TENCENT_KINFRA_TEXT | TENCENT_KINFRA_VL
+
 # Native task meters include provider-side preprocessing. Preserve the exact
 # reported input count, and do not apply the generic output-token price floor.
 INPUT_ONLY_PROVIDER_MODELS = frozenset(
@@ -400,6 +418,7 @@ SUBQ_MODELS = {
 RIVER_MODELS = {
     "GLM-5.3": "z-ai/glm-5.3",
     "zai-org/GLM-5.3-Flash": "z-ai/glm-5.3-flash",
+    "zai-org/GLM-5.4": "z-ai/glm-5.4",
     "Qwen/Qwen3.8-27B-FP8": "qwen/qwen3.8-27b",
     "Qwen/Qwen4-35B-A3B-FP8": "qwen/qwen4-35b-a3b",
     "deepseek-ai/DeepSeek-V4.1-Flash": "deepseek/deepseek-v4.1-flash",
@@ -586,6 +605,7 @@ USAGE_TRAILER_ROUTES = frozenset(
 )
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     ("trustedrouter", PEANUT_ID): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("trustedrouter", WALNUT_ID): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("atlas-cloud", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ATLAS_IMAGES},
     ("confidential-ai", CONFIDENTIAL_AI_MODEL): qualified_gateway_origin_names(frozenset({
@@ -606,6 +626,12 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in OPENAI_IMAGE_26},
     ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("tencent", "tencent/hy-image-v3.5"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("tencent", "tencent/seedream-image-v5.0-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("tencent", "tencent/seedream-image-v5.5"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    # QCP #1400 validates text-only usage and handles OpenAI base64 requests.
+    **{("tencent", f"tencent/{native}"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for native in TENCENT_KINFRA_DIMENSIONS},
     **{("alibaba", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro", "qwen/qwen-image-2.1-turbo")},
     ("google-ai-studio", "google/gemini-nano-banana-3"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),

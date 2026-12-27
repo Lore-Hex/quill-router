@@ -2569,9 +2569,10 @@ PROVIDERS: dict[str, Provider] = {
         name="Tencent Cloud TokenHub",
         supports_prepaid=True,
         supports_byok=True,
+        supports_embeddings=True,
         provider_policy=(
             "TokenHub's Singapore API uses global resource scheduling, not a "
-            "Singapore-only inference guarantee. Only canaried chat routes with "
+            "Singapore-only inference guarantee. Only canaried routes with "
             "matching regional USD prices are enabled. No verified contractual "
             "ZDR, confidential-compute, or upstream E2EE claim is tracked."
         ),
@@ -2889,6 +2890,7 @@ PROFESSIONAL_MODEL_ID = "trustedrouter/professional"
 EFFICIENT_MODEL_ID = "trustedrouter/efficient"
 
 DEEPSEEK_V4_1_FLASH_1017_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
+DEEPSEEK_V4_1_FLASH_1214_MODEL_ID = "deepseek/deepseek-v4.1-flash-1214"
 
 # Grade membership, written by the NYTE Token Index refresh
 # (nytokenexchange scripts/export_grade_members.py) into data/grade_members.json:
@@ -3521,32 +3523,32 @@ US_FOCUSED_PROVIDER_ORDER: tuple[str, ...] = (
 #   1. Privacy and jurisdiction requirements are applied before authorization;
 #      an incompatible leading model is skipped rather than silently weakening
 #      a caller's requested policy.
-#   2. The ladder spans MORE THAN ONE provider. The GLM leaders have multiple
+#   2. The ladder spans MORE THAN ONE provider. The leaders have many
 #      serving providers and are followed by independent model families.
 #
-# Order: DeepSeek V4.1 Flash 1017, GLM 5.3 Flash, GLM 5.3, then independent fallbacks.
-# Privacy and jurisdiction requirements still apply before authorization.
+# Order: the newest DeepSeek Flash, which many hosts serve at a low price, then
+# the current low-priced models of other labs. No dear model belongs here: the
+# dearest route sets the credit hold of every request (authorize_candidates.py),
+# so one would turn small balances away. Replace a member when its lab releases
+# a better one: provider-catalog-health.yml reports it
+# (tests/test_routing_pool_models.py).
 #
-# Anthropic sits at the BOTTOM deliberately. Its endpoints are currently
-# PRIVACY_TIER_STANDARD (not yet zero-retention), so it is filtered out of any
-# request that demands ZDR — but it remains a capable last-resort fallback for
-# requests with no privacy floor, and it moves up on its own merits the moment
+# Anthropic sits at the BOTTOM deliberately. Its own endpoints are
+# PRIVACY_TIER_STANDARD (not zero-retention), so they are filtered out of any
+# request that demands ZDR. It remains a capable last-resort fallback for
+# requests with no privacy floor, and moves up on its own merits the moment
 # its endpoint tier is raised.
-GLM_5_3_RECOMMENDED_MODEL_IDS = ("z-ai/glm-5.3-flash", "z-ai/glm-5.3")
-
 DEFAULT_AUTO_MODEL_ORDER = [
+    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    "z-ai/glm-5.3-flash",
     DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,
-    *GLM_5_3_RECOMMENDED_MODEL_IDS,
-    DEEPSEEK_V4_PRO_0813_MODEL_ID,
-    "deepseek/deepseek-v4-flash-0731",
-    "moonshotai/kimi-k3",
-    "z-ai/glm-5.2",
-    "openai/gpt-4.1-mini",
-    "google/gemini-2.5-flash",
-    "moonshotai/kimi-k2.6",
-    "minimax/minimax-m3",
-    "openai/gpt-5.4-mini",
-    "anthropic/claude-sonnet-4.6",
+    "minimax/minimax-m3.1-flash",
+    "openai/gpt-6-luna",
+    "google/gemini-3.5-flash-lite",
+    # Of the models from American labs here, the one that hosts everywhere
+    # serve without keeping prompts.
+    "openai/gpt-oss-120b",
+    "anthropic/claude-haiku-5.5",
 ]
 
 # Released orchestration presets are immutable. Never change the component

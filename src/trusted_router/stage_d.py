@@ -138,7 +138,7 @@ def endpoint_pricing_candidate(endpoint: Any) -> dict[str, Any]:
         cached_micro: int | None,
     ) -> dict[str, int]:
         default_cached, cache_creation = cache_token_prices_microdollars(
-            str(endpoint.provider), int(prompt_micro)
+            str(endpoint.provider), int(prompt_micro), model_id=getattr(endpoint, "model_id", None),
         )
         return {
             "input_micro_per_million": int(prompt_micro),
