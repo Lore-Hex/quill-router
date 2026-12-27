@@ -320,17 +320,20 @@ def _with(rollout: str, values: dict[str, str]) -> str:
 
 
 def _json_over_lines(rollout: str) -> str:
-    """The script with each setting that is JSON of many lines, which to a router is the same."""
+    """The script with each setting that is JSON over lines of its own, which to a
+    router is the same, and with one of its own that no router reads."""
     code = code_of(rollout)
-    at, settings, laid_out = _array_in(code), env_vars_of(rollout), []
-    for name, value in settings:
+    at = _array_in(code)
+    laid_out = [("TR_OF_THIS_TEST_ALONE", "[\n  (1),\n  {}\n)")]
+    for name, value in env_vars_of(rollout):
         try:
-            made = json.dumps(json.loads(value), indent=2) if value[:1] in ("[", "{") else value
+            of = json.loads(value)
         except json.JSONDecodeError:
-            made = value
-        laid_out.append((name, made if "\n" in made else re.sub(r"^\[\]$", "[\n]", made)))
+            of = None
+        laid_out.append((name, "\n".join(re.split(r"(?<=[\[{,])|(?=[\]}])", value)) if isinstance(of, (list, dict)) else value))
+        assert of is None or json.loads(laid_out[-1][1]) == of
     more = code[:at.start] + "(" + "".join(f' "{name}={_in_quotes(value)}"' for name, value in laid_out) + ")" + code[at.stop:]
-    assert env_vars_of(more) == tuple(laid_out) and any("\n" in value for _, value in laid_out)
+    assert env_vars_of(more) == tuple(laid_out)
     return more
 
 
