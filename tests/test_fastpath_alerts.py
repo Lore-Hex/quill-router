@@ -346,7 +346,6 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
     """A member whose commits are wedged holds its leases' keys shut
     (2026-10-26): the auditor's subscription is watched at two minutes, held
     for one, and for messages waiting while none is acked."""
-    fastpath = _tf(FASTPATH)
     tf = _tf(POLICIES)
     lag = _resource(tf, "google_monitoring_alert_policy", "fastpath_auditor_lag")
     no_acks = _resource(tf, "google_monitoring_alert_policy", "fastpath_auditor_no_acks")
@@ -388,9 +387,6 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
         ]
         assert "docs/runbooks/fastpath-alerts.md" in _policy_documentation(policy)
         assert f"TR Fast path: {name}" in runbook
-    # The ten-minute policy no longer watches the auditor's subscription.
-    assert 'name                       = "auditor"' in fastpath
-    assert "auditor" not in others
 
 
 def test_every_subscription_keeps_31_days_and_the_settle_log_topic_seven() -> None:

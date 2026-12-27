@@ -42,9 +42,9 @@ def test_the_callers_come_before_the_rule_that_refuses_everyone_else() -> None:
 def test_the_rules_cover_every_node_before_it_starts() -> None:
     """The subnets and not the nodes' addresses, which are known once they run:
     us-central1's, and us-east4's before the second region's first node."""
-    assert re.search(rf"^  fastpath_door_port +(= {PORT})$", TF, re.M)
-    assert re.search(rf'^  fastpath_door_client_tag += "{TAG}"$', TF, re.M)
-    assert re.search(r'^  fastpath_door_ranges += \["10\.128\.0\.0/20", "10\.150\.0\.0/20"\]$', TF, re.M)
+    assert re.search(rf"^  fastpath_door_port +(= {PORT}) *$", TF, re.M)
+    assert re.search(rf'^  fastpath_door_client_tag += "{TAG}" *$', TF, re.M)
+    assert re.search(r'^  fastpath_door_ranges += \["10\.128\.0\.0/20", "10\.150\.0\.0/20"\] *$', TF, re.M)
     nodes = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
     zones = re.findall(r'^    "tr-fastpath-\d+" += \{ zone = "([a-z0-9-]+)"', nodes, re.M)
     assert zones and {zone[:-2] for zone in zones} == {"us-central1"}
@@ -56,7 +56,7 @@ def test_the_rules_cover_every_node_before_it_starts() -> None:
 
 
 def test_the_port_is_closed_to_everyone_else() -> None:
-    assert re.search(r"^  fastpath_door_closed += true$", TF, re.M)
+    assert re.search(r"^  fastpath_door_closed += true *$", TF, re.M)
 
 
 def test_only_the_services_that_call_a_node_are_deployed_with_the_tag() -> None:

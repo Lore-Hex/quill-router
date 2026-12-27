@@ -70,6 +70,10 @@ FIRST_OWN = {
         f"depends_on = [{GRANT}.fastpath_archive_writer]"],
     f"{OF_TOPIC}.fastpath_node_publisher": [
         f'for_each = {{ "settle-log" = {LOG}.name "records" = {RECORDS}.name }}', "topic = each.value"],
+    **{f"{OF_READER}.fastpath_node_{grant}": [
+        'for_each = { "auditor" = google_pubsub_subscription.fastpath_auditor.name'
+        ' "stager" = google_pubsub_subscription.fastpath_stager.name }', "subscription = each.value"]
+       for grant in ("subscriber", "subscription_viewer")},
     "google_storage_bucket.fastpath_releases": ["name = local.fastpath_release_bucket"],
     f"{GRANT}.fastpath_releases_writer": ["bucket = google_storage_bucket.fastpath_releases.name"],
     f"{GRANT}.fastpath_releases_reader": ["bucket = google_storage_bucket.fastpath_releases.name"],
@@ -201,11 +205,14 @@ def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
 
 # Each says what it was asked, a call a line with a tab after each argument, and
 # answers with the number of its call, as a refusal in what a metric is asked for.
-# The refill waits for what is typed, and the call of the number FAILS fails.
+# What the real ones say of themselves, the refill's questions among it, is on
+# standard error. The refill waits for what is typed, and the call of the number
+# FAILS fails.
 STUB = """#!/usr/bin/env bash
-[ "${0##*/}/$#/$1/$2" = "gcloud/2/auth/print-access-token" ] && echo a-token && exit
+[ "${0##*/}/$#/$1/$2" = "gcloud/2/auth/print-access-token" ] && echo "of the token" >&2 && echo a-token && exit
 { printf '%s\\t' "${0##*/}" "$@"; echo; } >>"$ASKED"
 N=$(( $(wc -l <"$ASKED") ))
+echo "of call $N" >&2
 case "${0##*/}" in
   curl) echo "{\\"error\\": {\\"message\\": \\"answer $N\\"}}" ;;
   fastpathctl) read -r TYPED; echo "answer $N to $TYPED" ;;
@@ -225,19 +232,22 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
     blocks = [re.sub(r"^ +", "", block, flags=re.M) for block in re.findall(r"```bash\n(.*?)```", section, re.S)]
     lease, names, refill, *reads = blocks
     assert names.startswith("case REGION in\n")
-    for tool in ("gcloud", "curl", "fastpathctl"):
-        (tmp_path / tool).write_text(STUB, encoding="utf-8")
-        (tmp_path / tool).chmod(0o755)
-    (tmp_path / "date").write_text("""#!/usr/bin/env bash
-[ "$#/$1/$2" = "2/-u/+%Y-%m-%dT%H:%M:%SZ" ] && echo NOW
-""", encoding="utf-8")
-    (tmp_path / "date").chmod(0o755)
+    # The release that was fetched is in the folder, and an older one on the PATH.
+    installed = tmp_path / "bin"
+    installed.mkdir()
+    for tool, does in {
+        tmp_path / "fastpathctl": STUB, installed / "gcloud": STUB, installed / "curl": STUB,
+        installed / "fastpathctl": "#!/usr/bin/env bash\necho of another release\n",
+        installed / "date": '#!/usr/bin/env bash\n[ "$#/$1/$2" = "2/-u/+%Y-%m-%dT%H:%M:%SZ" ] && echo NOW\n',
+    }.items():
+        tool.write_text(does, encoding="utf-8")
+        tool.chmod(0o755)
     asked = tmp_path / "asked"
 
     def run(script: str, fails: int = 0) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=tmp_path,  # noqa: S603, S607
                               input="what a person types\nand more\n",
-                              env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "ASKED": str(asked), "DB": "the database",
+                              env={"PATH": f"{installed}:{os.environ['PATH']}", "ASKED": str(asked), "DB": "the database",
                                    "FAILS": str(fails), "TOPIC": "left over", "ARCHIVE": "left over", "BUCKET": "left over"})
 
     # As it stands, and for a region with no names, no read of step 5 goes out.
@@ -260,7 +270,8 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
     for fails in (*range(1, 13), 0):
         asked.unlink(missing_ok=True)
         done = run(script, fails)
-        assert done.stderr == ""
+        assert done.stderr.splitlines() == [
+            line for n in range(1, 13) for line in ([*["of the token"][: n in (8, 9, 10)], f"of call {n}"])], fails
         assert done.stdout.splitlines() == [
             "answer 1", f"exit {int(fails == 1)}", "exit 0",  # The lease, and the names, which say nothing.
             "answer 2 to what a person types", f"exit {int(fails == 2)}",
