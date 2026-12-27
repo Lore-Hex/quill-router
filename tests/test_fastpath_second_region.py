@@ -116,10 +116,12 @@ def test_the_file_holds_these_resources_and_nothing_else() -> None:
     assert not BLOCK.sub("", SECOND).strip()
     headers = [header for header, _ in BLOCK.findall(SECOND)]
     assert sorted(headers) == sorted(["locals", *('resource "{}" "{}"'.format(*name.split(".")) for name in OWN)])
-    assert [" ".join(body.split()) for header, body in BLOCK.findall(SECOND) if header == "locals"] == [
-        'fastpath_second_region = "us-east4"']
-    # The first region is named nowhere: _said takes one region's local for the other's.
-    assert "local.fastpath_region" not in SECOND and "us-central1" not in SECOND
+    (said,) = [body for header, body in BLOCK.findall(SECOND) if header == "locals"]
+    assert re.findall(r'^  fastpath_second_region *= *(.+?) *$', said, re.M) == ['"us-east4"']
+    # No resource of it names the first region: _said takes one region's local for
+    # the other's. What the locals give a node: tests/test_fastpath_region_nodes.py.
+    resources = SECOND.replace(said, "")
+    assert "local.fastpath_region" not in resources and "us-central1" not in resources
     assert {name: _split(SECOND, name)[0] for name in OWN} == OWN
 
 

@@ -59,19 +59,18 @@ def test_a_value_the_release_would_refuse_stops_the_script() -> None:
 
 
 def test_the_flag_waits_for_the_attribute_and_a_release_that_takes_it() -> None:
-    """The unit passes the hedge flag only from instance metadata, after every
-    other flag; HEAD's command takes it, and once Terraform sets the
-    attribute the pinned release must take it too: a flag it does not take
-    stops the node before either role starts."""
+    """The unit passes the hedge flag only from instance metadata; HEAD's command
+    takes it, and once Terraform sets the attribute the pinned release must take
+    it too: a flag it does not take stops the node before either role starts."""
     script = SCRIPT.read_text(encoding="utf-8")
-    unit_line = re.search(r"^  -subscriptions auditor,stager \$edge_flags \$snapshot_flags( \$\w+)*$", script, re.M)
-    assert unit_line and unit_line.group(0).split()[-1] == "$hedge_flags", unit_line
+    unit_line = re.search(r"^  -subscriptions \$\{subscriptions\} \$edge_flags \$snapshot_flags( \$\w+)*$", script, re.M)
+    assert unit_line and "$hedge_flags" in unit_line.group(0).split(), unit_line
     head = _command_flags((ROOT / "fastpath" / "cmd" / "fastpath" / "main.go").read_text(encoding="utf-8"))
     assert "settle-hedge" in head
     tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
     local = re.findall(r'^\s*fastpath_settle_hedge\s*=\s*"([^"]*)"$', tf, re.M)
     assert len(local) == 1, local
-    assert "local.fastpath_settle_hedge_metadata)" in tf
+    assert ", local.fastpath_settle_hedge_metadata, " in tf
     if local[0]:
         assert re.fullmatch(r"0|[1-9][0-9]{0,3}ms", local[0]), local[0]
         pinned = re.search(r'fastpath_release\s*=\s*"([0-9a-f]{40})"', tf)

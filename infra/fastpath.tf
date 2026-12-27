@@ -1631,11 +1631,13 @@ resource "google_compute_instance" "fastpath_node" {
     fastpath-floor               = local.fastpath_floor
     fastpath-allowance-tier2     = local.fastpath_allowance_tier2
     fastpath-allowance-tier1     = local.fastpath_allowance_tier1
-  }, local.fastpath_edge_snapshot, local.fastpath_starved_leases_metadata, local.fastpath_edge_decide_cache_wait_metadata, { for name, value in { fastpath-edge-decide-cache-wait = each.value.cache_wait } : name => value if value != "" }, local.fastpath_settle_hedge_metadata)
+  }, local.fastpath_edge_snapshot, local.fastpath_starved_leases_metadata, local.fastpath_edge_decide_cache_wait_metadata, { for name, value in { fastpath-edge-decide-cache-wait = each.value.cache_wait } : name => value if value != "" }, local.fastpath_settle_hedge_metadata, local.fastpath_zones[each.value.zone].metadata)
 
   metadata_startup_script = templatefile("${path.module}/fastpath_node_startup.sh.tftpl", {
-    release_bucket = google_storage_bucket.fastpath_releases.name
-    region         = local.fastpath_region
+    release_bucket = local.fastpath_zones[each.value.zone].release_bucket
+    region         = local.fastpath_zones[each.value.zone].region
+    topics         = join(",", local.fastpath_zones[each.value.zone].topics)
+    subscriptions  = join(",", local.fastpath_zones[each.value.zone].subscriptions)
     database       = local.fastpath_database
     project        = local.gcp_project_id
     key_secret     = "projects/${local.gcp_project_id}/secrets/${google_secret_manager_secret.fastpath_envelope_key.secret_id}/versions/1"
@@ -1676,6 +1678,9 @@ resource "google_compute_instance" "fastpath_node" {
     google_pubsub_subscription_iam_member.fastpath_node_subscriber,
     google_pubsub_subscription_iam_member.fastpath_node_subscription_viewer,
     google_storage_bucket_iam_member.fastpath_releases_reader,
+    google_pubsub_subscription_iam_member.fastpath_second_subscriber,
+    google_pubsub_subscription_iam_member.fastpath_second_subscription_viewer,
+    google_storage_bucket_iam_member.fastpath_second_releases_reader,
   ]
 }
 
