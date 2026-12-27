@@ -226,6 +226,9 @@ print(response.choices[0].message.content)
     In five short production streams in US West on December 23, 2026, median time to first text was <strong>378 ms</strong>.
     Median throughput was <strong>83 output tokens/s</strong> over the full request, including setup and settlement.
     These measurements used a 64-token output limit. Timing varies with prompt length, network and load.
+    {% elif model.id == 'hixtube/walnut' and page.rows %}
+    <a href="/providers/hixtube">Hixtube</a> Walnut runs Superintelligence 1 in 8-bit Q8_0 inside the attested GCP gateway.
+    This small text model is intended for testing chat and streaming clients, not factual answers.
     {% else %}
     {{ name }} is {{ 'an' if page.lead_kind[0] in 'aeiou' else 'a' }} {{ page.lead_kind }}{% if model.provider %} published by {% if model.publisher_slug %}<a href="/providers/{{ provider_page_slug(model.publisher_slug) }}">{{ model.provider }}</a>{% else %}{{ model.provider }}{% endif %}{% endif %}{% if page.context %}, with a {{ model.context_length }}-token context window{% endif %}.
     {% if model.is_meta and model.candidate_models and not model.configuration_hidden %}It routes across {{ model.candidate_models|length }} model{{ '' if model.candidate_models|length == 1 else 's' }} inside the attested prompt path.{% endif %}

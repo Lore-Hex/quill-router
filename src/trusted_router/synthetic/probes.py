@@ -2542,7 +2542,7 @@ async def provider_rotation_probe(
         "metadata": {"trustedrouter_synthetic": "true"},
     }
     body.update(_rotation_sampling_parameters(provider, model))
-    if (provider, model) == peanut.ROUTE:
+    if (provider, model) in peanut.ROUTES:
         peanut.configure(body)
     deadline = model_deadlines(
         model,
@@ -2577,7 +2577,7 @@ async def provider_rotation_probe(
         isinstance(attempt, _RotationStream)
         and _rotation_budget_exhausted(attempt.observation)
         and (provider, model) not in SINGLE_TOKEN_ROUTES
-        and (provider, model) != peanut.ROUTE
+        and (provider, model) not in peanut.ROUTES
         and max_tokens < _ROTATION_ESCALATED_MAX_TOKENS
     ):
         first_max_tokens = max_tokens
@@ -2745,7 +2745,7 @@ async def _rotation_stream_attempt(
     sample for an HTTP error, an SSE error frame or a transport failure, and
     otherwise the stream observation, timed from this attempt's start."""
     started = clock()
-    receipt = peanut.Receipt() if (provider, model) == peanut.ROUTE else None
+    receipt = peanut.Receipt(model) if (provider, model) in peanut.ROUTES else None
     headers = _auth_headers(api_key)
     if receipt is not None:
         headers["X-OpenRouter-Metadata"] = "enabled"
@@ -2833,7 +2833,7 @@ async def _rotation_stream_attempt(
         if not receipt.matches(served_provider, served_model, observation.finish_reason) or receipt.tokens is None:
             return _rotation_error_sample(
                 provider, model, region=monitor_region, elapsed_ms=observation.elapsed_milliseconds,
-                error_status=None, error_type="invalid_peanut_receipt",
+                error_status=None, error_type=f"invalid_{model.split('/')[-1]}_receipt",
             )
         # An extra settlement frame may contain only metadata, not token counts.
         observation.usage.input_tokens, observation.usage.output_tokens = receipt.tokens
@@ -2891,7 +2891,7 @@ async def provider_throughput_probe(
     body.update(_rotation_sampling_parameters(provider, model))
 
     headers = _auth_headers(api_key)
-    receipt = peanut.Receipt() if (provider, model) == peanut.ROUTE else None
+    receipt = peanut.Receipt(model) if (provider, model) in peanut.ROUTES else None
     if receipt is not None:
         peanut.configure(body)
         headers["X-OpenRouter-Metadata"] = "enabled"
@@ -2955,7 +2955,7 @@ async def provider_throughput_probe(
         if not receipt.matches(served_provider, served_model, observation.finish_reason) or receipt.tokens is None:
             return _rotation_error_sample(
                 provider, model, region=monitor_region, elapsed_ms=observation.elapsed_milliseconds,
-                error_status=None, error_type="invalid_peanut_receipt", source="synthetic_throughput",
+                error_status=None, error_type=f"invalid_{model.split('/')[-1]}_receipt", source="synthetic_throughput",
             )
         observation.usage.input_tokens, observation.usage.output_tokens = receipt.tokens
         served_provider = provider

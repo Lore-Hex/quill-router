@@ -10,7 +10,7 @@ import pytest
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.config import Settings
 from trusted_router.probed_routes import rotation_candidates
-from trusted_router.provider_contracts import PEANUT_ENDPOINT, PEANUT_ID
+from trusted_router.provider_contracts import PEANUT_ENDPOINT, PEANUT_ID, WALNUT_ID
 from trusted_router.synthetic import cli, peanut, probes, throughput
 
 
@@ -20,6 +20,7 @@ def test_peanut_is_a_public_probe_target_only(monkeypatch: pytest.MonkeyPatch) -
     peanut.include_local_route(pool)
     peanut.include_local_route(pool)
     assert pool["hixtube"].count(PEANUT_ID) == 1
+    assert pool["hixtube"].count(WALNUT_ID) == 1
     assert probes.rotation_candidates() == pool
     peanut.exclude_local_route(pool)
     assert pool == rotation_candidates()
@@ -29,7 +30,7 @@ def test_peanut_is_a_public_probe_target_only(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setitem(MODEL_ENDPOINTS, PEANUT_ENDPOINT, replace(ep, upstream_id="another-worker"))
     changed: dict[str, list[str]] = {}
     peanut.include_local_route(changed)
-    assert not changed
+    assert changed == {"hixtube": [WALNUT_ID]}
     assert throughput.credits_endpoint_prices(*peanut.ROUTE) is None
 
 
