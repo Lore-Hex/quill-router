@@ -932,6 +932,10 @@ def reconcile_manifest_tombstones(
     # and test request like any other. One that is gone keeps the reason: it was
     # never sold, and must not count as a lost route in guard_manifest_prune.
     retired_hold_reasons = {"decision-model-namespace-unsupported"}
+    # River's reader sets this again on every refresh for each priced model it
+    # does not know. Once the model is added there, a live test decides, as for
+    # a new model. One that is gone keeps the reason, as above.
+    renewed_hold_reasons = {"awaiting-gateway-support"}
     today = missing_date or datetime.now(UTC).date().isoformat()
     existing_ids = {
         row["id"]
@@ -977,7 +981,7 @@ def reconcile_manifest_tombstones(
                 row.pop("missing_since", None)
                 if present_operator_hold:
                     row.pop("unresolved_since", None)
-                elif old_operator_hold and old_reason not in retired_hold_reasons:
+                elif old_operator_hold and old_reason not in retired_hold_reasons | renewed_hold_reasons:
                     if old_reason == UNSERVED_ROUTE_HOLD_REASON and present_reason == "provider-canary-failed":
                         # This hold ends by itself. The route is then held for
                         # its failed test, until it passes one.
