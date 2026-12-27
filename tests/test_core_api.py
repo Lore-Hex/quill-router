@@ -571,6 +571,24 @@ def test_anthropic_messages_stream_uses_provider_stream_without_materializing(
     assert generations[0].finish_reason == "end_turn"
 
 
+def test_embedding_only_models_never_say_they_output_text(client: TestClient) -> None:
+    # Callers filter on this field: "text" lists an embedding model as a chat model.
+    rows = {
+        row["id"]: row
+        for row in client.get("/v1/models").json()["data"]
+        if row["trustedrouter"]["supports_embeddings"] and not row["trustedrouter"]["supports_chat"]
+    }
+    # Phala's row is loaded by separate code and only some regions list it, so
+    # test_phala_embeddings.py checks it.
+    assert "openai/text-embedding-3-large" in rows
+    wrong = {
+        model_id: row["architecture"]["output_modalities"]
+        for model_id, row in rows.items()
+        if row["architecture"]["output_modalities"] != ["embeddings"]
+    }
+    assert wrong == {}
+
+
 def test_embeddings_and_model_endpoints(
     client: TestClient, inference_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

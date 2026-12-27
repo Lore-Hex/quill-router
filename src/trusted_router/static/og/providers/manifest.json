@@ -874,10 +874,10 @@
   },
   "river": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 10,
     "name": "River AI",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 10,
     "route_mode": "Prepaid",
     "slug": "river"
   },
@@ -1012,7 +1012,7 @@
     "model_count": 24,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 46,
+    "route_count": 47,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },

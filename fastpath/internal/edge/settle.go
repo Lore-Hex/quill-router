@@ -591,9 +591,12 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request, pass *passTr
 		// settles only when fastpath_edge_settle_not_streaming is also on
 		// (docs/design/fast-admission-not-streaming.md). Without the flag,
 		// non-streaming settles pass to Python and are compared where marked.
-		if parsed != nil && pol.AnswersSettles(parsed.WorkspaceID) &&
-			(parsed.Streamed || pol.AnswersNotStreamingSettles()) {
-			if !marks.HeldBack(parsed.AuthorizationID, marks.StepAnswers) {
+		// The hundredth is held back by its id alone, before its row is read, so
+		// it has unmarked settles too, which end passed.not_marked.
+		if parsed != nil && pol.AnswersSettles(parsed.WorkspaceID) {
+			held := marks.HeldBack(parsed.AuthorizationID, marks.StepAnswers)
+			req.heldBack = held
+			if !held && (parsed.Streamed || pol.AnswersNotStreamingSettles()) {
 				won, end, marked := s.answer(r.Context(), parsed, pol, snap, admitter)
 				if !parsed.Streamed && marked {
 					req.notStreaming = true
@@ -609,7 +612,6 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request, pass *passTr
 				e.forwardSettle(w, r, body, nil, pass)
 				return true
 			}
-			req.heldBack = true
 		}
 		job := &settleJob{
 			at:         at,
@@ -717,24 +719,25 @@ func safeSettleRead(body []byte, rules asyncsettle.Rules, now int64) (parsed *as
 
 // prepare runs the steps after Read: policy workspace check, row read within
 // ReadWithin, provider display name from the request's snapshot, Compose, and
-// admitter presence. marked reports whether the row carries a settle mark.
+// admitter presence. It says in marked, as soon as the row is read, whether the
+// row carries a settle mark: its caller knows then also if a later step panics.
 func (s *settles) prepare(ctx context.Context, parsed *asyncsettle.Settle, pol *routingsnapshot.EdgePolicy,
-	snap *routingsnapshot.Snapshot, admitter Admitter) (ask *asyncsettle.Ask, reason string, failed string, marked bool) {
+	snap *routingsnapshot.Snapshot, admitter Admitter, marked *bool) (ask *asyncsettle.Ask, reason string, failed string) {
 	if !pol.AsyncSettle.TakesSettles(parsed.WorkspaceID) {
-		return nil, "not_taken", "", false
+		return nil, "not_taken", ""
 	}
 	rowCtx, cancel := context.WithTimeout(ctx, s.cfg.ReadWithin)
 	row, found, err := s.cfg.Rows.ReadSettleRow(rowCtx, parsed.AuthorizationID)
 	cancel()
 	if err != nil {
-		return nil, "", "row_unread", false
+		return nil, "", "row_unread"
 	}
 	if !found {
-		return nil, "no_row", "", false
+		return nil, "no_row", ""
 	}
-	marked = row.LeaseMark.Valid && marks.HasSettles(row.LeaseMark.StringVal)
+	*marked = row.LeaseMark.Valid && marks.HasSettles(row.LeaseMark.StringVal)
 	if snap == nil {
-		return nil, "", "no_snapshot", marked
+		return nil, "", "no_snapshot"
 	}
 	provider := ""
 	if ep, ok := snap.Endpoint(parsed.Endpoint); ok {
@@ -742,12 +745,12 @@ func (s *settles) prepare(ctx context.Context, parsed *asyncsettle.Settle, pol *
 	}
 	ask, why := asyncsettle.Compose(parsed, row, provider)
 	if why != asyncsettle.ReasonNone {
-		return nil, string(why), "", marked
+		return nil, string(why), ""
 	}
 	if admitter == nil {
-		return nil, "", "no_admitter", marked
+		return nil, "", "no_admitter"
 	}
-	return ask, "", "", marked
+	return ask, "", ""
 }
 
 // answer works out a settle on the request path and asks the lease owner.
@@ -756,10 +759,10 @@ func (s *settles) answer(ctx context.Context, parsed *asyncsettle.Settle, pol *r
 	snap *routingsnapshot.Snapshot, admitter Admitter) (won []byte, end string, marked bool) {
 	defer func() {
 		if recover() != nil {
-			won, end, marked = nil, "failed.panic", false
+			won, end = nil, "failed.panic" // marked, if its row was read to say so
 		}
 	}()
-	ask, reason, failed, marked := s.prepare(ctx, parsed, pol, snap, admitter)
+	ask, reason, failed := s.prepare(ctx, parsed, pol, snap, admitter, &marked)
 	if failed == "row_unread" && ctx.Err() != nil {
 		// The caller left while the row was read, which is no fault of the
 		// read. A compared settle whose caller leaves ends so too.

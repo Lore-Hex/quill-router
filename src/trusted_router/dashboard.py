@@ -84,6 +84,7 @@ from trusted_router.catalog import (
     serves_bare_chat,
 )
 from trusted_router.catalog_aliases import (
+    canonical_listing_id,
     is_listing_alias,
     model_display_name,
     model_search_aliases,
@@ -91,6 +92,7 @@ from trusted_router.catalog_aliases import (
 from trusted_router.catalog_data import (
     ADVANCED_MODEL_ID,
     AUTHORS_NAMING_NO_MAKER,
+    CHEAP_MODEL_ID,
     PROFESSIONAL_MODEL_ID,
     maker_provider_slug,
     model_origin_for_model_id,
@@ -1220,7 +1222,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Is TrustedRouter as fast as Groq?",
-                "For a single request on a model Groq serves, Groq's LPU hardware is very fast. TrustedRouter's claim is about production: the trustedrouter/fast meta-route sends each request to the fastest measured provider for that model, gpt-oss-120b runs on a Cerebras-served fast route, and the latency numbers are published from real routed requests. When a provider goes down, requests roll over automatically.",
+                "For a single request on a model Groq serves, Groq's LPU hardware is very fast. TrustedRouter's claim is about production: the trustedrouter/fast meta-route tries a short list of models in order of measured output speed, starting on Cerebras hardware, and the latency numbers are published from real routed requests. When a provider goes down, requests roll over automatically.",
             ),
             (
                 "How do I migrate from Groq to TrustedRouter?",
@@ -2011,7 +2013,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Are batches end-to-end encrypted?",
-                "Sealed batches are. The Python, JavaScript, or Go SDK encrypts each request on your machine, a confidential provider runs it by default, and each answer comes back encrypted to your key. The Providers card on this page says how to allow other providers, and what they can see. A batch that you send as plain JSON is unsealed: it travels over TLS, and the attested gateway encrypts it before storing it.",
+                "Sealed batches are. The Python, JavaScript, Go, Java, Rust, or Swift SDK encrypts each request on your machine, a confidential provider runs it by default, and each answer comes back encrypted to your key. The Providers card on this page says how to allow other providers, and what they can see. A batch that you send as plain JSON is unsealed: it travels over TLS, and the attested gateway encrypts it before storing it.",
             ),
             (
                 "Which endpoints can I use in a batch?",
@@ -7541,7 +7543,10 @@ LLMS_CHECK_A_KEY = (
     "key is missing or invalid. Do not validate a key with GET /v1/models: the catalog "
     "is public and returns 200 whatever key is sent. On api.trustedrouter.com, GET /v1/models/{id}, "
     "/v1/models/count, /v1/endpoints and /v1/providers need a key and answer 401 "
-    '"Invalid API key" when none is sent.'
+    '"Invalid API key" when none is sent.\n'
+    "- Disable an exposed key: POST https://trustedrouter.com/v1/keys/self/disable with that "
+    "key as the bearer token, no body or query parameters. Only that key is disabled. "
+    "Never use this operation to check whether a key works."
 )
 
 # Same boundary as /who-can-see-your-data: the gateway sees plaintext inside the
@@ -8162,6 +8167,9 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
         candidates = billed_member_models(model.id)
         prompt = _price_range(candidates, "prompt_price_microdollars_per_million_tokens")
         completion = _price_range(candidates, "completion_price_microdollars_per_million_tokens")
+        if model.id == CHEAP_MODEL_ID and route_endpoints:
+            prompt = _endpoint_price_range(route_endpoints, "prompt_price_microdollars_per_million_tokens")
+            completion = _endpoint_price_range(route_endpoints, "completion_price_microdollars_per_million_tokens")
         if model.id in VARIABLE_PRICE_META_MODEL_IDS:
             prompt = completion = "varies by panel"
     elif endpoints:
@@ -8296,7 +8304,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
             )
         ).casefold(),
         "endpoints_url": None if is_meta else f"/v1/models/{model.id}/endpoints",
-        "detail_href": f"/models/{model.id}",
+        "detail_href": f"/models/{canonical_listing_id(model.id, MODELS)}",
         **model_kind_view(model, endpoints),
         "benchmarks_href": (
             f"/models/{model.id}/benchmarks"

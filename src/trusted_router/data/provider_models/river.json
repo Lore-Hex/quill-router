@@ -20,7 +20,7 @@
       "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash",
       "context_length": 1048576,
       "max_output_tokens": 393216,
-      "routable": false,
+      "routable": true,
       "supported_parameters": [
         "tools",
         "tool_choice",
@@ -45,10 +45,8 @@
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 480000,
       "cached_input_token_price_per_m": 2400,
-      "unserved_prior_routable": true,
-      "routable_reason": "provider-route-unserved",
-      "unserved_held_at": "2026-12-26T04:05:22Z",
-      "unserved_hold_count": 1
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-27T04:46:27Z"
     },
     {
       "display_name": "DeepSeek-V4.1-Flash-1017",
@@ -495,7 +493,7 @@
   ],
   "source": "https://api.river.ai/v1/models",
   "pricing_source": "https://console.river.ai/api/public/pricing",
-  "generated_at": "2026-12-27T03:45:21Z",
+  "generated_at": "2026-12-27T05:46:50Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }

@@ -112,7 +112,10 @@ import types
 import typing
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from trusted_router.config import Settings
 
 INTERVAL_SECONDS = 60.0
 # The most distinct kinds a tally names at once; the rest fold into "other".
@@ -1026,10 +1029,22 @@ HEARTBEAT_RULES = RunningTotals(
 # which a minute's count that is carried from one line to the next cannot
 # give, and of it the hours that began after the size did: a settle that was
 # admitted then is in a window of the size's. There is a name for each step's
-# hour: three days of one step's, and a day and a half of two (steps 8 and 17),
-# which are more than a size lasts. As many as a line under LINE_BYTES has room for.
-HELD_BACK_NAMES = 72
+# hour: two days of step 8's, and while step 17 has a share too, a day and a half
+# of both, which is more than a size lasts. 72 are as many as a line under
+# LINE_BYTES has room for.
+HELD_BACK_NAMES = 48
+HELD_BACK_NAMES_OF_TWO = 72
 HELD_BACK = RunningTotals("settle_held_back", keep=HELD_BACK_NAMES)
+
+
+def start_held_back(settings: Settings) -> None:
+    """As a router or the settle drain's worker starts: one that can hold a settle
+    back writes the line from its first minute, since a size's gate reads the
+    last of a process's lines before the size's end."""
+    HELD_BACK.on = settings.fastpath_marked_settles
+    HELD_BACK.keep = HELD_BACK_NAMES_OF_TWO if settings.fastpath_not_streaming_percent else HELD_BACK_NAMES
+
+
 ALL: tuple[MinuteCounts, ...] = ()
 FLUSHER = Flusher(lambda: (*ALL, HEARTBEAT_RULES, HELD_BACK))
 SETTLES = MinuteCounts("settle_shapes", names=_once(settle_names))

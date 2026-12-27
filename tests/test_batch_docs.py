@@ -341,12 +341,12 @@ def test_who_can_see_your_data_tells_sealed_batches_from_unsealed_ones(client: T
         "automatic deletion 30 days after it was written. Batch does not have the same "
         "zero-retention property as ordinary inference. For an unsealed batch, the storage "
         "boundary depends on GCP KMS, Cloud Storage, and the project's IAM administration.",
-        "A sealed batch is end-to-end encrypted. The Python, JavaScript, or Go SDK encrypts each "
-        "request on your machine, a confidential provider runs it by default, and each answer "
-        "comes back encrypted to your key. No cloud key service can release its keys. A request "
-        "can allow other providers. If it goes to one that is not confidential, that provider "
-        "sees the request and its answer, and TrustedRouter may be able to see them through its "
-        "account with that provider.",
+        "A sealed batch is end-to-end encrypted. The Python, JavaScript, Go, Java, Rust, or Swift "
+        "SDK encrypts each request on your machine, a confidential provider runs it by default, "
+        "and each answer comes back encrypted to your key. No cloud key service can release its "
+        "keys. A request can allow other providers. If it goes to one that is not confidential, "
+        "that provider sees the request and its answer, and TrustedRouter may be able to see them "
+        "through its account with that provider.",
     ]
 
 
@@ -483,7 +483,8 @@ SEALED_INTRODUCTION = [
     "and every release is published and can be checked. Unsealed batches are protected at rest as "
     "described above, but they are not sealed.",
     "Sealed batches have their own request format, so create and read them with the Python SDK, as "
-    "in the example, or with the JavaScript (0.13.0 or later) or Go (0.9.0 or later) SDK. To fetch "
+    "in the example, or with the JavaScript (0.13.0 or later), Go (0.9.0 or later), Java (0.5.0 or "
+    "later), Rust (0.6.0 or later), or Swift (0.10.0 or later, on Apple platforms) SDK. To fetch "
     "the answers you need the job file that your SDK writes and the API key that created the "
     "batch, so if you lose the file, you lose the answers. By default the file also holds the "
     "private key that opens them: anyone with the file can decrypt them, so keep it where your "
@@ -592,6 +593,9 @@ def test_batch_docs_say_what_a_sealed_batch_is_and_promises(client: TestClient) 
         "can be checked": "https://trust.trustedrouter.com",
         "JavaScript": "https://github.com/Lore-Hex/trusted-router-js#encrypted-batches",
         "Go": "https://github.com/Lore-Hex/trusted-router-go#managed-encrypted-batches",
+        "Java": "https://github.com/Lore-Hex/trusted-router-java#encrypted-batches",
+        "Rust": "https://github.com/Lore-Hex/trusted-router-rust#encrypted-batches",
+        "Swift": "https://github.com/Lore-Hex/trusted-router-swift#encrypted-batches",
     }
     cards = {
         _words(card.find(class_="card-label")): _text(card)
@@ -648,11 +652,11 @@ def test_batch_docs_scope_unsealed_only_statements(client: TestClient) -> None:
         "described under Sealed batches on this page."
     )
     assert faq["Are batches end-to-end encrypted?"] == (
-        "Sealed batches are. The Python, JavaScript, or Go SDK encrypts each request on your "
-        "machine, a confidential provider runs it by default, and each answer comes back encrypted "
-        "to your key. The Providers card on this page says how to allow other providers, and what "
-        "they can see. A batch that you send as plain JSON is unsealed: it travels over TLS, and "
-        "the attested gateway encrypts it before storing it."
+        "Sealed batches are. The Python, JavaScript, Go, Java, Rust, or Swift SDK encrypts each "
+        "request on your machine, a confidential provider runs it by default, and each answer comes "
+        "back encrypted to your key. The Providers card on this page says how to allow other "
+        "providers, and what they can see. A batch that you send as plain JSON is unsealed: it "
+        "travels over TLS, and the attested gateway encrypts it before storing it."
     )
     assert faq["Which endpoints can I use in a batch?"] == (
         "Batch items support Chat Completions, Responses, Anthropic Messages, and Embeddings. "

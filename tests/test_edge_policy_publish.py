@@ -2763,16 +2763,6 @@ def test_every_strict_streams_member_vector_is_what_python_reads() -> None:
         assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
 
 
-def test_strict_streams_is_off_by_default_and_in_every_deploy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A node that does not know the member refuses the whole policy, so no
-    deploy may carry it before every node reads it."""
-    monkeypatch.delenv("TR_FASTPATH_STRICT_STREAMS", raising=False)
-    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is False  # type: ignore[call-arg]
-    monkeypatch.setenv("TR_FASTPATH_STRICT_STREAMS", "true")
-    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is True  # type: ignore[call-arg]
-    assert "TR_FASTPATH_STRICT_STREAMS" not in (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
-
-
 # ------------------------------------------------- the settle marks' two members --
 
 

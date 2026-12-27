@@ -707,7 +707,8 @@ ENCRYPTED_ORDERS = [
     "An encrypted Pool order is a sealed batch with a pool block. It is end-to-end encrypted. The "
     "Python SDK encrypts each request on your machine to a key that only attested gateway releases "
     "hold. A confidential provider runs it, and the answers come back encrypted to you and signed. "
-    "The JavaScript (0.13.0 or later) and Go (0.9.0 or later) SDKs take encrypted Pool orders as "
+    "The JavaScript (0.13.0 or later), Go (0.9.0 or later), Java (0.5.0 or later), Rust (0.6.0 or "
+    "later), and Swift (0.10.0 or later, on Apple platforms) SDKs take encrypted Pool orders as "
     "well.",
     "Nobody can read a sealed batch without first publishing a release of the gateway that does it, "
     "and every release is published and can be checked. The orders in the examples above are not "
@@ -776,6 +777,9 @@ def test_pool_docs_say_what_an_encrypted_order_is_and_promises(pool_client: Test
         ("Python SDK", "https://github.com/Lore-Hex/trusted-router-py"),
         ("JavaScript", "https://github.com/Lore-Hex/trusted-router-js#sealed-pool-orders"),
         ("Go", "https://github.com/Lore-Hex/trusted-router-go#sealed-pool-orders"),
+        ("Java", "https://github.com/Lore-Hex/trusted-router-java#sealed-pool-orders"),
+        ("Rust", "https://github.com/Lore-Hex/trusted-router-rust#sealed-pool-orders"),
+        ("Swift", "https://github.com/Lore-Hex/trusted-router-swift#sealed-pool-orders"),
         ("can be checked", "https://trust.trustedrouter.com"),
         ("below", "#pool-money"),
         ("what stays visible for every sealed batch", "/docs/batch#sealed-batches"),

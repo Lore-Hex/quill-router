@@ -1581,6 +1581,50 @@ Spanner lines points at Spanner from that node, as above, all but `the
 process had not started within its limit`, which names a Spanner call's
 deadline whatever held the start.
 
+A node with `-region-range` that runs the auditor asks one thing of Pub/Sub
+once its Spanner session is warm and before any of these: what its two
+subscriptions read. Both questions together
+have the 15 s of `service.StartDeadline`, inside the parts' `StartStall`. A node
+that does not get the answer it needs logs
+
+```
+fastpath: service: asking what its subscriptions read as the process started: settlelog: ...
+```
+
+and exits before it serves anything or takes its ring row, and systemd starts it
+again five seconds later. What stands after `settlelog:` says which it is:
+
+- `... reads projects/.../topics/OTHER, not projects/.../topics/OWN`: the
+  subscription was made on another topic. The node must not run with it, since it
+  would leave its own region's records unread.
+- `... reads ... in no order`: the settle log's subscription was made without
+  message ordering, and an auditor books a lease's records in their order.
+- `what ... reads: ... PermissionDenied`: the node's account may not ask. It
+  needs `pubsub.subscriptions.get` on both of its subscriptions.
+- `what ... reads: ... NotFound`: there is no subscription of that name.
+- `what ... reads: ... DeadlineExceeded`: Pub/Sub did not answer in time.
+
+A question deaf to its deadline trips the watch of the parts' start instead, and
+the line is `the process had not started within its limit, a Spanner call's
+deadline notwithstanding`. That line names Spanner whatever held the start: with
+`-region-range` it can be Pub/Sub too. Compare with what a person's own login is
+told, for the region's `auditor` and `stager` (in `us-central1` those are their
+names; in any other region they end in its name, as `auditor-REGION`):
+
+```bash
+gcloud pubsub subscriptions describe SUBSCRIPTION --project=quill-cloud-proxy --format='yaml(name,topic,enableMessageOrdering)'
+gcloud pubsub subscriptions get-iam-policy SUBSCRIPTION --project=quill-cloud-proxy
+```
+
+The auditor's has to print its own region's settle log and
+`enableMessageOrdering: true`, the stager's its own region's record topic. **Do
+not make a subscription again to mend it while its region has a lease that is
+not closed**: the new one has only what is published from then on, and an
+auditor can then close a lease without its charges
+(`docs/design/fast-admission-regions.md`, section 5, point 3). Take the node back
+to the settings that it last ran with, and mend the subscription in Terraform
+once no lease of its region is left open.
+
 The edge's start lines, and every line the process writes, go to its
 standard error, which the journal reads. A journal that takes no writes
 stalls the start lines before the node takes its ring row, and gives that

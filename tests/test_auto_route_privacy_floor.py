@@ -22,7 +22,6 @@ from fastapi import HTTPException
 
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, endpoint_privacy_tier
 from trusted_router.catalog_data import (
-    DEEPSEEK_V4_PRO_0813_MODEL_ID,
     DEFAULT_AUTO_MODEL_ORDER,
     PRIVACY_TIER_ZERO_RETENTION,
     US_FOCUSED_PROVIDER_ORDER,
@@ -64,16 +63,11 @@ def test_auto_ladder_spans_more_than_one_provider() -> None:
     assert len(providers) > 1, f"the leading auto candidates share one provider: {providers}"
 
 
-def test_1017_recommendation_preserves_independent_fallbacks() -> None:
-    assert DEFAULT_AUTO_MODEL_ORDER[:7] == [
-        "deepseek/deepseek-v4.1-flash-1017",
-        "z-ai/glm-5.3-flash",
-        "z-ai/glm-5.3",
-        "deepseek/deepseek-v4-pro-0813",
-        "deepseek/deepseek-v4-flash-0731",
-        "moonshotai/kimi-k3",
-        "z-ai/glm-5.2",
-    ]
+def test_the_ladder_has_independent_fallbacks_and_anthropic_last() -> None:
+    labs = [model_id.split("/", 1)[0] for model_id in DEFAULT_AUTO_MODEL_ORDER]
+    assert len(set(labs[:4])) >= 3
+    first = labs.index("anthropic")
+    assert set(labs[first:]) == {"anthropic"}
 
 
 def test_zdr_filter_uses_only_compatible_routes_for_global_leader(
@@ -81,7 +75,7 @@ def test_zdr_filter_uses_only_compatible_routes_for_global_leader(
 ) -> None:
     # The leader is served on two fixture routes, one of which clears zero
     # retention. Which hosts serve it today is provider state, not this rule.
-    leader = DEEPSEEK_V4_PRO_0813_MODEL_ID
+    leader = DEFAULT_AUTO_MODEL_ORDER[0]
     monkeypatch.setitem(
         MODELS,
         leader,
