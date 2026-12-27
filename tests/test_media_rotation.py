@@ -495,3 +495,16 @@ def test_a_route_result_changes_nothing_public(kind: str) -> None:
     assert json.dumps(status_snapshot([sample], settings=settings, now=now), default=str) == (
         json.dumps(without, default=str)
     )
+
+
+def test_text_checks_leave_image_models_to_the_image_check() -> None:
+    from trusted_router.catalog import MODELS
+    from trusted_router.image_generation import IMAGE_MODEL_ID_SET
+    from trusted_router.probed_routes import probed_routes
+
+    asked_for_text = {model for _, model in probed_routes()}
+    assert asked_for_text
+    assert not asked_for_text & IMAGE_MODEL_ID_SET
+    makers = {m.id for m in MODELS.values() if m.supports_chat and "image" in m.output_modalities}
+    assert makers, "no chat model makes images any more: drop the rule in probed_routes"
+    assert makers <= IMAGE_MODEL_ID_SET
