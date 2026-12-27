@@ -13,12 +13,12 @@ pytestmark = pytest.mark.xdist_group("conformance-spanner-emulator")
 
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
 @pytest.mark.parametrize("model", [PEANUT_ID, WALNUT_ID])
-def test_peanut_single_hold_native(backend, native_emulator_resources, model):
+def test_peanut_single_hold_native(backend, native_emulator_resources, model, unique):
     endpoint = LOCAL_GATEWAY_MODELS[model][1]
     db, instance_id = native_emulator_resources
     with emulator_store(instance_id) as store:
         store.request_record_write_mode = "typed"
-        _, _, body, call = fixture(model=model, native=(store, db))
+        _, _, body, call = fixture(model=model, native=(store, db), namespace=unique)
         reply, _ = call("authorize", body)
         assert reply["data"]["stage_d"]["eligible"], reply["data"]["stage_d"]["reason"]
         opening = reply["peanut_open_v1"]
@@ -36,5 +36,5 @@ def test_peanut_single_hold_native(backend, native_emulator_resources, model):
                             actual_input_tokens=13, actual_output_tokens=100, finish_reason="stop"))
         with db.snapshot() as snapshot:
             rows = list(snapshot.read(CREDIT_BALANCE_TABLE, columns=("reserved", "total_usage"),
-                                      keyset=KeySet(keys=[("peanut-test", 0)])))
+                                      keyset=KeySet(keys=[(unique, 0)])))
         assert len(rows) == 1 and tuple(rows[0]) == (0, 1)

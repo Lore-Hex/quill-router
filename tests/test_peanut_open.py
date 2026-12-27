@@ -28,9 +28,9 @@ from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_models import CreditAccount, Workspace
 
 
-def fixture(balance=1_000_000, *, native=None, model=PEANUT_ID):
+def fixture(balance=1_000_000, *, native=None, model=PEANUT_ID, namespace="peanut-test"):
     store, db = native if native is not None else make_fake_store(request_record_write_mode="typed")
-    workspace = Workspace(id="peanut-test", name="Peanut", owner_user_id="owner")
+    workspace = Workspace(id=namespace, name="Local model", owner_user_id=namespace + "-owner")
     store._write_entity("workspace", workspace.id, workspace)
     store._write_entity("credit", workspace.id, CreditAccount(workspace_id=workspace.id))
     row = {
@@ -43,9 +43,9 @@ def fixture(balance=1_000_000, *, native=None, model=PEANUT_ID):
         with db.batch() as batch:
             batch.insert_or_update(CREDIT_BALANCE_TABLE, columns=tuple(row)[:5], values=[tuple(row.values())[:5]])
     _, key = store.api_keys.create(
-        workspace_id=workspace.id, name="test", creator_user_id="owner", limit_microdollars=1_000_000,
+        workspace_id=workspace.id, name="test", creator_user_id=workspace.owner_user_id, limit_microdollars=1_000_000,
     )
-    signer, boot = _boot("peanut-test", "sha256:" + "11" * 32)
+    signer, boot = _boot(namespace, "sha256:" + "11" * 32)
     store.observe_gateway_boot(replace(boot, declares_usage_heartbeat=True))
     configure_store(store)
     settings = Settings(environment="test", stage_d_eligibility_enabled=True, stage_d_pilot_workspace_ids=workspace.id,

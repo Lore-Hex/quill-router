@@ -19,9 +19,11 @@ def opening_hash(auth: GatewayAuthorization, started_ms: int) -> str:
 
 
 def _opening(auth: GatewayAuthorization, started_ms: int) -> GatewayHeartbeatRequest:
+    if not auth.endpoint_id or auth.endpoint_id != LOCAL_GATEWAY_MODELS[auth.model_id][1]:
+        raise ValueError("Invalid local opening endpoint")
     return GatewayHeartbeatRequest(
         authorization_id=auth.id, seq=1, started_at_ms=started_ms,
-        selected_endpoint_id=LOCAL_GATEWAY_MODELS[auth.model_id][1],
+        selected_endpoint_id=auth.endpoint_id,
         usage=GatewayHeartbeatUsage(input_tokens=auth.stage_d_prompt_tokens, output_tokens=0,
                                     cache_read_input_tokens=0, cache_creation_input_tokens=0,
                                     price_tier_input_tokens=0, reasoning_tokens=0),
