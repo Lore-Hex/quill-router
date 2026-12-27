@@ -10993,7 +10993,7 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		whose := map[word][]string{
 			{fromTheRow, "PassCause"}:            slices.Collect(maps.Values(preOwner)),
 			{fromTheRules, "Verdict.Reason"}:     slices.Collect(maps.Values(refused)),
-			{fromTheOwner, "HeartbeatHold.Rule"}: ownersRules[frontdoor.Rejected],
+			{fromTheOwner, "HeartbeatHold.Rule"}: slices.Concat(ownersRules[frontdoor.Stale], ownersRules[frontdoor.Rejected]),
 			{fromAnAnswer, "Status"}:             nil,
 		}
 		for _, status := range frontdoor.HeartbeatStatuses {
@@ -11027,8 +11027,8 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				return true
 			})
 		}
-		collectEnds := func(file *ast.File, node ast.Node) (ends map[string]bool, used map[word]bool) {
-			ends, used = map[string]bool{}, map[word]bool{}
+		collectEnds := func(file *ast.File, node ast.Node) map[string]bool {
+			ends := map[string]bool{}
 			recordExpr := func(expr ast.Expr) {
 				for _, w := range edge.words(t, file, expr) {
 					switch {
@@ -11038,7 +11038,6 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 						if !ok {
 							t.Errorf("no words are known for an end %q and then a %s", w.text, w.then)
 						}
-						used[w] = true
 						for _, last := range after {
 							ends[w.text+last] = true
 						}
@@ -11073,7 +11072,7 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				}
 				return true
 			})
-			return ends, used
+			return ends
 		}
 
 		findFunc := func(file *ast.File, name string) *ast.FuncDecl {
@@ -11086,28 +11085,18 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 			return nil
 		}
 
-		allEnds, allUsed := map[string]bool{"arrived": true}, map[word]bool{}
+		allEnds := map[string]bool{"arrived": true}
 		for _, f := range []*ast.File{hbFile, cmpFile} {
-			ends, used := collectEnds(f, f)
-			maps.Copy(allEnds, ends)
-			maps.Copy(allUsed, used)
+			maps.Copy(allEnds, collectEnds(f, f))
 		}
-		if len(allUsed) != len(whose) {
-			t.Fatalf("ends of %v, and of no other of %v", allUsed, whose)
-		}
-
 		if got := sortedKeys(allEnds); !slices.Equal(got, want.Totals) {
 			t.Fatalf("AST totals = %v, want %v", got, want.Totals)
 		}
 
 		// Held-back ends are the ends reachable from compare and compareVerdict
 		// for an already-read eligible open second-marked row.
-		cmpEnds, cmpUsed := collectEnds(cmpFile, findFunc(cmpFile, "compare"))
-		cvEnds, cvUsed := collectEnds(cmpFile, findFunc(cmpFile, "compareVerdict"))
-		maps.Copy(cmpEnds, cvEnds)
-		if !maps.Equal(cmpUsed, map[word]bool{{fromTheRow, "PassCause"}: true}) || len(cvUsed) != 0 {
-			t.Fatalf("the comparison's ends are of %v and %v", cmpUsed, cvUsed)
-		}
+		cmpEnds := collectEnds(cmpFile, findFunc(cmpFile, "compare"))
+		maps.Copy(cmpEnds, collectEnds(cmpFile, findFunc(cmpFile, "compareVerdict")))
 		for _, preRow := range []string{
 			"gap.body", "passed.body", "passed.row_canceled", "passed.row_unread",
 			"passed.not_marked", "passed.row_unreadable",

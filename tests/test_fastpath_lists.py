@@ -146,25 +146,63 @@ def code_of(script: str) -> str:
 ARRAY = re.compile(r"^ *(?:(?:declare|readonly|typeset)(?: -\w+)* )?ENV_VARS=(\(.*\));?$", re.M)
 
 
+# A variable and nothing else; what Bash runs, or makes of more than a variable's
+# value, with what may be its end; and what it fills in by itself.
+PLAIN = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+MADE = {"$(": ")", "${": "}", "<(": ")", ">(": ")", "`": "`"}
+GIVEN = re.compile(r"\$[0-9@*#?$!-]")
+LITERAL = re.compile(r"'[^']*'|\$'(?:\\.|[^'\\])*'", re.S)
+
+
+def _made_at(text: str, start: int) -> str:
+    """What Bash makes something of at start, as it is written: to the first end
+    of it by which Bash's own parser has it whole. Nothing of it runs."""
+    end = MADE["`" if text[start] == "`" else text[start:start + 2]]
+    at = start
+    while (at := text.find(end, at + 1)) > 0:
+        whole = text[start:at + 1]
+        if subprocess.run(["bash", "-nc", f": {whole}"], capture_output=True, check=False).returncode == 0:  # noqa: S603, S607
+            return whole
+    raise AssertionError(f"no end of {text[start:start + 40]!r}")
+
+
 @functools.cache
 def env_vars_of(rollout: str) -> tuple[tuple[str, str], ...]:
     """The settings of rollout.sh's ENV_VARS, each name with its value, as Bash
     itself reads them, however the script lays them out, quotes them or remarks
     on them. Where Bash puts a variable in there is `${NAME}`, and where it leaves
-    a dollar sign as it is, `\\$`. What would run, or does more to a variable than
-    put it in, is as it is written."""
+    a dollar sign or a backquote as it is, one after a backslash. What would run,
+    or does more to a variable than put it in, is as it is written, and does not."""
     [array] = ARRAY.findall(code_of(rollout))
-    plain = r"(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"
-    array = re.sub(rf"\$(?!{plain})", "\ue000", array).replace("`", "\ue001")
-    names = {name for one in re.findall(rf"\${plain}", array) for name in one if name}
+    names, made, read = set(), [], []
+    at, quoted = 0, False
+    while at < len(array):
+        if not quoted and (literal := LITERAL.match(array, at)):
+            one = literal[0]
+        elif array[at] == "\\":
+            one = array[at:at + 2]
+        elif plain := PLAIN.match(array, at):
+            one = plain[0]
+            names.add(plain[1] or plain[2])
+        elif array[at] == "`" or array[at:at + 2] in (("$(", "${") if quoted else MADE) or GIVEN.match(array, at):
+            given = GIVEN.match(array, at)
+            made.append(given[0] if given else _made_at(array, at))
+            read.append(f"\ue000{len(made) - 1}\ue001")
+            at += len(made[-1])
+            continue
+        else:
+            one = array[at]
+            quoted ^= one == '"'
+        read.append(one)
+        at += len(one)
     # Each variable has its own name for a value, which nothing else says so.
     values = "".join(f"{name}='\ue002{name}\ue003'; " for name in sorted(names))
-    given = subprocess.run(  # noqa: S603
-        ["bash", "-fc", f"{values}given={array}; printf '%s\\0' \"${{given[@]}}\""],  # noqa: S607
+    said = subprocess.run(  # noqa: S603
+        ["bash", "-fc", f"{values}given={''.join(read)}; printf '%s\\0' \"${{given[@]}}\""],  # noqa: S607
         check=True, capture_output=True, text=True, encoding="utf-8").stdout
-    for said, stands_for in (("$", "\\$"), ("\ue002", "${"), ("\ue003", "}"), ("\ue000", "$"), ("\ue001", "`")):
-        given = given.replace(said, stands_for)
-    settings = [setting.partition("=") for setting in given.split("\0")[:-1]]
+    said = re.sub(r"[$`]", r"\\\g<0>", said).replace("\ue002", "${").replace("\ue003", "}")
+    said = re.sub("\ue000([0-9]+)\ue001", lambda one: made[int(one[1])], said)
+    settings = [setting.partition("=") for setting in said.split("\0")[:-1]]
     assert settings and all(name and equals for name, equals, _ in settings), settings
     return tuple((name, value) for name, _, value in settings)
 
@@ -191,11 +229,27 @@ def test_the_settings_are_read_as_bash_reads_them(written: str) -> None:
     ("'A=${B}'", r"\${B}"), (r'"A=\${B}"', r"\${B}"), ("A='$B'", r"\$B"), ("A=${B}'${B}'", r"${B}\${B}"),
     # And what is more than a variable stays for the reader to refuse, or to know.
     ('"A=${B:-300}"', "${B:-300}"), ('"A=$(date)"', "$(date)"), ('"A=`date`"', "`date`"), ('"A=${#B}$1"', "${#B}$1"),
+    # In quotes or not, to its own end and no further.
+    ("A=$(date +%s)", "$(date +%s)"), ("A=`date +%s`", "`date +%s`"), ("A=x$(date +%s)y${B}", "x$(date +%s)y${B}"),
+    ("A=${B:-a b}", "${B:-a b}"), ("A=${B:-{c,d}}", "${B:-{c,d}}"), ("A=$((1 + (2 * 3)))", "$((1 + (2 * 3)))"),
+    ('"A=$(echo "x)" | tr -d "(")z"', '$(echo "x)" | tr -d "(")z'), ("A=$(echo ')' $(date))$B", "$(echo ')' $(date))${B}"),
+    ("A=<(date)", "<(date)"), ('"A=<(date)"', "<(date)"), ("A=$?$$", "$?$$"),
+    ("'A=$(date)`'", r"\$(date)\`"), (r'"A=\$(date)\`"', r"\$(date)\`"), ("""A="it's $B"'$('""", r"it's ${B}\$("), (r"A=$'\'$B'$B", r"'\$B${B}"),
 ])
 def test_a_variable_is_put_in_only_where_bash_does_so(written: str, value: str) -> None:
-    script = f"set -euo pipefail\nENV_VARS=({written})\n"
-    assert env_vars_of(script) == (("A", value),)
-    assert env_vars_of(_in_other_words(script, "(  # in other words\n", ' "{name}={value}"\n')) == (("A", value),)
+    """And nothing of it runs, whatever else is beside it."""
+    script = f"set -euo pipefail\nENV_VARS=(BEFORE=1 {written} AFTER=2)\n"
+    assert env_vars_of(script) == (("BEFORE", "1"), ("A", value), ("AFTER", "2"))
+    again = _in_other_words(script, "(  # in other words\n", ' "{name}={value}"\n')
+    assert env_vars_of(again) == (("BEFORE", "1"), ("A", value), ("AFTER", "2"))
+
+
+def test_nothing_of_a_deploy_script_runs_when_it_is_read(tmp_path: Path) -> None:
+    ran = tmp_path / "ran"
+    for written in (f"A=$(touch {ran})", f'"A=$(touch {ran})"', f"A=`touch {ran}`", f'"A=`touch {ran}`"', f"A=<(touch {ran})",
+                    f"A=>(touch {ran})", f"A=${{B:-$(touch {ran})}}", f'"A=${{B:=$(touch {ran})}}"', f"A=$(($(touch {ran}; echo 1)))"):
+        assert env_vars_of(f"touch {ran}\nENV_VARS=({written})\n") == (("A", written.strip('"').removeprefix("A=")),)
+        assert not ran.exists(), written
 
 
 def _every_region() -> dict[str, str]:
@@ -213,11 +267,27 @@ def _every_region() -> dict[str, str]:
     return deployed
 
 
+def _in_quotes(value: str) -> str:
+    """A value of env_vars_of as double quotes have it: what Bash makes something of stays as it is."""
+    out, at = "", 0
+    while at < len(value):
+        if value[at:at + 2] in ("\\$", "\\`"):
+            one = value[at:at + 2]
+        elif value[at] == "`" or value[at:at + 2] in ("$(", "${"):
+            one = _made_at(value, at)
+        else:
+            one = value[at]
+            out += "\\" * (one in '"\\')
+        out += one
+        at += len(one)
+    return out
+
+
 def _in_other_words(rollout: str, start: str, one: str) -> str:
     """The script with the same settings in an array that begins so and has each
     of them so, however the script itself has them."""
-    quoted = [(name, re.sub(r'(["\\])(?!\$)', r"\\\1", value)) for name, value in env_vars_of(rollout)]
-    array = f"ENV_VARS={start}" + "".join(one.format(name=name, value=value) for name, value in quoted) + ")"
+    array = f"ENV_VARS={start}" + "".join(
+        one.format(name=name, value=_in_quotes(value)) for name, value in env_vars_of(rollout)) + ")"
     respelled, arrays = ARRAY.subn(lambda _: array, code_of(rollout))
     assert arrays == 1 and env_vars_of(respelled) == env_vars_of(rollout)
     return respelled
