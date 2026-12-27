@@ -103,14 +103,14 @@ print(response.output_text)</code></pre>
 
 <section style="margin-top:48px" aria-label="Claude's own web search">
   <h2 id="claude" style="scroll-margin-top:16px">Claude's own web search on the Messages API</h2>
-  <p><code>/v1/messages</code> accepts Anthropic's web search tool with Claude models that Anthropic or Azure serves, on the Google Cloud gateway at <code style="overflow-wrap:anywhere">https://api.trustedrouter.com/v1</code>. Claude searches while it answers, and Claude Code uses the same tool.</p>
+  <p><code style="overflow-wrap:anywhere">POST https://api.trustedrouter.com/v1/messages</code>, on the Google Cloud gateway, accepts Anthropic's web search tool with Claude models that Anthropic or Azure serves. Claude searches while it answers, and Claude Code uses the same tool.</p>
   <pre><code>{
   "type": "web_search_20250305",
   "name": "web_search",
   "max_uses": 3
 }</code></pre>
   <p>Each successful search costs <strong>$0.01055</strong>, plus model usage. The pages Claude reads count as input tokens. A failed search has no search fee. <code>max_uses</code> takes 1 to 10 and is 5 if you leave it out. We hold the cost of that many searches when the request starts and charge only for the successful ones. <code>usage.server_tool_use.web_search_requests</code> counts them and is missing if there were none.</p>
-  <p><strong>Disconnecting does not cancel the charge.</strong> If you close a stream early, Claude goes on, and you pay if the answer finishes. If it fails or times out, you get a full refund. You also pay for an answer that is not streamed if it is ready within 10 minutes, even if you have disconnected.</p>
+  <p><strong>Disconnecting does not cancel the charge.</strong> If you close a stream early, Claude goes on, and you pay if the answer finishes. If the answer fails or times out, the charge is refunded. You also pay for an answer that is not streamed if it is ready within 10 minutes, even if you have disconnected.</p>
   <p>Anthropic or Azure runs the model and the searches. Routes that serve Claude only from Amazon Bedrock or Google Vertex AI and requests for zero data retention (ZDR) are refused. To continue a conversation, send Claude's content blocks back unchanged, including the search results. If <code>stop_reason</code> is <code>pause_turn</code>, send the message back the same way to let Claude go on. Later versions of the tool, from <code>web_search_20260209</code> on, return a <code>400</code> error.</p>
 </section>
 

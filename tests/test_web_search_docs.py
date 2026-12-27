@@ -74,7 +74,7 @@ def test_claude_search_states_its_price_and_limits(client: TestClient) -> None:
         "max_uses": 3,
     }
     text = section.get_text(" ", strip=True)
-    assert "/v1/messages" in text
+    assert "POST https://api.trustedrouter.com/v1/messages , on the Google Cloud gateway" in text
     assert "1 to 10 and is 5 if you leave it out" in text
     assert "Each successful search costs $0.01055" in text
     assert "A failed search has no search fee" in text
@@ -82,9 +82,9 @@ def test_claude_search_states_its_price_and_limits(client: TestClient) -> None:
     assert "usage.server_tool_use.web_search_requests counts them" in text
     assert "plus model usage. The pages Claude reads count as input tokens" in text
     assert "Disconnecting does not cancel the charge" in text
-    assert "you pay if the answer finishes. If it fails or times out, you get a full refund" in text
+    assert "you pay if the answer finishes. If the answer fails or times out, the charge is refunded" in text
     assert "not streamed if it is ready within 10 minutes, even if you have disconnected" in text
-    assert "that Anthropic or Azure serves, on the Google Cloud gateway" in text
+    assert "with Claude models that Anthropic or Azure serves" in text
     assert "Bedrock or Google Vertex AI and requests for zero data retention (ZDR) are refused" in text
     assert "pause_turn" in text
     assert "from web_search_20260209 on, return a 400 error" in text
