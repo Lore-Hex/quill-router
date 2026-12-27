@@ -816,7 +816,24 @@ locals {
   #   it stored an empty one. The nodes take it as 21 and 22 take the places of 19
   #   and 20 (below); then the load generator. No flag, policy member,
   #   permission or table is new. The way back is ca3bb5398, on any node.
-  fastpath_release        = "1c3331c58eef0111d8deb654e00b7c40e96c1ff8"
+  # 42d333d6d (#3990): what the second region needs, and all of it off or without
+  #   effect while one region has nodes: a node is given its region's range
+  #   (-region-range, which no unit passes yet), and then fences, audits and asks
+  #   by region, and withdraws while its topics do not take what it publishes. On
+  #   from the start: an owner closes the leases of a workspace that is marked in
+  #   debt (#3957); a lease that is too old to judge is stopped and paged for, not
+  #   booked (#3948); the auditors of one node divide the pending work by lease
+  #   (#3950); fastpathctl has `refill` (#3933); and a settle that failed since its
+  #   record was not acknowledged says so (Unpublished, #3985), which every router
+  #   and the settle drain read by now. Read, and switched off at the routers: the
+  #   members of the edge policy for requests that do not stream (step 17) and for
+  #   strict keys' streams (#4010, #4038), and the edge's own answers to heartbeats
+  #   (step 14), with what reviews found of them (#4048, #4050).
+  #   No permission, startup attribute or table is new. The nodes, one at a time
+  #   with the other serving, then the load generator ("Taking a pinned release").
+  #   The way back is 1c3331c58, in the same order, until a setting of step 17 has
+  #   been on ("The range of a region's nodes" has its own way back).
+  fastpath_release        = "42d333d6d0142e15d533c83ec44926418e9e052d"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -834,6 +851,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "42d333d6d0142e15d533c83ec44926418e9e052d" = {
+      fastpath   = "2da221f6b83666aa65d3d5fe1bb85582ea1fd665e79483fcbfa755dc29021516"
+      sha256sums = "50d95d03f6cebaa839d7139b98847d9711491a81fa5439ad176501ec154a5d6d"
+    }
     "1c3331c58eef0111d8deb654e00b7c40e96c1ff8" = {
       fastpath   = "98dfa6c06e85c1c4869af6cce6d7ec59574e555f5381bf9ba5fb1bad513cb853"
       sha256sums = "b25ee6b09de612404bec8cd225fb94add46057425969f7deed4a61f723969ef9"
