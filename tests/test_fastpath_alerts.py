@@ -92,8 +92,9 @@ def _condition(policy: str) -> list[str]:
 def _around_the_condition(policy: str) -> list[str]:
     """A policy's other lines but for its text, with single spaces."""
     rest = re.sub(r"^  conditions \{\n.*?^  \}$", "", policy, flags=re.M | re.S)
-    return [" ".join(line.split()) for line in rest.splitlines()[1:]
-            if line.strip() and not line.startswith("    content ")]
+    lines = [" ".join(line.split()) for line in rest.splitlines()[1:]
+             if line.strip() and not line.startswith("    content ")]
+    return [line for line in lines if line != "enabled = true"]  # As without it.
 
 
 def _lag_condition(subscriptions: str, threshold: int, duration: str) -> list[str]:
@@ -135,14 +136,17 @@ def _policy_documentation(policy: str) -> str:
     return re.sub(r"\\(.)", r"\1", content)
 
 
+def _local(tf: str, name: str) -> list[str]:
+    """A local's whole value, a line each with single spaces, and there is one of
+    that name: a longer name can end in it, and is another's."""
+    (value,) = re.findall(rf"^  {name} *= *(.*(?:\n(?:    .*|  [\])}}].*)?$)*)", tf, re.M)
+    return [" ".join(line.split()) for line in value.splitlines() if line.strip()]
+
+
 def _local_list(tf: str, name: str) -> list[str]:
-    match = re.search(rf"^\s+{name}\s+=\s+\[\n(.*?)\n  \]", tf, re.S | re.M)
-    assert match
-    return [
-        line.strip().rstrip(",")
-        for line in match.group(1).splitlines()
-        if line.strip()
-    ]
+    first, *items, last = _local(tf, name)
+    assert (first, last) == ("[", "]")
+    return [item.rstrip(",") for item in items]
 
 
 def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
@@ -191,9 +195,7 @@ def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
     assert '"severity>=ERROR"' in tf
     # Every kind notifies at ERROR but the unnotified ones, an incident at
     # WARNING each: one unavailable period, never the sustained kind.
-    unnotified = re.search(r"fastpath_alert_kinds_unnotified = toset\(\[(.*?)\]\)", policies, re.S)
-    assert unnotified
-    assert re.findall(r'"(\w+)"', unnotified.group(1)) == ["edge_decide_unavailable"]
+    assert _local(policies, "fastpath_alert_kinds_unnotified") == ["toset([", '"edge_decide_unavailable",', "])"]
     assert (
         'severity     = contains(local.fastpath_alert_kinds_unnotified, each.key) ? "WARNING" : "ERROR"'
     ) in tf
@@ -334,11 +336,8 @@ def test_the_channels_are_read_not_managed() -> None:
     assert 'display_name = "TrustedRouter Spanner on-call"' in tf
     # The on-call channel alone is the list every policy notifies: ten
     # policies always, the per-kind one but for its unnotified kinds.
-    assert (
-        "fastpath_alert_channels = [\n"
-        "    data.google_monitoring_notification_channel.fastpath_oncall.name,\n"
-        "  ]"
-    ) in tf
+    assert _local_list(tf, "fastpath_alert_channels") == [
+        "data.google_monitoring_notification_channel.fastpath_oncall.name"]
     by_kind = "contains(local.fastpath_alert_kinds_unnotified, each.key) ? [] : local.fastpath_alert_channels"
     assert sorted(_channels(tf)) == [by_kind, *["local.fastpath_alert_channels"] * 10]
 
@@ -511,16 +510,15 @@ def test_the_ten_minute_lag_policy_keeps_its_subscriptions_and_threshold() -> No
     """The ten-minute policy: each region's stager and both archives at 600 s."""
     fastpath = _tf(FASTPATH)
     tf = _tf(POLICIES)
-    lag_subs = re.search(r"fastpath_lag_subscriptions = concat\(\n(.*?)\n  \)", tf, re.S)
-    assert lag_subs
-    lag_parts = [line.strip().rstrip(",") for line in lag_subs.group(1).splitlines() if line.strip()]
-    assert lag_parts == [
+    assert [line.rstrip(",") for line in _local(tf, "fastpath_lag_subscriptions")] == [
+        "concat(",
         "[",
         "google_pubsub_subscription.fastpath_stager.name",
         'google_pubsub_subscription.fastpath_second["stager"].name',
         "]",
         "[for subscription in google_pubsub_subscription.fastpath_archive : subscription.name]",
         "[for subscription in google_pubsub_subscription.fastpath_second_archive : subscription.name]",
+        ")",
     ]
     # Three subscriptions of each region: its stager plus the two archive keys.
     assert sorted(_archive_retentions(fastpath)) == ["records", "settle-log"]
@@ -605,11 +603,9 @@ def test_the_commit_budget_alerts_are_notifying_and_documented() -> None:
     assert set(_COMMIT_BUDGET_ALERT_KINDS) <= alert_kinds
 
     policies = _tf(POLICIES)
-    listed = re.search(r"fastpath_alert_kinds = toset\(\[(.*?)\]\)", policies, re.S)
-    unnotified = re.search(r"fastpath_alert_kinds_unnotified = toset\(\[(.*?)\]\)", policies, re.S)
-    assert listed and unnotified
-    listed_kinds = set(re.findall(r'"(\w+)"', listed.group(1)))
-    unnotified_kinds = set(re.findall(r'"(\w+)"', unnotified.group(1)))
+    listed_kinds, unnotified_kinds = (
+        set(re.findall(r'"(\w+)"', " ".join(_local(policies, name))))
+        for name in ("fastpath_alert_kinds", "fastpath_alert_kinds_unnotified"))
     assert set(_COMMIT_BUDGET_ALERT_KINDS) <= listed_kinds
     assert not (set(_COMMIT_BUDGET_ALERT_KINDS) & unnotified_kinds)
 

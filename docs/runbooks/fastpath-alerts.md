@@ -1939,7 +1939,9 @@ in the Terraform). Once applied, it is checked the same way, in two queries.
 Its first half alone returns each region's auditor that had messages waiting at
 every reading of the last five minutes: one reading of zero among them, and it
 is left out, though messages wait now. The whole query leaves out each auditor
-that acknowledged any in those minutes. The names are by region: one that
+for which Cloud Monitoring reports an acknowledgement in those minutes. One
+whose acknowledgements it does not report stays in the answer while messages
+wait, whatever the reason for that. The names are by region: one that
 acknowledges says nothing of the other.
 
 ```bash

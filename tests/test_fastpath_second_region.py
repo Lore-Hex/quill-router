@@ -15,7 +15,8 @@ from tests.test_fastpath_p1 import _active_terraform
 ROOT = Path(__file__).resolve().parents[1]
 FIRST = _active_terraform((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
 SECOND = _active_terraform((ROOT / "infra" / "fastpath_second_region.tf").read_text(encoding="utf-8"))
-RULE = (ROOT / "fastpath" / "internal" / "settlelog" / "settlelog.go").read_text(encoding="utf-8")
+# What the nodes and the refill call each region's own, by tests of theirs.
+NAMES = json.loads((ROOT / "fastpath" / "testdata" / "region_names_v1.json").read_text(encoding="utf-8"))
 RUNBOOK = (ROOT / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
 PROJECT = "quill-cloud-proxy"
 BLOCK = re.compile(r"^(\S[^\n]*?) *\{[ \t]*\n(.*?)^\}[ \t]*$", re.M | re.S)
@@ -94,19 +95,26 @@ def test_the_file_holds_these_resources_and_nothing_else() -> None:
 
 
 def test_the_names_are_the_ones_that_the_code_gives_the_region() -> None:
+    (own,) = [case for case in NAMES["regions"] if case["region"] == "us-east4"]
     topic = {key: _name(TOPICS, **{"each.key": key}) for key in ("settle-log", "records")}
-    reader = {key: _name(READERS, **{"each.key": key}) for key in ("auditor", "stager")}
-    # settlelog.Names and settlelog.Archive, for a region that is not the first.
-    assert 'return []string{"settle-log" + end, "records" + end}, []string{"auditor" + end, "stager" + end}\n' in RULE
-    assert topic == {"settle-log": "settle-log-us-east4", "records": "records-us-east4"}
-    assert reader == {"auditor": "auditor-us-east4", "stager": "stager-us-east4"}
-    assert ('return "settle-log-archive" + nameEnd(region), "tr-fp-settle-log" + nameEnd(region) + "-" + project\n'
-            in RULE) and '\treturn "-" + region\n' in RULE
-    for key, name in topic.items():
-        assert _name("google_pubsub_subscription.fastpath_second_archive", **{"each.key": key}) == f"{key}-archive-us-east4"
-        bucket = _name(ARCHIVES, **{"each.value.name": name})
-        assert bucket == f"tr-fp-{key}-us-east4-{PROJECT}" and len(bucket) <= 63
+    assert topic == {"settle-log": own["settle_topic"], "records": own["record_topic"]}
+    assert {key: _name(READERS, **{"each.key": key}) for key in ("auditor", "stager")} == {
+        "auditor": own["auditor"], "stager": own["stager"]}
+    archive, bucket = ({key: _name(resource, **{"each.key": key, "each.value.name": name}) for key, name in topic.items()}
+                       for resource in ("google_pubsub_subscription.fastpath_second_archive", ARCHIVES))
+    assert archive == {"settle-log": own["archive"], "records": "records-archive-us-east4"}
+    assert bucket == {"settle-log": own["archive_bucket"].removesuffix("p") + PROJECT, "records": f"tr-fp-records-us-east4-{PROJECT}"}
+    assert max(map(len, bucket.values())) <= 63
     assert _name(RELEASES) == f"tr-fp-releases-us-east4-{PROJECT}"
+
+
+@pytest.mark.parametrize(("tf", "archives"), [
+    (FIRST, "google_pubsub_subscription.fastpath_archive"), (SECOND, "google_pubsub_subscription.fastpath_second_archive"),
+], ids=["us-central1", "us-east4"])
+def test_an_archives_files_begin_as_the_refill_looks_for_them(tf: str, archives: str) -> None:
+    (written,) = [line for line in _said(tf, archives) if line.startswith("filename_prefix = ")]
+    assert {key: written.replace("${each.key}", key) for key in ("settle-log", "records")} == {
+        "settle-log": f'filename_prefix = "{NAMES["archive_prefix"]}"', "records": 'filename_prefix = "records/"'}
 
 
 def test_each_resource_is_the_first_regions_but_for_the_region() -> None:
@@ -165,12 +173,13 @@ case "${0##*/}" in curl) echo "{\\"error\\": {\\"message\\": \\"answer $N\\"}}" 
 def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, region: str) -> None:
     """docs/runbooks/fastpath-alerts.md: every read of step 5 asks for the
     resources of the lease's region, by their whole names: the first region's
-    name is the beginning of the second's."""
+    name is the beginning of the second's. Each command of the section runs, and
+    each is compared whole."""
     section = RUNBOOK.split("\n## Refilling a lease that stopped at a gap\n")[1].split("\n## ")[0]
     blocks = [re.sub(r"^ +", "", block, flags=re.M) for block in re.findall(r"```bash\n(.*?)```", section, re.S)]
-    lease, names, _, *reads = blocks
-    assert "SELECT workspace_id, region, " in lease and names.startswith("case REGION in\n")
-    for tool in ("gcloud", "curl"):
+    lease, names, refill, *reads = blocks
+    assert names.startswith("case REGION in\n")
+    for tool in ("gcloud", "curl", "fastpathctl"):
         (tmp_path / tool).write_text(STUB, encoding="utf-8")
         (tmp_path / tool).chmod(0o755)
     (tmp_path / "date").write_text("""#!/usr/bin/env bash
@@ -180,8 +189,8 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
     asked = tmp_path / "asked"
 
     def run(script: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,  # noqa: S603, S607
-                              env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "ASKED": str(asked),
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=tmp_path,  # noqa: S603, S607
+                              env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "ASKED": str(asked), "DB": "the database",
                                    "TOPIC": "left over", "ARCHIVE": "left over", "BUCKET": "left over"})
 
     # As it stands, and for a region with no names, no read of step 5 goes out.
@@ -199,13 +208,14 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
     }[region]
     # All in the one shell, as step 1 says. Whoever runs them sees what each was
     # answered, the reason of a refusal among it, and that each went through.
-    done = run(names.replace("REGION", region) + "".join(f"\n{read}\necho exit $?" for read in reads))
+    done = run("".join(f"{block}\necho exit $?\n" for block in (lease, names.replace("REGION", region), refill, *reads)))
     assert done.stderr == ""
     assert done.stdout.splitlines() == [
-        *(line for n in range(1, 6) for line in (f"answer {n}", "exit 0")),
-        "subscription/seek_request_count:", "answer 6", "subscription/config_updates_count:", "answer 7",
-        "topic/config_updates_count:", "answer 8", "exit 0",
-        *(line for n in (9, 10) for line in (f"answer {n}", "exit 0")),
+        "answer 1", "exit 0", "exit 0",  # The lease, and the names, which say nothing.
+        *(line for n in range(2, 8) for line in (f"answer {n}", "exit 0")),
+        "subscription/seek_request_count:", "answer 8", "subscription/config_updates_count:", "answer 9",
+        "topic/config_updates_count:", "answer 10", "exit 0",
+        *(line for n in (11, 12) for line in (f"answer {n}", "exit 0")),
     ]
     log, of_topic, of_archive = 'logName:"cloudaudit.googleapis.com', f"projects/{PROJECT}/topics/{topic}", f"projects/{PROJECT}/subscriptions/{archive}"
     of = f"--project={PROJECT}"
@@ -218,6 +228,11 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
 
     # Each call whole: an argument more can ask something else, or of someone else.
     assert [line.split("\t")[:-1] for line in asked.read_text(encoding="utf-8").splitlines()] == [
+        ["gcloud", "spanner", "databases", "execute-sql", "trusted-router", "--instance=trusted-router-nam6", of,
+         "--priority=low", "--timeout=15s",
+         "--sql=SELECT workspace_id, region, state, gap_seq, applied_seq, boundary_seq, granted_at, CURRENT_TIMESTAMP() AS now "
+         "FROM tr_lease@{FORCE_INDEX=tr_lease_by_id} WHERE lease_id='LEASE'"],
+        ["fastpathctl", "-database", "the database", "-timeout", "60m", "refill", "WORKSPACE", "LEASE"],
         ["gcloud", "pubsub", "subscriptions", "describe", archive, of,
          "--format=yaml(state,topic,messageRetentionDuration,filter,messageTransforms,deadLetterPolicy,cloudStorageConfig)"],
         ["gcloud", "pubsub", "topics", "describe", topic, of, "--format=yaml(messageTransforms,schemaSettings)"],
