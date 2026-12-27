@@ -73,10 +73,10 @@
   },
   "atlas-cloud": {
     "card_version": 2,
-    "model_count": 32,
+    "model_count": 31,
     "name": "Atlas Cloud",
     "privacy": "Policy documented",
-    "route_count": 32,
+    "route_count": 31,
     "route_mode": "Prepaid",
     "slug": "atlas-cloud"
   },
@@ -757,10 +757,10 @@
   },
   "particle": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 5,
     "name": "Particle",
     "privacy": "Policy documented",
-    "route_count": 1,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "particle"
   },
