@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import json
 import os
 import re
 import runpy
@@ -143,7 +144,18 @@ def code_of(script: str) -> str:
         check=True, capture_output=True, text=True, encoding="utf-8").stdout
 
 
-ARRAY = re.compile(r"^ *(?:(?:declare|readonly|typeset)(?: -\w+)* )?ENV_VARS=(\(.*\));?$", re.M)
+ARRAY = re.compile(r"^ *(?:(?:declare|readonly|typeset)(?: -\w+)* )?ENV_VARS=(?=\()", re.M)
+
+
+def _array_in(code: str) -> slice:
+    """Where the one array of settings is in what code_of read: to the first line
+    that ends it by Bash's own parser, for a value in quotes may be of many."""
+    [head] = ARRAY.finditer(code)
+    for end in re.finditer(r"\)(?=;?$)", code[head.end():], re.M):
+        array = slice(head.end(), head.end() + end.end())
+        if subprocess.run(["bash", "-nc", f"given={code[array]}"], capture_output=True, check=False).returncode == 0:  # noqa: S603, S607
+            return array
+    raise AssertionError("no end of ENV_VARS")
 
 
 # A variable and nothing else; what Bash runs, or makes of more than a variable's
@@ -173,7 +185,8 @@ def env_vars_of(rollout: str) -> tuple[tuple[str, str], ...]:
     on them. Where Bash puts a variable in there is `${NAME}`, and where it leaves
     a dollar sign or a backquote as it is, one after a backslash. What would run,
     or does more to a variable than put it in, is as it is written, and does not."""
-    [array] = ARRAY.findall(code_of(rollout))
+    code = code_of(rollout)
+    array = code[_array_in(code)]
     names, made, read = set(), [], []
     at, quoted = 0, False
     while at < len(array):
@@ -234,6 +247,8 @@ def test_the_settings_are_read_as_bash_reads_them(written: str) -> None:
     ("A=${B:-a b}", "${B:-a b}"), ("A=${B:-{c,d}}", "${B:-{c,d}}"), ("A=$((1 + (2 * 3)))", "$((1 + (2 * 3)))"),
     ('"A=$(echo "x)" | tr -d "(")z"', '$(echo "x)" | tr -d "(")z'), ("A=$(echo ')' $(date))$B", "$(echo ')' $(date))${B}"),
     ("A=<(date)", "<(date)"), ('"A=<(date)"', "<(date)"), ("A=$?$$", "$?$$"),
+    # Over lines of its own, one of which ends as an array does.
+    ("A='[\n  1\n]'", "[\n  1\n]"), ("A='(\n${B})\n)'", "(\n\\${B})\n)"), ('"A=(\n$B);\n)"', "(\n${B});\n)"),
     ("'A=$(date)`'", r"\$(date)\`"), (r'"A=\$(date)\`"', r"\$(date)\`"), ("""A="it's $B"'$('""", r"it's ${B}\$("), (r"A=$'\'$B'$B", r"'\$B${B}"),
 ])
 def test_a_variable_is_put_in_only_where_bash_does_so(written: str, value: str) -> None:
@@ -286,20 +301,36 @@ def _in_quotes(value: str) -> str:
 def _in_other_words(rollout: str, start: str, one: str) -> str:
     """The script with the same settings in an array that begins so and has each
     of them so, however the script itself has them."""
-    array = f"ENV_VARS={start}" + "".join(
-        one.format(name=name, value=_in_quotes(value)) for name, value in env_vars_of(rollout)) + ")"
-    respelled, arrays = ARRAY.subn(lambda _: array, code_of(rollout))
-    assert arrays == 1 and env_vars_of(respelled) == env_vars_of(rollout)
+    array = start + "".join(one.format(name=name, value=_in_quotes(value)) for name, value in env_vars_of(rollout)) + ")"
+    code = code_of(rollout)
+    at = _array_in(code)
+    respelled = code[:at.start] + array + code[at.stop:]
+    assert env_vars_of(respelled) == env_vars_of(rollout)
     return respelled
 
 
-@pytest.fixture(params=["", "each name in quotes of its own, among remarks", "the array on a line of its own"])
+def _json_over_lines(rollout: str) -> str:
+    """The script with each setting that is JSON of many lines, which to a router is the same."""
+    code = code_of(rollout)
+    at, settings, laid_out = _array_in(code), env_vars_of(rollout), []
+    for name, value in settings:
+        try:
+            made = json.dumps(json.loads(value), indent=2) if value[:1] in ("[", "{") else value
+        except json.JSONDecodeError:
+            made = value
+        laid_out.append((name, made if "\n" in made else re.sub(r"^\[\]$", "[\n]", made)))
+    more = code[:at.start] + "(" + "".join(f' "{name}={_in_quotes(value)}"' for name, value in laid_out) + ")" + code[at.stop:]
+    assert env_vars_of(more) == tuple(laid_out) and any("\n" in value for _, value in laid_out)
+    return more
+
+
+@pytest.fixture(params=["", "each name in quotes of its own, among remarks", "the array on a line of its own", "JSON over lines of its own"])
 def rollout(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     """rollout.sh, and as Bash would read it no other way: what these tests hold
     is what a router gets, not how the script spells it."""
     text = ROLLOUT.read_text(encoding="utf-8")
     if request.param:
-        text = _in_other_words(text, *{
+        text = _json_over_lines(text) if request.param.startswith("JSON") else _in_other_words(text, *{
             "each name in quotes of its own, among remarks":
                 ("(  # what a router gets\n", '  "{name}"="{value}"  # and not "{name}=0"\n'),
             "the array on a line of its own": ("\\\n(", ' "{name}={value}"'),

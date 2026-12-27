@@ -9966,6 +9966,8 @@ type checkedGo struct {
 	files map[string]*ast.File
 	pkg   *types.Package
 	info  *types.Info
+	// Which argument of a function is a heartbeat's end, and which result.
+	takesEnd, givesEnd map[types.Object]int
 }
 
 // goModule reads this module's packages, each once, for the ones that import
@@ -10027,15 +10029,100 @@ func (c checkedGo) text(expr ast.Expr) (string, bool) {
 	return constant.StringVal(value), true
 }
 
-// endGivers are the functions whose callers name the end that they pass on.
-var endGivers = []string{"finish", "finishWithReason", "passObservedHeartbeat"}
+// followEnds fills in takesEnd and givesEnd: back from the hook that tells this
+// file's tests of each heartbeat's end, whose fourth argument it is, over every
+// function that passes on a parameter of its own or what another one gave it.
+func (c *checkedGo) followEnds(t *testing.T) {
+	t.Helper()
+	const hooksEnd = 3
+	var hook types.Object
+	of := c.pkg.Scope().Lookup("heartbeats").Type().Underlying().(*types.Struct)
+	for i := range of.NumFields() {
+		if of.Field(i).Name() == "ended" {
+			hook = of.Field(i)
+		}
+	}
+	c.takesEnd, c.givesEnd = map[types.Object]int{hook: hooksEnd}, map[types.Object]int{}
+	set := func(places map[types.Object]int, of types.Object, at int) bool {
+		if was, ok := places[of]; ok && was != at {
+			t.Fatalf("%s has an end in two places, %d and %d", of.Name(), was, at)
+		} else if ok {
+			return false
+		}
+		places[of] = at
+		return true
+	}
+	for more := true; more; {
+		more = false
+		for _, file := range c.files {
+			for _, d := range file.Decls {
+				fn, ok := d.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				params := map[types.Object]int{}
+				for _, field := range fn.Type.Params.List {
+					for _, name := range field.Names {
+						params[c.info.Defs[name]] = len(params)
+					}
+				}
+				ends := map[types.Object]bool{}
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					if call, ok := n.(*ast.CallExpr); ok {
+						if id, ok := ast.Unparen(c.endOf(call)).(*ast.Ident); ok {
+							ends[c.info.ObjectOf(id)] = true
+						}
+					}
+					return true
+				})
+				for one := range ends {
+					if at, ok := params[one]; ok {
+						more = set(c.takesEnd, c.info.Defs[fn.Name], at) || more
+					}
+				}
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					if x, ok := n.(*ast.AssignStmt); ok && len(x.Lhs) > 1 && len(x.Rhs) == 1 {
+						for i, name := range x.Lhs {
+							id, isName := name.(*ast.Ident)
+							call, called := x.Rhs[0].(*ast.CallExpr)
+							if isName && called && ends[c.info.ObjectOf(id)] {
+								more = set(c.givesEnd, c.called(call), i) || more
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+}
+
+// called gives the function, method or field that is called, if it has a name.
+func (c checkedGo) called(call *ast.CallExpr) types.Object {
+	switch x := ast.Unparen(call.Fun).(type) {
+	case *ast.SelectorExpr:
+		return c.info.Uses[x.Sel]
+	case *ast.Ident:
+		return c.info.Uses[x]
+	}
+	return nil
+}
+
+// endOf gives the argument of a call that is a heartbeat's end, or nil.
+func (c checkedGo) endOf(call *ast.CallExpr) ast.Expr {
+	at, ok := c.takesEnd[c.called(call)]
+	if !ok || at >= len(call.Args) {
+		return nil
+	}
+	return call.Args[at]
+}
 
 // word is what a string expression can be worth: its text, whole, or what it
 // begins with and whose words come after that.
 type word struct{ text, then string }
 
-// givenElsewhere is what a parameter of endGivers has, whose values are its
-// callers', and what (*heartbeats).answer returned: both are read there.
+// givenElsewhere is what a parameter of takesEnd has, whose values are its
+// callers', and what a function of givesEnd returned: both are read there.
 const givenElsewhere = "given elsewhere"
 
 // words gives everything that a string expression can be worth: of a sum each
@@ -10073,11 +10160,13 @@ func (c checkedGo) words(t *testing.T, file *ast.File, expr ast.Expr) []word {
 		ast.Inspect(file, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.FuncDecl:
+				i := 0
 				for _, field := range x.Type.Params.List {
 					for _, name := range field.Names {
-						if is(name) && slices.Contains(endGivers, x.Name.Name) {
+						if at, ok := c.takesEnd[c.info.Defs[x.Name]]; ok && at == i && is(name) {
 							out = append(out, word{then: givenElsewhere})
 						}
+						i++
 					}
 				}
 			case *ast.AssignStmt:
@@ -10091,7 +10180,7 @@ func (c checkedGo) words(t *testing.T, file *ast.File, expr ast.Expr) []word {
 						t.Errorf("%s is changed by %s, which is not read here", id.Name, x.Tok)
 					case len(x.Rhs) == len(x.Lhs):
 						out = append(out, from(x.Rhs[i])...)
-					case called && isCallOf(call, "answer"):
+					case called && c.gives(call, i):
 						out = append(out, word{then: givenElsewhere})
 					case named(id) != "":
 						out = append(out, word{then: named(id)})
@@ -10222,9 +10311,10 @@ func (c checkedGo) madeBeforeEachBareReturn(t *testing.T, fn *ast.FuncDecl, resu
 	all(fn.Body.List, false)
 }
 
-func isCallOf(call *ast.CallExpr, method string) bool {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	return ok && sel.Sel.Name == method
+// gives says whether the result of a call that is at i is a heartbeat's end.
+func (c checkedGo) gives(call *ast.CallExpr, i int) bool {
+	at, ok := c.givesEnd[c.called(call)]
+	return ok && at == i
 }
 
 // strings gives the package's string constants whose names begin so, by name;
@@ -10978,6 +11068,7 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		module := goModule{t: t, read: map[string]*types.Package{}}
 		verdicts := checkGo(t, filepath.Join("..", "edgeheartbeat"), module)
 		edge := checkGo(t, ".", module)
+		edge.followEnds(t)
 		hbFile, cmpFile := edge.files["heartbeat.go"], edge.files["heartbeat_compare.go"]
 		refused := verdicts.strings(t, "Reason", "")
 		preOwner := verdicts.strings(t, "Pass", "PassCause")
@@ -10999,18 +11090,18 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		for _, status := range frontdoor.HeartbeatStatuses {
 			whose[word{fromAnAnswer, "Status"}] = append(whose[word{fromAnAnswer, "Status"}], string(status))
 		}
-		// (*heartbeats).answer returns (reply, answered, seenVerdict, end, diffClass),
-		// and its end has a name: a bare return gives what that was made before.
-		answersEnds := func(fn *ast.FuncDecl, record func(ast.Expr)) {
+		// Of a function that gives an end: each that it returns, and if its results
+		// have names, what it makes of that one, which a bare return gives.
+		givenEnds := func(fn *ast.FuncDecl, at int, record func(ast.Expr)) {
 			var names []*ast.Ident
 			for _, field := range fn.Type.Results.List {
 				names = append(names, field.Names...)
 			}
-			if len(names) != 5 {
-				t.Fatalf("answer gives %v, not five that have names", names)
+			if len(names) > 0 {
+				record(names[at])
+				edge.madeBeforeEachBareReturn(t, fn, names[at])
 			}
-			record(names[3])
-			edge.madeBeforeEachBareReturn(t, fn, names[3])
+			many := edge.info.Defs[fn.Name].Type().(*types.Signature).Results().Len()
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.FuncLit:
@@ -11018,10 +11109,10 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				case *ast.ReturnStmt:
 					switch len(x.Results) {
 					case 0:
-					case len(names):
-						record(x.Results[3])
+					case many:
+						record(x.Results[at])
 					default:
-						t.Error("answer returns what another function gives, which is not read here")
+						t.Errorf("%s returns what another function gives, which is not read here", fn.Name.Name)
 					}
 				}
 				return true
@@ -11051,23 +11142,12 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 			ast.Inspect(node, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.CallExpr:
-					sel, ok := x.Fun.(*ast.SelectorExpr)
-					if !ok {
-						return true
-					}
-					switch sel.Sel.Name {
-					case "finish", "finishWithReason":
-						if len(x.Args) >= 3 {
-							recordExpr(x.Args[2])
-						}
-					case "passObservedHeartbeat":
-						if len(x.Args) >= 10 {
-							recordExpr(x.Args[9])
-						}
+					if end := edge.endOf(x); end != nil {
+						recordExpr(end)
 					}
 				case *ast.FuncDecl:
-					if x.Name.Name == "answer" {
-						answersEnds(x, recordExpr)
+					if at, ok := edge.givesEnd[edge.info.Defs[x.Name]]; ok {
+						givenEnds(x, at, recordExpr)
 					}
 				}
 				return true

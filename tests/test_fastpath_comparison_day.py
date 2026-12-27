@@ -3427,6 +3427,19 @@ def test_heartbeat_size_no_least_checks_completeness_and_errors_with_quiet_route
     f_stop, _ = _judge(with_stop, "heartbeat", START, end, served, size=True, no_least=True)
     assert not f_stop["whole"] and not f_stop["counts"] and f_stop["unexplained"] == ["b2"]
 
+    # A router that served one and has no totals at all fails, beside the others and alone.
+    for lines, by in ((all_lines, {**served, "inst-f6": [START + 5 * MINUTE]}), ([], served), ([], {"inst-f6": [end - 1]})):
+        f_none, _ = _judge(lines, "heartbeat", START, end, by, size=True, no_least=True)
+        assert not f_none["whole"] and not f_none["counts"], by
+        silent = "inst-f6" if "inst-f6" in by else "inst-a1"
+        assert any(silent in fault for fault in f_none["first_of_them"]), f_none
+        (tmp_path / "none.txt").write_text("".join(lines), encoding="utf-8")
+        assert comparison_day.main([
+            "--of", "heartbeat", "--size", "--no-least", "--start", _iso(START), "--end", _iso(end),
+            "--served", str(_write_served(tmp_path / "none_served.txt", by)), str(tmp_path / "none.txt"),
+        ]) == 1
+        assert not json.loads(capsys.readouterr().out)["counts"]
+
     # An empty served file still fails closed.
     f_no_served, _ = _judge(all_lines, "heartbeat", START, end, {}, size=True, no_least=True)
     assert not f_no_served["whole"] and not f_no_served["counts"]
