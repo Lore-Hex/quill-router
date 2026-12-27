@@ -118,7 +118,7 @@ def test_tencent_manifest_credits_route_only_priced_canary_successes() -> None:
     for endpoint in endpoints:
         row = eligible[endpoint.model_id]
         assert endpoint.upstream_id == row["upstream_id"]
-        if endpoint.model_id == "tencent/hy-image-v3.5-preview":
+        if endpoint.model_id in {"tencent/hy-image-v3.5-preview", "tencent/hy-image-v3.5"}:
             assert row["endpoints"] == ["images"]
             assert row["fixed_output_price_microdollars"] == {"1k": 24000}
             assert endpoint.prompt_price_microdollars_per_million_tokens == 0

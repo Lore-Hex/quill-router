@@ -178,6 +178,34 @@ def test_kimi_cache_tariffs_must_match_frozen_costs(native: str, price: int) -> 
     assert tencent_cloud_api.model_price(source, scheduled=False) is None
 
 
+def test_hy_image_ga_requires_independent_live_quote(
+    monkeypatch: pytest.MonkeyPatch, api_mode: dict[str, Any],
+) -> None:
+    response = api_mode["Response"]
+    rows = response["ModelSet"]
+    item = {"PriceName": "Token", "Price": "1.6", "PriceUnit": "USD/million tokens"}
+    native = "hy-image-v3.5"
+    mid = "tencent/" + native
+    ga = {**model("hy4", rows), "ModelId": native, "ModelType": "Vision", "ExtraModelIds": [],
+          "ModelChargingInfo": [{"ChargeUnit": "TOKEN", "Type": "Uniform", "ChargingItems": [item]}]}
+    rows.append(ga)
+    response["TotalCount"] = len(rows)
+    catalog = [{"id": row["ModelId"], "status": "online"} for row in rows]
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": catalog})
+    assert mid not in tencent.fetch().prices
+    image = tencent.CATALOG.discovered_rows[mid]
+    assert image["endpoints"] == ["images"] and image["fixed_output_price_microdollars"] == {"1k": 24_000}
+    item["Price"] = "1.7"
+    tencent.fetch()
+    assert mid not in tencent.CATALOG.discovered_rows
+    item["Price"] = "1.6"
+    catalog[-1]["status"] = "discontinued"
+    tencent.fetch()
+    assert mid not in tencent.CATALOG.discovered_rows
+    ga["ModelChargingInfo"][0]["ChargingItems"].append({**item, "PriceName": "Output"})
+    assert not tencent_cloud_api.qualified_hy_image_ga(ga)
+
+
 def test_signed_embedding_catalog_is_separate_and_canary_gated(
     monkeypatch: pytest.MonkeyPatch, api_mode: dict[str, Any],
 ) -> None:

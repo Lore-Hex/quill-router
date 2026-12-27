@@ -244,6 +244,24 @@ def _kimi_price(info: Mapping[str, Any]) -> ModelPrice | None:
     return ModelPrice(tiers=[tier])
 
 
+def qualified_hy_image_ga(model: Mapping[str, Any]) -> bool:
+    """One regular 1K PNG uses 15,000 TokenHub tokens; the gateway checks both meters."""
+    if (model.get("ModelId") != "hy-image-v3.5" or model.get("Status") != "online"
+            or model.get("ModelType") != "Vision" or not _international(model)):
+        return False
+    infos = model.get("ModelChargingInfo")
+    if not isinstance(infos, list) or len(infos) != 1 or not isinstance(infos[0], dict):
+        return False
+    info = infos[0]
+    items = info.get("ChargingItems")
+    if (info.get("ChargeUnit") != "TOKEN" or info.get("Type") != "Uniform" or info.get("Scenario")
+            or not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)):
+        return False
+    item = items[0]
+    return (item.get("PriceName") == "Token" and not _charged(item, "PeakPrice")
+            and _micro(item.get("Price"), unit=item.get("PriceUnit")) == 1_600_000)
+
+
 def text_embedding_price(model: Mapping[str, Any]) -> ModelPrice | None:
     """Only the text meter: the gateway sends no media and rejects non-text usage."""
     native = model.get("ModelId")

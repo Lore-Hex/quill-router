@@ -1123,11 +1123,36 @@
       "routable": true,
       "input_token_price_per_m": 84000,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Hy-Image-3.5",
+      "title": "hy-image-v3.5",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "tencent/hy-image-v3.5",
+      "upstream_id": "hy-image-v3.5",
+      "supported_features": [
+        "image-generation"
+      ],
+      "routable": true,
+      "fixed_output_price_microdollars": {
+        "1k": 24000
+      },
+      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937"
     }
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
   "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
-  "generated_at": "2026-12-27T02:38:31Z",
+  "generated_at": "2026-12-27T02:50:25Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 39
+  "model_count": 40
 }

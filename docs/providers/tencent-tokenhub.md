@@ -110,9 +110,19 @@ refresh checks language models and text embeddings independently:
   reported usage to be text. A list of parts would produce one fused vector,
   not one vector per input. No image or video inputs are supported.
 
-All four require the measured adapter on the serving GCP gateways. It requests
+All four embeddings require the measured adapter on the serving GCP gateways. It requests
 floats upstream and converts to base64 locally when requested by the SDK.
-Visual and music jobs have model-specific request,
+
+The [HY Image 3.5 GA endpoint](https://www.tencentcloud.com/document/product/1300/83708)
+is separate from Preview. `tencent/hy-image-v3.5` requires the
+[GA gateway adapter](https://github.com/Lore-Hex/quill-cloud-proxy/pull/1401)
+and supports one standard 1024x1024 PNG, text input and managed credits only.
+The Singapore tariff is $1.60/M tokens, 15,000 tokens per output ($0.024
+before router fees). Two independent GA calls returned matching counters
+and the same upstream version. The gateway rejects partial or multiple
+outputs and checks the exact artifact host without forwarding credentials.
+
+Other visual and music jobs have model-specific request,
 result and charging contracts; do not send them through the chat, speech
 or HY Image preview adapter. Activation alone must never publish those routes.
 

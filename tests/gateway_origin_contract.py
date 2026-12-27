@@ -136,6 +136,7 @@ _GCP_ROUTES = {
     ("siliconflow", "jaredpalmer/kev-4b"),
     ("subquadratic", "subquadratic/subq-snap-1.3"),
     ("tencent", "tencent/hy-image-v3.5-preview"),
+    ("tencent", "tencent/hy-image-v3.5"),
     ("tencent", "tencent/kinfra-text-embedding-0.6b"),
     ("tencent", "tencent/kinfra-text-embedding-4b"),
     ("tencent", "tencent/kinfra-vl-embedding-2b"),

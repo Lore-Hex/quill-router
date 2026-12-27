@@ -617,6 +617,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in OPENAI_IMAGE_26},
     ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("tencent", "tencent/hy-image-v3.5"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # QCP #1400 validates text-only usage and handles OpenAI base64 requests.
     **{("tencent", f"tencent/{native}"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for native in TENCENT_KINFRA_DIMENSIONS},

@@ -29,6 +29,9 @@ HY_IMAGE_NATIVE: Final = "hy-image-v3.5-preview"
 NANO_BANANA_3: Final = "google/gemini-nano-banana-3"
 GOOGLE_SQUARE_IMAGES: Final = (NANO_BANANA_3, *GEMINI_1K_IMAGES)
 HY_IMAGE: Final = f"tencent/{HY_IMAGE_NATIVE}"
+HY_IMAGE_GA_NATIVE: Final = "hy-image-v3.5"
+HY_IMAGE_GA: Final = f"tencent/{HY_IMAGE_GA_NATIVE}"
+HY_IMAGES: Final = {HY_IMAGE: HY_IMAGE_NATIVE, HY_IMAGE_GA: HY_IMAGE_GA_NATIVE}
 # Tencent international image table: 15,000 tokens at $1.60/M, 1K only.
 HY_IMAGE_PRICES: Final = {"1k": 24_000}
 # Variants implemented by the enclave. xAI's 1.5K and image-edit tariffs
@@ -48,7 +51,7 @@ IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
     *OPENAI_IMAGE_26,
     *ALIBABA_IMAGES,
     *GOOGLE_SQUARE_IMAGES,
-    HY_IMAGE,
+    *HY_IMAGES,
     XAI_IMAGINE_2,
     "openai/gpt-image-2.5-flare",
     "openai/gpt-image-2.5-sunburst",
@@ -104,7 +107,7 @@ GEMINI_IMAGE_MODEL_IDS: Final[frozenset[str]] = frozenset(
 FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
     **{model: ATLAS_JOB_PRICES for model in ATLAS_IMAGES},
     XAI_IMAGINE_2: XAI_IMAGE_PRICES,
-    HY_IMAGE: HY_IMAGE_PRICES,
+    **dict.fromkeys(HY_IMAGES, HY_IMAGE_PRICES),
     **{model: {"1k": price} for model, (_, price) in ALIBABA_IMAGES.items()},
     "recraft/recraftv4_1_pro": {"2k": 210_000},
     "recraft/recraftv4_1_utility_pro": {"2k": 210_000},
