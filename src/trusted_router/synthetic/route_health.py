@@ -1608,7 +1608,7 @@ def report_listed_retirements(now: dt.datetime | None = None) -> list[str]:
 
     today = now.astimezone(dt.UTC).date()
     on_sale = {
-        endpoint.model_id for endpoint in MODEL_ENDPOINTS.values()
+        (endpoint.model_id, endpoint.upstream_id) for endpoint in MODEL_ENDPOINTS.values()
         if endpoint.provider == PROVIDER
         and not provider_model_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id, at=now)
     }
@@ -1619,11 +1619,12 @@ def report_listed_retirements(now: dt.datetime | None = None) -> list[str]:
                 entered.setdefault(model_id, set()).add(retirement.effective_at.astimezone(dt.UTC).date())
     listed, read_at = listed_retirements(), page_read_at()
     flagged = []
-    # Partner models (Claude) are not on Google's page.
-    for model_id in sorted(model_id for model_id in on_sale if model_id.startswith("google/")):
-        date = listed[model_id].on if model_id in listed else None
+    for model_id, native in sorted(on_sale, key=str):
+        if native not in listed:
+            continue  # Google's page leaves out previews and partner models.
+        date = listed[native].on
         ours = entered.get(model_id, set())
-        if read_at is None or date in ours or (date is None and not ours):
+        if date in ours or (date is None and not ours):
             continue
         if not ours and date is not None and not (
             -LISTED_RETIREMENT_PAST_DAYS <= (date - today).days <= LISTED_RETIREMENT_WARNING_DAYS

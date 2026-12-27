@@ -66,13 +66,15 @@ def test_a_footnote_mark_hides_neither_model_nor_date() -> None:
     assert vertex_retirements.parse(page) == vertex_retirements.parse(PAGE)
 
 
-def test_a_date_that_google_takes_back_is_cleared_and_an_unlisted_model_keeps_its_own() -> None:
-    old = {"listed_retirement_on": "2026-10-20", "listed_retirement_replacements": ["google/x"]}
-    rows: dict[str, dict[str, Any]] = {f"google/{name}": {"upstream_id": name} for name in ("a", "b", "c")}
-    vertex_retirements.annotate(rows, {"google/a": old, "google/b": old}, {"a": (None, ()), "c": (None, ())})
-    assert rows["google/a"]["listed_retirement_on"] is None
-    assert rows["google/b"] == {"upstream_id": "b"}  # The writer keeps the committed row's fields.
-    assert rows["google/c"] == {"upstream_id": "c"}
+def test_a_model_on_sale_that_left_the_page_means_a_table_was_not_read() -> None:
+    first, rest = PAGE.split("</table>", 1)
+    page = first.replace("Model ID", "Model").replace("Retirement date", "Ends") + "</table>" + rest
+    assert "gemini-2.5-pro" not in vertex_retirements.parse(page)
+    before = vertex_retirements.reading(PAGE, None, {"gemini-2.5-pro"})
+    assert before["models"]["gemini-2.5-pro"]["on"] == "2026-10-20"
+    assert vertex_retirements.reading(page, before, {"gemini-3.7-flash"})
+    with pytest.raises(ValueError, match="gemini-2.5-pro"):
+        vertex_retirements.reading(page, before, {"gemini-2.5-pro"})
 
 
 def test_the_refresh_writes_the_dates_and_an_unreadable_page_leaves_them(
@@ -100,22 +102,24 @@ def test_the_refresh_writes_the_dates_and_an_unreadable_page_leaves_them(
     refresh()
     monkeypatch.setattr(refreshed_data, "PROVIDER_MODELS", tmp_path)
     listed, read_at = listed_retirements.listed_retirements(), listed_retirements.page_read_at()
-    assert listed == {model_id: ListedRetirement(
-        date(2026, 10, 20), ("google/gemini-3.8-flash", "google/gemini-3.5-flash-lite"))}
+    assert listed["gemini-2.5-flash"] == ListedRetirement(
+        date(2026, 10, 20), ("gemini-3.8-flash", "gemini-3.5-flash-lite"))
+    assert listed["veo-3.1-generate-001"].on is None
     assert read_at is not None and read_at.tzinfo is not None
 
     pages[vertex_retirements.URL] = "<html>moved</html>"
-    after = json.loads(refresh())
-    assert after["models"][0]["listed_retirement_on"] == "2026-10-20"
-    assert datetime.fromisoformat(after["retirement_page_read_at"]) == read_at
+    after = json.loads(refresh())["retirement_page"]
+    assert after["models"]["gemini-2.5-flash"]["on"] == "2026-10-20"
+    assert datetime.fromisoformat(after["read_at"]) == read_at
 
 
-@pytest.mark.parametrize("damage", [
-    "{", "{}",
-    json.dumps({"retirement_page_read_at": "2026-12-27T07:00:00", "models": []}),
-    json.dumps({"retirement_page_read_at": "2026-12-27T07:00:00+00:00",
-                "models": [{"id": "google/x", "listed_retirement_on": "soon"}]}),
-])
+_READ = "2026-12-27T07:00:00+00:00"
+
+
+@pytest.mark.parametrize("damage", ["{", "[]", *(json.dumps({"retirement_page": page}) for page in (
+    [], {}, {"read_at": "2026-12-27T07:00:00", "models": {}}, {"read_at": _READ, "models": [None]},
+    {"read_at": _READ, "models": {"x": None}}, {"read_at": _READ, "models": {"x": {"on": "soon", "replacements": []}}},
+))])
 def test_a_damaged_file_reads_as_never_read_and_breaks_no_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str,
 ) -> None:
@@ -129,7 +133,7 @@ def test_a_damaged_file_reads_as_never_read_and_breaks_no_page(
 def google(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Models on sale at Vertex, their listed dates, our cutovers, and the alerts sent."""
     state: dict[str, Any] = {"listed": {}, "entered": (), "read_at": DIGEST, "alerts": []}
-    routes = {name: SimpleNamespace(provider="google-vertex", model_id=name, upstream_id=name)
+    routes = {name: SimpleNamespace(provider="google-vertex", model_id=name, upstream_id=name.removeprefix("google/"))
               for name in ("google/near", "google/far", "google/past")}
     monkeypatch.setattr(catalog, "MODEL_ENDPOINTS", routes)
     monkeypatch.setattr(listed_retirements, "listed_retirements", lambda: state["listed"])
@@ -150,20 +154,22 @@ def _entered(model_id: str, days: int) -> Any:
 
 
 def test_a_near_date_without_a_cutover_is_reported_once_a_day(google: dict[str, Any]) -> None:
-    google["listed"] = {"google/near": _listed(60), "google/far": _listed(61), "google/past": _listed(-15),
-                        "google/not-on-sale": _listed(5)}
+    google["listed"] = {"near": _listed(60), "far": _listed(61), "past": _listed(-15),
+                        "not-on-sale": _listed(5)}
     assert route_health.report_listed_retirements(now=DIGEST + timedelta(hours=1)) == []
     assert route_health.report_listed_retirements(now=DIGEST) == ["google/near"]
     assert "no cutover" in google["alerts"][0]
 
 
 def test_our_date_must_be_the_listed_one_however_far_off(google: dict[str, Any]) -> None:
-    google["listed"] = {"google/far": _listed(200)}
+    google["listed"] = {"far": _listed(200)}
     google["entered"] = (_entered("google/far", 200),)
     assert route_health.report_listed_retirements(now=DIGEST) == []
     google["entered"] = (_entered("google/far", 100),)
     assert route_health.report_listed_retirements(now=DIGEST) == ["google/far"]
-    google["listed"] = {}  # Google took the date back; ours would still end the sale.
+    google["listed"] = {}  # Not on the page at all, as a preview: nothing to compare.
+    assert route_health.report_listed_retirements(now=DIGEST) == []
+    google["listed"] = {"far": ListedRetirement(None, ())}  # Taken back; ours would still end the sale.
     assert route_health.report_listed_retirements(now=DIGEST) == ["google/far"]
     assert "no firm date" in google["alerts"][-1]
 
@@ -177,13 +183,13 @@ def test_a_page_unread_for_days_is_reported(google: dict[str, Any]) -> None:
 
 
 def test_the_model_page_says_so_only_after_the_date(monkeypatch: pytest.MonkeyPatch) -> None:
-    model_id = next(e.model_id for e in catalog.MODEL_ENDPOINTS.values()
-                    if e.provider == "google-vertex" and e.model_id.startswith("google/gemini-3"))
+    model_id, native = next((e.model_id, e.upstream_id) for e in catalog.MODEL_ENDPOINTS.values()
+                            if e.provider == "google-vertex" and e.model_id.startswith("google/gemini-3"))
     other = next(e.model_id for e in catalog.MODEL_ENDPOINTS.values()
                  if e.provider == "google-vertex" and e.model_id not in (model_id,) and e.model_id.startswith("google/"))
 
     def page(on: date) -> str:
-        listed = {model_id: ListedRetirement(on, (other, "google/unknown"))}
+        listed = {native: ListedRetirement(on, (other.removeprefix("google/"), "unknown"))}
         monkeypatch.setattr(dashboard, "listed_retirements", lambda: listed)
         return dashboard.public_model_detail_html(Settings(environment="test"), model_id) or ""
 

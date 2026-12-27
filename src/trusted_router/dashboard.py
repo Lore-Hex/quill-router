@@ -6410,16 +6410,18 @@ LAUNCH_OFFER_CARD_PRICE = "1\u00a2"
 
 def _passed_retirement(model: Model, now: datetime | None = None) -> dict[str, object] | None:
     """The provider's own retirement date, once it has passed for a model still on sale."""
-    listed = listed_retirements().get(model.id)
-    if listed is None or listed.on >= (now or datetime.now(UTC)).date():
-        return None
-    if not any(endpoint.provider == LISTED_RETIREMENT_PROVIDER for endpoint in endpoints_for_model(model.id)):
+    listed = next((
+        found for endpoint in endpoints_for_model(model.id)
+        if endpoint.provider == LISTED_RETIREMENT_PROVIDER
+        and (found := listed_retirements().get(endpoint.upstream_id or "")) is not None
+    ), None)
+    if listed is None or listed.on is None or listed.on >= (now or datetime.now(UTC)).date():
         return None
     return {
         "date": f"{listed.on:%B} {listed.on.day}, {listed.on.year}",
         "replacements": [
             {"href": f"/models/{replacement}", "name": _hero_model_name(other)}
-            for replacement in listed.replacements
+            for replacement in (f"google/{native}" for native in listed.replacements)
             if (other := MODELS.get(replacement)) is not None and is_publicly_listed(other)
             and endpoints_for_model(replacement)
         ],

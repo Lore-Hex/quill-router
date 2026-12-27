@@ -1,8 +1,8 @@
 """Read the retirement dates that Google lists for its models on Vertex AI.
 
 Google mails a notice for some retirements only, so the dates of Gemini 2.5
-(October 20, 2026) passed unseen. The hourly refresh keeps each listed date on
-the model's Vertex row. It takes nothing off sale: Google may extend a date
+(October 20, 2026) passed unseen. The hourly refresh keeps the listed dates in
+the Vertex manifest. It takes nothing off sale: Google may extend a date
 without a notice, and a person enters a cutover in provider_lifecycle.
 """
 
@@ -10,13 +10,9 @@ from __future__ import annotations
 
 import html
 import re
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Any
-
-from trusted_router.provider_manifest_policy import (
-    LISTED_RETIREMENT_ON,
-    LISTED_RETIREMENT_REPLACEMENTS,
-)
 
 URL = "https://docs.cloud.google.com/gemini/platform/models/model-versions"
 _CELL = re.compile(r"<t[hd]\b[^>]*>(.*?)</t[hd]>", re.S | re.I)
@@ -29,6 +25,7 @@ _NO_FIRM_DATE = re.compile(
 )
 _FOOTNOTE = re.compile(r"<sup\b.*?</sup>", re.S | re.I)
 _HEADINGS = ["Model ID", "Release date", "Retirement date"]
+_LAST_HEADINGS = (["Replacement model ID"], ["Recommended upgrade"])
 
 
 def _text(cell: str) -> str:
@@ -46,10 +43,10 @@ def parse(page: str) -> dict[str, tuple[str | None, tuple[str, ...]]]:
     found: dict[str, tuple[str | None, tuple[str, ...]]] = {}
     for table in re.findall(r"<table\b.*?</table>", page, re.S | re.I):
         rows = [_CELL.findall(row) for row in re.findall(r"<tr\b.*?</tr>", table, re.S | re.I)]
-        headings = [_text(cell) for cell in rows[0][:3]] if rows else []
-        if headings[:1] != _HEADINGS[:1]:
+        headings = [_text(cell) for cell in rows[0]] if rows else []
+        if headings[:1] != _HEADINGS[:1] and not any("retire" in heading.lower() for heading in headings):
             continue
-        if headings != _HEADINGS:
+        if headings[:3] != _HEADINGS or headings[3:] not in _LAST_HEADINGS:
             raise ValueError(f"google-vertex: retirement table has headings {headings}")
         for cells in rows[1:]:
             if len(cells) != 4:
@@ -72,17 +69,15 @@ def parse(page: str) -> dict[str, tuple[str | None, tuple[str, ...]]]:
     return found
 
 
-def annotate(
-    rows: dict[str, dict[str, Any]],
-    existing: dict[str, dict[str, Any]],
-    listed: dict[str, tuple[str | None, tuple[str, ...]]],
-) -> None:
-    """Put each listed date on its row; clear one that Google took back."""
-    for model_id, row in rows.items():
-        date, replacements = listed.get(row["upstream_id"], (None, ()))
-        if date:
-            row[LISTED_RETIREMENT_ON] = date
-            row[LISTED_RETIREMENT_REPLACEMENTS] = [f"google/{native}" for native in replacements]
-        elif row["upstream_id"] in listed and LISTED_RETIREMENT_ON in existing.get(model_id, {}):
-            row[LISTED_RETIREMENT_ON] = None
-            row[LISTED_RETIREMENT_REPLACEMENTS] = []
+def reading(page: str, before: Any, on_sale: Collection[str]) -> dict[str, Any]:
+    """What the manifest keeps of the page. A model on sale that was on the page
+    BEFORE and is gone sits in a table that no longer reads: an error."""
+    listed = parse(page)
+    known = before.get("models", {}) if isinstance(before, dict) else {}
+    lost = sorted(native for native in known if native in on_sale and native not in listed)
+    if lost:
+        raise ValueError(f"google-vertex: no longer on the retirement page: {lost}")
+    return {
+        "read_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
+        "models": {native: {"on": date, "replacements": list(names)} for native, (date, names) in sorted(listed.items())},
+    }
