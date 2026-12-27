@@ -576,6 +576,12 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "deepseek/deepseek-v3.2:tee": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "deepseek/deepseek-v4-flash": {
       "mandatory": false,
       "default_enabled": false,
