@@ -842,10 +842,6 @@ def close_held_back(
                     held += count
         if not lines:
             continue
-        # A process that had not begun before the window ended, or had ended
-        # cleanly before the window began, had no part in it.
-        if lines[0][0] >= last_ms or (lines[-1][0] < start_ms and lines[-1][1]):
-            continue
         times = [at for at, _, _ in lines]
         in_window_times.extend(at for at in times if start_ms <= at < last_ms)
         # Unless the process ended cleanly with last=1, silence until window end counts too.

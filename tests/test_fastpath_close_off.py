@@ -932,10 +932,18 @@ def test_held_back_requires_continuous_ten_minute_reporting_for_both_steps(not_s
         assert any("no process reports from" in f for f in single_final["faults"]), single_final
 
     # Process stopping without last=1 more than 10m before end fails even beside a healthy process.
-    stopped_abrupt = judge([*healthy, line(B, 5 * 60_000), line(B, 229 * 60_000 - 1)])
-    assert any(f"process {B} says nothing from" in f for f in stopped_abrupt["faults"]), stopped_abrupt
+    steady = [line(B, m * 60_000) for m in range(5, 230, 10)]
+    stopped_abrupt = judge([*healthy, *steady, line(B, 230 * 60_000 - 1)])
+    assert stopped_abrupt["faults"] == [
+        f"process {B} says nothing from {base_ms + 230 * 60_000 - 1} to {base_ms + 240 * 60_000}"], stopped_abrupt
+    # As does one that had said nothing since before the start, and did not end cleanly.
+    silent = judge([*healthy, line(B, -5 * 60_000)])
+    assert silent["faults"] == [f"process {B} says nothing from {base_ms - 5 * 60_000} to {base_ms + 240 * 60_000}"], silent
+    # Each such process is named, and not the last one alone.
+    two = judge([*healthy, line(B, -5 * 60_000), line(C, -4 * 60_000)])
+    assert [fault.split(" says")[0] for fault in two["faults"]] == [f"process {name}" for name in sorted((B, C))], two
     # Stopping exactly SILENT (10m) before end without last=1 passes; 1ms more fails.
-    stopped_exact = judge([*healthy, *(line(B, m * 60_000) for m in range(5, 230, 10)), line(B, 230 * 60_000)])
+    stopped_exact = judge([*healthy, *steady, line(B, 230 * 60_000)])
     assert stopped_exact["faults"] == [], stopped_exact
     # Ending cleanly with last=1 mid-window passes, as does starting mid-window.
     ended_clean = judge([*healthy, line(B, 5 * 60_000), line(B, 10 * 60_000, last=True)])
@@ -943,7 +951,7 @@ def test_held_back_requires_continuous_ten_minute_reporting_for_both_steps(not_s
     started_late = judge([*healthy, *(line(B, m * 60_000) for m in range(120, 240, 10)), line(B, 239 * 60_000)])
     assert started_late["faults"] == [], started_late
     # Ended cleanly before window start, or started at/after window end: ignored.
-    outside = judge([*healthy, line(B, -5 * 60_000, last=True), line(C, 240 * 60_000)])
+    outside = judge([*healthy, line(B, -65 * 60_000), line(B, -5 * 60_000, last=True), line(C, 240 * 60_000), line(C, 300 * 60_000)])
     assert outside["faults"] == [], outside
 
     # Exact SILENT (600,000 ms) internal boundary: 600,000 ms passes, 600,001 ms fails.
