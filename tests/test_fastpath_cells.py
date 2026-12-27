@@ -43,6 +43,15 @@ def test_its_own_regions_cell_is_asked_first(cells: str, region: str, asked: lis
     assert settings.fastpath_pilot_region_ids == {"us-central1", "us-east4"}
 
 
+def test_a_router_has_the_list_from_its_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in {"TR_FASTPATH_CELLS": f"{HERE},{THERE}", "TR_SERVING_REGION": "us-east4",
+                        "TR_FASTPATH_PILOT_REGIONS": "us-central1,us-east4"}.items():
+        monkeypatch.setenv(name, value)
+    assert [str(cell) for cell in _settings().fastpath_cells_to_ask] == ["10.150.0.0/20", "10.128.0.0/20"]
+    monkeypatch.setenv("TR_FASTPATH_CELLS", HERE)
+    assert _settings().fastpath_admission_region_ids == {"us-central1"}
+
+
 def test_a_cell_of_a_region_outside_the_pilot_admits_nothing() -> None:
     """It is asked what a lease of its region decided, and no more."""
     settings = _settings(fastpath_cells=f"{HERE},{THERE}", serving_region="us-east4", fastpath_pilot_regions="us-central1")

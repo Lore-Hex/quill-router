@@ -18,6 +18,7 @@ from starlette.requests import Request
 
 from tests.fakes import spanner as spanner_fake
 from tests.patience import HANG
+from tests.terminal_corpus.async_v1_answers import _SyncFrontDoorClient
 from tests.test_async_settle_ticket import runtime as async_runtime
 from tests.test_edge_policy_publish import VECTORS
 from tests.test_fastpath_cells import HERE, THERE
@@ -357,8 +358,9 @@ def test_the_explicit_list_ignores_the_switch_copy_and_the_exclude_list() -> Non
 def door(monkeypatch: pytest.MonkeyPatch) -> _Door:
     monkeypatch.setattr(gateway, "verify_boot_auth", lambda **_kwargs: True)
     door = _Door({"/v1/authorize": ADMIT, "/v1/settle": dict(WON)})
-    client = fd.FrontDoorClient(lambda _budget: ("10.0.0.1:8080",), timeout_seconds=1.5, clock=lambda: 0.0,
-                                transport=_transport({"10.0.0.1:8080": door}))
+    # Its calls run in the test's own thread, by a clock that stands still.
+    client = _SyncFrontDoorClient(lambda _budget: ("10.0.0.1:8080",), timeout_seconds=1.5, clock=lambda: 0.0,
+                                  transport=_transport({"10.0.0.1:8080": door}))
     monkeypatch.setattr(gateway, "_fastpath_client", client)
     return door
 
@@ -534,7 +536,13 @@ def copy_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         return original(self, sql, **kwargs)
 
     monkeypatch.setattr(spanner_fake._FakeSnapshot, "execute_sql", execute_sql)
-    monkeypatch.setattr(fd.EnabledWorkspaceCopy, "start", lambda self: self.refresh())
+
+    def start(copy: fd.EnabledWorkspaceCopy) -> None:
+        # Read once, in the test's own thread, and never older than that.
+        copy._clock = lambda: 0.0
+        copy.refresh()
+
+    monkeypatch.setattr(fd.EnabledWorkspaceCopy, "start", start)
     monkeypatch.setattr(gateway, "_fastpath_switch", None)
     return reads
 

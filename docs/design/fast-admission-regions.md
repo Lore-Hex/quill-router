@@ -229,8 +229,10 @@ has it.
    publish failed for a failure of that front door, and asks the next. It keeps
    its list of front doors for up to 30 seconds, and for longer while it cannot
    read the member table. When a whole cell withdraws, a call in that time can
-   spend both its tries there. Its answer is then that the settle failed, which
-   the deploy's gate tells apart from two nodes that do not answer at all.
+   spend both its tries there. A node that has withdrawn still takes a settle,
+   and answers it once its publish goes through. With neither of the two so,
+   the answer is that the settle failed, which the deploy's gate tells apart
+   from two nodes that do not answer at all.
 7. **Two settings, and not one.** *Which edge admits* is in the policy of each
    region, and us-east4's allows its own edge from the first day. That lets
    nobody in by itself: until step 10 no balancer leads to that edge, and the

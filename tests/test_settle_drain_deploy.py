@@ -5,6 +5,7 @@ import copy
 import io
 import itertools
 import json
+import os
 import runpy
 import shutil
 from pathlib import Path
@@ -137,9 +138,10 @@ CELLS = "TR_FASTPATH_CELLS"
 TWO_CELLS = "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20"
 
 
-def test_the_worker_asks_the_cells_that_the_routers_ask():
+def test_the_worker_asks_the_cells_that_the_routers_ask(monkeypatch):
     """Its own region's first, whichever way the router's own go. No setting of
-    the plan names that region: the worker runs where routers are first made."""
+    the plan names that region: the worker runs where routers are first made.
+    It reads them as it does there, from its environment."""
     assert tuple(CONFIG["OPTIONAL_COPIED_CELLS"]) == (CELLS,)
     both = ["10.128.0.0/20", "10.150.0.0/20"]
     many = [f"region-{i}=10.{i}.0.0/20" for i in range(1, 12)]
@@ -150,11 +152,13 @@ def test_the_worker_asks_the_cells_that_the_routers_ask():
             revision["spec"]["containers"][0]["env"].append({"name": CELLS, "value": listed})
         plan = worker_plan(revision)
         assert plan["env"][CELLS] == (listed or "")
-        given = {env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()}
-        assert "serving_region" not in given
-        # As with nothing that sets it, whatever this test's own environment says.
-        cfg = Settings(sentry_dsn="https://public@example.com/1", serving_region="", **given)
-        assert [str(cell) for cell in cfg.fastpath_cells_to_ask] == asked
+        assert "TR_SERVING_REGION" not in plan["env"]
+        with monkeypatch.context() as patch:
+            for name in [name for name in os.environ if name.startswith("TR_")]:
+                patch.delenv(name)
+            for name, value in {**plan["env"], "TR_SENTRY_DSN": "https://public@example.com/1"}.items():
+                patch.setenv(name, value)
+            assert [str(cell) for cell in Settings().fastpath_cells_to_ask] == asked
 
 
 @pytest.mark.parametrize("entries", [

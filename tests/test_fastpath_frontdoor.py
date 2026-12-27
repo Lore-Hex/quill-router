@@ -859,6 +859,8 @@ def test_the_other_front_door_has_what_is_left_of_the_settles_budget(
     """Its answer counts, for the caller and for its breaker, only if it comes
     before the budget is spent that the first one had its part of. Otherwise what
     the first said is what the caller gets."""
+    from tests.terminal_corpus.async_v1_answers import _SyncFrontDoorClient
+
     clock, asked, entered, gate = [0.0], [], threading.Event(), threading.Event()
     first_took, left = HANG_GUARD_SECONDS / 4, []
 
@@ -874,7 +876,9 @@ def test_the_other_front_door_has_what_is_left_of_the_settles_budget(
         clock[0] = HANG_GUARD_SECONDS - (first_took / 2 if second == "on time" else 0)
         return httpx.Response(200, json=SETTLE_WON)
 
-    client = fd.FrontDoorClient(
+    # A caller that leaves takes the first one's answer for itself. An answer that
+    # has come is the call's to judge: on this thread, so that no caller leaves.
+    client = (fd.FrontDoorClient if second == "hangs" else _SyncFrontDoorClient)(
         lambda _b: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=HANG_GUARD_SECONDS,
         clock=lambda: clock[0], transport=httpx.MockTransport(answered))
     client._breakers["10.0.0.2:8080"] = fd._Breaker(failures=3)
@@ -893,7 +897,10 @@ def test_the_other_front_door_has_what_is_left_of_the_settles_budget(
 
 def test_a_first_answer_that_comes_too_late_is_none_though_it_says_unpublished() -> None:
     """The caller has gone, and nobody was asked again: not the failure that the
-    deploy's gate excuses."""
+    deploy's gate excuses. On this thread, since a caller that left first would
+    say so whatever the call makes of the answer."""
+    from tests.terminal_corpus.async_v1_answers import _SyncFrontDoorClient
+
     clock, asked = [0.0], []
 
     def answered(request: httpx.Request) -> httpx.Response:
@@ -901,7 +908,7 @@ def test_a_first_answer_that_comes_too_late_is_none_though_it_says_unpublished()
         clock[0] = HANG_GUARD_SECONDS
         return httpx.Response(200, json=UNPUBLISHED)
 
-    client = fd.FrontDoorClient(
+    client = _SyncFrontDoorClient(
         lambda _b: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=HANG_GUARD_SECONDS,
         clock=lambda: clock[0], transport=httpx.MockTransport(answered))
     client._breakers["10.0.0.1:8080"] = fd._Breaker(failures=3)
