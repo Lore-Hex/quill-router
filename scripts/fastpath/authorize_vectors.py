@@ -2506,9 +2506,11 @@ def async_cases() -> list[dict[str, Any]]:
         policy={"fastpath_edge_streams": True, "fastpath_pilot_streams": True, "reap_snapshot_booking_enabled": True,
                 "async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True}}, admits=True)
     # The same with an image in the request.
-    for label, stream, admits in (("", False, False), (":eligible", False, True), (":eligible:stream", True, True)):
+    for label, stream, admits in (("", False, False), (":eligible", False, True), (":eligible:responses", False, True),
+                                  (":eligible:stream", True, True)):
         add(f"answer:async.C:edge_tickets:image_input{label}",
-            body={**pictures, "invocation_nonce": "nonce-e2-async-admission", **({"stream": True} if stream else {})},
+            body={**pictures, "invocation_nonce": "nonce-e2-async-admission", **({"stream": True} if stream else {}),
+                  **({"route_type": "responses"} if label.endswith(":responses") else {})},
             policy={**({"fastpath_edge_streams": True, "fastpath_pilot_streams": True,
                         "reap_snapshot_booking_enabled": True} if stream else {}),
                     "async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True, "image_input": True}}, admits=admits)
