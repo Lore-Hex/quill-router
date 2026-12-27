@@ -13,8 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/parser"
 	gotoken "go/token"
+	"go/types"
 	"io"
 	"maps"
 	"math/big"
@@ -9709,6 +9711,235 @@ func TestHeartbeatAnswerReplayCount(t *testing.T) {
 	})
 }
 
+// heartbeatTotals gives the counts of each line of the heartbeats' totals, in order.
+func heartbeatTotals(t *testing.T, logs *logLines) []map[string]int64 {
+	t.Helper()
+	logs.mu.Lock()
+	defer logs.mu.Unlock()
+	var out []map[string]int64
+	for _, l := range logs.lines {
+		if !strings.HasPrefix(l, heartbeatsTotalPrefix) {
+			continue
+		}
+		var counts map[string]int64
+		if err := json.Unmarshal([]byte(logFields(l)["totals"]), &counts); err != nil {
+			t.Fatalf("%q: %v", l, err)
+		}
+		out = append(out, counts)
+	}
+	return out
+}
+
+// TestAMinuteCountsEveryAnswerOfOwners sends heartbeats whose owners answer in
+// turn as the rules have it, not as they have it, and with no verdict: each is
+// counted in its own minute as often as it came, whatever came between, and the
+// totals go on over the minutes.
+func TestAMinuteCountsEveryAnswerOfOwners(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	baseRow := vec.Row.toSettleRow(t)
+	deadline, err := time.Parse(time.RFC3339Nano, vec.OwnerDeadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taken := func(before int64) func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+		return func(hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+			return frontdoor.HeartbeatAnswer{
+				Status:   frontdoor.Accepted,
+				Deadline: deadline,
+				Hold:     &frontdoor.HeartbeatHold{Before: before, Counts: hb.Counts.Clone(), Endpoint: hb.Endpoint},
+			}
+		}
+	}
+	says := func(ans frontdoor.HeartbeatAnswer) func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+		return func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer { return ans }
+	}
+	kinds := []struct {
+		answer    func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer
+		end, diff string
+		// How many come in the first minute and in the second.
+		times [2]int
+	}{
+		{taken(0), "answered.accepted", "", [2]int{4, 1}},
+		{taken(1), "answered.replay", "", [2]int{1, 2}},
+		{says(frontdoor.HeartbeatAnswer{
+			Status: frontdoor.Stale, Hold: &frontdoor.HeartbeatHold{Before: 1, Rule: ownerRuleStaleSeq},
+		}), "answered.owner_stale_seq", "", [2]int{2, 0}},
+		{says(frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: deadline}), "asked.accepted", "owner_accepted", [2]int{3, 0}},
+		{says(frontdoor.HeartbeatAnswer{Status: frontdoor.Stale}), "asked.stale", "owner_stale", [2]int{2, 1}},
+		{says(frontdoor.HeartbeatAnswer{Status: frontdoor.Rejected}), "asked.rejected", "owner_rejected", [2]int{1, 3}},
+		{says(frontdoor.HeartbeatAnswer{Status: frontdoor.Invalid}), "asked.invalid", "owner_invalid", [2]int{4, 2}},
+		{says(frontdoor.HeartbeatAnswer{Status: frontdoor.Retry}), "asked.retry", "", [2]int{2, 1}},
+		{says(frontdoor.HeartbeatAnswer{Status: frontdoor.Decided}), "asked.decided", "", [2]int{1, 1}},
+		{says(frontdoor.HeartbeatAnswer{Status: frontdoor.DeadlinePassed}), "asked.deadline_passed", "", [2]int{3, 0}},
+		{says(frontdoor.HeartbeatAnswer{}), "asked.unknown", "", [2]int{1, 1}},
+		{says(frontdoor.HeartbeatAnswer{Status: frontdoor.Busy}), "asked.unknown", "", [2]int{2, 0}},
+	}
+
+	bubble.Test(t, func(t *testing.T) {
+		var next func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer
+		h := newHeartbeatHarness(t, hbOpts{
+			answerWorkspaces: []string{baseRow.WorkspaceID},
+			admitter: &hbFakeAdmitter{fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+				return next(hb)
+			}},
+		})
+		h.rows.by[baseRow.AuthorizationID] = baseRow
+		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(pythonAcceptBody(1, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())))
+		})
+
+		totals := map[string]int64{}
+		var wantLines []CountsLine
+		var wantTotals []map[string]int64
+		wantDetails := 0
+		for minute := range 2 {
+			line := CountsLine{
+				Counts: map[string]int64{"arrived": 0, "answered": 0},
+				ByName: map[string]map[string]int64{"ends": {}, "diffs": {}, "reasons": {}},
+			}
+			// One of each kind in turn, until none is left of any.
+			for round, sent := 0, true; sent; round++ {
+				sent = false
+				for _, kind := range kinds {
+					if round >= kind.times[minute] {
+						continue
+					}
+					sent, next = true, kind.answer
+					h.sendSigned(vec.RequestBody)
+					if ev := h.waitEnd(); ev.end != kind.end || ev.diffClass != kind.diff {
+						t.Fatalf("ended as %q, %q; want %q, %q", ev.end, ev.diffClass, kind.end, kind.diff)
+					}
+					head, reason, _ := strings.Cut(kind.end, ".")
+					line.Counts["arrived"]++
+					line.ByName["ends"][head]++
+					line.ByName["reasons"][reason]++
+					if head == "answered" {
+						line.Counts["answered"]++
+					}
+					if kind.diff != "" {
+						line.ByName["diffs"][kind.diff]++
+						wantDetails++
+					}
+					totals["arrived"]++
+					totals[kind.end]++
+				}
+			}
+			wantLines = append(wantLines, line)
+			wantTotals = append(wantTotals, maps.Clone(totals))
+			if minute == 0 {
+				h.edge.heartbeats.flush(false)
+			}
+		}
+		h.edge.WaitHeartbeats(context.Background())
+
+		lines := parsedLines(t, h.logs)
+		if len(lines) != len(wantLines) {
+			t.Fatalf("minutes = %+v", lines)
+		}
+		for i, want := range wantLines {
+			got := lines[i]
+			for _, name := range []string{"arrived", "answered"} {
+				if got.Counts[name] != want.Counts[name] {
+					t.Fatalf("minute %d: %s = %d, want %d", i, name, got.Counts[name], want.Counts[name])
+				}
+			}
+			for name, counts := range want.ByName {
+				if !maps.Equal(got.ByName[name], counts) {
+					t.Fatalf("minute %d: %s = %v, want %v", i, name, got.ByName[name], counts)
+				}
+			}
+		}
+		if got := heartbeatTotals(t, h.logs); !slices.EqualFunc(got, wantTotals, maps.Equal) {
+			t.Fatalf("totals = %v, want %v", got, wantTotals)
+		}
+		if got := len(h.diffLines()); got != wantDetails {
+			t.Fatalf("%d lines of what owners said not as the rules have it, want %d", got, wantDetails)
+		}
+	})
+}
+
+// checkedGo is a package's own files, read and checked as Go for what its
+// string constants are worth, however they are written.
+type checkedGo struct {
+	files map[string]*ast.File
+	pkg   *types.Package
+	info  *types.Info
+}
+
+type importFrom map[string]*types.Package
+
+func (from importFrom) Import(path string) (*types.Package, error) {
+	if pkg, ok := from[path]; ok {
+		return pkg, nil
+	}
+	return nil, errors.New("not read")
+}
+
+// checkGo reads the package of a folder. It has only the given packages to
+// import: what comes of others has no known type, which no constant here needs.
+func checkGo(t *testing.T, dir string, from importFrom) checkedGo {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := gotoken.NewFileSet()
+	got := checkedGo{files: map[string]*ast.File{}, info: &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}}
+	var files []*ast.File
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got.files[filepath.Base(path)] = file
+		files = append(files, file)
+	}
+	conf := types.Config{Importer: from, Error: func(error) {}}
+	got.pkg, _ = conf.Check(dir, fset, files, got.info)
+	if got.pkg == nil {
+		t.Fatalf("%s is no package", dir)
+	}
+	return got
+}
+
+// text gives what a string expression is worth, if that is known before it runs.
+func (c checkedGo) text(expr ast.Expr) (string, bool) {
+	value := c.info.Types[expr].Value
+	if value == nil || value.Kind() != constant.String {
+		return "", false
+	}
+	return constant.StringVal(value), true
+}
+
+// strings gives the package's string constants whose names begin so, by name;
+// of the named type alone, if one is given.
+func (c checkedGo) strings(t *testing.T, prefix, ofType string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, name := range c.pkg.Scope().Names() {
+		one, ok := c.pkg.Scope().Lookup(name).(*types.Const)
+		if !ok || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		if named, ok := one.Type().(*types.Named); ofType != "" && (!ok || named.Obj().Name() != ofType) {
+			continue
+		}
+		if one.Val().Kind() != constant.String {
+			t.Fatalf("%s is no text", name)
+		}
+		out[name] = constant.StringVal(one.Val())
+	}
+	if len(out) == 0 {
+		t.Fatalf("no constant begins with %s", prefix)
+	}
+	return out
+}
+
 type edgeHeartbeatWordsFile struct {
 	Asked            []string          `json:"asked"`
 	HeldBack         []string          `json:"held_back"`
@@ -9796,6 +10027,11 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				lines := parsedLines(t, h.logs)
 				if len(lines) != 1 || !maps.Equal(lines[0].ByName["diffs"], counted) {
 					t.Fatalf("minute = %+v, want diffs %v", lines, counted)
+				}
+				// And the word that the reader adds up is the one it ended as.
+				totals := heartbeatTotals(t, h.logs)
+				if want := map[string]int64{"arrived": 1, ev.end: 1}; len(totals) != 1 || !maps.Equal(totals[0], want) {
+					t.Fatalf("totals = %v, want %v", totals, want)
 				}
 			})
 			return ev, diffs
@@ -9960,6 +10196,14 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		}
 		heldID := findID("gwa-vocab-held", true)
 		answeredID := findID("gwa-vocab-ans", false)
+		share := marks.Share(baseRow.WorkspaceID, marks.StepHeartbeatAnswers)
+		if share == 99 {
+			t.Fatal("no share leaves another workspace out")
+		}
+		notAnswered := "ws-other-0"
+		for i := 1; marks.Share(notAnswered, marks.StepHeartbeatAnswers) <= share; i++ {
+			notAnswered = fmt.Sprintf("ws-other-%d", i)
+		}
 
 		settledVec := heartbeatVectorNamed(t, "refuse_settled_row")
 		settledBaseRow := settledVec.Row.toSettleRow(t)
@@ -10089,7 +10333,7 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				name:   "ineligible_unanswered_workspace_never_counts_held_back",
 				authID: heldID,
 				setup: func(t *testing.T, h *hbHarness) string {
-					r, body := makeRow(t, baseRow, heldID, "ws-other-not-answered")
+					r, body := makeRow(t, baseRow, heldID, notAnswered)
 					h.rows.by[heldID] = r
 					return body
 				},
@@ -10101,18 +10345,27 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 			},
 		}
 
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
+		// The workspaces that the edge answers are named, or have a share, which is
+		// what production gives: the least share that has this one.
+		ways := []struct {
+			name string
+			opts hbOpts
+		}{
+			{"named", hbOpts{answerWorkspaces: []string{baseRow.WorkspaceID}}},
+			{"percent", hbOpts{answerPercent: share + 1}},
+		}
+		for i := range len(cases) * len(ways) {
+			tc, way := cases[i/len(ways)], ways[i%len(ways)]
+			t.Run(tc.name+"/"+way.name, func(t *testing.T) {
 				bubble.Test(t, func(t *testing.T) {
 					adm := &hbFakeAdmitter{
 						fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
 							return hbAcceptedAnswer(deadline, hb)
 						},
 					}
-					h := newHeartbeatHarness(t, hbOpts{
-						answerWorkspaces: []string{baseRow.WorkspaceID},
-						admitter:         adm,
-					})
+					opts := way.opts
+					opts.admitter = adm
+					h := newHeartbeatHarness(t, opts)
 					body := tc.setup(t, h)
 					h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 						w.Header().Set("Content-Type", "application/json")
@@ -10151,124 +10404,31 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		}
 	})
 
-	// 3. Parse the Go AST of heartbeat.go, heartbeat_compare.go,
-	// and edgeheartbeat/verdict.go to verify no end word exists outside
-	// edge_heartbeat_words_v1.json.
-	// Using go/parser makes this completely independent of line wrapping.
+	// 3. Read heartbeat.go, heartbeat_compare.go and package edgeheartbeat as Go,
+	// to verify that no end word exists outside edge_heartbeat_words_v1.json. What
+	// each word is worth is asked of go/types, so that how it is written, wrapped
+	// or put together from constants makes no difference.
 	t.Run("ast_complete_vocabulary", func(t *testing.T) {
-		fset := gotoken.NewFileSet()
-		parseGo := func(path string) *ast.File {
-			f, err := parser.ParseFile(fset, path, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", path, err)
-			}
-			return f
-		}
-		hbFile := parseGo("heartbeat.go")
-		cmpFile := parseGo("heartbeat_compare.go")
-		verdictFile := parseGo(filepath.Join("..", "edgeheartbeat", "verdict.go"))
-
-		stringConsts := func(file *ast.File, prefix, wantType string) map[string]string {
-			out := map[string]string{}
-			for _, decl := range file.Decls {
-				gd, ok := decl.(*ast.GenDecl)
-				if !ok || gd.Tok != gotoken.CONST {
-					continue
-				}
-				for _, spec := range gd.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
-					if !ok {
-						continue
-					}
-					if wantType != "" {
-						id, ok := vs.Type.(*ast.Ident)
-						if !ok || id.Name != wantType {
-							continue
-						}
-					}
-					for i, name := range vs.Names {
-						if !strings.HasPrefix(name.Name, prefix) {
-							continue
-						}
-						lit, ok := vs.Values[i].(*ast.BasicLit)
-						if !ok || lit.Kind != gotoken.STRING {
-							continue
-						}
-						val, err := strconv.Unquote(lit.Value)
-						if err != nil {
-							t.Fatal(err)
-						}
-						out[name.Name] = val
-					}
-				}
-			}
-			return out
-		}
-
-		refused := stringConsts(verdictFile, "Reason", "")
-		preOwner := stringConsts(verdictFile, "Pass", "PassCause")
+		verdicts := checkGo(t, filepath.Join("..", "edgeheartbeat"), nil)
+		edge := checkGo(t, ".", importFrom{
+			"github.com/Lore-Hex/quill-router/fastpath/internal/edgeheartbeat": verdicts.pkg,
+		})
+		hbFile, cmpFile := edge.files["heartbeat.go"], edge.files["heartbeat_compare.go"]
+		refused := verdicts.strings(t, "Reason", "")
+		preOwner := verdicts.strings(t, "Pass", "PassCause")
 		delete(preOwner, "PassNone")
-		ownerRules := stringConsts(hbFile, "ownerRule", "")
-
-		// The package's string constants by name, so that an end reads the same
-		// written out, as a constant, or as a sum of both.
-		named := map[string]ast.Expr{}
-		files, err := filepath.Glob("*.go")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, path := range files {
-			if strings.HasSuffix(path, "_test.go") {
-				continue
-			}
-			ast.Inspect(parseGo(path), func(n ast.Node) bool {
-				gd, ok := n.(*ast.GenDecl)
-				if !ok || gd.Tok != gotoken.CONST {
-					return true
-				}
-				for _, spec := range gd.Specs {
-					vs := spec.(*ast.ValueSpec)
-					for i, name := range vs.Names {
-						if i < len(vs.Values) {
-							named[name.Name] = vs.Values[i]
-						}
-					}
-				}
-				return true
-			})
-		}
-		var textOf func(ast.Expr) (string, bool)
-		textOf = func(expr ast.Expr) (string, bool) {
-			switch x := expr.(type) {
-			case *ast.ParenExpr:
-				return textOf(x.X)
-			case *ast.Ident:
-				if value, ok := named[x.Name]; ok {
-					return textOf(value)
-				}
-			case *ast.BinaryExpr:
-				left, ok := textOf(x.X)
-				right, also := textOf(x.Y)
-				return left + right, ok && also && x.Op == gotoken.ADD
-			case *ast.BasicLit:
-				if x.Kind == gotoken.STRING {
-					s, err := strconv.Unquote(x.Value)
-					return s, err == nil
-				}
-			}
-			return "", false
-		}
+		ownerRules := edge.strings(t, "ownerRule", "")
 
 		collectEnds := func(node ast.Node) (literals map[string]bool, prefixes map[string]bool) {
 			literals = map[string]bool{}
 			prefixes = map[string]bool{}
 			recordExpr := func(expr ast.Expr) {
-				if s, ok := textOf(expr); ok && s != "" {
+				if s, ok := edge.text(expr); ok && s != "" {
 					literals[s] = true
 					return
 				}
 				if bin, ok := expr.(*ast.BinaryExpr); ok && bin.Op == gotoken.ADD {
-					if s, ok := textOf(bin.X); ok {
+					if s, ok := edge.text(bin.X); ok {
 						prefixes[s] = true
 					}
 				}

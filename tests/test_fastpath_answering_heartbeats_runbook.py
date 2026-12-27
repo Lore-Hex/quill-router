@@ -42,19 +42,24 @@ def _block(starts: str) -> str:
 
 
 def _read_of(*names: str) -> list[str]:
-    """The words of the section's one python3 command that has these, as a shell
-    that runs its block gives them: a line that lost its end is an error there."""
+    """The words of the section's one python3 command that has these. A shell runs
+    each of its blocks with stand-ins that tell what they were given, and has no
+    other program: a line that lost its end is an error there."""
+    stand_ins = """exec 3>&1 >/dev/null
+        python3() { printf '%s\\0' "$#" "$@" >&3; }
+        gcloud() { :; }
+        """
     commands = []
     for block in re.findall(r"^ *```bash\n(.*?)^ *```$", SECTION, flags=re.M | re.S):
-        if not re.match(r"\s*python3 ", block):
-            continue
         done = subprocess.run(  # noqa: S603
-            [BASH, "-euo", "pipefail", "-c", "python3() { printf '%s\\0' python3 \"$@\"; }\n" + block],
-            capture_output=True, text=True, check=False)
+            [BASH, "-euo", "pipefail", "-c", stand_ins + block],
+            capture_output=True, text=True, check=False, env={"PATH": "/nonexistent"})
         assert done.returncode == 0, (block, done.stderr)
-        words = done.stdout.split("\0")[:-1]
-        assert words.count("python3") == 1, block
-        commands.append(words)
+        said = done.stdout.split("\0")[:-1]
+        while said:
+            count = int(said.pop(0))
+            commands.append(["python3", *said[:count]])
+            del said[:count]
     [found] = [words for words in commands if set(names) <= set(words)]
     return found
 

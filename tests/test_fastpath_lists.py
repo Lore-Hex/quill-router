@@ -5,6 +5,7 @@ never writes a list of its own."""
 
 from __future__ import annotations
 
+import functools
 import inspect
 import os
 import re
@@ -134,11 +135,32 @@ def test_each_list_is_one_the_settings_accept() -> None:
 SHADOWED = "TR_ASYNC_SETTLE_SHADOW_WORKSPACES"
 
 
+@functools.cache
+def code_of(script: str) -> str:
+    """A deploy script as Bash itself reads it back: none of its remarks, wherever
+    they stand, and each array on a line of its own. Nothing of it runs."""
+    return subprocess.run(  # noqa: S603
+        ["bash", "-c", f"read_back() {{\n{script}\n}}\ndeclare -f read_back"],  # noqa: S607
+        check=True, capture_output=True, text=True, encoding="utf-8").stdout
+
+
 def env_vars_of(rollout: str) -> str:
-    """The lines of rollout.sh's ENV_VARS, a remark after either bracket or none."""
-    remark = r"[ \t]*(?:#[^\n]*)?"
-    [array] = re.findall(rf"^ENV_VARS=\({remark}\n(.*?)^\){remark}$", rollout, re.M | re.S)
-    return str(array)
+    """The settings of rollout.sh's ENV_VARS, each `  "NAME=value"` on a line of
+    its own, however the script lays them out, quotes them or remarks on them."""
+    word = r"""(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'()#])+"""
+    [array] = re.findall(rf"^ *ENV_VARS=\(({word}(?: {word})*)\);?$", code_of(rollout), re.M)
+    return "".join(f'  "{setting}"\n' for setting in shlex.split(array))
+
+
+@pytest.mark.parametrize("written", [
+    'ENV_VARS=(\n  "A=1"\n  "B=${B}"\n)\n',
+    'ENV_VARS=(  # NO=1 comes with a later step\n  "A=1"  # not NO=2\n  # "NO=3"\n  "B=${B}"\n)  # "NO=4"\n',
+    """ENV_VARS=(A=1 'B=${B}')\n""",
+])
+def test_the_settings_are_read_as_bash_reads_them(written: str) -> None:
+    around = "#!/usr/bin/env bash\n# ENV_VARS=(NO=5)\nset -euo pipefail\n" + written + 'deploy "${ENV_VARS[@]}"  # NO=6\n'
+    assert env_vars_of(around) == '  "A=1"\n  "B=${B}"\n'
+    assert "NO=" not in code_of(around)
 
 
 def _every_region() -> dict[str, str]:
@@ -201,31 +223,25 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
     assert "TR_FASTPATH_EDGE_SETTLE_WORKSPACES" not in deployed
     # Nor anywhere else in the script, in any quoting or case.
-    uncommented = "\n".join(
-        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
-    assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_WORKSPACES", uncommented, re.I)
+    script = code_of(ROLLOUT.read_text(encoding="utf-8"))
+    assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_WORKSPACES", script, re.I)
     # Step 13: the same of second-marked heartbeats, whose answers wait for step 14.
     assert deployed["TR_FASTPATH_EDGE_HEARTBEATS"] == "true"
-    assert not re.findall(r"TR_FASTPATH_EDGE_HEARTBEAT_(?:WORKSPACES|PERCENT)", uncommented, re.I)
+    assert not re.findall(r"TR_FASTPATH_EDGE_HEARTBEAT_(?:WORKSPACES|PERCENT)", script, re.I)
     # Each is set nowhere else in the script, in any case, for a region of its
     # own or by a line added to the list later: what is read here is what a
     # router gets. And no line of the script makes a setting of these kinds
     # from anything but its own name.
-    script = "\n".join(
-        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
     for name in deployed:
         assert len(re.findall(rf"(?<![A-Za-z0-9_]){name}=", script, re.I)) == 1, name
-    # And each is named by one line alone, its own element of the array: a line
-    # that adds to its variable (`NAME+=`), exports it, or reads it into
-    # another, would change what a router gets with no `NAME=` to count.
-    lines = [line.strip() for line in script.splitlines()]
-    for name, value in deployed.items():
-        named = [line for line in lines if re.search(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", line, re.I)]
-        written = f"${{{name}}}" if name in lists else value
-        assert named == [f'"{name}={written}"'], (name, named)
+    # And each is named by its own element of the array alone, which names it
+    # twice if it gives a list: whatever adds to its variable (`NAME+=`), exports
+    # it, or reads it into another, would change what a router gets with no
+    # `NAME=` to count.
+    for name in deployed:
+        named = re.findall(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", script, re.I)
+        assert len(named) == (2 if name in lists else 1), (name, named)
     assert not re.findall(r"^\s*ENV_VARS\+=.*(?:TR_FASTPATH_|TR_ASYNC_SETTLE_)", script, re.I | re.M)
-    added = re.findall(r"^\s*ENV_VARS\+=\(\n(.*?)^\s*\)$", script, re.M | re.S)
-    assert not [block for block in added if re.search(r"TR_FASTPATH_|TR_ASYNC_SETTLE_", block, re.I)]
     for name, value in deployed.items():
         monkeypatch.setenv(name, value)
     # The edge's settles need async settle admitted, as every region has it.
@@ -306,11 +322,9 @@ def _edge_heartbeats_for_rollout(
     assert {"TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS"} < looked_at
     assert looked_at.isdisjoint(set(_STEP14_TEST_OVERRIDES) | _STEP14_TEST_DELETED)
 
-    # Without its comments, those after a command too.
-    script = "\n".join(re.sub(r"(^|\s)#.*", "", line) for line in rollout_text.splitlines())
-    array = env_vars_of(rollout_text)
+    script = code_of(rollout_text)
     entries = []
-    for item in shlex.split(array, comments=True):
+    for item in shlex.split(env_vars_of(rollout_text)):
         key, eq, value = item.partition("=")
         assert eq == "=", item
         entries.append((key, value))

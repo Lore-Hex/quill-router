@@ -1172,22 +1172,28 @@ def test_an_edge_heartbeats_ends_need_no_line_and_the_wrong_ones_are_told_of(end
 
 
 def test_every_end_that_the_edge_gives_a_heartbeat_is_one_that_was_judged() -> None:
-    """A new end is wrong or right by someone's choice, not by being unknown to the reader."""
-    edge = SCRIPT.parents[2] / "fastpath" / "internal" / "edge"
-    source = "".join((edge / one).read_text(encoding="utf-8") for one in ("heartbeat.go", "heartbeat_compare.go"))
-    ends = set(re.findall(r'\.finish(?:WithReason)?\([^\n]*?, "([a-z_]+(?:\.[a-z_]+)?)", ', source))
-    ends |= set(re.findall(r'\.passObservedHeartbeat\([^\n]*, "([^"]*)"\)', source))
-    assert ends - {"passed.body", "passed.content_type"} == {
-        "same", "differs", "owner_refused", "owner_retry", "retry", "row_changed", "unanswered",
-        "gap.body", "failed.body", "failed.busy", "failed.panic", "passed.no_rules", "passed.no_snapshot",
-        "passed.not_marked", "passed.row_canceled", "passed.row_unread", "passed.row_unreadable",
-        "same.would_pass", "unwritten",
+    """A new end is wrong or right on a day by someone's choice, not by being
+    unknown to the reader. The edge's own test holds what it writes to the shared
+    file (TestEdgeHeartbeatVocabularyAndHeldBack)."""
+    words = SCRIPT.parents[2] / "fastpath" / "testdata" / "edge_heartbeat_words_v1.json"
+    totals = set(json.loads(words.read_text(encoding="utf-8"))["totals"])
+    right = {
+        "same", "owner_refused", "owner_retry", "retry", "row_changed", "unanswered",
+        "passed.body", "passed.boot_missing", "passed.boot_unchecked", "passed.boot_unread", "passed.cached_refusal",
+        "passed.content_type", "passed.no_snapshot", "passed.not_marked", "passed.row_canceled", "passed.row_unread",
+        "passed.row_unreadable", "passed.usage_overflow",
     }
-    # Those that answering a heartbeat gives back, by what is before a dot.
-    given = re.findall(r'return [^\n]*, (?:true|false), seenVerdict, "([^".]*)', source)
-    assert set(given) == {"answered", "asked", "passed", "failed"}
-    # And those that it puts together from a reason ("owner." is a part of a line, and no end).
-    assert set(re.findall(r'"([a-z_]+)[.](?:[a-z_]+)?" ?[+]', source)) == {"answered", "asked", "passed", "owner"}
+    # What an answer, or a question to an owner, ends as: on a day the edge gives none.
+    answering = {word for word in totals if word.split(".")[0] in ("answered", "asked")}
+    assert len(answering) == 22
+    wrong = {
+        "differs", "gap.body", "failed.body", "failed.busy", "failed.panic", "passed.no_rules", "same.would_pass", "unwritten",
+    } | answering
+    assert not right & wrong and right | wrong == totals - {"arrived"}
+    # Every other heartbeat of that day is the same.
+    for word in totals - {"arrived", "same"}:
+        lines = [line.replace('"the_end"', f'"{word}"') for line in _served(of="edge_heartbeat", the_end=1)]
+        assert _day(lines, "edge_heartbeat")["wrong"] == ({word: 1} if word in wrong else {}), word
 
 
 def test_earlier_days_raise_the_least(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -2952,6 +2958,20 @@ def test_what_is_right_of_a_heartbeat_at_a_size(word: str, right: bool) -> None:
     found = _read_settle_size(lines, of="edge_heartbeat")
     assert found["whole"] and found["counts"] is right, found
     assert found["wrong"] == ({} if right else {word: 1})
+
+
+@pytest.mark.parametrize("word", ("differs", "asked.accepted", "asked.stale", "asked.rejected", "asked.invalid"))
+@pytest.mark.parametrize(("said", "whole"), [
+    (START - 3_000, False), (START + 10 * MINUTE, True), (SETTLE_SIZE_END + 3_000, False),
+])
+def test_what_the_totals_have_within_a_size_has_its_line_within_it(word: str, said: int, whole: bool) -> None:
+    """One counted between two lines of the size's own totals was written of
+    within it: a line of seconds before the start or after the end is another's."""
+    lines = _settle_size(of="edge_heartbeat", **{word: 1})
+    found = _read_settle_size([*lines, _diff("gwa-1", "edge_heartbeat", at=said, owner=_owner_of(word))], of="edge_heartbeat")
+    assert found["whole"] is whole, found
+    assert found["wrong"] == {word: 1} and not found["counts"], found
+    assert whole or any("lines were timestamped within the day" in f for f in found["first_of_them"]), found
 
 
 @pytest.mark.parametrize("word", ("differs", "asked.accepted", "asked.stale", "asked.rejected", "asked.invalid"))
