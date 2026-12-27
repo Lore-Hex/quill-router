@@ -118,6 +118,18 @@ def test_each_heartbeat_difference_pages() -> None:
             f'diffs={{}} reasons={{"{status}":1}}'
         )
         assert not matches(query, normal_asked), status
+    # Nor does it beside heartbeats that an owner's answer decided, which have that
+    # answer's word among the reasons too: a minute says of neither which end it is of.
+    for served in words["served"]:
+        for asked in sorted(set(words["asked"]) - set(owner_diff_classes)):
+            for reasons in ((served, asked), (asked, served)):
+                said = {word.partition(".")[2]: 3 for word in reasons}
+                for ends in ({"asked": 3, "answered": 3}, {"answered": 3, "asked": 3}, {"answered": 3, "asked": 3, "passed": 12, "same": 1}):
+                    mixed = journal(
+                        f'{LOGGED}fastpath edge heartbeats: arrived=6 answered=3 ends={json.dumps(ends, separators=(",", ":"))} '
+                        f'diffs={{}} reasons={json.dumps(said, separators=(",", ":"))}'
+                    )
+                    assert not matches(query, mixed), (served, asked)
     assert matches(query, journal(_minute("heartbeats", {"passed": 1}, (1, 0), diffs={"seq": 1})))
     assert not matches(query, journal(_minute("settles", {"differs": 1})))
     assert not matches(query, journal(f'{LOGGED}x fastpath edge heartbeats: arrived=1 ends={{"differs":1}} diffs={{}} reasons={{}}'))

@@ -9747,6 +9747,12 @@ func TestHeartbeatAnswerReplayCount(t *testing.T) {
 // heartbeatTotals gives the counts of each line of the heartbeats' totals, in order.
 func heartbeatTotals(t *testing.T, logs *logLines) []map[string]int64 {
 	t.Helper()
+	return heartbeatCounts(t, logs, "totals")
+}
+
+// heartbeatCounts gives the counts by one name of each line of totals.
+func heartbeatCounts(t *testing.T, logs *logLines, name string) []map[string]int64 {
+	t.Helper()
 	logs.mu.Lock()
 	defer logs.mu.Unlock()
 	var out []map[string]int64
@@ -9755,7 +9761,7 @@ func heartbeatTotals(t *testing.T, logs *logLines) []map[string]int64 {
 			continue
 		}
 		var counts map[string]int64
-		if err := json.Unmarshal([]byte(logFields(l)["totals"]), &counts); err != nil {
+		if err := json.Unmarshal([]byte(logFields(l)[name]), &counts); err != nil {
 			t.Fatalf("%q: %v", l, err)
 		}
 		out = append(out, counts)
@@ -9970,6 +9976,8 @@ type checkedGo struct {
 	info  *types.Info
 	// Which argument of a function is a heartbeat's end, and which result.
 	takesEnd, givesEnd map[types.Object]int
+	// The function that a variable or a field is another name for, if it is one's alone.
+	standsFor map[types.Object]types.Object
 }
 
 // goModule reads this module's packages, each once, for the ones that import
@@ -10019,7 +10027,66 @@ func checkGo(t *testing.T, dir string, from goModule) checkedGo {
 	if got.pkg == nil {
 		t.Fatalf("%s is no package", dir)
 	}
+	got.standsFor = map[types.Object]types.Object{}
+	got.inspect(func(n ast.Node) bool {
+		got.gave(n, func(name ast.Expr, value ast.Expr, _ int) {
+			of := got.named(name)
+			if of == nil || value == nil {
+				return
+			}
+			if _, isFunc := of.Type().Underlying().(*types.Signature); !isFunc {
+				return
+			}
+			// What has two, or one that has no name, stands for none.
+			it := got.named(value)
+			if was, ok := got.standsFor[of]; ok && was != it {
+				it = nil
+			}
+			got.standsFor[of] = it
+		})
+		return true
+	})
 	return got
+}
+
+// gave tells of each name that a statement, a declaration or a struct gives a
+// value: with the value, and which of its results it is.
+func (c checkedGo) gave(n ast.Node, tell func(name, value ast.Expr, result int)) {
+	several := func(names, values []ast.Expr) {
+		for i, name := range names {
+			switch len(values) {
+			case len(names):
+				tell(name, values[i], 0)
+			case 1:
+				tell(name, values[0], i)
+			}
+		}
+	}
+	switch x := n.(type) {
+	case *ast.AssignStmt:
+		several(x.Lhs, x.Rhs)
+	case *ast.ValueSpec:
+		names := make([]ast.Expr, len(x.Names))
+		for i, name := range x.Names {
+			names[i] = name
+		}
+		several(names, x.Values)
+	case *ast.KeyValueExpr:
+		if field, ok := x.Key.(*ast.Ident); ok {
+			tell(field, x.Value, 0)
+		}
+	}
+}
+
+// named gives what a name, or a field or method of something, is of.
+func (c checkedGo) named(expr ast.Expr) types.Object {
+	switch x := ast.Unparen(expr).(type) {
+	case *ast.SelectorExpr:
+		return c.info.ObjectOf(x.Sel)
+	case *ast.Ident:
+		return c.info.ObjectOf(x)
+	}
+	return nil
 }
 
 // inspect goes through every file of the package, in one order.
@@ -10103,58 +10170,74 @@ func (c *checkedGo) followEnds(t *testing.T) {
 	}
 	for more := true; more; {
 		more = false
-		for _, file := range c.files {
-			for _, d := range file.Decls {
-				fn, ok := d.(*ast.FuncDecl)
-				if !ok || fn.Body == nil {
-					continue
+		c.functions(func(of types.Object, typ *ast.FuncType, body *ast.BlockStmt) {
+			params := map[types.Object]int{}
+			for _, field := range typ.Params.List {
+				for _, name := range field.Names {
+					params[c.info.Defs[name]] = len(params)
 				}
-				params := map[types.Object]int{}
-				for _, field := range fn.Type.Params.List {
-					for _, name := range field.Names {
-						params[c.info.Defs[name]] = len(params)
-					}
-				}
-				ends := map[types.Object]bool{}
-				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					if call, ok := n.(*ast.CallExpr); ok {
-						if id, ok := ast.Unparen(c.endOf(call)).(*ast.Ident); ok {
-							ends[c.info.ObjectOf(id)] = true
-						}
-					}
-					return true
-				})
-				for one := range ends {
-					if at, ok := params[one]; ok {
-						more = set(c.takesEnd, c.info.Defs[fn.Name], at) || more
-					}
-				}
-				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					if x, ok := n.(*ast.AssignStmt); ok && len(x.Lhs) > 1 && len(x.Rhs) == 1 {
-						for i, name := range x.Lhs {
-							id, isName := name.(*ast.Ident)
-							call, called := x.Rhs[0].(*ast.CallExpr)
-							if isName && called && ends[c.info.ObjectOf(id)] {
-								more = set(c.givesEnd, c.called(call), i) || more
-							}
-						}
-					}
-					return true
-				})
 			}
-		}
+			ends := map[types.Object]bool{}
+			ast.Inspect(body, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					switch end := ast.Unparen(c.endOf(call)).(type) {
+					case *ast.Ident:
+						ends[c.info.ObjectOf(end)] = true
+					case *ast.CallExpr:
+						if of := c.called(end); of != nil && !c.info.Types[end.Fun].IsType() {
+							more = set(c.givesEnd, of, 0) || more
+						}
+					}
+				}
+				return true
+			})
+			for one := range ends {
+				if at, ok := params[one]; ok {
+					more = set(c.takesEnd, of, at) || more
+				}
+			}
+			ast.Inspect(body, func(n ast.Node) bool {
+				c.gave(n, func(name, value ast.Expr, i int) {
+					call, called := ast.Unparen(value).(*ast.CallExpr)
+					if called && c.called(call) != nil && ends[c.named(name)] {
+						more = set(c.givesEnd, c.called(call), i) || more
+					}
+				})
+				return true
+			})
+		})
 	}
 }
 
-// called gives the function, method or field that is called, if it has a name.
+// functions tells of each function of the package that has a name: a declared
+// one, and one that is given to a variable or a field.
+func (c checkedGo) functions(tell func(of types.Object, typ *ast.FuncType, body *ast.BlockStmt)) {
+	c.inspect(func(n ast.Node) bool {
+		if fn, ok := n.(*ast.FuncDecl); ok && fn.Body != nil {
+			tell(c.info.Defs[fn.Name], fn.Type, fn.Body)
+		}
+		c.gave(n, func(name, value ast.Expr, _ int) {
+			if fn, ok := ast.Unparen(value).(*ast.FuncLit); ok && c.named(name) != nil {
+				tell(c.named(name), fn.Type, fn.Body)
+			}
+		})
+		return true
+	})
+}
+
+// called gives the function, method or field that is called, if it has a name:
+// its own, where it is called by another.
 func (c checkedGo) called(call *ast.CallExpr) types.Object {
-	switch x := ast.Unparen(call.Fun).(type) {
-	case *ast.SelectorExpr:
-		return c.info.Uses[x.Sel]
-	case *ast.Ident:
-		return c.info.Uses[x]
+	of := c.named(call.Fun)
+	for range len(c.standsFor) {
+		_, takes := c.takesEnd[of]
+		it := c.standsFor[of]
+		if takes || it == nil {
+			break
+		}
+		of = it
 	}
-	return nil
+	return of
 }
 
 // endOf gives the argument of a call that is a heartbeat's end, or nil.
@@ -10206,43 +10289,46 @@ func (c checkedGo) words(t *testing.T, expr ast.Expr) []word {
 			return ok && c.info.ObjectOf(id) == of
 		}
 		var out []word
-		c.inspect(func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.FuncDecl:
-				i := 0
-				for _, field := range x.Type.Params.List {
-					for _, name := range field.Names {
-						if at, ok := c.takesEnd[c.info.Defs[x.Name]]; ok && at == i && is(name) {
-							out = append(out, word{then: givenElsewhere})
-						}
-						i++
-					}
-				}
-			case *ast.AssignStmt:
-				for i, name := range x.Lhs {
-					if !is(name) {
-						continue
-					}
-					call, called := x.Rhs[0].(*ast.CallExpr)
-					switch {
-					case x.Tok != gotoken.ASSIGN && x.Tok != gotoken.DEFINE:
-						t.Errorf("%s is changed by %s, which is not read here", id.Name, x.Tok)
-					case len(x.Rhs) == len(x.Lhs):
-						out = append(out, from(x.Rhs[i])...)
-					case called && c.gives(call, i):
+		c.functions(func(of types.Object, typ *ast.FuncType, _ *ast.BlockStmt) {
+			i := 0
+			for _, field := range typ.Params.List {
+				for _, name := range field.Names {
+					if at, ok := c.takesEnd[of]; ok && at == i && is(name) {
 						out = append(out, word{then: givenElsewhere})
-					case named(id) != "":
-						out = append(out, word{then: named(id)})
-					default:
-						t.Errorf("%s is one of several values that are not read here", id.Name)
 					}
+					i++
+				}
+			}
+		})
+		c.inspect(func(n ast.Node) bool {
+			many := false
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				many = len(x.Lhs) != len(x.Rhs)
+				if x.Tok != gotoken.ASSIGN && x.Tok != gotoken.DEFINE && slices.ContainsFunc(x.Lhs, func(name ast.Expr) bool { return is(name) }) {
+					t.Errorf("%s is changed by %s, which is not read here", id.Name, x.Tok)
+					return true
 				}
 			case *ast.ValueSpec:
-				for i, name := range x.Names {
-					if is(name) && len(x.Values) == len(x.Names) {
-						out = append(out, from(x.Values[i])...)
-					}
+				many = len(x.Names) != len(x.Values)
+			}
+			c.gave(n, func(name, value ast.Expr, i int) {
+				if !is(name) {
+					return
 				}
+				call, called := ast.Unparen(value).(*ast.CallExpr)
+				switch {
+				case called && c.gives(call, i):
+					out = append(out, word{then: givenElsewhere})
+				case !many:
+					out = append(out, from(value)...)
+				case named(id) != "":
+					out = append(out, word{then: named(id)})
+				default:
+					t.Errorf("%s is one of several values that are not read here", id.Name)
+				}
+			})
+			switch x := n.(type) {
 			case *ast.RangeStmt:
 				if x.Key != nil && is(x.Key) || x.Value != nil && is(x.Value) {
 					t.Errorf("%s is one of a range, which is not read here", id.Name)
@@ -10288,6 +10374,9 @@ func (c checkedGo) words(t *testing.T, expr ast.Expr) []word {
 		case *ast.CallExpr:
 			if c.info.Types[x.Fun].IsType() && len(x.Args) == 1 {
 				return from(x.Args[0])
+			}
+			if c.gives(x, 0) {
+				return []word{{then: givenElsewhere}}
 			}
 		}
 		t.Errorf("an end's word is made in a way that is not read here: %T", expr)
@@ -10667,19 +10756,16 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 	t.Run("runtime_rules_of_an_owner", func(t *testing.T) {
 		module := goModule{t: t, read: map[string]*types.Package{}}
 		words := map[string]bool{"": true, "new": true}
-		edge := checkGo(t, ".", module)
-		ast.Inspect(edge.files["heartbeat.go"], func(n ast.Node) bool {
-			if expr, ok := n.(ast.Expr); ok {
-				if text, known := edge.text(expr); known {
-					words[text] = true
-				}
-			}
-			return true
-		})
 		for _, dir := range []string{".", "../owner", "../frontdoor", "../edgeheartbeat"} {
-			for _, text := range checkGo(t, filepath.FromSlash(dir), module).strings(t, "", "") {
-				words[text] = true
-			}
+			of := checkGo(t, filepath.FromSlash(dir), module)
+			of.inspect(func(n ast.Node) bool {
+				if expr, ok := n.(ast.Expr); ok {
+					if text, known := of.text(expr); known {
+						words[text] = true
+					}
+				}
+				return true
+			})
 		}
 		for _, rules := range ownersRules {
 			for _, rule := range rules {
@@ -10730,6 +10816,54 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				}
 			}
 		})
+	})
+
+	// A process that has had every end there is counts each of them by its name,
+	// also of those held back: the readers know no word for the rest.
+	t.Run("runtime_all_ends_in_one_process", func(t *testing.T) {
+		ends := slices.DeleteFunc(slices.Clone(want.Totals), func(word string) bool { return word == "arrived" })
+		for _, last := range []func([]string){func([]string) {}, slices.Reverse[[]string]} {
+			last(ends)
+			bubble.Test(t, func(t *testing.T) {
+				h := newHeartbeatHarness(t, hbOpts{})
+				counted := map[string]int64{}
+				for range 2 {
+					for i, end := range ends {
+						for range i + 1 {
+							class := want.OwnerDiffClasses[end]
+							if end == "differs" {
+								class = hbDiffAnswerBody
+							}
+							req := h.edge.heartbeats.beginRequest()
+							req.heldBack = slices.Contains(want.HeldBack, end)
+							req.finish("-", 0, end, class)
+							h.edge.heartbeats.inflight.Done()
+							h.waitEnd()
+							counted["arrived"]++
+							counted[end]++
+						}
+					}
+				}
+				h.edge.WaitHeartbeats(context.Background())
+				held := map[string]int64{}
+				for _, end := range want.HeldBack {
+					held[end] = counted[end]
+				}
+				if totals := heartbeatTotals(t, h.logs); len(totals) != 1 || !maps.Equal(totals[0], counted) {
+					t.Errorf("totals = %v, want %v", totals, counted)
+				}
+				if got := heartbeatCounts(t, h.logs, "held_back"); len(got) != 1 || !maps.Equal(got[0], held) {
+					t.Errorf("held back = %v, want %v", got, held)
+				}
+				diffs := map[string]int64{hbDiffAnswerBody: counted["differs"]}
+				for end, class := range want.OwnerDiffClasses {
+					diffs[class] = counted[end]
+				}
+				if lines := parsedLines(t, h.logs); len(lines) != 1 || !maps.Equal(lines[0].ByName["diffs"], diffs) {
+					t.Errorf("minute = %+v, want diffs %v", lines, diffs)
+				}
+			})
+		}
 	})
 
 	// 2. Run the real held-back eligibility rule through ServeHTTP so reversing

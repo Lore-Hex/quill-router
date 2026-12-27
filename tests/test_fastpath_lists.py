@@ -311,17 +311,16 @@ def _in_other_words(rollout: str, start: str, one: str) -> str:
 
 def _json_over_lines(rollout: str) -> str:
     """The script with each setting that is JSON over lines of its own, which to a
-    router is the same, and with one of its own that no router reads."""
+    router is the same, and with two of its own that no router reads."""
     code = code_of(rollout)
     at = _array_in(code)
     laid_out = [("TR_OF_THIS_TEST_ALONE", "[\n  (1),\n  {}\n)")]
-    for name, value in env_vars_of(rollout):
+    for name, value in (("TR_OF_THIS_TEST_IN_JSON", '{"us": "us-east4,us-central1", "eu": ["[a]", "{b,\\n}"]}'), *env_vars_of(rollout)):
         try:
             of = json.loads(value)
         except json.JSONDecodeError:
             of = None
-        laid_out.append((name, "\n".join(re.split(r"(?<=[\[{,])|(?=[\]}])", value)) if isinstance(of, (list, dict)) else value))
-        assert of is None or json.loads(laid_out[-1][1]) == of
+        laid_out.append((name, json.dumps(of, indent=1) if isinstance(of, (list, dict)) else value))
     more = code[:at.start] + "(" + "".join(f' "{name}={_in_quotes(value)}"' for name, value in laid_out) + ")" + code[at.stop:]
     assert env_vars_of(more) == tuple(laid_out)
     return more
