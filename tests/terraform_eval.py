@@ -1,7 +1,7 @@
 """What the expressions of infra/ come to, for a test that has to know what
 Terraform gives a machine and not only how that is written. It reads as much of
-the language as infra/ uses; anything else is an error that names it, never a
-guess. What only Google knows (an id, an address) is the resource's own name."""
+the language as infra/ uses. Anything else is an error that names it, never a
+guess, but only of an expression that a test asks for. What only Google knows (an id, an address) is the resource's own name."""
 
 from __future__ import annotations
 
@@ -106,11 +106,22 @@ class _Reader:
             else:
                 (name,) = names
                 assert name not in body.given, f"{name} is given twice"
-                body.given[name] = self.expression()
-                assert self.peek() in ("\n", end), self.text[self.at:self.at + 60]
+                body.given[name] = self._given(end)
         if end:
             self.take(end)
         return body
+
+    def _given(self, end: str) -> Expression:
+        """An expression up to its line's end. One that is not read here is passed
+        over, and is an error once somebody asks what it comes to."""
+        start = self.at
+        try:
+            value = self.expression()
+            assert self.peek() in ("\n", end), self.text[self.at:self.at + 60]
+            return value
+        except (AssertionError, ValueError) as error:
+            self.lines, self.at = True, _end_of_expression(self.text, start, end)
+            return _not_read(f"{self.text[start:self.at].strip()[:80]!r} ({error})")
 
     def expression(self) -> Expression:
         asked = self.binary(1)
@@ -331,6 +342,40 @@ class _Reader:
         if len(parts) == 1 and not isinstance(parts[0], str):
             return parts[0]
         return lambda scope: "".join(part if isinstance(part, str) else text_of(part(scope)) for part in parts)
+
+
+_ESCAPED = re.compile(r"\\.|\$\$\{|%%\{", re.S)
+_COMMENT = re.compile(r"(?:#|//)[^\n]*|/\*.*?\*/", re.S)
+_HEREDOC = re.compile(r"<<-?([^\W\d][\w-]*)\n(?:.*?\n)??[^\S\n]*\1(?=\n|\Z)", re.S)
+
+
+def _end_of_text(text: str, at: int) -> int:
+    """Past the quote that ends the text which begins before `at`."""
+    while text[at] != '"':
+        if escaped := _ESCAPED.match(text, at):
+            at = escaped.end()
+        elif text.startswith(("${", "%{"), at):
+            at = _end_of_expression(text, at + 2, "}") + 1
+        else:
+            at += 1
+    return at + 1
+
+
+def _end_of_expression(text: str, at: int, end: str = "") -> int:
+    """Where an expression ends: at its line's end, or before `end`, outside of
+    every bracket, text and comment. Within a text's `${` a line's end is none."""
+    depth, in_text = 0, text[at - 2:at] in ("${", "%{")
+    while at < len(text):
+        if skipped := _COMMENT.match(text, at) or _HEREDOC.match(text, at):
+            at = skipped.end()
+        elif text[at] == '"':
+            at = _end_of_text(text, at + 1)
+        elif depth == 0 and (text[at] == end or (text[at] == "\n" and not in_text)):
+            break
+        else:
+            depth += (text[at] in "([{") - (text[at] in ")]}")
+            at += 1
+    return at
 
 
 def _not_read(what: str) -> Expression:

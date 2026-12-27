@@ -671,7 +671,7 @@ def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
         '"${path.module}/fastpath_node_startup.sh.tftpl"']
     given = node[node.index("  metadata_startup_script = templatefile("):]
     given = given[given.index("\n") + 1: given.index("\n  })\n")]
-    cell = "local.fastpath_zones[each.value.zone]"  # tests/test_fastpath_second_region.py
+    cell = "local.fastpath_zones[each.value.zone]"  # tests/test_fastpath_region_nodes.py
     assert re.findall(r"^    (\w+)\s*=\s*(.+)$", given, re.MULTILINE) == [
         ("release_bucket", f"{cell}.release_bucket"),
         ("region", f"{cell}.region"),
@@ -1098,7 +1098,7 @@ def test_the_snapshot_attributes_terraform_sets_pass_the_startup_script() -> Non
     assert for_each
     nodes = [line for line in for_each.group(1).splitlines() if line.strip() and not line.strip().startswith("#")]
     placed = re.findall(
-        r'^\s*"tr-fastpath-\d+"\s*=\s*\{\s*zone\s*=\s*"us-central1-[a-z]",\s*machine_type\s*=\s*"[a-z0-9-]+",'
+        r'^\s*"tr-fastpath-\d+"\s*=\s*\{\s*zone\s*=\s*"us-(?:central1|east4)-[a-z]",\s*machine_type\s*=\s*"[a-z0-9-]+",'
         r'\s*cache_wait\s*=\s*"[^"]*"\s*\}$',
         for_each.group(1), re.M)
     assert nodes and len(placed) == len(nodes), (nodes, placed)
@@ -1113,7 +1113,7 @@ def test_the_snapshot_attributes_terraform_sets_pass_the_startup_script() -> Non
     # attributes merge in after it, as unconditionally (each empty unless
     # set, test_fastpath_starved_leases.py,
     # test_fastpath_edge_decide_cache_wait.py and test_fastpath_settle_hedge.py),
-    # and last what the node's region gives it (test_fastpath_second_region.py).
+    # and last what the node's region gives it (test_fastpath_region_nodes.py).
     assert metadata and metadata.group(1).split(", ") == [
         "local.fastpath_edge_snapshot", "local.fastpath_starved_leases_metadata",
         "local.fastpath_edge_decide_cache_wait_metadata", "NODE_CACHE_WAIT",

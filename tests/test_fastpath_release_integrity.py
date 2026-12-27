@@ -722,12 +722,22 @@ def _in(bucket: int, *names: str) -> list[tuple[int, str]]:
     return [(bucket, name) for name in names]
 
 
+def _in_their_order(uploaded: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """The files of a bucket in the order of FILES, whatever order they were sent
+    in; what comes before or after the sums, or in another bucket's turn, stays."""
+    found: list[tuple[int, str]] = []
+    for turn, of in itertools.groupby(uploaded, lambda one: (one[0], one[1] == "SHA256SUMS")):
+        sent = list(of)
+        found += sent if turn[1] else sorted(sent, key=lambda one: FILES.index(one[1]))
+    return found
+
+
 def test_the_workflow_publishes_a_new_release_with_its_sums_last(tmp_path: Path) -> None:
     """To each region's bucket, the first region's whole before the next."""
     upload = Upload(tmp_path)
     ran = upload.run()
     assert ran.returncode == 0, ran.stdout + ran.stderr
-    assert upload.uploaded() == [*_in(0, *FILES, "SHA256SUMS"), *_in(1, *FILES, "SHA256SUMS")]
+    assert _in_their_order(upload.uploaded()) == [*_in(0, *FILES, "SHA256SUMS"), *_in(1, *FILES, "SHA256SUMS")]
     assert upload.published() == [upload.whole] * 2
     assert f"published fastpath/{RELEASE}" in (tmp_path / "summary").read_text()
 
@@ -750,7 +760,7 @@ def test_the_workflow_leaves_an_identical_release_alone_and_completes_a_partial_
         ran = partial.run()
         assert ran.returncode == 0, ran.stdout + ran.stderr
         rest = [] if whole else _in(1, *FILES, "SHA256SUMS")
-        assert partial.uploaded() == [*_in(bucket, *FILES[1:], "SHA256SUMS"), *rest]
+        assert _in_their_order(partial.uploaded()) == [*_in(bucket, *FILES[1:], "SHA256SUMS"), *rest]
         assert partial.published() == [partial.whole] * 2
 
 

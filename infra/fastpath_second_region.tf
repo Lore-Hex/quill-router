@@ -43,10 +43,11 @@ locals {
     }
   }
   fastpath_second_edge_upstream = "https://trusted-router-vsjf6qu4la-uk.a.run.app"
-  # A node's region is its zone's.
+  # A node's region is its zone's. These are the letters of the zones that the two
+  # regions have; us-east4 has no f, and a node that named it would not be made.
   fastpath_zones = merge([
     for region, cell in local.fastpath_cells : {
-      for zone in ["a", "b", "c"] : "${region}-${zone}" => merge(cell, { region = region })
+      for zone in ["a", "b", "c", "f"] : "${region}-${zone}" => merge(cell, { region = region })
     }
   ]...)
 }

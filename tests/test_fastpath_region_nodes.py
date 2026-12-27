@@ -36,7 +36,9 @@ pytestmark = pytest.mark.xdist_group("fastpath-pinned-source")
 
 
 def _fleet(first_region_range: bool = True, **local: Any) -> Infra:
-    return Infra(each={NODE: FLEET}, local={"fastpath_first_region_range": first_region_range, **local})
+    """With the settings that an operator may change as they are here, whatever they are now."""
+    return Infra(each={NODE: FLEET}, local={
+        "fastpath_first_region_range": first_region_range, "fastpath_fleet_audit": True, "fastpath_edge_decide_cache_wait": "", **local})
 
 
 def _differ(one: dict[str, str], other: dict[str, str]) -> dict[str, tuple[str | None, str | None]]:
@@ -75,7 +77,8 @@ def _flags_of(unit: str) -> tuple[dict[str, str], str]:
             assert name not in flags, name
             flags[name] = value
         else:
-            assert name and not flags[name], word
+            # Go takes a switch's value only behind "=": a word beside it ends the flags.
+            assert name and not flags[name] and word not in ("true", "false"), word
             flags[name] = word
     return flags, unit.replace(command, "")
 
@@ -137,6 +140,28 @@ def test_what_the_two_regions_nodes_run_differs_in_the_regions_facts_alone(
         one.replace("gs://tr-fastpath-releases-quill-cloud-proxy/", "gs://tr-fp-releases-us-east4-quill-cloud-proxy/") == other
         for one, other in fetched)
     assert [one.split()[0] for one, other in lines if (one, other) not in fetched] == ["-region", "-topics", "-subscriptions"]
+
+
+@pytest.mark.parametrize("name", ["one", "leaving", "east", "east-plain"])
+@pytest.mark.parametrize(("audit", "wait"), [(True, ""), (False, "0"), (True, "100ms"), (False, "250ms")])
+def test_a_node_takes_the_fleets_settings_where_it_has_none_of_its_own(tmp_path: Path, name: str, audit: bool, wait: str) -> None:
+    """The audit is on or off in the first region, and in the second it is off
+    whatever the first's is; the wait is the node's own, or else the fleet's."""
+    _, flags, _, _ = _node(_fleet(fastpath_fleet_audit=audit, fastpath_edge_decide_cache_wait=wait), name, tmp_path)
+    assert flags.get("edge-decide-cache-wait") == (FLEET[name]["cache_wait"] or wait or None)
+    assert ("fleet-audit" in flags) is (audit and FLEET[name]["zone"].startswith("us-central1-"))
+
+
+@pytest.mark.parametrize(("zone", "bucket"), [
+    *((f"us-central1-{letter}", "tr-fastpath-releases-quill-cloud-proxy") for letter in "abcf"),
+    *((f"us-east4-{letter}", "tr-fp-releases-us-east4-quill-cloud-proxy") for letter in "abc"),
+])
+def test_a_node_may_stand_in_any_zone_of_its_region(zone: str, bucket: str) -> None:
+    infra = Infra(each={NODE: {"of-this-test": {"zone": zone, "machine_type": "e2-standard-4", "cache_wait": ""}}})
+    node = infra.of(NODE)["of-this-test"]
+    script = node.get("metadata_startup_script")
+    assert node.get("zone") == zone and set(re.findall(r"gs://([a-z0-9-]+)/", script)) == {bucket}
+    assert re.findall(r"^\s*-region (\S+)", script, re.M) == [zone.rsplit("-", 1)[0]]
 
 
 def _says(block: Resource) -> dict[str, Any]:
@@ -285,3 +310,22 @@ def test_a_range_that_the_node_is_not_in_stops_the_script_before_it_installs(tmp
 def test_the_record_comparison_is_turned_off_or_left_alone(tmp_path: Path, value: str) -> None:
     ran = _cell(tmp_path, compare_records=value)
     assert (ran.returncode, ran.stdout) == (1, "") and "fastpath-compare-records is false" in ran.stderr
+
+
+@pytest.mark.parametrize("unread", [
+    '"a%{if length(local.known) > 1}, more {\\"%{endif}"',
+    '"${join(",", [for one in ["}"] : "${one}%{if one != "}"}!%{endif}"])}"',
+    '{ for name in ["}"] : name => name... if name != "}" } # } "',
+    "<<-EOT\n    %{ for one in [\"a\"] ~}\n    }\n    ${one}\n    %{ endfor ~}\n  EOT",
+    "[\n    1e5, // ]\n    2, /* ]\n    } */\n  ]",
+])
+def test_an_expression_that_is_not_read_stops_only_who_asks_for_it(tmp_path: Path, unread: str) -> None:
+    """Another part of infra/ may use more of the language than these tests read."""
+    (tmp_path / "of_this_test.tf").write_text(
+        f"locals {{\n  before = 1\n  unread = {unread}\n  known = \"k\"\n  uses = local.unread\n}}\n"
+        f"resource \"of\" \"this_test\" {{\n  name = local.known\n  other = {unread}\n}}\n", encoding="utf-8")
+    infra = Infra(folder=tmp_path)
+    assert (infra.local("before"), infra.local("known"), infra.of("of.this_test").get("name")) == (1, "k", "k")
+    for ask in (lambda: infra.local("unread"), lambda: infra.local("uses"), lambda: infra.of("of.this_test").get("other")):
+        with pytest.raises(AssertionError, match="is not read here"):
+            ask()
