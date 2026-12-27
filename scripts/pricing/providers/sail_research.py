@@ -61,7 +61,7 @@ def _model_list(api_key: str) -> list[dict[str, Any]]:
     if not isinstance(rows, list) or payload.get("object") != "list":
         raise RuntimeError("sail-research: malformed model list")
     more = {name: said for name, said in payload.items() if name not in ("object", "data") and said not in (None, "", [], {})}
-    if more and more != {"has_more": False}:
+    if more.pop("has_more", False) is not False or more:
         raise RuntimeError("sail-research: malformed model list (it has another field)")
     named: dict[str, str] = {}
     for place, row in enumerate(rows, 1):

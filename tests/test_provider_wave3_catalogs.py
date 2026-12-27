@@ -462,7 +462,8 @@ class _Sail:
     @staticmethod
     def answer(rows: object, status: int = 200, headers: dict[str, str] | None = None, **more: object) -> httpx.Response:
         return httpx.Response(status, content=json.dumps({"object": "list", "data": rows, **more}), headers={
-            "Date": "Sun, 27 Dec 2026 10:00:00 GMT", "Last-Modified": "Sun, 27 Dec 2026 09:00:00 GMT", "X-Request-Id": "next-page-2", **(headers or {})})
+            "Date": "Sun, 27 Dec 2026 10:00:00 GMT", "Last-Modified": "Sun, 27 Dec 2026 09:00:00 GMT", "X-Request-Id": "next-page-2",
+            "Accept-Ranges": "bytes", **(headers or {})})
 
     def _served(self, request: httpx.Request) -> httpx.Response:
         assert (request.method, request.headers["Authorization"]) == ("GET", "Bearer test-secret")
@@ -553,6 +554,8 @@ def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int)
         # A half that is none once it was multiplied as a number that a computer rounds.
         _sail_row("zai-org/GLM-98.1", _sail_rates("0.0156275", 0.0156275, "0.0156275")),
         _sail_row("zai-org/GLM-98.2", _sail_rates(0.0156275, "0.0156275", 0.0156275)),
+        # A cache that costs nothing, as text.
+        _sail_row("zai-org/GLM-98.3", _sail_rates("1", "0", "2")),
         # The same halves as numbers, and a rate as text by its power of ten.
         _sail_row("zai-org/GLM-97.7", _sail_rates(0.0900005, 0.0000025, 0.1800005)),
         _sail_row("zai-org/GLM-97.8", _sail_rates("9E-2", "2.5e-3", "18e-02")),
@@ -578,16 +581,17 @@ def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int)
         "z-ai/glm-97.9": ModelPrice(4_000_000, 6_000_000, prompt_cached_micro_per_m=2_000_000),
         "z-ai/glm-98.1": ModelPrice(15_628, 15_628, prompt_cached_micro_per_m=15_628),
         "z-ai/glm-98.2": ModelPrice(15_628, 15_628, prompt_cached_micro_per_m=15_628),
+        "z-ai/glm-98.3": ModelPrice(1_000_000, 2_000_000, prompt_cached_micro_per_m=0),
     }
     row = sail.catalog.discovered_rows["deepseek/deepseek-v4-flash-0731"]
     assert (row["upstream_id"], row["context_length"], row["max_output_tokens"], row["input_modalities"], row["output_modalities"]) == (
         "deepseek-ai/DeepSeek-V4-Flash-0731", 163_840, 4_096, ["text", "image"], ["text", "audio"])
     # What was not on sale is asked for once, by the name that a customer's request will have.
     assert sorted(sail.probed) == [("https://api.sailresearch.com/v1", name) for name in (
-        "deepseek-ai/DeepSeek-V4-Flash-0731", *(f"zai-org/GLM-97.{n}" for n in range(2, 10)), "zai-org/GLM-98.1", "zai-org/GLM-98.2")]
+        "deepseek-ai/DeepSeek-V4-Flash-0731", *(f"zai-org/GLM-97.{n}" for n in range(2, 10)), *(f"zai-org/GLM-98.{n}" for n in range(1, 4)))]
     assert {model_id: row.get("routable") for model_id, row in sail.catalog.discovered_rows.items()} == {
         "deepseek/deepseek-v4-flash-0731": True, "z-ai/glm-5.3": None, **{f"z-ai/glm-97.{n}": True for n in range(2, 10)},
-        "z-ai/glm-98.1": True, "z-ai/glm-98.2": True}
+        **{f"z-ai/glm-98.{n}": True for n in range(1, 4)}}
 
 
 def test_sail_next_list_changes_what_is_sold_at_every_rate(sail: _Sail) -> None:
@@ -602,11 +606,13 @@ def test_sail_next_list_changes_what_is_sold_at_every_rate(sail: _Sail) -> None:
         return sail.on_sale(), {row["id"]: {name: row["endpoints"][0]["pricing"][name] for name in (
             "prompt", "input_cache_read", "completion")} for row in snapshot["models"] if len(row["endpoints"]) == 1}
 
-    sail.manifest.write_text('{"models": []}', encoding="utf-8")
+    # Whatever page the prices were read from before.
+    sail.manifest.write_text('{"models": [], "pricing_source": "https://sailresearch.com/pricing"}', encoding="utf-8")
     other = _sail_row("deepseek-ai/DeepSeek-V4-Flash-0731", _SAIL_RATES)
     was = _paid(90_000, 20_000, 180_000), {"prompt": "0.00000009", "input_cache_read": "0.00000002", "completion": "0.00000018"}
     manifest, snapshot = published(_sail_row("zai-org/GLM-5.2", _sail_rates(0.98, 0.18, 3.08)), other)
     assert manifest == {"z-ai/glm-5.2": _paid(980_000, 180_000, 3_080_000), "deepseek/deepseek-v4-flash-0731": was[0]}
+    assert json.loads(sail.manifest.read_text(encoding="utf-8"))["pricing_source"] == "https://api.sailresearch.com/v1/models"
     assert snapshot == {"z-ai/glm-5.2": {"prompt": "0.00000098", "input_cache_read": "0.00000018", "completion": "0.00000308"},
                         "deepseek/deepseek-v4-flash-0731": was[1]}
     manifest, snapshot = published(_sail_row("zai-org/GLM-5.2", _sail_rates(0.97, 0.19, 3.01)), other)
@@ -902,7 +908,7 @@ def test_sail_offer_without_the_default_tier_is_not_sold(sail: _Sail, without: d
 @pytest.mark.parametrize("prices", [
     # An axis that is missing, no number, nothing, or below it.
     *({"asap": {**_SAIL_RATES, axis: value}} for axis in _SAIL_RATES
-      for value in (None, "", "$0.09", " 0.09", "0.0_9", "9e1", "9e+1", "NaN", "Infinity", float("nan"), True, -0.01, "-0.01", [0.09])),
+      for value in (None, "", "$0.09", " 0.09", "+0.09", "0.0_9", "9e1", "9e+1", "NaN", "Infinity", float("nan"), True, -0.01, "-0.01", [0.09])),
     *({"asap": {key: value for key, value in _SAIL_RATES.items() if key != axis}} for axis in _SAIL_RATES),
     *({"asap": {**_SAIL_RATES, axis: value}} for axis in ("input", "output") for value in (0, "0.0", 0.0000001)),
     {"asap": _sail_rates(0, 0, 0.18)}, {"asap": _sail_rates(0, 0, 0)},
@@ -981,9 +987,12 @@ def test_sail_answer_that_is_no_list_holds_what_was_published(sail: _Sail, paylo
     *({"headers": {name: said}} for name, said in (
         ("X-Next-Page", "2"), ("x-next-page", ""), ("Next-Page", "2"), ("X-Page", "1"), ("X-Total-Pages", "2"), ("Content-Range", "items 0-9/11"),
         ("X-TOTAL-COUNT", "11"), ("X-Total", "11"), ("X-Next-Cursor", "a"), ("X-Has-More", "true"), ("X-Ms-Continuation", "a"), ("X-Pagination", "{}"),
-        ("X-Offset", "10"), ("X-Pages", "2"), ("X-Next", "2"), ("X-Cursor", "a"))),
+        ("X-Offset", "10"), ("X-Pages", "2"), ("X-Next", "2"), ("X-Cursor", "a"),
+        # In one word, or in one with a line under it.
+        ("X-NextPageToken", "a"), ("X-HasMore", "true"), ("X-Next_Cursor", "a"), ("X-TotalCount", "11"), ("total_count", "11"), ("X-PerPage", "10"),
+        ("X-Paging", "a"), ("NextToken", "a"), ("ContinuationToken", "a"), ("X-ContentRange", "0-9/11"), ("Links", "a"))),
     *({name: "/v1/models?page=2"} for name in ("next", "next_url", "next_page_url")), {"next": {"href": None}}, {"links": {"next": None}},
-    {"next_cursor": "2"}, {"last_id": "zai-org/GLM-5.3"}, {"has_more": True}, {"has_more": "false"}, {"hasMore": True},
+    {"next_cursor": "2"}, {"last_id": "zai-org/GLM-5.3"}, {"has_more": True}, {"has_more": "false"}, {"has_more": 0}, {"has_more": 0.0}, {"hasMore": True},
     # Also what is no more than a no: of the last page, or of the whole.
     *({name: False} for name in ("is_last", "last_page", "complete", "hasMore")), {"has_more": False, "is_last": False}, {"page": 0}, {"page": 1}, {"next_page": 2}, {"total_pages": 2},
     {"total": 1}, {"total_count": "1"}, {"pagination": {"page": 1, "total_pages": 1}}, {"note": "and more"},
@@ -1123,6 +1132,20 @@ def test_sail_two_offers_of_one_model_are_one_route(sail: _Sail, published: list
     for other in ((0.81, 0.16, 3), (0.8, 0.17, 3), (0.8, 0.16, 3.1)):
         with pytest.raises(RuntimeError, match="conflicting prices for one model"):
             sail.fetch(rows(*other), *published)
+
+
+@pytest.mark.parametrize("other", ["zai-org/glm-5.2", "ZAI-ORG/GLM-5.2", "z-ai/GLM-5.2", "zai-org/GLM-5.2-FP8"])
+@pytest.mark.parametrize("order", [1, -1])
+def test_sail_published_offer_stays_as_it_is_beside_another_spelling(sail: _Sail, other: str, order: int) -> None:
+    """To the letter: the other may have less room, and was not asked."""
+    kept = [_sail_row(f"zai-org/GLM-97.{n}", _SAIL_RATES) for n in range(1, 4)]
+    sold = _sail_row("zai-org/GLM-5.2", _SAIL_RATES, context_window=64_000, max_output_tokens=8_000)
+    sail.manifest.write_text('{"models": []}', encoding="utf-8")
+    sail.publish([*kept, sold])
+    for _refresh in range(2):
+        sail.publish([*kept, *(sold, _sail_row(other, _SAIL_RATES, context_window=32_000, max_output_tokens=4_000))[::order]])
+        row = sail.models()["z-ai/glm-5.2"]
+        assert (row["upstream_id"], row["context_length"], row["max_output_tokens"], sail.probed) == ("zai-org/GLM-5.2", 64_000, 8_000, [])
 
 
 @pytest.mark.parametrize("ended", [0, 1])

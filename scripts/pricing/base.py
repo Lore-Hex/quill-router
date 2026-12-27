@@ -708,9 +708,11 @@ def normalize_parser_input(source: str, *, include_raw_html: bool = True) -> str
     return f"{str(soup)}\n\n<!-- trustedrouter-normalized -->\n{projection}"
 
 
-# The words of a header's name that speaks of pages or of a part: Link,
-# Content-Range, X-Next-Page, X-Total-Count. Last-Modified does not.
-_OF_A_PART = frozenset({"continuation", "cursor", "link", "more", "next", "offset", "page", "pages", "pagination", "range", "total"})
+# In a header's name, wherever and however it is joined to the rest of it, what
+# speaks of pages or of a part: Link, Content-Range, X-NextPageToken,
+# X-Total_Count. Last-Modified has none of these, and Accept-Ranges says only
+# what may be asked for.
+_OF_A_PART = re.compile("continuation|cursor|link|more|next|offset|page|pagina|paging|range|total")
 
 
 def _each_field_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -756,7 +758,8 @@ def fetch_json(
         ):
             raise ValueError(f"{url}: reply is only part of the list")
         if whole:
-            if response.status_code != 200 or any(_OF_A_PART & set(name.casefold().split("-")) for name in response.headers):
+            if response.status_code != 200 or any(
+                    _OF_A_PART.search(name.casefold()) for name in response.headers if name.casefold() != "accept-ranges"):
                 raise ValueError(f"{url}: reply may be only part of the list")
             return json.loads(response.content, object_pairs_hook=_each_field_once)
         if _catalog:
