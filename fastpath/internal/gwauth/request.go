@@ -11,8 +11,10 @@ package gwauth
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"math/big"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
@@ -34,8 +36,8 @@ type Request struct {
 	// Dump is §7 step 1: the declared fields present and not null, with
 	// their defaults, strings stripped, then the extras whose value is not
 	// null; body order, defaults last. cache_affinity_key,
-	// cache_affinity_explicit, idempotency_key_source and gateway_request_id
-	// are excluded, as the schema excludes them.
+	// cache_affinity_explicit, idempotency_key_source, gateway_request_id
+	// and peanut_open_ms are excluded, as the schema excludes them.
 	Dump    pyjson.Object
 	Routing routingsnapshot.Request
 	// Model is body.model stripped (identity under
@@ -159,8 +161,14 @@ func parseBody(body []byte, h Headers) (Request, pyjson.Object, Pass) {
 		return Request{}, nil, passFor(ReasonUnparseable)
 	}
 	for _, field := range object {
-		if field.Key == "rampart_applied" {
-			// The control plane prices and reserves both BYOK amounts.
+		switch field.Key {
+		case "peanut_delivery_v1":
+			// Only the control plane can issue delivery without a hold.
+			// Do not turn this opt-in into a reserve or fingerprint it.
+			return Request{}, nil, passFor(ReasonPricedExtra)
+		case "rampart_applied", "aligned_only":
+			// The control plane prices and reserves both BYOK amounts, and
+			// it alone knows which models the aligned-only path may serve.
 			return Request{}, nil, passFor(ReasonPricedExtra)
 		}
 	}
@@ -270,6 +278,8 @@ var requestLogID = regexp.MustCompile(`^rlog_[0-9a-f]{32}$`)
 
 // declared is every field of schemas.GatewayAuthorizeRequest.
 var declared = map[string]field{
+	"peanut_delivery_v1":        {kind: kindBool, strict: true, exclude: true},
+	"peanut_open_ms":            {kind: kindInt, optional: true, bounded: true, min: 1, max: math.MaxInt64, strict: true, exclude: true},
 	"speech_input_characters":   {kind: kindInt, optional: true, bounded: true, min: 1, max: 60_000},
 	"speech_input_bytes":        {kind: kindInt, optional: true, bounded: true, min: 1, max: 1024, strict: true},
 	"transcription_duration_ms": {kind: kindInt, optional: true, bounded: true, min: 1, max: 600_000, strict: true},
@@ -307,6 +317,7 @@ var declared = map[string]field{
 	"route_type":                {kind: kindStr, optional: true},
 	"inference_receipt":         {kind: kindBool, dflt: false},
 	"rampart_applied":           {kind: kindBool},
+	"aligned_only":              {kind: kindBool},
 	"additional_cost_reservation_microdollars": {kind: kindInt, dflt: json.Number("0"), bounded: true, min: 0,
 		max: 100_000_000},
 	"invocation_nonce": {kind: kindStr, optional: true, max: 64},
@@ -499,6 +510,10 @@ func build(object pyjson.Object, values map[string]any) (Request, Pass) {
 		f, isDeclared := declared[m.Key]
 		if m.Key == "input_modalities" {
 			r.Async.InputModalities = true // model_fields_set: present, null included
+			names := stringsOf(m.Value)
+			r.Async.TextAndImages = len(names) > 0 && !slices.ContainsFunc(names, func(name string) bool {
+				return name != "text" && name != "image"
+			})
 		}
 		if !isDeclared {
 			// body.model_extra holds a null extra too.
@@ -626,8 +641,13 @@ func build(object pyjson.Object, values map[string]any) (Request, Pass) {
 		r.EstimatedInputTokens = *routing.EstimatedInputTokens
 	}
 	r.OutputEstimate = 512
+	var limit *int64
 	for _, v := range []*int64{routing.MaxOutputTokens, routing.MaxCompletionTokens, routing.MaxTokens} {
 		if v != nil {
+			if limit != nil && *limit != *v {
+				return refuse()
+			}
+			limit = v
 			r.OutputEstimate = *v
 		}
 	}

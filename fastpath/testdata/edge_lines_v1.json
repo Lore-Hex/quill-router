@@ -1,0 +1,9 @@
+{
+  "heartbeat_differs": [
+    "fastpath.heartbeat_differs authorization_id=%s seq=%d what=%s edge_status=%d edge_reason=%s python_status=%d python_reason=%s trace=%s",
+    "fastpath.heartbeat_differs authorization_id=%s seq=%d what=%s edge_status=%d edge_reason=accepted python_status=0 python_reason=owner.%s trace=%s owner_before=%s owner_rule=%s"
+  ],
+  "heartbeats_minute": "fastpath edge heartbeats: arrived=%d answered=%d ends=%s diffs=%s reasons=%s",
+  "heartbeats_total": "fastpath edge heartbeats total: metric=edge_heartbeats process=%s last=%d at_ms=%d totals=%s held_back=%s",
+  "settles_minute": "fastpath edge settles: arrived=%d answered=%d wires=%s ends=%s reasons=%s"
+}

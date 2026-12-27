@@ -649,5 +649,74 @@
       }
     ],
     "notes": "NVFP4 quantized weight groups; exclusions retain higher precision."
+  },
+  {
+    "provider": "river",
+    "model_id": "qwen/qwen3.8-27b",
+    "upstream_id": "Qwen/Qwen3.8-27B-FP8",
+    "quantization": "fp8",
+    "label": "FP8 (provider-declared)",
+    "weight_formats": [
+      "fp8"
+    ],
+    "kv_cache_dtype": null,
+    "model_repository": null,
+    "model_revision": null,
+    "reviewed_on": "2026-12-25",
+    "evidence_type": "provider_declaration",
+    "runtime_verified": false,
+    "sources": [
+      {
+        "title": "River AI public inference pricing and model IDs",
+        "url": "https://console.river.ai/api/public/pricing"
+      }
+    ],
+    "notes": "River AI's native model ID specifies FP8. It does not publish an immutable serving-weight revision or a complete mixed-precision breakdown; per-request precision is not verified."
+  },
+  {
+    "provider": "river",
+    "model_id": "qwen/qwen4-35b-a3b",
+    "upstream_id": "Qwen/Qwen4-35B-A3B-FP8",
+    "quantization": "fp8",
+    "label": "FP8 (provider-declared)",
+    "weight_formats": [
+      "fp8"
+    ],
+    "kv_cache_dtype": null,
+    "model_repository": null,
+    "model_revision": null,
+    "reviewed_on": "2026-12-25",
+    "evidence_type": "provider_declaration",
+    "runtime_verified": false,
+    "sources": [
+      {
+        "title": "River AI public inference pricing and model IDs",
+        "url": "https://console.river.ai/api/public/pricing"
+      }
+    ],
+    "notes": "River AI's native model ID specifies FP8. It does not publish an immutable serving-weight revision or a complete mixed-precision breakdown; per-request precision is not verified."
+  },
+  {
+    "provider": "river",
+    "model_id": "nvidia/nemotron-3.5-super-vl",
+    "upstream_id": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
+    "quantization": "nvfp4",
+    "label": "NVFP4 (provider-declared)",
+    "weight_formats": [
+      "nvfp4"
+    ],
+    "kv_cache_dtype": null,
+    "model_repository": null,
+    "model_revision": null,
+    "reviewed_on": "2026-12-25",
+    "evidence_type": "provider_declaration",
+    "runtime_verified": false,
+    "sources": [
+      {
+        "title": "River AI public inference pricing and model IDs",
+        "url": "https://console.river.ai/api/public/pricing"
+      }
+    ],
+    "notes": "River AI's native model ID specifies NVFP4. It does not publish an immutable serving-weight revision or a complete mixed-precision breakdown; per-request precision is not verified."
   }
 ]

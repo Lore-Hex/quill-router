@@ -571,6 +571,24 @@ def test_anthropic_messages_stream_uses_provider_stream_without_materializing(
     assert generations[0].finish_reason == "end_turn"
 
 
+def test_embedding_only_models_never_say_they_output_text(client: TestClient) -> None:
+    # Callers filter on this field: "text" lists an embedding model as a chat model.
+    rows = {
+        row["id"]: row
+        for row in client.get("/v1/models").json()["data"]
+        if row["trustedrouter"]["supports_embeddings"] and not row["trustedrouter"]["supports_chat"]
+    }
+    # Phala's row is loaded by separate code and only some regions list it, so
+    # test_phala_embeddings.py checks it.
+    assert "openai/text-embedding-3-large" in rows
+    wrong = {
+        model_id: row["architecture"]["output_modalities"]
+        for model_id, row in rows.items()
+        if row["architecture"]["output_modalities"] != ["embeddings"]
+    }
+    assert wrong == {}
+
+
 def test_embeddings_and_model_endpoints(
     client: TestClient, inference_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1285,6 +1303,15 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
         == "trustedrouter_prepaid"
     )
     assert provider_flags["google-vertex"]["supports_byok"] is True
+    assert provider_flags["subquadratic"]["provider_zero_data_retention"] is False
+    assert provider_flags["subquadratic"]["prepaid_zero_data_retention"] is False
+    assert provider_flags["subquadratic"]["prepaid_zero_data_retention_effective_on"] is None
+    assert provider_flags["subquadratic"]["zero_data_retention_scope"] is None
+    assert provider_flags["subquadratic"]["supports_byok"] is False
+    assert provider_flags["river"]["provider_zero_data_retention"] is False
+    assert provider_flags["river"]["prepaid_zero_data_retention"] is False
+    assert provider_flags["river"]["zero_data_retention_scope"] is None
+    assert provider_flags["river"]["supports_byok"] is False
     assert "Not currently marked ZDR" in provider_flags["anthropic"]["provider_policy"]
     assert "Contracted Zero Data Retention" in provider_flags["openai"]["provider_policy"]
     assert "July 28, 2026" in provider_flags["openai"]["provider_policy"]
@@ -1347,6 +1374,8 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
     assert "google-ai-studio" not in zdr_providers
     assert "google-vertex" in zdr_providers
     assert "openai" in zdr_providers
+    assert "subquadratic" not in zdr_providers
+    assert "river" not in zdr_providers
     assert "deepseek" not in zdr_providers
     assert "gmi" not in zdr_providers
     vertex_zdr = [item for item in zdr if item["provider"] == "google-vertex"]

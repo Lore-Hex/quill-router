@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import base64
 import binascii
-import datetime
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import re
 import sys
-import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -31,31 +30,6 @@ from trusted_router.trust_ownership import (
 )
 
 logger = logging.getLogger(__name__)
-
-# One expiry covers the whole evidence window; renewal deploys are unacceptable.
-# Stop early via the runtime stop marker / CLI (#2053) or an opt-out PR; this
-# upper bound turns a forgotten canary off.
-SHADOW_CANARY_MAX_SECONDS = 14 * 86400
-_LOGGED_SHADOW_EXPIRY_ERRORS: set[str] = set()
-
-
-def parse_shadow_expiry(raw: str, now: float | None = None) -> float:
-    """Strictly parse a shadow canary expiry; raises ValueError when invalid.
-
-    Deploy tests and the activation tool use this directly. Settings instead
-    treat an invalid value as already expired, so a shadow-only typo can never
-    fail a production revision's configuration.
-    """
-    try:
-        instant = datetime.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-    except ValueError as error:
-        raise ValueError("async settle shadow expiry must be an ISO-8601 instant") from error
-    if instant.tzinfo is None:
-        raise ValueError("async settle shadow expiry needs an explicit UTC offset")
-    expiry = instant.timestamp()
-    if expiry - (time.time() if now is None else now) > SHADOW_CANARY_MAX_SECONDS:
-        raise ValueError("async settle shadow expiry exceeds the canary maximum")
-    return expiry
 
 # Target names the synthetic monitor already assigns itself. A configured
 # entry reusing one would quietly merge two different measurements into one
@@ -522,7 +496,6 @@ SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "aws_secret_access_key": frozenset({"control", "actions"}),
     "synthetic_monitor_api_key": frozenset({"internal", "observer"}),
     "stage_d_probe_api_key": frozenset({"internal"}),
-    "async_settle_shadow_probe_api_key": frozenset({"internal"}),
     "federation_peer_token": frozenset({"internal"}),
     "federation_home_token": frozenset({"internal"}),
     "federation_credit_inbound_token": frozenset({"internal"}),
@@ -552,51 +525,6 @@ def operator_credential_setting_names(settings_type: type[BaseSettings]) -> froz
     )
     discovered.discard("operator_token")
     return frozenset(discovered)
-
-
-def validate_shadow_probe_key(settings: Any, key: str) -> None:
-    """One inventory for startup and mounted credentials, using each structured credential's runtime parser."""
-    if not key:
-        return
-
-    names = set(SERVICE_SURFACE_SECRET_OWNERS) | {"bootstrap_management_key"}
-    names.discard("async_settle_shadow_probe_api_key")
-    credentials = []
-    for name in names:
-        value = getattr(settings, name, None)
-        if not isinstance(value, str) or not value:
-            continue
-        credentials.append(value)
-        if name == "federation_settlement_inbound_tokens":
-            credentials.extend(parse_settlement_inbound_tokens(value))
-        elif name in {"google_alias_credentials_json", "github_alias_credentials_json"}:
-            credentials.extend(secret for pair in _parse_oauth_alias_credentials(value, name).values()
-                               for secret in pair)
-        elif name in {"postgres_dsn", "auction_database_url"}:
-            from trusted_router.postgres_dsn import dsn_field
-            credentials.append(dsn_field(value, "password"))
-        elif name in {"clickhouse_url", "provider_analytics_clickhouse_url", "operational_analytics_clickhouse_url"}:
-            import httpx
-
-            from trusted_router.clickhouse_endpoints import parse_endpoints
-            for endpoint in parse_endpoints(value):
-                url = httpx.URL(endpoint)
-                credentials.extend((url.username, url.password))
-        elif name == "sentry_dsn":
-            from sentry_sdk.utils import Dsn
-            dsn = Dsn(value)
-            credentials.extend((dsn.public_key, dsn.secret_key or ""))
-        elif name == "byok_envelope_key_b64":
-            # The same URL-safe decoder used by byok_crypto and key_management.
-            from trusted_router.byok_crypto import _unb64
-            credentials.append(_unb64(value).decode("utf-8", errors="replace"))
-        elif name in {"attribution_cookie_key", "adyen_hmac_key"}:
-            decoded = bytes.fromhex(value) if name == "adyen_hmac_key" else base64.b64decode(value, validate=True)
-            credentials.append(decoded.decode("utf-8", errors="replace"))
-    if key and (any(char.isspace() for char in key) or any(
-        secret and hmac.compare_digest(key.encode(), secret.encode()) for secret in credentials
-    )):
-        raise ValueError("TR_ASYNC_SETTLE_SHADOW_PROBE_API_KEY must be distinct and whitespace-free")
 
 
 def _sensitive_setting_is_configured(field_name: str, value: object) -> bool:
@@ -753,11 +681,24 @@ class Settings(BaseSettings):
     auction_overload_reports: int = Field(default=3, ge=1, le=1000)
     auction_overload_window_seconds: int = Field(default=300, ge=1, le=86_400)
     auction_overload_statuses: str = "401,402,403,404,408,429,500-599"
+    # Email a provider's portal contacts when Pool pauses its offer after an
+    # upstream error. Off: the pause ends by itself, the portal shows it, and
+    # operators still get the Sentry error. Turned on, it also sends the
+    # emails owed for pauses of the past day.
+    auction_pause_emails: bool = False
     auction_allowed_workspaces: str = ""
     # The providers that may create a Pool offer or turn one on: slugs,
     # separated by commas. Empty means none. A provider is listed once we pay it
     # after the work is done, with Pool work left off that bill.
     auction_selling_providers: str = ""
+    # Hold Pool orders against the placing API key's spend limits (lifetime
+    # and daily/weekly/monthly) as well as the workspace balance, so keys
+    # with limits may place orders. Every running worker understands key
+    # holds (token_auction.book.key_hold_idempotency_key) whatever this says.
+    # Key holds also need the exchange database's release trigger (the schema
+    # job installs it); until it is there, keys with limits are still refused
+    # (403 pool_key_capped). TR_AUCTION_KEY_BUDGETS=false turns them off.
+    auction_key_budgets: bool = True
     gcp_project_id: str = "quill-cloud-proxy"
     spanner_instance_id: str | None = None
     spanner_database_id: str | None = None
@@ -864,6 +805,11 @@ class Settings(BaseSettings):
     # default. Wallets that already have an account still sign in; this
     # switch and ``new_signups_enabled`` must both be on to create one.
     wallet_signup_enabled: bool = False
+
+    # Advertise the one-command coding-agent login flow (/auth.md, /llms.txt,
+    # homepage block, /docs/agent-setup panel). The command is in the npm package
+    # since 0.14.0. Off hides the texts; the /auth/agent endpoints stay on.
+    agent_login_public: bool = True
 
     # Hourly abuse tripwires (services/abuse_tripwires.py): shared client
     # sessions across workspaces and first-week single-model spend. Alert
@@ -1396,30 +1342,17 @@ class Settings(BaseSettings):
     # Independently provisioned mounted file. Never a receipt/real issuer key.
     speculation_shadow_private_key_file: str = ""
 
-    # Dormant async v1 authorize metadata; activation requires later PR gates.
-    async_settle_shadow_attachment_bucket: str = ""
+    # Reserved names. The settlement shadow that read them was removed on
+    # 2026-12-25, but both are members of the signed edge policy, which every
+    # serving node reads strictly (edge_policy.py, Go's routingsnapshot). A
+    # workspace listed here is kept off the fast path and has no other effect.
     async_settle_shadow_policy: str = ""
-    async_settle_shadow_health_region: str = ""
-    # Optional comma-separated serving-region allowlist for shadow v2 only.
-    # Empty preserves fleet-wide behavior; otherwise TR_SERVING_REGION must
-    # be explicit and listed. The health publisher region must also be listed.
-    async_settle_shadow_regions: str = ""
-    _async_settle_shadow_region_ids: frozenset[str] = PrivateAttr(default=frozenset())
+    async_settle_shadow_workspaces: str = ""
+    _async_settle_shadow_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     # Enclave regions whose settlement router meets the async handoff budget.
     # Empty preserves fleet-wide negotiation; this is not the serving region.
     async_settle_negotiation_regions: str = ""
     _async_settle_negotiation_region_ids: frozenset[str] = PrivateAttr(default=frozenset())
-    async_settle_shadow_workspaces: str = ""
-    _async_settle_shadow_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
-    # Runtime stop for a shadow v2 canary: an ISO-8601 instant with an explicit
-    # UTC offset. Checked on every request and owner tick, so a canary turns
-    # itself off without a deploy. Deployed environments treat an absent value
-    # as already expired; at most SHADOW_CANARY_MAX_SECONDS ahead of start-up.
-    # An invalid value counts as expired (logged once). It gates shadow v2 only:
-    # v1 still installs when workspaces are set and the raw policy is empty.
-    async_settle_shadow_expires_at: str = ""
-    _async_settle_shadow_expiry: float | None = PrivateAttr(default=None)
-    _async_settle_shadow_stopped: bool = PrivateAttr(default=False)
     async_settle_pilot_workspaces: str = ""
     _async_settle_pilot_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     # Async settle takes no request the fast path takes
@@ -1460,6 +1393,11 @@ class Settings(BaseSettings):
     async_settle_enabled: bool = False
     # Permit ordinary decide async eligibility; off preserves the previous answer.
     async_settle_decide_route: bool = False
+    # A chat or responses request with an image can get a ticket
+    # (docs/design/fast-admission-not-streaming.md section 2, "Images"); the edge
+    # reads it as the policy's async_settle.image_input. Off, any input_modalities
+    # keeps one from a request, as before.
+    async_settle_image_input: bool = False
     async_settle_protection: bool = False
     async_settle_admission_refresh_enabled: bool = False
     async_settle_handoff_mode: Literal["outbox", "memory"] = "outbox"
@@ -1558,6 +1496,14 @@ class Settings(BaseSettings):
     fastpath_pilot_enabled: bool = False
     fastpath_pilot_workspaces: str = ""
     fastpath_pilot_regions: str = "us-central1"
+    # Which cells of nodes this control plane asks (docs/design/
+    # fast-admission-regions.md section 5 rule 7): each a region and the range
+    # of its nodes' addresses, as "us-central1=10.128.0.0/20". Its own region's
+    # is asked first, then the others as listed. A control plane with no cell of
+    # its own region here admits nothing under a lease, and still asks the listed
+    # ones what a lease decides. Empty, there is one cell, and every serving
+    # member is of it.
+    fastpath_cells: str = ""
     # All mode (docs/design/fast-admission-widening.md sections 1, 9 and 11,
     # PR 5): the pilot covers every workspace but those on the exclude list,
     # instead of the explicit list above, which must then be empty. A request
@@ -1650,6 +1596,15 @@ class Settings(BaseSettings):
     # its leased branch reads no tr_key_limit row. Any other spelling refuses
     # to start.
     fastpath_pilot_soft_caps: Literal["off", "shadow", "enforce"] = "off"
+    # Whether a budget_strict key with no limit at all joins Stage D's cohort
+    # as an uncapped key does (docs/design/fast-admission-e2-strict-keys.md
+    # section 10): its streams freeze their prices and are heartbeated, so the
+    # Go edge may put them on a lease. Read by authorize and published in the
+    # edge policy as `fastpath_strict_streams`. A strict key with any limit
+    # stays out whatever this says. Off by default; it moves only once every
+    # node reads the policy member, since a node from before refuses the whole
+    # policy.
+    fastpath_strict_streams: bool = False
     # Streams on the lease (docs/design/fast-admission-streams.md section
     # 5.4). `fastpath_pilot_streams`: this process's pilot admits a stream the
     # enclave heartbeats under a lease (section 5.1's rule). It moves only
@@ -1735,6 +1690,15 @@ class Settings(BaseSettings):
     # members, since an older one refuses the whole policy.
     fastpath_heartbeat_mark_workspaces: str = ""
     fastpath_heartbeat_mark_percent: int = Field(default=0, ge=0, le=100)
+    # Whose leased chat and responses requests that do not stream freeze their
+    # candidates' prices at admission and have their settles marked
+    # (docs/design/fast-admission-not-streaming.md section 4, step 17): a
+    # percent of all workspaces, by a hash of the id at step 17. Read at
+    # admission only, by this process and, through the edge policy, by the Go
+    # edge: a row keeps what it was admitted with. Above 0 requires
+    # fastpath_settle_mark_percent of 100, and moves only once every node runs
+    # the release that reads the policy member.
+    fastpath_not_streaming_percent: int = Field(default=0, ge=0, le=100)
     # Whether the Go edge works marked async-v1 settles out beside Python, and
     # whose settles it also answers itself (docs/design/
     # fast-admission-terminals.md section 5.1, steps 10 and 11). Published in
@@ -1745,6 +1709,13 @@ class Settings(BaseSettings):
     fastpath_edge_settles: bool = False
     fastpath_edge_settle_workspaces: str = ""
     fastpath_edge_settle_percent: int = Field(default=0, ge=0, le=100)
+    # Whether the Go edge also answers marked async-v1 settles that did not
+    # stream, beside streams (docs/design/fast-admission-not-streaming.md
+    # section 4). Published in the edge policy only as true beside
+    # fastpath_edge_settles with answer_percent 100. Off, the edge still prices
+    # such settles beside Python and compares. Requires fastpath_edge_settles
+    # and fastpath_edge_settle_percent of 100.
+    fastpath_edge_settle_not_streaming: bool = False
     # Whether the Go edge checks and prices heartbeats beside Python, and whose
     # second-marked heartbeats it would answer (docs/design/
     # fast-admission-terminals.md section 5.2, steps 13 and 14). Published in
@@ -1763,6 +1734,7 @@ class Settings(BaseSettings):
     fastpath_front_door_timeout_seconds: float = 1.5
     _fastpath_pilot_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_pilot_region_ids: frozenset[str] = PrivateAttr(default=frozenset({"us-central1"}))
+    _fastpath_cell_ranges: dict[str, ipaddress.IPv4Network] = PrivateAttr(default_factory=dict)
     _fastpath_pilot_exclude_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_settle_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_heartbeat_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
@@ -1855,9 +1827,6 @@ class Settings(BaseSettings):
     # Second internal probe credential, used by the enclave rollout gate
     # for the Stage D cohort. Empty leaves only the synthetic monitor key.
     stage_d_probe_api_key: str = ""
-    async_settle_shadow_probe_api_key: str = Field(default="", repr=False)
-    async_settle_shadow_probe_repetitions: int = Field(default=1, ge=1, le=8)
-    async_settle_shadow_probe_cadence_minutes: int = Field(default=4, ge=1, le=30)
     synthetic_monitor_model: str = "trustedrouter/monitor"
     # Exact HTTPS control-plane origin synthetic canaries exercise. None falls
     # back to the canonical GCP plane. Observer-authenticated requests cannot
@@ -2045,8 +2014,9 @@ class Settings(BaseSettings):
     # Monthly self-funding for the monitor workspace, applied lazily on its
     # own gateway-authorize path (synthetic/funding.py). Each deployment has
     # its own database, so each cloud's monitor funds itself from config —
-    # no cron, no per-cloud manual grant to forget. 0 disables.
-    synthetic_monitor_monthly_grant_dollars: float = 200.0
+    # no cron, no per-cloud manual grant to forget. 0 disables. It has to
+    # cover the paid media checks too (costs in scripts/deploy/synthetic.sh).
+    synthetic_monitor_monthly_grant_dollars: float = 300.0
     synthetic_status_sample_limit: int = 5000
     synthetic_status_raw_retention_days: int = 14
     synthetic_status_rollup_retention_months: int = 24
@@ -2214,18 +2184,6 @@ class Settings(BaseSettings):
         return self._async_settle_shadow_workspace_ids
 
     @model_validator(mode="after")
-    def parse_shadow_regions(self) -> Settings:
-        regions = frozenset(part.strip() for part in self.async_settle_shadow_regions.split(",") if part.strip())
-        if any(re.fullmatch(r"[a-z0-9\-]{1,32}", value) is None for value in regions):
-            raise ValueError("invalid async settle shadow region set")
-        if (regions and self.async_settle_shadow_health_region
-                and self.async_settle_shadow_health_region not in regions):
-            raise ValueError("TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION must be in TR_ASYNC_SETTLE_SHADOW_REGIONS "
-                             "so the shadow health publisher is not excluded")
-        self._async_settle_shadow_region_ids = regions
-        return self
-
-    @model_validator(mode="after")
     def parse_negotiation_regions(self) -> Settings:
         regions = frozenset(part.strip() for part in self.async_settle_negotiation_regions.split(",") if part.strip())
         if any(re.fullmatch(r"[a-z0-9\-]{1,32}", value) is None for value in regions):
@@ -2237,58 +2195,6 @@ class Settings(BaseSettings):
         return not self._async_settle_negotiation_region_ids or (
             bool(region) and region in self._async_settle_negotiation_region_ids)
 
-    @property
-    def async_settle_shadow_region_ids(self) -> frozenset[str]:
-        return self._async_settle_shadow_region_ids
-
-    def async_settle_shadow_region_allowed(self) -> bool:
-        # Fastpath uses this same process-region resolver. Require the explicit
-        # serving pin here: its primary_region fallback must not opt a boot in.
-        return not self._async_settle_shadow_region_ids or (
-            bool(self.serving_region) and self.effective_serving_region in self._async_settle_shadow_region_ids)
-
-    def regional_async_settle_shadow_policy(self) -> str:
-        """Region-filtered raw pin; preserve existing expiry checks at each layer."""
-        return self.async_settle_shadow_policy if self.async_settle_shadow_region_allowed() else ""
-
-    @model_validator(mode="after")
-    def parse_shadow_expiry(self) -> Settings:
-        raw = self.async_settle_shadow_expires_at.strip()
-        if not raw:
-            self._async_settle_shadow_expiry = None
-            return self
-        try:
-            self._async_settle_shadow_expiry = parse_shadow_expiry(raw)
-        except ValueError as error:
-            # Fail closed, never fail the revision: an invalid expiry is expired.
-            self._async_settle_shadow_expiry = float("-inf")
-            reason = str(error)
-            if reason not in _LOGGED_SHADOW_EXPIRY_ERRORS:
-                _LOGGED_SHADOW_EXPIRY_ERRORS.add(reason)
-                logger.warning("async settle shadow expiry invalid; shadow pins are off reason=%s", reason)
-        return self
-
-    def stop_async_settle_shadow(self) -> None:
-        """Process-local terminal latch shared by every shadow entry point."""
-        self._async_settle_shadow_stopped = True
-
-    def async_settle_shadow_live(self, now: float | None = None) -> bool:
-        """Whether shadow pins may act now. Monotone: once False, never True again.
-
-        Local and test environments without an expiry run unbounded; every
-        deployed environment needs an unexpired ``async_settle_shadow_expires_at``.
-        """
-        if self._async_settle_shadow_stopped or not self.async_settle_shadow_region_allowed():
-            return False
-        expiry = self._async_settle_shadow_expiry
-        if expiry is None:
-            return self.environment.lower() in {"local", "test"}
-        return (time.time() if now is None else now) < expiry
-
-    def effective_async_settle_shadow_policy(self, now: float | None = None) -> str:
-        """The shadow policy pin, or "" outside its region, expiry or stop gates."""
-        return self.async_settle_shadow_policy if self.async_settle_shadow_live(now) else ""
-
     @model_validator(mode="after")
     def parse_fastpath_pilot(self) -> Settings:
         ids = frozenset(part.strip() for part in self.fastpath_pilot_workspaces.split(",") if part.strip())
@@ -2297,6 +2203,22 @@ class Settings(BaseSettings):
         regions = frozenset(part.strip() for part in self.fastpath_pilot_regions.split(",") if part.strip())
         if any(re.fullmatch(r"[a-z0-9\-]{1,32}", value) is None for value in regions):
             raise ValueError("invalid fast path pilot region set")
+        cells: dict[str, ipaddress.IPv4Network] = {}
+        for part in filter(None, (part.strip(" ") for part in self.fastpath_cells.split(","))):
+            region, _, addresses = part.partition("=")
+            try:
+                found = ipaddress.IPv4Network(addresses)
+            except ValueError as exc:
+                raise ValueError("a fast path cell is a region and the range of its nodes' addresses") from exc
+            # As the nodes' own -region-range is written, and not as a mask.
+            if re.fullmatch(r"[a-z0-9\-]{1,32}", region) is None or str(found) != addresses:
+                raise ValueError("a fast path cell is a region and the range of its nodes' addresses")
+            if not found.prefixlen or region in cells or any(found.overlaps(other) for other in cells.values()):
+                raise ValueError("a fast path cell of every address, or two of one region or with one address")
+            cells[region] = found
+        if self.fastpath_pilot_enabled and len(regions) > 1 and not cells:
+            raise ValueError("a fast path pilot in several regions requires fastpath_cells")
+        self._fastpath_cell_ranges = cells
         if not 0 < self.fastpath_front_door_timeout_seconds <= 5:
             raise ValueError("fast path front door timeout must be within (0, 5] seconds")
         # The edge policy's fastpath_pilot_exclude bound (edge_policy
@@ -2359,6 +2281,8 @@ class Settings(BaseSettings):
                 raise ValueError("fast path heartbeat marks require fastpath_marked_heartbeats")
             if self.fastpath_heartbeat_mark_percent and self.fastpath_settle_mark_percent != 100:
                 raise ValueError("fast path heartbeat mark percent requires fastpath_settle_mark_percent of 100")
+        if self.fastpath_not_streaming_percent and self.fastpath_settle_mark_percent != 100:
+            raise ValueError("fast path not-streaming percent requires fastpath_settle_mark_percent of 100")
         self._fastpath_heartbeat_mark_workspace_ids = heartbeat_marked
         return self
 
@@ -2369,6 +2293,20 @@ class Settings(BaseSettings):
     @property
     def fastpath_pilot_region_ids(self) -> frozenset[str]:
         return self._fastpath_pilot_region_ids
+
+    @property
+    def fastpath_admission_region_ids(self) -> frozenset[str]:
+        """The pilot regions whose control plane may have a request admitted under
+        a lease: those with a cell of their own to ask."""
+        cells = self._fastpath_cell_ranges
+        return self._fastpath_pilot_region_ids.intersection(cells) if cells else self._fastpath_pilot_region_ids
+
+    @property
+    def fastpath_cells_to_ask(self) -> tuple[ipaddress.IPv4Network, ...]:
+        """The cells' ranges, this control plane's own region's first. None with
+        fastpath_cells empty: every serving member is asked."""
+        ranges = self._fastpath_cell_ranges
+        return tuple(ranges[region] for region in sorted(ranges, key=self.effective_serving_region.__ne__))
 
     @property
     def fastpath_pilot_exclude_ids(self) -> frozenset[str]:
@@ -2391,6 +2329,14 @@ class Settings(BaseSettings):
             workspace_id, workspaces=self._fastpath_settle_mark_workspace_ids,
             percent=self.fastpath_settle_mark_percent,
         )
+
+    def fastpath_freezes_not_streaming_of(self, workspace_id: str) -> bool:
+        """Whether a leased request of the workspace that does not stream
+        freezes its prices and has its settle marked (services/fastpath_shares),
+        as the edge's EdgePolicy.FreezesNotStreaming."""
+        from trusted_router.services.fastpath_shares import freezes_not_streaming_of
+
+        return freezes_not_streaming_of(workspace_id, percent=self.fastpath_not_streaming_percent)
 
     def fastpath_marks_heartbeats_of(self, workspace_id: str) -> bool:
         """Whether a leased stream of the workspace is to get the second mark
@@ -2692,6 +2638,13 @@ class Settings(BaseSettings):
         if workspaces or self.fastpath_edge_settle_percent:
             if not self.fastpath_edge_settles:
                 raise ValueError("fast path edge settle answers require fastpath_edge_settles")
+        if self.fastpath_edge_settle_not_streaming and (
+            not self.fastpath_edge_settles or self.fastpath_edge_settle_percent != 100
+        ):
+            raise ValueError(
+                "fastpath_edge_settle_not_streaming requires fastpath_edge_settles "
+                "and fastpath_edge_settle_percent of 100"
+            )
         if self.fastpath_edge_settles:
             if not self.fastpath_marked_settles:
                 raise ValueError("fast path edge settles require fastpath_marked_settles")
@@ -2733,8 +2686,9 @@ class Settings(BaseSettings):
 
     def fastpath_answers_settles_of(self, workspace_id: str) -> bool:
         """Whether the edge answers the workspace's settles itself
-        (services/fastpath_shares), as the edge's EdgePolicy.AnswersSettles."""
-        if not self.fastpath_edge_settles:
+        (services/fastpath_shares), as the edge's EdgePolicy.AnswersSettles. None
+        are while the router is read-only (services/edge_policy_publisher)."""
+        if not self.fastpath_edge_settles or self.read_only:
             return False
         from trusted_router.services.fastpath_shares import answers_settles_of
 
@@ -2778,7 +2732,9 @@ class Settings(BaseSettings):
     def fastpath_answers_heartbeats_of(self, workspace_id: str) -> bool:
         """Whether the edge answers the workspace's second-marked heartbeats
         itself (services/fastpath_shares), as the edge's
-        EdgePolicy.AnswersHeartbeats."""
+        EdgePolicy.AnswersHeartbeats, going by what is configured: the
+        publisher withholds the answers while the router is read-only or the
+        body limits are not the edge's (services/edge_policy_publisher)."""
         if not self.fastpath_edge_heartbeats:
             return False
         from trusted_router.services.fastpath_shares import answers_heartbeats_of
@@ -2869,9 +2825,6 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def production_is_fail_closed(self) -> Settings:
-        if 60 % self.async_settle_shadow_probe_cadence_minutes:
-            raise ValueError("TR_ASYNC_SETTLE_SHADOW_PROBE_CADENCE_MINUTES must divide 60")
-        validate_shadow_probe_key(self, self.async_settle_shadow_probe_api_key)
         environment = self.environment.lower()
         surface = self.service_surface
         if self.gift_card_secret and not re.fullmatch(
@@ -2939,11 +2892,19 @@ class Settings(BaseSettings):
                 "temporary TR_ALLOW_DEPLOYED_COMBINED_SURFACE=true migration bridge "
                 "is explicitly enabled"
             )
-        if deployed_combined_bridge and self.rate_limit_enabled:
+        ingress_edge = self.rate_limit_client_ip_mode == "ingress_edge_header"
+        if ingress_edge and not (
+            deployed_combined_bridge and environment == "production" and self.rate_limit_enabled
+        ):
+            raise ValueError(
+                "TR_RATE_LIMIT_CLIENT_IP_MODE=ingress_edge_header requires the production "
+                "combined bridge with its ingress limiter enabled"
+            )
+        if deployed_combined_bridge and self.rate_limit_enabled and not ingress_edge:
             raise ValueError(
                 "the temporary deployed combined bridge requires "
-                "TR_RATE_LIMIT_ENABLED=false until #712 installs trusted per-client "
-                "edge identity"
+                "TR_RATE_LIMIT_ENABLED=false unless the ingress_edge_header contract "
+                "is verified"
             )
         if self.synthetic_control_plane_base_url:
             parsed_control_plane = urlsplit(self.synthetic_control_plane_base_url)
@@ -2993,8 +2954,8 @@ class Settings(BaseSettings):
         ):
             if value <= 0:
                 raise ValueError(f"{name} must be positive")
-        if self.rate_limit_client_ip_mode not in {"untrusted", "edge_header"}:
-            raise ValueError("TR_RATE_LIMIT_CLIENT_IP_MODE must be 'untrusted' or 'edge_header'")
+        if self.rate_limit_client_ip_mode not in {"untrusted", "edge_header", "ingress_edge_header"}:
+            raise ValueError("invalid TR_RATE_LIMIT_CLIENT_IP_MODE")
         if self.signup_trial_credit_microdollars < 0:
             raise ValueError("TR_SIGNUP_TRIAL_CREDIT_MICRODOLLARS cannot be negative")
         if self.stripe_paypal_fee_multiplier_basis_points < 10_000:
@@ -3850,7 +3811,6 @@ _LOCAL_KEY_FALLBACKS: tuple[str, ...] = (
     "byok_envelope_key_b64",
     "byok_envelope_key_ref",
     "synthetic_monitor_api_key",
-    "async_settle_shadow_probe_api_key",
 )
 
 
@@ -3896,8 +3856,3 @@ def get_settings() -> Settings:
     `_settings_customise_sources` on Settings itself, so this is now a
     pure factory with no side effects."""
     return Settings()
-
-
-def in_v2_cohort(pin: str, workspace: str, money_flag: bool, cohort: frozenset[str] | set[str]) -> bool:
-    """The only v2 request dormancy gate; capability is a separate protocol fact."""
-    return pin == "shadow-v2" and workspace in cohort and not money_flag

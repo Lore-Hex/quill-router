@@ -12,6 +12,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from tests.patience import HANG
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
 from tests.video_vehicles import archived_video_routes  # noqa: F401 - fixture
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, PROVIDERS
@@ -206,7 +207,7 @@ def test_concurrent_first_requests_keep_one_frozen_hold(monkeypatch, changed_ide
             lookup_count += 1
             first_lookup = lookup_count <= 2
         if first_lookup:
-            barrier.wait(timeout=20)
+            barrier.wait(timeout=HANG)
             return None
         return real_lookup(self, *args)
 
@@ -232,7 +233,7 @@ def test_concurrent_first_requests_keep_one_frozen_hold(monkeypatch, changed_ide
     with ThreadPoolExecutor(max_workers=2) as pool:
         calls = [pool.submit(run, "byteplus", "a" * 64),
                  pool.submit(run, "venice", ("b" if changed_identity else "a") * 64)]
-        results = [call.result(timeout=30) for call in calls]
+        results = [call.result(timeout=HANG) for call in calls]
     successes = [r for r in results if isinstance(r, dict)]
     winner = next(r for r in successes if not r["idempotent_replay"])
     if changed_identity:

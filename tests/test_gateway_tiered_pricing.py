@@ -453,6 +453,7 @@ def test_perplexity_sonar_charges_fixed_request_fee_and_tokens_once() -> None:
     assert _endpoint_cost_microdollars(endpoint, 0, 0) == 5_275
 
 
+@pytest.mark.live_catalog
 def test_perplexity_routes_publish_the_manifest_request_fee() -> None:
     from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
 

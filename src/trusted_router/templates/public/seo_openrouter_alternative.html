@@ -8,11 +8,12 @@
 <!-- ==== OA-02: Hero ==== -->
 <section class="public-hero marketing-hero">
  <div>
- <h1>OpenRouter Alternatives: TrustedRouter vs 9 AI Gateways (2026)</h1>
- <p class="lead">Compare AI gateways by the models you can call, who can process your prompts, and what you pay. For confidential workloads, check where a request can go when your first provider is unavailable.</p>
+ <h1>OpenRouter alternatives for the OpenAI SDK</h1>
+ <p class="lead">Keep your OpenAI client and switch to a hosted API. Compare 10 alternatives by cost, privacy and who can process a request when a provider goes offline.</p>
  {# Sign-up before the long table, as on the page before the Oct 27 redesign. #}
  <div class="hero-actions">
  <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
+ <a class="btn" href="#openai-sdk">See the Python example</a>
  </div>
  {% from "_free_tokens.html" import free_tokens_line %}<p class="hero-free-note">{{ free_tokens_line() }}</p>
  </div>
@@ -25,7 +26,10 @@
  <div class="panel-head"><h2 id="quick-answer-heading">What is the best OpenRouter alternative in 2026?</h2></div>
  <div class="panel-body">
  <p><strong>TrustedRouter is a hosted, OpenAI-compatible AI gateway: one API key and endpoint for {{ public_catalog_claim() }} from 100+ providers, with automatic failover.</strong></p>
- <p>If your application calls several model providers and you want one bill, start with the hosted routers in the table below. If you already have provider contracts, compare gateways that accept your own keys. A self-hosted proxy gives your team control over the gateway and responsibility for running it.</p>
+ <h3>Which OpenRouter alternatives offer an OpenAI-compatible hosted API?</h3>
+ <p>For Chat Completions, try TrustedRouter or <a href="/compare/vercel-ai-gateway">Vercel AI Gateway</a> with your existing OpenAI client. On TrustedRouter, set <code>base_url</code> to <code>{{ api_base_url }}</code>, use a TrustedRouter key and choose a <a href="/models">model ID</a>. The <a href="#openai-sdk">Python example</a> lets the router pick a model. For a side-by-side test, pin the same model version on both services.</p>
+ <p>Already pay providers directly? Compare <a href="/compare/portkey">Portkey</a> for managing your own keys with <a href="/compare/litellm">LiteLLM</a> if you want to run the proxy yourself. The <a href="#alternatives-table-heading">fee comparison</a> separates gateway charges from provider bills.</p>
+ <p>Already hosting on DigitalOcean? You can keep your app on a Droplet and choose the inference API separately. <a href="/digitalocean-vs-openrouter">DigitalOcean vs OpenRouter</a> compares endpoints, provider fallback and the cost of 10,000 support replies.</p>
  <blockquote class="v2-quote">
  <p>&ldquo;&lsquo;Trust us, we won&rsquo;t peek&rsquo; was never an acceptable answer to give a client.&rdquo;</p>
  <p class="v2-quote-cite">Robot, Robot &amp; Human, a legal AI platform and TrustedRouter customer. <a href="/customers/robot-robot-human">Read the case study</a></p>
@@ -36,6 +40,11 @@
 <section class="panel comparison-article" aria-labelledby="choose-alternative-heading">
  <div class="panel-head"><h2 id="choose-alternative-heading">How to choose an OpenRouter alternative for your workload</h2></div>
  <div class="panel-body">
+ <h3>How do SiliconFlow and Eden AI compare with OpenRouter?</h3>
+ <p><strong>SiliconFlow vs OpenRouter.</strong> If your app uses one Qwen or DeepSeek model, compare SiliconFlow’s direct API with a routed request for the same version. Send the same prompt at the same concurrency and record time to first token, total time and billed cost. If you need a backup provider, check which hosts can serve that exact version.</p>
+ <p><strong>Eden AI vs OpenRouter.</strong> Eden AI supports the OpenAI SDK for Chat Completions. Use a model ID from its V3 catalog. Before switching, replay a streaming conversation that calls a tool. Check that the arguments parse, the tool result reaches the next turn and your client recognizes the final event. A successful one-line chat tests none of those steps.</p>
+ <h3>Which alternatives fit chat, long documents or EU workloads?</h3>
+ <p>For a live assistant, start with <a href="/ultra-low-latency-llm-api">measured time to first token</a> and check how long the slowest turns take. For long responses, compare the <a href="/leaderboard/ultrafast">Ultrafast rankings</a> by median tokens per second. At 100 tokens per second, 2,000 output tokens take about 20 seconds after generation starts. At 200, they take about 10. For document review, compare uncached input prices using a full document and a short answer. For a European deployment, check <a href="/eu">EU routing</a> at the gateway and confirm which downstream hosts are eligible.</p>
  <h3 id="how-to-choose-heading">If my preferred provider is unavailable, where can my prompt go?</h3>
  <p>Suppose your app sends a private support ticket to a model and the first provider is offline. With <a href="/docs#trusted-tier"><code>nyte/trusted</code></a>, TrustedRouter can send the ticket only to another eligible provider in the Trusted tier. If none qualifies, the request stops before inference.</p>
  <p>Read the <strong>Attested gateway</strong> column as evidence about the software that routes the request. To find out who can read the ticket during inference, check the <a href="/docs/provider-routing">downstream provider requirements and fallback rules</a> separately. If the ticket must stay in the EU, also check which providers your configuration allows.</p>
@@ -220,7 +229,7 @@
 </section>
 
 <!-- ==== OA-03: Quickstart (copy changes only; code panel unchanged) ==== -->
-<section class="marketing-split" aria-label="OpenRouter alternative quickstart">
+<section id="openai-sdk" class="marketing-split" aria-label="OpenRouter alternative quickstart">
  <div class="marketing-copy">
  <h2>Switch from OpenRouter in one base URL.</h2>
  <p>Keep the OpenAI SDK and swap the base URL and key. OpenRouter-style routing fields such as <code>provider.order</code>, <code>provider.only</code> and <code>provider.ignore</code> carry over, so most migrations are a config change.</p>
@@ -274,6 +283,7 @@ response = client.chat.completions.create(
  <li><a href="/docs/migrate-from-openrouter">Migration guide</a><span>Endpoints, headers, provider controls, and compatibility</span></li>
  <li><a href="/docs/agent-setup">Agent setup</a><span>Codex, Claude Code, Cursor, and eval runners</span></li>
  <li><a href="/compare/models">Model comparisons</a><span>Current price, latency, throughput, privacy, and provider routes</span></li>
+ <li><a href="/leaderboard/ultrafast?metric=answer">Visible answer leaderboard</a><span>Compare long replies excluding reasoning tokens</span></li>
  <li><a href="/leaderboard">Provider leaderboard</a><span>Measured route performance and availability</span></li>
  </ul>
  </div>

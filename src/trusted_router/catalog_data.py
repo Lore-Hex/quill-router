@@ -17,6 +17,7 @@ from typing import NamedTuple, TypedDict
 
 from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
 from trusted_router.pricing import PriceTier
+from trusted_router.provider_contracts import TINFOIL_DECISIONS
 
 
 def _utc_now() -> datetime:
@@ -2211,6 +2212,35 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://docs.lithosai.com/",
     ),
+    "river": Provider(
+        slug="river", name="River AI", supports_prepaid=True, supports_byok=False,
+        provider_headquarters_country=PROVIDER_JURISDICTION_US,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "Content may be kept for up to 2 days and is not used for training under "
+            "River AI's API agreement. No zero data retention, confidential compute, "
+            "provider E2EE or inference residency claim."
+        ),
+        provider_policy_url="https://console.river.ai/terms",
+    ),
+    "subquadratic": Provider(
+        slug="subquadratic", name="Subquadratic", supports_prepaid=True, supports_byok=False,
+        provider_headquarters_country=PROVIDER_JURISDICTION_US,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "Tracked as no-store for reviewed managed routes, not strict ZDR. "
+            "Zero data retention is enabled on TrustedRouter's managed Subquadratic organization "
+            "since 2026-12-25 (confirmed by 403 zero_data_retention when attempting to create a "
+            "stored conversation), covering our managed Chat Completions and Decisions routes, "
+            "not other accounts. SubQ always records model, token counts and timing; content "
+            "flagged for a possible violation of its terms or usage policy may be kept while it "
+            "investigates, or longer when the law requires; and content is not used for training "
+            "(https://subq.ai/terms). No confidential compute, provider E2EE or inference residency claim."
+        ),
+        provider_policy_url="https://docs.subq.ai/using-the-api/data-retention/",
+    ),
     "doubleword": Provider(
         slug="doubleword", name="Doubleword", supports_prepaid=True, supports_byok=False, supports_embeddings=True,
         provider_headquarters_country="GB", stores_content=True, provider_zero_data_retention=False,
@@ -2488,11 +2518,12 @@ PROVIDERS: dict[str, Provider] = {
             supports_byok=False,
             stores_content=False,
             provider_policy=(
-                "Typed decision models, not chat completions. Decision Models states that prompts "
-                "and outputs are processed in memory, never stored or used for training. "
+                "Typed decision models, not chat completions. Decision Models states that its gateway "
+                "logs and usage database hold no prompts or outputs, and that it does not train on them. It "
+                "does not rule out that content reaches a disk elsewhere, such as in swap or a crash dump. "
                 "Operational billing metadata is retained. No confidential-compute or "
                 "E2EE claim is made. "
-                + ("This route enforces the EU tier; inference stays within the EU (currently Finland)."
+                + ("This route enforces the EU tier; inference stays within the EU."
                    if tier == "EU" else
                    "Global uses spare EU capacity and may use worldwide capacity for opted-in keys; "
                    "it is not an EU residency guarantee.")
@@ -2538,9 +2569,10 @@ PROVIDERS: dict[str, Provider] = {
         name="Tencent Cloud TokenHub",
         supports_prepaid=True,
         supports_byok=True,
+        supports_embeddings=True,
         provider_policy=(
             "TokenHub's Singapore API uses global resource scheduling, not a "
-            "Singapore-only inference guarantee. Only canaried chat routes with "
+            "Singapore-only inference guarantee. Only canaried routes with "
             "matching regional USD prices are enabled. No verified contractual "
             "ZDR, confidential-compute, or upstream E2EE claim is tracked."
         ),
@@ -2673,9 +2705,10 @@ PROVIDERS: dict[str, Provider] = {
             "On qualified gateways, the managed DeepSeek V4.1 Flash 1214, DeepSeek V4.1 Flash 1214 Uncensored, "
             "and Inkling 2 Small Uncensored "
             "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
-            "Each request verifies the Maple front against that model's measurement "
-            "policy. The two 1214 checkpoints use separate workers. Amazon Ergo requires a separate "
-            "pinned worker and an active listing. "
+            "Each request verifies the Maple front's AWS Nitro attestation and accepts "
+            "only a measurement Maple has signed for production or TrustedRouter has "
+            "reproduced, the check Maple's own SDK clients run. "
+            "The two 1214 checkpoints use separate workers. Amazon Ergo requires an active listing. "
             "Unexpected measurements fail closed; "
             "there is no plaintext fallback. API prompt/response zero retention "
             "was confirmed for TrustedRouter's account on October 28, 2026. "
@@ -2711,6 +2744,8 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "doubleword",
         "hetzner",
         "lithosai",
+        "river",
+        "subquadratic",
         "coralbricks",
         "boundless",
         "zro",
@@ -2855,6 +2890,7 @@ PROFESSIONAL_MODEL_ID = "trustedrouter/professional"
 EFFICIENT_MODEL_ID = "trustedrouter/efficient"
 
 DEEPSEEK_V4_1_FLASH_1017_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
+DEEPSEEK_V4_1_FLASH_1214_MODEL_ID = "deepseek/deepseek-v4.1-flash-1214"
 
 # Grade membership, written by the NYTE Token Index refresh
 # (nytokenexchange scripts/export_grade_members.py) into data/grade_members.json:
@@ -3487,32 +3523,32 @@ US_FOCUSED_PROVIDER_ORDER: tuple[str, ...] = (
 #   1. Privacy and jurisdiction requirements are applied before authorization;
 #      an incompatible leading model is skipped rather than silently weakening
 #      a caller's requested policy.
-#   2. The ladder spans MORE THAN ONE provider. The GLM leaders have multiple
+#   2. The ladder spans MORE THAN ONE provider. The leaders have many
 #      serving providers and are followed by independent model families.
 #
-# Order: DeepSeek V4.1 Flash 1017, GLM 5.3 Flash, GLM 5.3, then independent fallbacks.
-# Privacy and jurisdiction requirements still apply before authorization.
+# Order: the newest DeepSeek Flash, which many hosts serve at a low price, then
+# the current low-priced models of other labs. No dear model belongs here: the
+# dearest route sets the credit hold of every request (authorize_candidates.py),
+# so one would turn small balances away. Replace a member when its lab releases
+# a better one: provider-catalog-health.yml reports it
+# (tests/test_routing_pool_models.py).
 #
-# Anthropic sits at the BOTTOM deliberately. Its endpoints are currently
-# PRIVACY_TIER_STANDARD (not yet zero-retention), so it is filtered out of any
-# request that demands ZDR — but it remains a capable last-resort fallback for
-# requests with no privacy floor, and it moves up on its own merits the moment
+# Anthropic sits at the BOTTOM deliberately. Its own endpoints are
+# PRIVACY_TIER_STANDARD (not zero-retention), so they are filtered out of any
+# request that demands ZDR. It remains a capable last-resort fallback for
+# requests with no privacy floor, and moves up on its own merits the moment
 # its endpoint tier is raised.
-GLM_5_3_RECOMMENDED_MODEL_IDS = ("z-ai/glm-5.3-flash", "z-ai/glm-5.3")
-
 DEFAULT_AUTO_MODEL_ORDER = [
+    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    "z-ai/glm-5.3-flash",
     DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,
-    *GLM_5_3_RECOMMENDED_MODEL_IDS,
-    DEEPSEEK_V4_PRO_0813_MODEL_ID,
-    "deepseek/deepseek-v4-flash-0731",
-    "moonshotai/kimi-k3",
-    "z-ai/glm-5.2",
-    "openai/gpt-4.1-mini",
-    "google/gemini-2.5-flash",
-    "moonshotai/kimi-k2.6",
-    "minimax/minimax-m3",
-    "openai/gpt-5.4-mini",
-    "anthropic/claude-sonnet-4.6",
+    "minimax/minimax-m3.1-flash",
+    "openai/gpt-6-luna",
+    "google/gemini-3.5-flash-lite",
+    # Of the models from American labs here, the one that hosts everywhere
+    # serve without keeping prompts.
+    "openai/gpt-oss-120b",
+    "anthropic/claude-haiku-5.5",
 ]
 
 # Released orchestration presets are immutable. Never change the component
@@ -4635,6 +4671,15 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "This describes the model developer, not inference residency."
         ),
     ),
+    "subquadratic": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Subquadratic",
+        source_url="https://docs.subq.ai/using-the-api/models/",
+        note=(
+            "Subquadratic develops the SubQ Savant and SubQ Snap models in the United States. "
+            "This describes the model developer, not inference residency."
+        ),
+    ),
     "elevenlabs": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="ElevenLabs",
@@ -5050,6 +5095,12 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "those labs' rows instead."
         ),
     ),
+    "tinfoil": ModelOrigin(
+        country=None,
+        lab_name="Tinfoil (serving namespace)",
+        source_url="https://docs.tinfoil.sh/models/available-models",
+        note="The three Decision tiers serve vllm-sr d3 checkpoints. The host's location is not the origin of the weights.",
+    ),
     "cerebras": ModelOrigin(
         country=None,
         lab_name="Cerebras (serving namespace)",
@@ -5149,6 +5200,7 @@ MAKER_PROVIDER_BY_AUTHOR: dict[str, str] = {
     "runway": "runway",
     "scaledown": "scaledown",
     "stepfun": "stepfun",
+    "subquadratic": "subquadratic",
     "tencent": "tencent",
     "thinkingmachines": "thinkingmachines",
     "trustedrouter": "trustedrouter",
@@ -5200,9 +5252,14 @@ MAKER_PROVIDER_BY_AUTHOR: dict[str, str] = {
 AUTHORS_NAMING_NO_MAKER = frozenset({"cerebras", "fal", "lightning-ai", "phala"})
 
 
+def _model_author(model_id: str) -> str:
+    # Only the three reviewed aliases are hosted checkpoints, not the entire namespace.
+    return TINFOIL_DECISIONS.get(model_id, model_id).split("/", 1)[0].lower()
+
+
 def maker_provider_slug(model_id: str) -> str | None:
     """The PROVIDERS slug of the model maker's own API, when TrustedRouter has one."""
-    author = model_id.split("/", 1)[0].lower()
+    author = _model_author(model_id)
     if author in AUTHORS_NAMING_NO_MAKER:
         return None
     slug = MAKER_PROVIDER_BY_AUTHOR.get(author)
@@ -5225,7 +5282,7 @@ def model_vendor_provider_slugs(model_id: str) -> frozenset[str]:
     That is the maker's own API, the hosts its company runs, and a provider
     named like the model's author.
     """
-    author = model_id.split("/", 1)[0].lower()
+    author = _model_author(model_id)
     if author in AUTHORS_NAMING_NO_MAKER:
         return frozenset()
     slugs = set(MAKER_OPERATED_HOSTS_BY_AUTHOR.get(author, ()))

@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
@@ -7,6 +8,7 @@ from trusted_router.routes import catalog
 from trusted_router.transcription_prices import public_transcription_prices
 
 
+@pytest.mark.live_catalog
 def test_published_price_chart_matches_feed_and_catalog(client: TestClient) -> None:
     response = client.get("/pricing/transcription.json")
     assert response.status_code == 200 and response.json()["currency"] == "USD"

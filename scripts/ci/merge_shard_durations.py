@@ -55,7 +55,10 @@ def profile_runs(artifacts: Path, current: Path, output: Path, clock: str) -> No
 
     Download each run under ARTIFACT_DIR/RUN_ID with gh run download. At least
     three runs are required; a new test with fewer samples uses its maximum
-    until enough evidence exists. Unobserved tests retain their prior weight.
+    until enough evidence exists. A test no run executed keeps its prior
+    weight only while none ran its file (a job those runs skipped); in a file
+    that ran, it is gone or another job's, and its weight would count for the
+    file (shard_files.py weighs whole files).
     Keep xdist group suffixes: loadgroup still serializes database operations.
     """
     samples: dict[str, list[float]] = defaultdict(list)
@@ -75,7 +78,10 @@ def profile_runs(artifacts: Path, current: Path, output: Path, clock: str) -> No
             samples[nodeid].append(value)
     if len(runs) < 3:
         raise ValueError("profiling requires at least three independent successful CI runs")
-    existing = read_durations(current)
+    ran = {nodeid.split("::", 1)[0] for nodeid in samples}
+    before = read_durations(current)
+    existing = {nodeid: weight for nodeid, weight in before.items()
+                if nodeid in samples or nodeid.split("::", 1)[0] not in ran}
     measured = {
         key: round(statistics.median(values) if len(values) >= 3 else max(values), 6)
         for key, values in samples.items()
@@ -83,7 +89,8 @@ def profile_runs(artifacts: Path, current: Path, output: Path, clock: str) -> No
     output.write_text(json.dumps(existing | measured, sort_keys=True, indent=4) + "\n", encoding="utf-8")
     print(f"{clock}: runs={','.join(runs)}; measured={len(measured)}; "
           f"new={len(measured.keys() - existing.keys())}; "
-          f"repeated={sum(len(values) >= 3 for values in samples.values())}")
+          f"repeated={sum(len(values) >= 3 for values in samples.values())}; "
+          f"dropped={len(before) - len(existing)}")
 
 
 def main(argv: list[str] | None = None) -> None:

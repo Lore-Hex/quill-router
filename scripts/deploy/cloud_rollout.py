@@ -468,10 +468,8 @@ API_PROBE_PATH = "/v1/internal/synthetic/health"
 LIMITER_429 = b'{"error":{"code":429,"message":"Rate limit exceeded","type":"rate_limited","source":"router"}}'
 # The planes where that bucket exists: the observer app itself answers the
 # plane host, with the limiter on in `untrusted` mode (azure_control_plane.sh,
-# aws_eu_control_plane.sh). gcp's control backend runs with the limiter off
-# (TR_RATE_LIMIT_ENABLED=false in rollout.sh), and every other app surface
-# sends the same bytes once its own bucket is spent, so on gcp those bytes
-# can only come from a service that is not the API service: refused.
+# aws_eu_control_plane.sh). GCP uses per-source buckets; its other surfaces
+# send the same bytes, so a 429 there still cannot prove API service health.
 SHARED_LIMITER_PLANES = frozenset({PLANES["aws"][0], PLANES["azure"][0]})
 
 

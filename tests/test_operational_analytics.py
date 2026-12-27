@@ -2504,3 +2504,37 @@ def test_read_timeout_cap_shortens_reads_only_inside_its_context() -> None:
     with pytest.raises(ValueError, match="positive"):
         with read_timeout_cap(0):
             pass
+
+
+@pytest.mark.parametrize("filters, where", [
+    ({}, "WHERE 1\n"),
+    ({"provider": "anthropic"}, "WHERE provider = {provider:String}\n"),
+    ({"date": "2026-07-31", "provider": "anthropic", "model": "anthropic/claude-haiku-4.5"},
+     "WHERE toDate(created_at) = toDate({date:String}) AND provider = {provider:String} AND model = {model:String}\n"),
+])
+def test_clickhouse_benchmark_samples_bind_every_filter(filters: dict[str, str], where: str) -> None:
+    """A filter's value is a bound parameter and never part of the SQL."""
+    asked: list[httpx.Request] = []
+    row = {
+        "id": "bench-1", "model": "anthropic/claude-haiku-4.5", "provider": "anthropic", "provider_name": "Anthropic",
+        "status": "success", "usage_type": "Credits", "streamed": 1, "input_tokens": 10, "output_tokens": 2,
+        "total_cost_microdollars": 7, "speed_tokens_per_second": 8.0, "elapsed_milliseconds": 250,
+        "first_token_milliseconds": 100, "ttfb_milliseconds": 20, "finish_reason": "stop", "error_type": None,
+        "error_status": None, "error_message": None, "region": "us-central1", "source": "synthetic", "app": "monitor",
+        "created_at": "2026-07-31 12:00:00.000000",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(200, json={"data": [row]})
+
+    client = OperationalAnalyticsClient(
+        base_url="http://clickhouse.invalid:8123", user="reader", password="sec" + "ret", transport=httpx.MockTransport(handler))
+    [sample] = client.benchmark_samples(**filters, limit=0)
+    assert (sample.id, sample.error_type) == ("bench-1", None)
+    assert sample.streamed is True
+    [request] = asked
+    sql = request.content.decode()
+    assert where in sql and "LIMIT {limit:UInt32}\n" in sql
+    bound = {name.removeprefix("param_"): value for name, value in request.url.params.items() if name.startswith("param_")}
+    assert bound == {**filters, "limit": "1"}

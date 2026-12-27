@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import psycopg
@@ -189,8 +189,8 @@ def test_switch_off_returns_404_and_hides_sidebar_link_switch_on_shows_link(
     assert [a.get_text(strip=True) for a in soup_detail.select("aside a.active")] == ["Pool"]
 
     # Read-only pages: no POST routes exist.
-    assert client_on.post("/console/pool").status_code == 405
-    assert client_on.post("/console/pool/orders/ord-nav-1").status_code == 405
+    assert client_on.post("/console/pool", headers={"Origin": "http://testserver"}).status_code == 405
+    assert client_on.post("/console/pool/orders/ord-nav-1", headers={"Origin": "http://testserver"}).status_code == 405
 
 
 # --- B2: Workspace scoping, switching, member access, uniform 404 ------------
@@ -232,6 +232,7 @@ def test_workspace_scoping_switching_and_uniform_404(
     # Switch to ws2 via the console's own selector POST route.
     r_switch = client.post(
         "/console/workspaces/select",
+        headers={"Origin": "http://testserver"},
         data={"workspace_id": ws2.id, "next": "/console/pool"},
         follow_redirects=False,
     )
@@ -1288,9 +1289,13 @@ def test_xss_escaping_for_batch_id_and_model_names(
 
     xss_batch = '<script>alert("batch")</script>'
     xss_model_id = '<script>alert("model-id")</script>'
-    xss_model_name = '<script>alert("model-name")</script>'
+    xss_model_name = 'Model <script>alert("model-name")</script>'
     catalog_key = "xss/catalog-model"
-    monkeypatch.setitem(MODELS, catalog_key, SimpleNamespace(name=xss_model_name))
+    monkeypatch.setitem(
+        MODELS,
+        catalog_key,
+        replace(next(iter(MODELS.values())), id=catalog_key, name=xss_model_name),
+    )
 
     fake.views.orders = [
         make_order(

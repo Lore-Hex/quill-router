@@ -71,6 +71,7 @@ sys.path.insert(0, str(ROOT / "src"))
 # Settings must not take inputs from the shell that runs this.
 for _name in [name for name in os.environ if name.startswith("TR_")]:
     del os.environ[_name]
+os.environ["TR_TEST_CATALOG"] = "frozen"
 
 from trusted_router.services.fastpath_frontdoor import pilot_key_python_only  # noqa: E402
 from trusted_router.storage_codec import json_body  # noqa: E402

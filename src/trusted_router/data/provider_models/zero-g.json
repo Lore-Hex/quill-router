@@ -1,8 +1,8 @@
 {
   "_about": "Provider-native private-route supplement for 0G Private Computer. Prices and capabilities refresh hourly from 0G's public marketplace. Routes remain disabled until the managed account passes a private TeeML PONG canary.",
   "provider": "zero-g",
-  "source": "https://pc.0g.ai/models",
-  "pricing_source": "https://pc.0g.ai/models",
+  "source": "https://router-api.0g.ai/v1/providers",
+  "pricing_source": "https://router-api.0g.ai/v1/providers",
   "price_scale": "microdollars_per_million",
   "models": [
     {
@@ -190,7 +190,7 @@
       "status": 1,
       "id": "z-ai/glm-5.3",
       "upstream_id": "glm-5.3",
-      "context_length": 1048576,
+      "context_length": 655360,
       "max_output_tokens": 32768,
       "supported_features": [
         "chat",
@@ -347,5 +347,5 @@
     }
   ],
   "model_count": 6,
-  "generated_at": "2026-12-24T02:49:31Z"
+  "generated_at": "2026-12-27T21:47:40Z"
 }

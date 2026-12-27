@@ -64,6 +64,14 @@ from scripts.pricing.base import (
     safe_exception_message,
     safe_exception_summary,
 )
+from scripts.pricing.manifest import (
+    CANARY_FAILED_REASON,
+    CANARY_FAILURES_BEFORE_HOLD,
+    keep_lost_tiers,
+    keep_routes_until_repeated_failure,
+    proven_canary_holds,
+    require_kept_tiers,
+)
 from scripts.pricing.quarantine import (
     MAX_RECHECKS,
     PROBE_TIMEOUT_SECONDS,
@@ -85,6 +93,7 @@ from scripts.pricing.quarantine import recheck as recheck_quarantine
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ingest_openrouter_catalog import build_snapshot as build_openrouter_snapshot  # noqa: E402
 
+from trusted_router import refreshed_data
 from trusted_router.model_aliases import (  # noqa: E402
     canonical_openrouter_model_id,
     merge_openrouter_model_rows,
@@ -104,7 +113,7 @@ HELD_FOR_REVIEW_HEADING = "Held for price review (last published prices kept):"
 RETIRED_PROVIDER_SLUGS: frozenset[str] = frozenset()
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SNAPSHOT_PATH = REPO_ROOT / "src" / "trusted_router" / "data" / "openrouter_snapshot.json"
+SNAPSHOT_PATH = refreshed_data.DIRECTORY / "openrouter_snapshot.json"
 PROVIDER_MANIFEST_DIR = SNAPSHOT_PATH.parent / "provider_models"
 
 # Provider modules in order of execution. Together stays first because existing
@@ -205,6 +214,8 @@ PROVIDER_SLUGS = [
     "doubleword",
     "hetzner",
     "lithosai",
+    "river",
+    "subquadratic",
     "coralbricks",
     "boundless",
     "zro",
@@ -1624,12 +1635,25 @@ def _write_provider_manifests(
             if isinstance(before_raw, dict) and isinstance(before_raw.get("models"), list):
                 before_rows = before_raw["models"]
 
+        by_hand = getattr(module, "TIERS_KEPT_BY_HAND", False)
         try:
+            if before_rows is not None:
+                keep_lost_tiers(result, before_rows, by_hand=by_hand)
             raw_notes = hook(result)
             after_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
             after_rows = after_raw.get("models") if isinstance(after_raw, dict) else None
             if not isinstance(after_rows, list) or not after_rows:
                 raise ValueError("manifest writer produced no model rows")
+            kept: dict[str, int] = {}
+            proven: frozenset[str] = frozenset()
+            # A provider that refused our key gave no list and ran no test.
+            if before_rows is not None and result.source != "api_auth_failed":
+                written = json.dumps(after_rows)
+                proven = proven_canary_holds(before_rows, after_rows, hold_now=result.broken_promises)
+                kept = keep_routes_until_repeated_failure(before_rows, after_rows, hold_now=result.broken_promises)
+                if json.dumps(after_rows) != written:
+                    manifest_path.write_text(
+                        json.dumps(after_raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             if before_rows is not None:
                 confirm = getattr(module, "confirmed_manifest_quarantines", None)
                 confirmed_ids = (
@@ -1639,16 +1663,22 @@ def _write_provider_manifests(
                 guarded = guard_manifest_prune(
                     before_rows,
                     after_rows,
-                    provider_slug=slug,
+                    provider_slug=manifest_path.stem,
                     allow_confirmed_delistings=bool(
                         getattr(module, "ALLOW_CONFIRMED_MASS_DELISTINGS", False)
                     ),
-                    confirmed_disabled_ids=confirmed_ids,
+                    confirmed_disabled_ids={*confirmed_ids, *proven},
                 )
                 if guarded is before_rows:
                     raise ValueError("manifest writer triggered mass-prune guard")
+                require_kept_tiers(before_rows, after_rows, by_hand=by_hand)
             if raw_notes is not None:
                 notes.extend(str(note) for note in raw_notes)
+            for model_id, failures_in_a_row in kept.items():
+                if result.price_holds.get(model_id) == CANARY_FAILED_REASON:
+                    del result.price_holds[model_id]  # It is not held after all.
+                notes.append(f"{slug}: {model_id} failed its test {failures_in_a_row} time(s) in a row; "
+                             f"it leaves sale at {CANARY_FAILURES_BEFORE_HOLD}")
         except Exception as exc:
             # A hook may fail after a partial write. Roll back before using the
             # same last-known-good recovery path as a provider fetch failure.
@@ -2161,4 +2191,5 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(main())

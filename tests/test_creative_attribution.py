@@ -36,6 +36,7 @@ def test_creative_survives_real_signup_activation_payment_and_axiom_queue(
         "type": "checkout.session.completed",
         "data": {"object": {
             "amount_total": 500, "payment_intent": "pi_creative_regression",
+            "currency": "usd",
             "payment_status": "paid", "metadata": {"workspace_id": workspace_id},
         }},
     })

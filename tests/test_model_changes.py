@@ -308,9 +308,9 @@ def test_snapshot_at_a_peak_hour_publishes_independent_off_peak_rates(monkeypatc
     monkeypatch.setattr(catalog_data, "_utc_now", catalog_data._utc_now)
     flash = provider_lifecycle.DEEPSEEK_FLASH_1214
     monkeypatch.setattr(catalog, "MODELS", {flash: catalog.MODELS[flash]})
-    # 08:00 Beijing time: Alibaba's peak tariff, which is not a multiple of
+    # Friday 09:00 Beijing time: Alibaba's peak tariff, which is not a multiple of
     # its off-peak one, so the published off-peak rate must be read directly.
-    at = datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
+    at = datetime(2026, 12, 25, 1, 0, tzinfo=UTC)
     assert provider_lifecycle.provider_pricing_schedule("alibaba", flash, at=at)["current_period"] == "peak"
     (row,) = snapshot(at, at)["rows"]
     published = row["trustedrouter"]["pricing_schedules"]["alibaba"]
@@ -354,10 +354,11 @@ def test_same_second_reinstatement_has_a_new_active_id(tmp_path, monkeypatch):
     assert len({e["recorded_at"] for e in rows}) == 1
 
 
-def test_grade_pool_ids_are_the_catalog_grade_routing_pools():
-    from trusted_router.catalog_data import GRADE_MEMBERS, TIER_MODEL_ORDERS
+def test_grade_pool_ids_are_the_routing_pools_that_follow_the_grades():
+    from trusted_router.catalog_data import CHEAP_MODEL_ID, GRADE_MEMBERS, TIER_MODEL_ORDERS
 
-    assert history.GRADE_POOL_IDS == set(GRADE_MEMBERS) == set(TIER_MODEL_ORDERS)
+    assert set(GRADE_MEMBERS) == set(TIER_MODEL_ORDERS)
+    assert history.GRADE_POOL_IDS == {*GRADE_MEMBERS, CHEAP_MODEL_ID}
 
 
 def test_check_leaves_grade_pools_to_the_hourly_refresh(tmp_path, monkeypatch, capsys):

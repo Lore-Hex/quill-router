@@ -1201,7 +1201,7 @@ def test_main_loop_iteration_sends_systemd_watchdog(
             assert drain.main() == 0
             assert set(messages) == {"READY=1", "WATCHDOG=1"}
         else:
-            receiver.settimeout(1.0)
+            receiver.settimeout(120.0)
             assert drain.main() == 0
             messages_bytes = {receiver.recv(128), receiver.recv(128)}
             assert messages_bytes == {b"READY=1", b"WATCHDOG=1"}
@@ -1806,6 +1806,12 @@ def test_postgres_record_prepaid_generation_validates_before_opening_transaction
     assert len(conn.rows()) == 0
 
 
+# These create the store's tables in the one live database that the conformance
+# tests use too, so they share a worker with those: two workers that create the
+# same index at once make one of them fail (UniqueViolation in pg_class).
+LIVE_POSTGRES = pytest.mark.xdist_group("conformance-postgres")
+
+
 def _live_postgres_store(*, outbox_enabled: bool = True) -> Any:
     dsn = os.environ.get("TR_CONFORMANCE_POSTGRES_DSN")
     if not dsn:
@@ -1822,6 +1828,7 @@ def _live_postgres_store(*, outbox_enabled: bool = True) -> Any:
     return store
 
 
+@LIVE_POSTGRES
 def test_live_postgres_record_prepaid_generation_outbox_atomicity_and_concurrency() -> None:
     """On a live PostgreSQL (needs TR_CONFORMANCE_POSTGRES_DSN): recorded once,
     atomically with its outbox row, with one winner among concurrent first calls."""
@@ -1940,6 +1947,7 @@ def test_live_postgres_record_prepaid_generation_outbox_atomicity_and_concurrenc
         store.close()
 
 
+@LIVE_POSTGRES
 def test_live_postgres_record_prepaid_generation_without_outbox() -> None:
     import uuid
 
@@ -2064,6 +2072,7 @@ def test_postgres_record_prepaid_generation_writers_receive_fresh_record_against
     )
 
 
+@LIVE_POSTGRES
 def test_live_postgres_record_prepaid_generation_writers_receive_fresh_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

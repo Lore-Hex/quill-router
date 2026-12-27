@@ -547,9 +547,11 @@ def reject_existing_workers():
         while frame:
             stack.append((frame.f_globals.get('__name__'), frame.f_code.co_name))
             frame = frame.f_back
-        # xdist transport and pytest's timeout watchdog cannot execute the frozen
-        # leg. Do not exempt executor/AnyIO workers or rely on thread names.
-        if ('execnet.gateway_base', '_thread_receiver') in stack:
+        # xdist transport, the test clock's ticker and pytest's timeout watchdog
+        # cannot execute the frozen leg. Do not exempt executor/AnyIO workers or
+        # rely on thread names.
+        if (('execnet.gateway_base', '_thread_receiver') in stack
+                or stack[-1] == ('tests.steady_clock', '_keep_ticking')):
             continue
         thread = next((t for t in threading.enumerate() if t.ident == ident), None)
         target = getattr(thread, 'function', None)

@@ -69,7 +69,7 @@ UNBOUNDED UNION UNNEST USING WHEN WHERE WINDOW WITH WITHIN DAY
 # TTLs use OLDER_THAN. ABS and INT64 conversion are also covered by audit probes.
 # Never infer a built-in from an arbitrary word followed by '('.
 SQL_FUNCTIONS = frozenset({
-    "ABS", "CONCAT", "FARM_FINGERPRINT", "INT64", "JSON_QUERY", "MOD",
+    "ABS", "CONCAT", "CURRENT_TIMESTAMP", "FARM_FINGERPRINT", "INT64", "JSON_QUERY", "MOD",
     "OLDER_THAN", "SAFE_CAST", "SAFE.TIMESTAMP_SECONDS",
 })
 SQL_TYPES = frozenset({"INT64"})  # SAFE_CAST(... AS INT64) in the generated schema.

@@ -27,6 +27,7 @@ from trusted_router.token_auction.book import (
     ConflictError,
     Grant,
     InstantResult,
+    KeyHoldUnavailable,
     NotFoundError,
     Offer,
     Order,
@@ -56,7 +57,11 @@ class IndexUnavailable(AuctionError):
 
 
 class OrderNotFound(NotFoundError):
-    """Raised after reading the book when an order is absent or owned by another workspace."""
+    """Raised after reading the book when it holds no such order of the caller's.
+
+    To read an order's status, the caller is a workspace. To cancel an order,
+    it is the API key that placed it.
+    """
 
 
 class OrderOutcomeUnknown(Exception):
@@ -127,9 +132,12 @@ class DeskBook(Protocol):
         on_deadline: OnDeadline = OnDeadline.SPOT,
         api_key_hash: str = "",
         instant: bool = False,
+        key_limits: bool = False,
     ) -> Order: ...
 
     def cancel_order(self, order_id: str) -> Order: ...
+
+    def key_holds_ready(self) -> bool: ...
 
     def fill_instant(
         self,
@@ -310,6 +318,11 @@ class GatewayDesk:
         self.grades: tuple[str, ...] = tuple(grades)
         self.fee_bps = fee_bps
 
+    def key_holds_ready(self) -> bool:
+        """Whether orders are held against their keys' limits
+        (``AuctionBook.key_holds_ready``)."""
+        return self._book.key_holds_ready()
+
     def _apply_ledger_now(self, order_id: str) -> None:
         """Apply pending ledger instructions for ``order_id`` without failing the call.
 
@@ -380,8 +393,12 @@ class GatewayDesk:
         on_deadline: OnDeadline | str,
         requests: Iterable[tuple[int, int]],
         instant: bool = False,
+        key_limits: bool = False,
     ) -> RegisteredOrder:
         """Place an order (or replay an existing one) and attempt its hold at once.
+
+        ``key_limits`` says the placing key has spend limits the hold must
+        count against (``AuctionBook.place_order``).
 
         On a replay, the replayed request list is sized at the ceiling the
         order was originally placed with and checked by ``book.place_order``
@@ -436,11 +453,12 @@ class GatewayDesk:
                     on_deadline=deadline_rule,
                     api_key_hash=api_key_hash,
                     instant=instant,
+                    key_limits=key_limits,
                 )
             except NotFoundError as exc:
                 raise RuleError(str(exc)) from exc
-            except RuleError:
-                raise
+            except (RuleError, KeyHoldUnavailable):
+                raise  # KeyHoldUnavailable: rolled back, nothing placed
             except ConflictError:
                 try:
                     raced = self._book.get_order(order_id)
@@ -574,9 +592,15 @@ class GatewayDesk:
 
         return RegisteredOrder(order=order, created=created)
 
-    def cancel_order(self, *, order_id: str, owner: str) -> Order:
-        """Cancel an owned order idempotently and apply its release at once."""
+    def cancel_order(self, *, order_id: str, owner: str, api_key_hash: str) -> Order:
+        """Cancel an order of this API key idempotently and apply its release at once.
+
+        An order that another key placed, one of the same workspace included,
+        is answered like one that does not exist, and nothing changes.
+        """
         order = self._require_owned_order(order_id, owner)
+        if order.api_key_hash != api_key_hash:
+            raise OrderNotFound(f"order {order_id!r} does not exist")
         if _order_is_ended(order):
             return order
         try:

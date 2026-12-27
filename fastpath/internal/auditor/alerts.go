@@ -7,6 +7,7 @@ const (
 	AlertUnreadableRecord            = "a record the auditor cannot read"
 	AlertUnappliableRecord           = "a record the auditor cannot apply"
 	AlertNoSuchLease                 = "a record of a lease the store does not have"
+	AlertOtherRegion                 = "a record of a lease of another region"
 	AlertGap                         = "a gap in the lease's records stopped it"
 	AlertAuditFault                  = "an audit fault: the owner's checkpoint disagrees with its records"
 	AlertFaultUsage                  = "a charge past the lease's allocation"
@@ -31,6 +32,7 @@ var alertKinds = map[string]string{
 	AlertUnreadableRecord:            "unreadable_record",
 	AlertUnappliableRecord:           "unappliable_record",
 	AlertNoSuchLease:                 "record_of_no_lease",
+	AlertOtherRegion:                 "record_of_other_region",
 	AlertGap:                         "gap",
 	AlertAuditFault:                  "audit_fault",
 	AlertFaultUsage:                  "fault_usage",

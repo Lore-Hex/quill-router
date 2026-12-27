@@ -16,6 +16,7 @@ from tests.pinned_manifests import (
     FEATHERLESS_QWEN38_FLASH_NEXT,
     build_manifest_rows,
 )
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS, providers_for_display
 from trusted_router.provider_manifest_policy import (
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
@@ -216,14 +217,14 @@ def test_featherless_lists_deepseek_v41_flash_with_its_limits_and_cache_price() 
 def test_featherless_serves_deepseek_v41_flash() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert "deepseek/deepseek-v4.1-flash@featherless/prepaid" in MODEL_ENDPOINTS
+    assert_still_served("deepseek/deepseek-v4.1-flash@featherless/prepaid")
 
 
 @pytest.mark.provider_health
 def test_featherless_qwen38_flash_next_is_routable() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert "qwen/qwen3.8-flash-next@featherless/prepaid" in MODEL_ENDPOINTS
+    assert_still_served("qwen/qwen3.8-flash-next@featherless/prepaid")
 
 
 def test_featherless_routes_qwen38_flash_next_at_its_native_id(
@@ -396,6 +397,7 @@ def test_each_unproven_jina_model_must_answer_for_itself(
     assert set(refresh().values()) == {works}
 
 
+@pytest.mark.live_catalog
 def test_blocked_providers_remain_public_but_have_no_routes(client: TestClient) -> None:
     displayed = {provider.slug for provider in providers_for_display()}
     assert {"ovhcloud", "vultr"} <= displayed

@@ -41,8 +41,13 @@ from bs4 import BeautifulSoup
 
 from scripts.pricing.catalog_pages import collect_catalog, collect_text_pages
 from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD
-from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import BASETEN_SYSTEMONE_HOLD_REASON
+from trusted_router.provider_lifecycle import provider_model_retired
+from trusted_router.provider_manifest_policy import (
+    UNSERVED_ROUTE_HOLD_REASON,
+    provider_manifest_row_price_is_valid,
+)
+from trusted_router.unserved_route_hold_plan import record_routability_before_hold
 
 log = logging.getLogger("pricing")
 
@@ -271,6 +276,10 @@ class ProviderPricingResult:
     price_index_model_ids: frozenset[str] | None = None
     # Per-model manifest holds also appear in the held-price alert section.
     price_holds: dict[str, str] = field(default_factory=dict)
+    # Models whose test request showed a broken promise (an answer from the wrong
+    # region or model), not a slow moment. One such test takes a live route off
+    # sale; any other failure needs manifest.CANARY_FAILURES_BEFORE_HOLD in a row.
+    broken_promises: frozenset[str] = frozenset()
 
 
 def read_stale_provider_manifest(
@@ -318,7 +327,7 @@ def read_stale_provider_manifest(
             continue
         if not row.get("routable", True):
             continue
-        if not provider_manifest_price_profile_is_valid(row):
+        if not provider_manifest_row_price_is_valid(row):
             invalid_rows += 1
             continue
         raw_tiers = row.get("price_tiers")
@@ -699,12 +708,27 @@ def normalize_parser_input(source: str, *, include_raw_html: bool = True) -> str
     return f"{str(soup)}\n\n<!-- trustedrouter-normalized -->\n{projection}"
 
 
+# In a header's name, wherever and however it is joined to the rest of it, what
+# speaks of pages or of a part: Link, Content-Range, X-NextPageToken,
+# X-Total_Count, X-Results-Truncated. Last-Modified has none of these, and Accept-Ranges says only
+# what may be asked for.
+_OF_A_PART = re.compile(
+    "continuation|cursor|incomplete|link|more|next|offset|omitted|page|pagina|paging|partial|range|remainder|subset|total|truncat")
+
+
+def _each_field_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len(fields := dict(pairs)) != len(pairs):
+        raise ValueError("reply names a field twice")
+    return fields
+
+
 def fetch_json(
     url: str,
     *,
     extra_headers: dict[str, str] | None = None,
     follow_redirects: bool | None = None,
     single_page: bool = False,
+    whole: bool = False,
     _catalog: bool = False,
 ) -> Any:
     """Fetch a provider JSON API (e.g., Together's /v1/models). The
@@ -712,12 +736,14 @@ def fetch_json(
     JSON pricing API; this helper lives here so its network IO is also
     accounted for in the human-only tier. ``extra_headers`` supports
     provider-specific authentication. ``single_page`` refuses a partial reply
-    or one whose Link header names a next page."""
+    or one whose Link header names a next page. ``whole`` takes the address's own
+    HTTP 200 alone, with no header that speaks of pages or of a part, and refuses
+    a reply in which an object names a field twice, of which json takes the last."""
     headers = {"User-Agent": PROVIDER_FETCH_UA, "Accept": "application/json"}
     if extra_headers:
         headers.update(extra_headers)
     sensitive_request = _request_may_contain_credentials(url, extra_headers)
-    allow_redirects = follow_redirects is not False
+    allow_redirects = follow_redirects is not False and not whole
     with _provider_client(follow_redirects=False) as client:
         response = _get_with_safe_redirects(
             client,
@@ -732,6 +758,11 @@ def fetch_json(
             or re.search(r"""\brel\s*=\s*["']?[^"',;]*\bnext\b""", response.headers.get("link", ""), re.I)
         ):
             raise ValueError(f"{url}: reply is only part of the list")
+        if whole:
+            if response.status_code != 200 or any(
+                    _OF_A_PART.search(name.casefold()) for name in response.headers if name.casefold() != "accept-ranges"):
+                raise ValueError(f"{url}: reply may be only part of the list")
+            return json.loads(response.content, object_pairs_hook=_each_field_once)
         if _catalog:
             def next_response(target: str) -> httpx.Response:
                 return _get_with_safe_redirects(
@@ -782,7 +813,11 @@ def guard_manifest_prune(
     Delisted tombstones remain in the baseline so repeated smaller upstream
     changes cannot compound against a shrinking denominator. Curated
     metadata-only rows and never-priced discovery rows were never routes and
-    therefore do not dilute that baseline.
+    therefore do not dilute that baseline. Nor is a model that
+    ``provider_lifecycle`` has retired at this provider: the catalog sells it no
+    more, so its row may be tombstoned (never deleted) however many there are.
+    ``provider_slug`` is the catalog's name of the provider, which is the name
+    of its manifest file ("google-ai-studio"), not of its reader ("gemini").
     """
 
     def routable_ids(rows: list[Any]) -> set[str]:
@@ -805,9 +840,6 @@ def guard_manifest_prune(
         and row["id"]
         and (row.get("routable") is not False or row.get("routable_reason") == "delisted-upstream")
     }
-    disabled = old_routable_ids - new_routable_ids
-    emptied_manifest = bool(old_rows) and not new_rows
-    mass_prune = bool(disabled) and len(disabled) * 2 >= len(baseline_ids)
     # Explicit adapter evidence may quarantine a retained row, never delete it.
     # Unconfirmed losses still use the unchanged availability guard.
     quarantined_ids = {
@@ -815,6 +847,15 @@ def guard_manifest_prune(
         if isinstance(row, dict) and isinstance(row.get("id"), str)
         and row.get("routable") is False
     }
+    retired_ids = {
+        row["id"] for row in old_rows
+        if provider_slug and isinstance(row, dict) and isinstance(row.get("id"), str)
+        and provider_model_retired(provider_slug, row["id"], row.get("upstream_id"))
+    }
+    baseline_ids -= retired_ids
+    disabled = old_routable_ids - new_routable_ids - (retired_ids & quarantined_ids)
+    emptied_manifest = bool(old_rows) and not new_rows
+    mass_prune = bool(disabled) and len(disabled) * 2 >= len(baseline_ids)
     confirmed_quarantine = bool(disabled) and disabled <= (set(confirmed_disabled_ids) & quarantined_ids)
     confirmed_delistings = False
     if allow_confirmed_delistings and disabled and not emptied_manifest:
@@ -886,6 +927,15 @@ def reconcile_manifest_tombstones(
         # System One canary passed.
         BASETEN_SYSTEMONE_HOLD_REASON,
     }
+    # Decision Models' reader held every ID outside s1- until 2026-12-26. No
+    # reader sets this now, so a model that is still offered is judged by price
+    # and test request like any other. One that is gone keeps the reason: it was
+    # never sold, and must not count as a lost route in guard_manifest_prune.
+    retired_hold_reasons = {"decision-model-namespace-unsupported"}
+    # River's reader sets this again on every refresh for each priced model it
+    # does not know. Once the model is added there, a live test decides, as for
+    # a new model. One that is gone keeps the reason, as above.
+    renewed_hold_reasons = {"awaiting-gateway-support"}
     today = missing_date or datetime.now(UTC).date().isoformat()
     existing_ids = {
         row["id"]
@@ -931,7 +981,11 @@ def reconcile_manifest_tombstones(
                 row.pop("missing_since", None)
                 if present_operator_hold:
                     row.pop("unresolved_since", None)
-                elif old_operator_hold:
+                elif old_operator_hold and old_reason not in retired_hold_reasons | renewed_hold_reasons:
+                    if old_reason == UNSERVED_ROUTE_HOLD_REASON and present_reason == "provider-canary-failed":
+                        # This hold ends by itself. The route is then held for
+                        # its failed test, until it passes one.
+                        record_routability_before_hold(row)
                     row["routable"] = False
                     row["routable_reason"] = old_reason
                 elif (

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,9 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edgeheartbeat"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/heartbeatend"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -40,6 +44,11 @@ const (
 	hbDiffRunningMicro   = "running_micro"
 	hbDiffClampedRunning = "clamped_running"
 	hbDiffAnswerBody     = "answer_body"
+	hbDiffOwnerAnswer    = "owner_answer"
+	hbDiffOwnerAccepted  = "owner_accepted"
+	hbDiffOwnerStale     = "owner_stale"
+	hbDiffOwnerRejected  = "owner_rejected"
+	hbDiffOwnerInvalid   = "owner_invalid"
 )
 
 type heartbeatJobKey struct{}
@@ -56,24 +65,33 @@ type heartbeatAnswer struct {
 }
 
 type heartbeatJob struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	arrivedAt      time.Time
-	edge           *Edge
-	method         string
-	path           string
-	hasBoot        bool
-	bootHeaders    []string
-	seenPrechecked bool
-	seen           BootSeen
-	body           []byte
-	policy         *heldPolicy
-	pol            *routingsnapshot.EdgePolicy
-	snapshot       *held
-	traceID        string
-	req            *heartbeatReq
-	slot           *heartbeatSlot
-	answer         chan heartbeatAnswer
+	ctx             context.Context
+	cancel          context.CancelFunc
+	arrivedAt       time.Time
+	edge            *Edge
+	method          string
+	path            string
+	hasBoot         bool
+	bootHeaders     []string
+	seenPrechecked  bool
+	seen            BootSeen
+	body            []byte
+	preParsed       *edgeheartbeat.Request
+	preRowLoaded    bool
+	preRow          *edgeheartbeat.Row
+	preRawRow       store.SettleRow
+	preRowFound     bool
+	preRowStatus    edgeheartbeat.RowStatus
+	preRowFromCache bool
+	preRowErr       error
+	preRowCanceled  bool
+	policy          *heldPolicy
+	pol             *routingsnapshot.EdgePolicy
+	snapshot        *held
+	traceID         string
+	req             *heartbeatReq
+	slot            *heartbeatSlot
+	answer          chan heartbeatAnswer
 
 	mu        sync.Mutex
 	tap       *settleTap
@@ -152,7 +170,9 @@ func bootCheckOf(seen BootSeen) edgeheartbeat.BootCheck {
 	return edgeheartbeat.BootCheck{State: state, Kid: seen.Kid}
 }
 
-func (h *heartbeats) runFlight(authID string, flight *heartbeatFlight, flightCtx context.Context) {
+func (h *heartbeats) runFlight(
+	authID string, flight *heartbeatFlight, flightCtx context.Context, wantAnswer func(workspaceID string) bool,
+) {
 	defer h.readWG.Done()
 	defer flight.cancel()
 	defer close(flight.done)
@@ -177,7 +197,15 @@ func (h *heartbeats) runFlight(authID string, flight *heartbeatFlight, flightCtx
 		h.cache.finishFlight(authID, flight, nil, store.SettleRow{}, time.Time{})
 		return
 	}
-	parsed, rowStatus := edgeheartbeat.ParseRow(raw)
+	var (
+		parsed    *edgeheartbeat.Row
+		rowStatus edgeheartbeat.RowStatus
+	)
+	if wantAnswer != nil && !raw.Settled && wantAnswer(raw.WorkspaceID) && !marks.HeldBack(raw.AuthorizationID, marks.StepHeartbeatAnswers) {
+		parsed, rowStatus = edgeheartbeat.ParseRowForAnswer(raw)
+	} else {
+		parsed, rowStatus = edgeheartbeat.ParseRow(raw)
+	}
 	flight.raw = raw
 	flight.found = true
 	flight.rowStatus = rowStatus
@@ -192,26 +220,26 @@ func (h *heartbeats) runFlight(authID string, flight *heartbeatFlight, flightCtx
 }
 
 func (h *heartbeats) loadRow(
-	ctx context.Context, authID string,
-) (row *edgeheartbeat.Row, raw store.SettleRow, found bool, status edgeheartbeat.RowStatus, err error) {
+	ctx context.Context, authID string, wantAnswer func(workspaceID string) bool,
+) (row *edgeheartbeat.Row, raw store.SettleRow, found bool, status edgeheartbeat.RowStatus, fromCache bool, err error) {
 	if ctx.Err() != nil {
-		return nil, store.SettleRow{}, false, edgeheartbeat.RowUnreadable, ctx.Err()
+		return nil, store.SettleRow{}, false, edgeheartbeat.RowUnreadable, false, ctx.Err()
 	}
 	// Read the clock right when looking up the cache so an expired row is never used.
 	cached, cachedRaw, hit, flight, flightCtx, owner := h.cache.lookupOrJoin(authID, h.clock(), h.cfg.ReadWithin)
 	if hit {
-		return cached, cachedRaw, true, edgeheartbeat.RowOK, nil
+		return cached, cachedRaw, true, edgeheartbeat.RowOK, true, nil
 	}
 	if owner {
 		h.readWG.Add(1)
-		go h.runFlight(authID, flight, flightCtx)
+		go h.runFlight(authID, flight, flightCtx, wantAnswer)
 	}
 	select {
 	case <-flight.done:
-		return flight.row, flight.raw, flight.found, flight.rowStatus, flight.err
+		return flight.row, flight.raw, flight.found, flight.rowStatus, !owner, flight.err
 	case <-ctx.Done():
 		h.cache.leaveFlight(authID, flight)
-		return nil, store.SettleRow{}, false, edgeheartbeat.RowUnreadable, ctx.Err()
+		return nil, store.SettleRow{}, false, edgeheartbeat.RowUnreadable, false, ctx.Err()
 	}
 }
 
@@ -286,10 +314,7 @@ func settleRowsEqual(a, b store.SettleRow) bool {
 		nullStringEqual(a.LeaseID, b.LeaseID)
 }
 
-// observeAnswerForCache reads Python's answer when the edge ends its own
-// verdict early so cache eviction on a finished stream or retry still runs.
-func (h *heartbeats) observeAnswerForCache(job *heartbeatJob, authID string) {
-	a := h.waitAnswer(job)
+func (h *heartbeats) forgetRowFromAnswer(a heartbeatAnswer, authID string) {
 	if a.missing || !a.complete {
 		h.cache.forget(authID)
 		return
@@ -303,6 +328,12 @@ func (h *heartbeats) observeAnswerForCache(job *heartbeatJob, authID string) {
 	if shouldForgetRow(a, py) {
 		h.cache.forget(authID)
 	}
+}
+
+// observeAnswerForCache reads Python's answer when the edge ends its own
+// verdict early so cache eviction on a finished stream or retry still runs.
+func (h *heartbeats) observeAnswerForCache(job *heartbeatJob, authID string) {
+	h.forgetRowFromAnswer(h.waitAnswer(job), authID)
 }
 
 func (h *heartbeats) compare(job *heartbeatJob) {
@@ -326,7 +357,7 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	defer func() {
 		if recover() != nil {
 			job.abandon()
-			job.req.finish(authID, seq, "failed.panic", "")
+			job.req.finish(authID, seq, heartbeatend.FailedPanic, "")
 		}
 	}()
 
@@ -337,19 +368,27 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	body := job.body
 	job.body = nil
 
-	parsed, err := edgeheartbeat.ParseRequest(body)
+	var (
+		parsed *edgeheartbeat.Request
+		err    error
+	)
+	if job.preParsed != nil {
+		parsed = job.preParsed
+	} else {
+		parsed, err = edgeheartbeat.ParseRequest(body)
+	}
 	if err != nil {
 		body = nil
 		a := h.waitAnswer(job)
 		if !a.missing && a.complete {
 			if pyBody, ok := decodeResponseBody(a.encoding, a.body, maxHeartbeatResponse); ok {
 				if ans := parsePythonHeartbeatAnswer(a.status, a.refusalBy, pyBody); ans.kind == pyHBAccept {
-					job.req.finish("-", 0, "gap.body", "")
+					job.req.finish("-", 0, heartbeatend.GapBody, "")
 					return
 				}
 			}
 		}
-		job.req.finish("-", 0, "passed.body", "")
+		job.req.finish("-", 0, heartbeatend.PassedBody, "")
 		return
 	}
 	authID = parsed.AuthorizationID
@@ -360,7 +399,7 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	if !job.policy.freshAt(h.clock()) || job.pol == nil || job.pol.AsyncSettle == nil {
 		body = nil
 		h.observeAnswerForCache(job, authID)
-		job.req.finish(authID, seq, "passed.no_rules", "")
+		job.req.finish(authID, seq, heartbeatend.PassedNoRules, "")
 		return
 	}
 
@@ -371,7 +410,12 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 			Status: http.StatusServiceUnavailable,
 			Reason: edgeheartbeat.ReasonHeartbeatsDisabled,
 		}
-		h.compareVerdict(job, parsed, false, store.SettleRow{}, edgeheartbeat.BootCheck{}, edgeheartbeat.Env{}, false, verdict, false)
+		heldBackWouldPass := false
+		if job.req.heldBack && (job.edge == nil || job.preRow == nil ||
+			!job.edge.mayAnswerHeartbeat(h.clock(), job.preRow.WorkspaceID, false, job.pol.AsyncSettle.TypedRecords)) {
+			heldBackWouldPass = true
+		}
+		h.compareVerdict(job, parsed, false, store.SettleRow{}, edgeheartbeat.BootCheck{}, edgeheartbeat.Env{}, false, verdict, false, heldBackWouldPass)
 		return
 	}
 
@@ -387,15 +431,26 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	}
 	body = nil
 
-	row, rawRow, found, rowStatus, readErr := h.loadRow(jobCtx, authID)
+	var (
+		row       *edgeheartbeat.Row
+		rawRow    store.SettleRow
+		found     bool
+		rowStatus edgeheartbeat.RowStatus
+		readErr   error
+	)
+	if job.preRowLoaded {
+		row, rawRow, found, rowStatus, readErr = job.preRow, job.preRawRow, job.preRowFound, job.preRowStatus, job.preRowErr
+	} else {
+		row, rawRow, found, rowStatus, _, readErr = h.loadRow(jobCtx, authID, nil)
+	}
 	if readErr != nil {
 		h.observeAnswerForCache(job, authID)
 		if errors.Is(readErr, errFlightPanic) {
-			job.req.finish(authID, seq, "failed.panic", "")
-		} else if jobCtx.Err() != nil {
-			job.req.finish(authID, seq, "passed.row_canceled", "")
+			job.req.finish(authID, seq, heartbeatend.FailedPanic, "")
+		} else if job.preRowCanceled || jobCtx.Err() != nil {
+			job.req.finish(authID, seq, heartbeatend.PassedRowCanceled, "")
 		} else {
-			job.req.finish(authID, seq, "passed.row_unread", "")
+			job.req.finish(authID, seq, heartbeatend.PassedRowUnread, "")
 		}
 		return
 	}
@@ -403,22 +458,23 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 		switch rowStatus {
 		case edgeheartbeat.RowNotMarked:
 			h.observeAnswerForCache(job, authID)
-			job.req.finish(authID, seq, "passed.not_marked", "")
+			job.req.finish(authID, seq, heartbeatend.PassedNotMarked, "")
 			return
 		case edgeheartbeat.RowUnreadable:
 			h.observeAnswerForCache(job, authID)
-			job.req.finish(authID, seq, "passed.row_unreadable", "")
+			job.req.finish(authID, seq, heartbeatend.PassedRowUnreadable, "")
 			return
 		}
 	}
 
+	now := h.clock()
 	var snap *routingsnapshot.Snapshot
-	if job.snapshot.freshAt(h.clock()) {
+	if job.snapshot.freshAt(now) {
 		snap = job.snapshot.snapshot
 	}
 	if found && snap == nil {
 		h.observeAnswerForCache(job, authID)
-		job.req.finish(authID, seq, "passed.no_snapshot", "")
+		job.req.finish(authID, seq, heartbeatend.PassedNoSnapshot, "")
 		return
 	}
 
@@ -441,11 +497,26 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	verdict, passCause := edgeheartbeat.EvaluatePreOwner(parsed, row, found, bootCheck, env)
 	if passCause != edgeheartbeat.PassNone {
 		h.observeAnswerForCache(job, authID)
-		job.req.finish(authID, seq, "passed."+string(passCause), "")
+		job.req.finish(authID, seq, heartbeatend.Passed(passCause), "")
 		return
 	}
 
-	h.compareVerdict(job, parsed, found, rawRow, bootCheck, env, snap != nil, verdict, true)
+	// Track whether an answering edge would have passed this held-back request
+	// on instead of answering it, so agreeing comparisons do not inflate
+	// held_back.same toward the rollout reference threshold.
+	heldBackWouldPass := false
+	if job.req.heldBack {
+		checkNow := h.clock()
+		if (job.hasBoot && seen.Verdict == Invalid && seen.Kid != "" && !seen.Found) ||
+			!job.policy.freshAt(now) ||
+			(!verdict.Accepted && job.preRowFromCache && verdict.NeedsOpenRow) ||
+			job.edge == nil || row == nil ||
+			!job.edge.mayAnswerHeartbeat(checkNow, row.WorkspaceID, env.HeartbeatEnabled, env.TypedRecords) {
+			heldBackWouldPass = true
+		}
+	}
+
+	h.compareVerdict(job, parsed, found, rawRow, bootCheck, env, snap != nil, verdict, true, heldBackWouldPass)
 }
 
 func (h *heartbeats) waitAnswer(job *heartbeatJob) heartbeatAnswer {
@@ -532,6 +603,7 @@ func (h *heartbeats) compareVerdict(
 	hasSnap bool,
 	verdict edgeheartbeat.Verdict,
 	hasRow bool,
+	heldBackWouldPass bool,
 ) {
 	authID := parsed.AuthorizationID
 	var seq int64
@@ -542,13 +614,13 @@ func (h *heartbeats) compareVerdict(
 	a := h.waitAnswer(job)
 	if a.missing || !a.complete {
 		h.cache.forget(authID)
-		job.req.finish(authID, seq, "unanswered", "")
+		job.req.finish(authID, seq, heartbeatend.Unanswered, "")
 		return
 	}
 	pyBody, ok := decodeResponseBody(a.encoding, a.body, maxHeartbeatResponse)
 	if !ok {
 		h.cache.forget(authID)
-		job.req.finish(authID, seq, "unanswered", "")
+		job.req.finish(authID, seq, heartbeatend.Unanswered, "")
 		return
 	}
 	py := parsePythonHeartbeatAnswer(a.status, a.refusalBy, pyBody)
@@ -560,26 +632,30 @@ func (h *heartbeats) compareVerdict(
 	// responses are counted apart, never compared against the edge's pre-owner verdict.
 	switch py.kind {
 	case pyHBOwnerRefusal:
-		job.req.finish(authID, seq, "owner_refused", "")
+		job.req.finish(authID, seq, heartbeatend.OwnerRefused, "")
 		return
 	case pyHBOwnerRetry:
-		job.req.finish(authID, seq, "owner_retry", "")
+		job.req.finish(authID, seq, heartbeatend.OwnerRetry, "")
 		return
 	case pyHBRetry:
-		job.req.finish(authID, seq, "retry", "")
+		job.req.finish(authID, seq, heartbeatend.Retry, "")
 		return
 	case pyHBUnanswered:
-		job.req.finish(authID, seq, "unanswered", "")
+		job.req.finish(authID, seq, heartbeatend.Unanswered, "")
 		return
 	case pyHBMalformed:
 		h.logDiff(authID, seq, hbDiffAnswerBody, verdict, py, job.traceID, false)
-		job.req.finish(authID, seq, "differs", hbDiffAnswerBody)
+		job.req.finish(authID, seq, heartbeatend.Differs, hbDiffAnswerBody)
 		return
 	}
 
 	diffClass := compareVerdictWithPython(verdict, py)
 	if diffClass == "" {
-		job.req.finish(authID, seq, "same", "")
+		if heldBackWouldPass {
+			job.req.finish(authID, seq, heartbeatend.SameWouldPass, "")
+			return
+		}
+		job.req.finish(authID, seq, heartbeatend.Same, "")
 		return
 	}
 
@@ -624,7 +700,7 @@ func (h *heartbeats) compareVerdict(
 			if canEval {
 				newVerdict, newPass := edgeheartbeat.EvaluatePreOwner(parsed, freshRow, freshFound, bootCheck, env)
 				if newPass == edgeheartbeat.PassNone && compareVerdictWithPython(newVerdict, py) == "" {
-					job.req.finish(authID, seq, "row_changed", "")
+					job.req.finish(authID, seq, heartbeatend.RowChanged, "")
 					return
 				}
 			}
@@ -633,9 +709,9 @@ func (h *heartbeats) compareVerdict(
 
 	h.logDiff(authID, seq, diffClass, verdict, py, job.traceID, rereadFailed)
 	if rereadPanicked {
-		job.req.finishWithReason(authID, seq, "differs", diffClass, "panic")
+		job.req.finishWithReason(authID, seq, heartbeatend.Differs, diffClass, "panic")
 	} else {
-		job.req.finish(authID, seq, "differs", diffClass)
+		job.req.finish(authID, seq, heartbeatend.Differs, diffClass)
 	}
 }
 
@@ -692,6 +768,31 @@ func (h *heartbeats) logDiff(
 	if rereadFailed {
 		line += " reread=failed"
 	}
+	h.writeDiffLine(line)
+}
+
+func (h *heartbeats) logOwnerDiff(
+	authID string, seq int64, verdict edgeheartbeat.Verdict, ans frontdoor.HeartbeatAnswer, traceID string,
+) {
+	if traceID == "" {
+		traceID = "-"
+	}
+	ownerStatus := cleanReasonToken(string(ans.Status))
+	if ownerStatus == "" {
+		ownerStatus = "unknown"
+	}
+	ownerBefore := "unsaid"
+	ownerRule := "-"
+	if ans.Hold != nil {
+		ownerBefore = strconv.FormatInt(ans.Hold.Before, 10)
+		if ans.Hold.Rule != "" {
+			ownerRule = cleanReasonToken(ans.Hold.Rule)
+		}
+	}
+	line := fmt.Sprintf(
+		"fastpath.heartbeat_differs authorization_id=%s seq=%d what=%s edge_status=%d edge_reason=accepted python_status=0 python_reason=owner.%s trace=%s owner_before=%s owner_rule=%s",
+		authID, seq, hbDiffOwnerAnswer, verdict.Status, ownerStatus, traceID, ownerBefore, ownerRule,
+	)
 	h.writeDiffLine(line)
 }
 

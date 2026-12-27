@@ -238,16 +238,22 @@ func (s *Snapshot) Evaluate(req Request) Result {
 	if prompt < 0 {
 		return pass("negative estimated_input_tokens")
 	}
+	var limit *int64
 	for _, v := range []*int64{req.MaxTokens, req.MaxCompletionTokens, req.MaxOutputTokens} {
-		if v != nil && *v < 1 {
+		if v == nil {
+			continue
+		}
+		if *v < 1 {
 			return pass("a max_* token count below 1")
 		}
+		if limit != nil && *limit != *v {
+			return pass("conflicting output token limits")
+		}
+		limit = v
 	}
 	outputTokens := int64(512)
-	for _, v := range []*int64{req.MaxOutputTokens, req.MaxCompletionTokens, req.MaxTokens} {
-		if v != nil {
-			outputTokens = *v
-		}
+	if limit != nil {
+		outputTokens = *limit
 	}
 	completionTokens := int64(0)
 	for _, v := range []*int64{req.MaxCompletionTokens, req.MaxTokens} {

@@ -232,6 +232,7 @@ def _handle_stripe_event(
                         "trial_credit_granted_microdollars": 0,
                     }
                 }
+            _require_usd_credit(obj)
             amount_microdollars = _checkout_credit_amount_microdollars(
                 metadata=metadata,
                 amount_total_cents=amount_total,
@@ -257,7 +258,7 @@ def _handle_stripe_event(
                 payment_amount_microdollars=(
                     amount_total * MICRODOLLARS_PER_CENT
                 ),
-                currency=str(obj.get("currency") or "usd"),
+                currency="usd",
                 lifetime_topup_user_id=_lifetime_topup_user_id(workspace_id, metadata),
             )
             if credited:
@@ -397,6 +398,7 @@ def _handle_stripe_event(
             and isinstance(workspace_id, str)
             and isinstance(amount_microdollars_raw, str)
         ):
+            _require_usd_credit(obj)
             amount_microdollars = _auto_refill_credit_amount_microdollars(
                 metadata=metadata,
                 payment_intent_amount_cents=obj.get("amount"),
@@ -417,7 +419,7 @@ def _handle_stripe_event(
                     int(obj.get("amount") or amount_microdollars // MICRODOLLARS_PER_CENT)
                     * MICRODOLLARS_PER_CENT
                 ),
-                currency=str(obj.get("currency") or "usd"),
+                currency="usd",
                 lifetime_topup_user_id=_lifetime_topup_user_id(workspace_id, metadata),
             )
             if credited:
@@ -787,6 +789,11 @@ def _checkout_credit_event_id(
     if isinstance(payment_id, str) and payment_id:
         return f"stripe_checkout:{payment_id}"
     return event_id
+
+
+def _require_usd_credit(obj: dict[str, Any]) -> None:
+    if obj.get("currency") != "usd":
+        raise api_error(400, "Stripe credit requires USD", ErrorType.BAD_REQUEST)
 
 
 def _checkout_credit_amount_microdollars(

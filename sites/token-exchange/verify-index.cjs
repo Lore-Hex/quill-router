@@ -50,9 +50,9 @@ async function indexMime(context) {
       const grades = page.locator('[data-ti-chart="grades"]');
       await grades.getByRole('button', {name: 'Linear', exact: true}).click();
       assert.ok((await grades.locator('svg').getAttribute('aria-label')).startsWith('Linear'));
-      const frontier = grades.getByRole('button', {name: 'Frontier', exact: true});
-      await frontier.click();
-      assert.equal(await frontier.getAttribute('aria-pressed'), 'false');
+      const sota = grades.getByRole('button', {name: 'SOTA', exact: true});
+      await sota.click();
+      assert.equal(await sota.getAttribute('aria-pressed'), 'false');
       assert.ok(await page.locator('.index-actions .btn').evaluateAll(els => els.every(el => el.scrollWidth <= el.clientWidth)), 'supplier CTA clipped');
       await page.evaluate(() => window.scrollTo(0, 0));
       await page.screenshot({path: `${output}/nyte-index-${width}.png`, fullPage: true});

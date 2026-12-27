@@ -28,23 +28,32 @@ locals {
   fastpath_alert_channels = [
     data.google_monitoring_notification_channel.fastpath_oncall.name,
   ]
-  # The subscriptions held to the ten-minute lag. The auditor's has its own
-  # policies below: a member wedged on it holds its leases' keys shut.
+  # Each region's auditor subscription, which has policies of its own below: a
+  # member wedged on it holds its leases' keys shut.
+  fastpath_auditor_subscriptions = [
+    google_pubsub_subscription.fastpath_auditor.name,
+    google_pubsub_subscription.fastpath_second["auditor"].name,
+  ]
+  # The subscriptions held to the ten-minute lag: every other one.
   fastpath_lag_subscriptions = concat(
     [
       google_pubsub_subscription.fastpath_stager.name,
+      google_pubsub_subscription.fastpath_second["stager"].name,
     ],
     [for subscription in google_pubsub_subscription.fastpath_archive : subscription.name],
+    [for subscription in google_pubsub_subscription.fastpath_second_archive : subscription.name],
   )
-  # The two subscriptions that hold a confirmed settle's published record until
-  # the stager stages it or the archive writes it (and, once Stage A's marked
-  # settles run, the full record the auditor writes generation records and key
-  # usage from; docs/design/fast-admission-terminals.md section 4.3): the
+  # The two of each region that hold a confirmed settle's published record until
+  # the stager stages it or the archive writes it, which is the full record that
+  # the auditor writes a marked settle's generation record and key usage from
+  # (docs/design/fast-admission-terminals.md section 4.3): the
   # stager's and the records archive's, not the settle log's archive or the
   # auditor's.
   fastpath_record_lag_subscriptions = [
     google_pubsub_subscription.fastpath_stager.name,
     google_pubsub_subscription.fastpath_archive["records"].name,
+    google_pubsub_subscription.fastpath_second["stager"].name,
+    google_pubsub_subscription.fastpath_second_archive["records"].name,
   ]
   # Every kind of fastpath/internal/auditor/alerts.go, the fleet audit's
   # (the Kind constants of fastpath/internal/auditor/fleet.go), the edge's
@@ -60,6 +69,7 @@ locals {
     "unreadable_record",
     "unappliable_record",
     "record_of_no_lease",
+    "record_of_other_region",
     "unknown_record_kind",
     "full_record_of_no_authorization",
     "full_record_of_no_lease",
@@ -176,7 +186,7 @@ resource "google_monitoring_alert_policy" "fastpath_subscription_lag" {
   }
 
   documentation {
-    content   = "A fast path subscription is behind: the incident's resource names it (stager, settle-log-archive or records-archive). What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "A fast path subscription is behind: the incident's resource names it (stager, settle-log-archive or records-archive, or us-east4's, which end in the region). What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 
@@ -191,15 +201,15 @@ resource "google_monitoring_alert_policy" "fastpath_record_lag_one_hour" {
   enabled      = true
 
   # docs/design/fast-admission-terminals.md section 4.3: the first of the two
-  # pages watching stager and records-archive (31-day retention). Today the
-  # router writes production generation records and key usage itself in
-  # typed_finalize_leased_result; stager stages full records for unretired
+  # pages watching stager and records-archive (31-day retention). The auditor
+  # writes a marked settle's production generation record and key usage from the
+  # staged full record; of a settle that has no mark the router writes both
+  # itself (typed_finalize_leased_result). stager stages full records for unretired
   # leases so pending packs with settle or reap winners can write the
   # tr_lease_record generation and activity stand-ins (outcome messages and
   # retired leases need no staging, and refunds and releases need no staged
   # body), while records-archive copies every topic message to Cloud Storage.
-  # Once Stage A's marked settles run, the auditor will write their production
-  # generation record and key usage from the staged full record. On a stalled
+  # On a stalled
   # subscription whose oldest message ages steadily with continuous telemetry,
   # the ten-minute policy fires about fifty minutes earlier, though a backlog
   # can sit above ten minutes for hours before reaching one hour (and a gap in
@@ -306,13 +316,12 @@ resource "google_monitoring_alert_policy" "fastpath_record_lag_seven_days" {
   # dropping a message from stager sticks a pack only when it is a full record
   # matching an active settle or reap winner (blocking its tr_lease_record
   # generation and activity stand-in writes in fastpath/internal/store/records.go,
-  # outcome publishes and lease retirement, while today the router still writes
-  # production generation records and key usage in
-  # typed_finalize_leased_result); dropping a message from records-archive
-  # alone loses only its archived Avro copy without sticking packs. Once Stage
-  # A's marked settles run, a confirmed marked settle's production generation
-  # record and key usage are lost only if both stager and records-archive lose
-  # its winning full record. Once a sample at or below 604,800 s arrives, Cloud
+  # outcome publishes and lease retirement, and, of a marked settle, its
+  # production generation record and key usage); dropping a message from
+  # records-archive alone loses only its archived Avro copy without sticking
+  # packs. A confirmed marked settle's production generation record and key
+  # usage are lost only if both stager and records-archive lose its winning full
+  # record. Once a sample at or below 604,800 s arrives, Cloud
   # Monitoring closes the incident.
   alert_strategy {
     auto_close = "604800s"
@@ -345,7 +354,7 @@ resource "google_monitoring_alert_policy" "fastpath_auditor_lag" {
       filter = join(" AND ", [
         "resource.type = \"pubsub_subscription\"",
         "metric.type = \"pubsub.googleapis.com/subscription/oldest_unacked_message_age\"",
-        "resource.labels.subscription_id = \"${google_pubsub_subscription.fastpath_auditor.name}\"",
+        "resource.labels.subscription_id = one_of(${join(", ", [for name in local.fastpath_auditor_subscriptions : "\"${name}\""])})",
       ])
       comparison      = "COMPARISON_GT"
       threshold_value = 120
@@ -380,8 +389,9 @@ resource "google_monitoring_alert_policy" "fastpath_auditor_no_acks" {
   combiner     = "OR"
   severity     = "ERROR"
 
-  # Messages waiting on the auditor subscription the whole of five minutes
-  # while not one was acknowledged: the subscription has stopped, not slowed.
+  # Messages waiting at every reading of the last five minutes and not one
+  # acknowledged: the subscription has stopped, not slowed. After a gap in the
+  # metric one reading is enough, so a page can come early.
   # The ack count can be absent rather than zero when nothing is acked, so
   # the query keeps the waiting series unless a nonzero ack rate matches
   # it, which a threshold condition cannot say. It is a policy of its own,
@@ -390,9 +400,9 @@ resource "google_monitoring_alert_policy" "fastpath_auditor_no_acks" {
     display_name = "The auditor subscription has messages waiting and no acks for five minutes"
     condition_prometheus_query_language {
       query               = <<-EOT
-        min_over_time(pubsub_googleapis_com:subscription_num_undelivered_messages{monitored_resource="pubsub_subscription",subscription_id="${google_pubsub_subscription.fastpath_auditor.name}"}[5m]) > 0
+        min_over_time(pubsub_googleapis_com:subscription_num_undelivered_messages{monitored_resource="pubsub_subscription",subscription_id=~"${join("|", local.fastpath_auditor_subscriptions)}"}[5m]) > 0
         unless on (subscription_id)
-        sum by (subscription_id) (rate(pubsub_googleapis_com:subscription_ack_message_count{monitored_resource="pubsub_subscription",subscription_id="${google_pubsub_subscription.fastpath_auditor.name}"}[5m])) > 0
+        sum by (subscription_id) (rate(pubsub_googleapis_com:subscription_ack_message_count{monitored_resource="pubsub_subscription",subscription_id=~"${join("|", local.fastpath_auditor_subscriptions)}"}[5m])) > 0
       EOT
       evaluation_interval = "60s"
     }
@@ -403,7 +413,7 @@ resource "google_monitoring_alert_policy" "fastpath_auditor_no_acks" {
   }
 
   documentation {
-    content   = "The fast path auditor has acknowledged nothing for five minutes while messages wait on its subscription. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "The fast path auditor has acknowledged nothing for five minutes while messages wait on its subscription. After a gap in the metric one reading is enough, so look at the subscription's oldest message first. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 
@@ -552,6 +562,211 @@ resource "google_monitoring_alert_policy" "fastpath_record_compare_absent" {
 
   documentation {
     content   = "No fast path node has written the record comparer's line (`fastpath record compare: window_start=...`) for 45 minutes, so settles are not being compared. After an hour, or sooner if the comparer was behind, windows are missed. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}
+
+# The edge's settle comparison difference line (settle_compare.go logDiff,
+# written by service.go through writeError at journald err priority <3> as
+# plain text). Step 10's shadow comparison and step 11's reference hundredth
+# must have zero differences (docs/design/fast-admission-terminals.md section
+# 8.1, "The reference after a cut-over"). The line begins with the event's
+# name, so the pattern is held to the start: another line can carry the name in
+# an id that it was given. The space after it keeps longer names out.
+locals {
+  fastpath_settle_differs_filter = join(" AND ", [
+    "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
+    "labels.unit=\"fastpath.service\"",
+    "jsonPayload.MESSAGE=~\"^fastpath[.]settle_differs \"",
+    "severity>=ERROR",
+  ])
+}
+
+resource "google_logging_metric" "fastpath_settle_differs" {
+  project     = local.gcp_project_id
+  name        = "fastpath_settle_differs"
+  description = "A fast path node wrote a fastpath.settle_differs line (docs/design/fast-admission-terminals.md section 8.1)."
+  filter      = local.fastpath_settle_differs_filter
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "fastpath_settle_differs" {
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: settle_differs"
+  combiner     = "OR"
+  severity     = "ERROR"
+
+  conditions {
+    display_name = "A fast path node wrote a fastpath.settle_differs line"
+    condition_matched_log {
+      filter = local.fastpath_settle_differs_filter
+    }
+  }
+
+  # As the other log-matched policies: one notification per five minutes, the
+  # incident closing on its own half an hour after the last line.
+  alert_strategy {
+    notification_rate_limit {
+      period = "300s"
+    }
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "A fast path node wrote a `fastpath.settle_differs` line; the line names the authorization, what differed and Python's status. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}
+
+# The edge's heartbeat comparison difference line (heartbeat_compare.go logDiff
+# and logOwnerDiff), written and matched as the settle's above. Step 13's
+# comparison and step 14's reference hundredth must have none. A heartbeat's
+# line waits in a queue that a node drops when it is full or its shutdown runs
+# out of time, and the counts keep the difference: so a minute with "differs"
+# among its ends, or with any entry in its diffs (including an owner verdict
+# that is not as the rules have it), is matched too.
+locals {
+  fastpath_heartbeat_differs_filter = join(" AND ", [
+    "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
+    "labels.unit=\"fastpath.service\"",
+    "((severity>=ERROR AND jsonPayload.MESSAGE=~\"^fastpath[.]heartbeat_differs \") OR jsonPayload.MESSAGE=~\"^([0-9/]+ [0-9:.]+ )?fastpath edge heartbeats: .*( ends=[{][^}]*\\\"differs\\\":[1-9]| diffs=[{][^}]*:[1-9])\")",
+  ])
+}
+
+resource "google_logging_metric" "fastpath_heartbeat_differs" {
+  project     = local.gcp_project_id
+  name        = "fastpath_heartbeat_differs"
+  description = "A fast path node wrote a fastpath.heartbeat_differs line, or a minute's counts with a difference (docs/design/fast-admission-terminals.md section 8.1)."
+  filter      = local.fastpath_heartbeat_differs_filter
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "fastpath_heartbeat_differs" {
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: heartbeat_differs"
+  combiner     = "OR"
+  severity     = "ERROR"
+
+  conditions {
+    display_name = "A fast path node wrote a fastpath.heartbeat_differs line or counted one"
+    condition_matched_log {
+      filter = local.fastpath_heartbeat_differs_filter
+    }
+  }
+
+  alert_strategy {
+    notification_rate_limit {
+      period = "300s"
+    }
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "A fast path node wrote a `fastpath.heartbeat_differs` line, or counted a difference in its minute's counts. The line names the authorization, what differed and the edge's answer beside Python's, or beside the front door's. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}
+
+# That the two comparisons go on. A node writes the period's counts once a
+# minute (settle.go flush, heartbeat.go snapshot), with "same" or "differs"
+# among the ends of a minute in which it compared one; the logger puts the date
+# and the time before the line's words. A comparison that has stopped has no
+# difference either, so the two policies above say nothing of it: this one says
+# that for about twelve hours no such minute of any node reached Monitoring.
+# Twelve, as traffic can be quiet for two or three, and once the edge answers a
+# route for every workspace only the hundredth it holds back is still compared.
+# Each is on while its route sends everything through the edge: the weight
+# (fastpath_edge_backend.tf) is 100, and the balancer has the route at all
+# (control_terminal_backend.tf). At a smaller weight whole hours can pass with
+# nothing to compare, and the step's own hourly reads stand in for it. A route
+# that is taken out for good keeps its entry, with on = false: the apply does
+# not delete a policy.
+locals {
+  fastpath_compared = {
+    settle    = { line = "settles", on = local.terminal_c1_route_enabled && local.fastpath_edge_settle_weight == 100 }
+    heartbeat = { line = "heartbeats", on = local.terminal_c1_route_enabled && local.fastpath_edge_heartbeat_weight == 100 }
+  }
+}
+
+resource "google_logging_metric" "fastpath_compared" {
+  for_each    = local.fastpath_compared
+  project     = local.gcp_project_id
+  name        = "fastpath_${each.key}_compared"
+  description = "A minute in which a fast path node compared a ${each.key} with Python's (docs/design/fast-admission-terminals.md section 8.1)."
+  filter = join(" AND ", [
+    "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
+    "labels.unit=\"fastpath.service\"",
+    "jsonPayload.MESSAGE=~\"^([0-9/]+ [0-9:.]+ )?fastpath edge ${each.value.line}: .* ends=[{][^}]*\\\"(same|differs)\\\":[1-9]\"",
+  ])
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "fastpath_compared_absent" {
+  for_each     = local.fastpath_compared
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: no ${each.key} compared"
+  combiner     = "OR"
+  severity     = "ERROR"
+  enabled      = each.value.on
+
+  conditions {
+    display_name = "No point of a compared ${each.key} for about twelve hours"
+    condition_absent {
+      filter = join(" AND ", [
+        "resource.type = \"gce_instance\"",
+        "metric.type = \"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\"",
+        # The nodes that the balancer sends to, told by their zones. Another
+        # region's node compares some of a test program's requests, which could
+        # keep this quiet when these had stopped. With a second region among them
+        # one() fails the plan: how the policies follow the traffic then is not
+        # decided (docs/design/fast-admission-regions.md, section 9).
+        "resource.labels.zone = starts_with(\"${one(local.fastpath_edge_regions)}-\")",
+      ])
+      # With the ten minutes that a point stays in the window below: twelve hours.
+      duration = "42600s"
+
+      aggregations {
+        alignment_period     = "600s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  # The longest that Monitoring takes. It closes an incident once the policy has
+  # had no data for this long, and here no data is the fault itself: a short time
+  # would say "resolved" while still nothing is compared. A compared one closes it.
+  alert_strategy {
+    auto_close = "604800s"
+  }
+
+  documentation {
+    content   = "For about twelve hours Monitoring has had no point of a ${each.key} that a fast path node compared with Python's, so a wrong one may raise no alert. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 

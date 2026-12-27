@@ -8,6 +8,7 @@ import io as streams
 import json
 import os
 import time
+import traceback
 from itertools import chain, islice
 from urllib.parse import quote
 
@@ -19,15 +20,21 @@ from scripts.axiom_growth import checkpoint_index, gateway_attempts, writer_witn
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth import source_windows as windows
 
-MAX_EVENTS = 300_000
-MAX_DAILY = 100_000
+# The limits of the saved state go together, and with the memory and the time of the
+# jobs that read it: docs/marketing/axiom-growth-refresh.md, "Growth capacity", names
+# them all and has the runs at them.
+MAX_EVENTS = 500_000
+MAX_DAILY = 150_000
+LEASE = dt.timedelta(minutes=10)  # Longer than the job's own limit: a run that was stopped holds it to its end.
 MAX_GATEWAY_WINDOWS = 12
 MAX_GATEWAY_PAGES = 20
 GATEWAY_SECONDS = 60
 INGEST_BATCH = 500
 INGEST_BYTES = 1024 * 1024
-MAX_STATE_BYTES = 180_000_000
-MAX_COMPRESSED_BYTES = 40_000_000
+MAX_STATE_BYTES = 300_000_000
+# 300 MB of JSON is 89 MB at the 3.4 to 1 measured on 2026-12-24, and 128 MB when
+# nearly every visitor is another one.
+MAX_COMPRESSED_BYTES = 130_000_000
 
 # build_journeys recomputes these from the retained source facts on every load.
 _DERIVED_DAILY = frozenset(('account_fingerprint', 'anonymous_fingerprint', 'identity_link_status',
@@ -560,7 +567,9 @@ class Sources:
         if name == 'state.json.gz':
             events, daily = len(value['events']), len(value['daily'])
             utilization = max(raw_size / MAX_STATE_BYTES, len(data) / MAX_COMPRESSED_BYTES,
-                              events / MAX_EVENTS, daily / MAX_DAILY)
+                              events / MAX_EVENTS, daily / MAX_DAILY,
+                              len(value.get('hashes', ())) / checkpoint_index.MAX_HASHES,
+                              len(value.get('gateway_milestones', ())) / gateway_attempts.MAX_MILESTONES)
             print(json.dumps({'event': 'growth.checkpoint_committed',
                               'severity': 'WARNING' if utilization >= 0.7 else 'INFO',
                               'observed_through': value['watermark'], 'state_bytes': raw_size,
@@ -572,6 +581,14 @@ class Sources:
         return version
 
 
+def failed_at(exc):
+    """Where it failed, as code positions. An error's text can hold row data; it is never logged."""
+    here = os.path.dirname(__file__)
+    ours = [(frame.f_code, line) for frame, line in traceback.walk_tb(exc.__traceback__)
+            if os.path.dirname(frame.f_code.co_filename) == here]
+    return [f'{os.path.basename(code.co_filename)}:{line} {code.co_name}' for code, line in ours[-3:]]
+
+
 def main():
     started = time.monotonic()
     io = Sources()
@@ -580,7 +597,7 @@ def main():
     if m.date(lock['until']) > now:
         print(json.dumps({'event': 'growth.sync_skipped', 'reason': 'lease_active'}))
         return
-    version = io.save('lock.json.gz', {'until': (now + dt.timedelta(minutes=10)).isoformat()}, version)
+    version = io.save('lock.json.gz', {'until': (now + LEASE).isoformat()}, version)
     try:
         state, generation = io.load('state.json.gz')
         reference = writer_witness.Reference(io)
@@ -604,6 +621,9 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as exc:
-        print(json.dumps({'severity': 'ERROR', 'event': 'growth.sync_failed',
-                          'error_type': type(exc).__name__}))
-        raise SystemExit(1) from None
+        try:
+            print(json.dumps({'severity': 'ERROR', 'event': 'growth.sync_failed',
+                              'error_type': type(exc).__name__, 'failed_at': failed_at(exc)}), flush=True)
+        finally:
+            # However the line above ends, no traceback shows the error's text.
+            raise SystemExit(1) from None

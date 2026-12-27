@@ -561,35 +561,6 @@ def test_decide_literal_wire_fixture(env, monkeypatch):
     assert canonical(wire_fixture()) + b'\n' == FIXTURE_PATH.read_bytes()
 
 
-def test_shadow_contract_remains_two_routes():
-    from tests import test_async_settle_shadow as shadow
-    from tests.test_async_settle_shadow_cohort_runtime import mapped
-    from trusted_router.async_settle_shadow_binding import ShadowClaims
-    from trusted_router.async_settle_shadow_wire import Rejection, parse_header
-
-    # Existing signed bytes and their canonical terminal still round-trip.
-    parsed = parse_header(shadow.wire())
-    assert billing.canonical_bytes(parsed.terminal) == canonical(shadow.FIXTURE['terminal'])
-    assert shadow.signer().sign(shadow.verify_binding(
-        shadow.FIXTURE['billing_shadow_binding'], [shadow.signer().trusted], NOW).model_dump(), NOW
-    ) == shadow.FIXTURE['billing_shadow_binding']
-    claims = shadow.verify_binding(shadow.FIXTURE['billing_shadow_binding'], [shadow.signer().trusted], NOW)
-    with pytest.raises(ValueError):
-        ShadowClaims.model_validate({**claims.model_dump(), 'route_type': 'decide'})
-    for amount, reason in [(1, 'json_shape'), (True, 'integer')]:
-        value = copy.deepcopy(shadow.FIXTURE)
-        value['terminal'].update(route_type='decide', charge_micro=amount)
-        with pytest.raises(Rejection, match=reason):
-            parse_header(shadow.wire(value))
-    for stream in (False, True):
-        original = mapped(route_type='embeddings', stream=stream)
-        actual = mapped(route_type='decide', stream=stream)
-        assert original.facts is not None and actual.facts is not None
-        expected = {**original.facts.object(), 'route': 'decide'}
-        assert actual == replace(original, facts=type(original.facts).from_object(expected))
-        assert actual.reason == 'unsupported_route'
-
-
 def test_snapshot_projection_obeys_decide_setting():
     snapshot = billing.BillingSnapshot.model_validate(decide_case()['snapshot'])
     for enabled in (False, True):

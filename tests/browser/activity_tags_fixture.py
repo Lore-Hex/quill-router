@@ -69,7 +69,7 @@ def _session(app: Any, email: str) -> tuple[TestClient, str]:
 def _answers(client: TestClient, path: str, bodies: list[dict[str, Any]]) -> dict[str, Any]:
     answers: dict[str, Any] = {}
     for body in bodies:
-        response = client.post(path, json=body)
+        response = client.post(path, headers={"Origin": "http://testserver"}, json=body)
         assert response.status_code in {200, 400}, response.text
         answers[_key(body)] = {"status": response.status_code, "body": response.json()}
     return answers

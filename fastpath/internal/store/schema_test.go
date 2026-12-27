@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
+	"github.com/Lore-Hex/quill-router/fastpath/schema"
 )
 
 // TestSchemaIsAsWritten: the emulator holds fastpath.sql's tables, with their
@@ -323,5 +325,118 @@ func TestTheEmulatorRunsTheStatementsTheStoreUses(t *testing.T) {
 	}
 	if strings.Join(order, " ") != "r-a r-b" {
 		t.Errorf("the drain rows read %v", order)
+	}
+}
+
+// TestGrantedAtDefaultAndMigration verifies that Store.Grant populates
+// granted_at via its column default within Spanner's clock window, that
+// GrantedAt returns ErrNoLease when the row is absent, and that applying the
+// two granted_at schema statements to an existing table leaves pre-existing rows
+// with NULL while filling rows granted afterward.
+func TestGrantedAtDefaultAndMigration(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	ws := seedWorkspace(t, 100)
+
+	if _, _, err := s.GrantedAt(ctx, LeaseRef{Workspace: ws, LeaseID: "missing"}); !errors.Is(err, ErrNoLease) {
+		t.Fatalf("GrantedAt on missing lease: got %v, want ErrNoLease", err)
+	}
+
+	readNow := func(client *spanner.Client) time.Time {
+		t.Helper()
+		var now time.Time
+		if err := client.Single().Query(ctx, spanner.Statement{SQL: `SELECT CURRENT_TIMESTAMP()`}).
+			Do(func(r *spanner.Row) error { return r.Column(0, &now) }); err != nil {
+			t.Fatal(err)
+		}
+		return now
+	}
+
+	before := readNow(shared)
+	req := grantOf(ws, 40)
+	got, err := s.Grant(ctx, req)
+	if err != nil || got.Refused != "" {
+		t.Fatalf("Grant: %+v %v", got, err)
+	}
+	grantedAt, ok, err := s.GrantedAt(ctx, LeaseRef{Workspace: ws, LeaseID: req.LeaseID})
+	if err != nil {
+		t.Fatalf("GrantedAt: %v", err)
+	}
+	if !ok {
+		t.Fatal("granted_at is NULL on a lease granted with the column default")
+	}
+	if grantedAt.Before(before) || grantedAt.After(got.CommitTS) {
+		t.Fatalf("granted_at %v is outside [%v, %v]", grantedAt, before, got.CommitTS)
+	}
+
+	// Build a database without the two granted_at statements, grant a lease,
+	// apply the two statements, and confirm the older row keeps NULL.
+	all, err := schema.Statements()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var without, added []string
+	for _, stmt := range all {
+		if strings.Contains(stmt, "granted_at") {
+			added = append(added, stmt)
+		} else {
+			without = append(without, stmt)
+		}
+	}
+	if len(added) == 0 {
+		t.Fatal("fastpath.sql has no granted_at statements")
+	}
+	dbName := storetest.UniqueID("pregrant")[:20]
+	db, err := emulator.Database(ctx, dbName, without)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	oldStore, err := New(db, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldWS := storetest.UniqueID("ws")
+	if _, err := db.Apply(ctx, []*spanner.Mutation{
+		storetest.Enabled(oldWS),
+		storetest.Member("node-a", 1),
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id": oldWS, "shard": int64(0), "total_credits": int64(200), "trust_tier": int64(3),
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	preReq := grantOf(oldWS, 50)
+	if res, err := oldStore.Grant(ctx, preReq); err != nil || res.Refused != "" {
+		t.Fatalf("Grant before granted_at statements: %+v %v", res, err)
+	}
+	preRef := LeaseRef{Workspace: oldWS, LeaseID: preReq.LeaseID}
+	if _, err := oldStore.Load(ctx, preRef); err != nil {
+		t.Fatalf("Load before granted_at column exists: %v", err)
+	}
+	for _, stmt := range added {
+		if err := emulator.ApplySchema(ctx, dbName, []string{stmt}); err != nil {
+			t.Fatalf("ApplySchema(%q): %v", stmt, err)
+		}
+	}
+	preGrantedAt, preOK, err := oldStore.GrantedAt(ctx, preRef)
+	if err != nil {
+		t.Fatalf("GrantedAt on pre-existing row: %v", err)
+	}
+	if preOK {
+		t.Fatalf("pre-existing row gained granted_at %v, want NULL", preGrantedAt)
+	}
+	beforePost := readNow(db)
+	postReq := grantOf(oldWS, 50)
+	postRes, err := oldStore.Grant(ctx, postReq)
+	if err != nil || postRes.Refused != "" {
+		t.Fatalf("Grant after granted_at statements: %+v %v", postRes, err)
+	}
+	postGrantedAt, postOK, err := oldStore.GrantedAt(ctx, LeaseRef{Workspace: oldWS, LeaseID: postReq.LeaseID})
+	if err != nil || !postOK {
+		t.Fatalf("GrantedAt on post-migration row: %v %v %v", postGrantedAt, postOK, err)
+	}
+	if postGrantedAt.Before(beforePost) || postGrantedAt.After(postRes.CommitTS) {
+		t.Fatalf("post-migration granted_at %v is outside [%v, %v]", postGrantedAt, beforePost, postRes.CommitTS)
 	}
 }

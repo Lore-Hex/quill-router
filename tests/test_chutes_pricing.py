@@ -205,14 +205,44 @@ def test_bad_prices_do_not_poison_other_models(
     assert model_id in chutes._DISCOVERED_MANIFEST_ROWS
     chutes.write_provider_manifest(result)
     published = _manifest_rows(path)[model_id]
-    if field == "input_cache_read":
-        assert result.prices[model_id].tiers[0].prompt_cached_micro_per_m is None
-        assert "cached_input_token_price_per_m" not in published
-    else:
-        assert model_id not in result.prices
-        assert published["routable"] is False
-        assert published["routable_reason"] == "awaiting-price"
-        assert "input_token_price_per_m" not in published
+    # Chutes states all three for every model: without the cached one, cached
+    # tokens would cost as much as fresh input.
+    assert model_id not in result.prices
+    assert published["routable"] is False
+    assert published["routable_reason"] == "awaiting-price"
+    assert "input_token_price_per_m" not in published
+
+
+@pytest.mark.parametrize("bad_price", ["NaN", None])
+@pytest.mark.parametrize("taken_down", [{}, {"routable": False, "routable_reason": "delisted-upstream"}])
+def test_a_published_price_stays_until_a_full_new_one_is_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad_price: object, taken_down: dict[str, Any],
+) -> None:
+    path = _manifest(monkeypatch, tmp_path)
+    # Enough others that the mass-prune guard has nothing to do with it.
+    rows = [_row(f"FutureVendor/Model-{n}B-TEE") for n in range(20)]
+    _serve(monkeypatch, _catalog(*rows))
+    chutes.write_provider_manifest(chutes.fetch())
+    model_id = "futurevendor/model-7b"
+    manifest = json.loads(path.read_text())
+    next(row for row in manifest["models"] if row["id"] == model_id).update(taken_down)
+    path.write_text(json.dumps(manifest))
+    before = _manifest_rows(path)
+    rows[7]["pricing"] = {"prompt": "9", "completion": "9", "input_cache_read": bad_price}
+    rows[8]["pricing"]["prompt"] = "0.25"
+    _serve(monkeypatch, _catalog(*rows))
+    result = chutes.fetch()
+    assert result.price_holds.keys() == {model_id} and model_id in result.notes[-1]
+    chutes.write_provider_manifest(result)
+    after = _manifest_rows(path)
+    prices = [key for key in before[model_id] if "price" in key]
+    assert len(prices) == 3 and all(after[model_id][key] == before[model_id][key] for key in prices)
+    assert after[model_id].get("routable", True)
+    assert after["futurevendor/model-8b"]["input_token_price_per_m"] == 250_000
+    rows[7]["pricing"]["input_cache_read"] = "0.9"
+    _serve(monkeypatch, _catalog(*rows))
+    chutes.write_provider_manifest(chutes.fetch())
+    assert _manifest_rows(path)[model_id]["cached_input_token_price_per_m"] == 900_000
 
 
 def test_each_fetch_replaces_discovery_and_exact_upstream_state(
@@ -428,6 +458,7 @@ def test_operator_held_prices_cannot_reappear_in_the_shared_snapshot(
     assert set(_index_provider_prices({"chutes": result})) == {"z-ai/glm-5.2"}
 
 
+@pytest.mark.live_catalog
 def test_committed_chutes_snapshot_routes_match_their_manifest_model_and_price() -> None:
     rows = _manifest_rows(chutes.MANIFEST_PATH)
     snapshot_path = chutes.MANIFEST_PATH.parent.parent / "openrouter_snapshot.json"
@@ -455,6 +486,7 @@ def test_committed_chutes_snapshot_routes_match_their_manifest_model_and_price()
     assert not seen.intersection(chutes._OPERATOR_HOLD_REASONS)
 
 
+@pytest.mark.live_catalog
 def test_committed_chutes_catalog_excludes_holds_for_credits_and_byok() -> None:
     from tests import catalog_vehicles
 

@@ -3,7 +3,7 @@ terminal counts.
 
 Holds docs/runbooks/fastpath-deploy.md ("Marking heartbeats"),
 docs/runbooks/fastpath-alerts.md, and docs/runbooks/fastpath-terminal-counts.md
-to the prerequisites, sizes, gate commands, continuous coverage, latency checks,
+to the prerequisites, sizes, gate commands, latency checks,
 load generator verification, and unconditional rollback census required by
 docs/design/fast-admission-terminals.md (sections 4.1, 4.6, 5.2, 8, and 8.1).
 """
@@ -63,7 +63,7 @@ def test_marking_heartbeats_prerequisites_step_11_and_loadgen_check() -> None:
         "X-TR-Heartbeat-Refusal-By",
         "infra/fastpath_control_plane_alerts.tf",
         "fastpath.heartbeat_rules_differ",
-        "one of step 11's qualifying days",
+        "begun at the S of step 11's size of all or later",
         "never while step 11 is still off",
         "reservation's longest life",
         "section 4.6",
@@ -91,9 +91,9 @@ def test_marking_heartbeats_prerequisites_step_11_and_loadgen_check() -> None:
         assert f"trusted-router/{region}" in router_blocks[0]
 
 
-def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> None:
-    """Sizes cover one workspace, a tenth, and all with continuous 24-hour
-    coverage across transitions, section 4.6 latency checks, admission-hour
+def test_marking_heartbeats_sizes_and_gate_commands() -> None:
+    """Sizes are a tenth and then all, each a window of four hours or more, with
+    section 4.6 latency checks, admission-hour
     held-back counts, safe primary-key/indexed Spanner queries, pack and winner
     coverage columns, and --comparison binding on heartbeat-apart."""
     section = _section(DEPLOY_RUNBOOK.read_text(encoding="utf-8"), "Marking heartbeats")
@@ -103,26 +103,31 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
     flat_gate = " ".join(gate.split())
 
     for required in (
-        "one workspace by name",
+        "a tenth (`10`), and then all (`100`), with a half (`50`) between them when the tenth has too few",
+        "a tenth with a hundred verdicts or more in its day is read with `--size --tenth`",
+        "The next size is then a half, and not all, and is read without `--tenth`",
+        "No size is one workspace by name",
+        "four hours or more of the standing comparison (section 8.1 of the design)",
+        "no size begins before the window of the one before it is closed off",
+        "E is four hours or more after S and a day at most",
+        "One that has too few after a day gets a later S",
+        "A window with fewer gets a later E",
         "TR_FASTPATH_SETTLE_MARK_PERCENT=100",
         "fastpath_shares.held_back(authorization_id, 12)",
         "<word>@YYYY-MM-DDTHH",
         "at least 60 seconds after S",
         "HELD_BACK_CLOCK_SKEW_MS",
         "12:00",
-        "twelve hours",
-        "continuous 24-hour coverage",
-        "[E1, S2)",
-        "[D1, S3)",
-        "section 4.6",
-        "30 seconds",
-        "over_2m",
-        "untimed",
+        "each before the next one begins and that of all before step 14",
+        "the list at its end included",
+        "That list holds then too, for as long as a stream is second-marked",
         "1,000",
         "at least 10",
     ):
         assert required in flat_sizes, required
     assert "UTC hours at or after S" not in flat_sizes
+    assert not re.search(r"\b(?:first|second|next|24-hour) (?:day|coverage)\b|\bDay [12]\b", flat_sizes)
+    assert "day that counts" not in flat_gate and "the day or size" not in flat_gate
 
     for required in (
         "comparison_day.py --of heartbeat",
@@ -240,7 +245,7 @@ def test_marking_heartbeats_close_off_examples_match_comparison_windows() -> Non
 
 def test_marking_heartbeats_size_example_uses_size_specific_log_and_served_cutoffs() -> None:
     """The six-hour size example ending at 16:30 exports its own logs through
-    16:40 and served timestamps before 16:30 instead of reusing the full-day
+    16:42 and served timestamps before 16:30 instead of reusing the full-day
     export, because comparison_day.py takes each process's first complete
     post-end line."""
     import shlex
@@ -259,7 +264,7 @@ def test_marking_heartbeats_size_example_uses_size_specific_log_and_served_cutof
     ]
     assert len(size_rules_blocks) == 1, size_rules_blocks
     assert len(size_served_blocks) == 1, size_served_blocks
-    assert 'timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-28T16:40:00Z"' in size_rules_blocks[0]
+    assert 'timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-28T16:42:00Z"' in size_rules_blocks[0]
     assert 'timestamp>="2026-12-28T10:30:00Z" AND timestamp<"2026-12-28T16:30:00Z"' in size_served_blocks[0]
 
     size_comp_blocks = [

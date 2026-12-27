@@ -15,6 +15,7 @@ import yaml
 
 from scripts.deploy import release_train as train
 from scripts.deploy import superseded_deploy
+from tests.patience import HANG
 
 ROOT = Path(__file__).resolve().parents[1]
 A, B, C, D = (letter * 40 for letter in "abcd")
@@ -440,7 +441,7 @@ def test_history_reads_overlap_but_results_keep_listing_order(monkeypatch):
     api = Evidence()
     width = train.HISTORY_WORKERS
     assert width == 4
-    barrier = Barrier(width, timeout=5)
+    barrier = Barrier(width, timeout=HANG)
     later_read = Event()
     guard = Lock()
     active = peak = 0
@@ -458,7 +459,7 @@ def test_history_reads_overlap_but_results_keep_listing_order(monkeypatch):
         if run_id < 10 + width:
             barrier.wait()
         if run_id == 10:
-            assert later_read.wait(5)
+            assert later_read.wait(HANG)
         if run_id == 10 + width:
             # A slow first lookup must not hold up the fifth read.
             later_read.set()

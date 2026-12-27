@@ -82,6 +82,26 @@ _ENGY_FLASH_0731_TRANSITIONS = {
     _ENGY_FLASH_0731_ROUTE + " cached-input": ((9_000, 0), (18_000, 0)),
 }
 
+# Subquadratic's 50% off launch sale runs until 2026-12-27 23:59 PST
+# (2026-12-28 07:59 UTC), when all three routes double to list price.
+# Approve from launch day onward so an early switch on models.md or the
+# scheduled deadline switch both publish without being held at half cost.
+# https://docs.subq.ai/markdown/using-the-api/models.md
+_SUBQ_SALE_END_EFFECTIVE_ON = date(2026, 12, 25)
+_SUBQ_TRANSITIONS = {
+    **{
+        f"subquadratic/{native} [subquadratic:subquadratic:{native}]{suffix}": pair
+        for native in ("subq-savant-1.4", "subq-savant-1.5")
+        for suffix, pair in (
+            ("", ((50_000, 250_000), (100_000, 500_000))),
+            (" cached-input", ((5_000, 0), (10_000, 0))),
+        )
+    },
+    "subquadratic/subq-snap-1.3 [subquadratic:subquadratic:subq-snap-1.3]": (
+        (20_000, 0), (40_000, 0),
+    ),
+}
+
 
 def approved_dated_price_transition(
     route: str,
@@ -111,4 +131,7 @@ def approved_dated_price_transition(
     ) or (
         today >= _ENGY_FLASH_0731_EFFECTIVE_ON
         and (before, after) == _ENGY_FLASH_0731_TRANSITIONS.get(route)
+    ) or (
+        today >= _SUBQ_SALE_END_EFFECTIVE_ON
+        and (before, after) == _SUBQ_TRANSITIONS.get(route)
     )

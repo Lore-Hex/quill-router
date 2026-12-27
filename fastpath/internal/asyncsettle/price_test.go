@@ -348,7 +348,7 @@ func TestDeclaredReasonsCovered(t *testing.T) {
 		}
 		coveredByVectors[r] = true
 	}
-	for _, c := range loadSettleCases(t) {
+	for _, c := range loadCheckedInSettleCases(t) {
 		if c.Expect.Ask != nil {
 			coveredByVectors[ReasonNone] = true
 			continue

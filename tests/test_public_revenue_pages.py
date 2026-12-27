@@ -12,8 +12,9 @@ from pytest import MonkeyPatch
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from tests.lifecycle_clock import catalog_predates
-from trusted_router.catalog import endpoints_for_model
+from trusted_router.catalog import META_MODEL_IDS, MODELS, endpoints_for_model
 from trusted_router.catalog_data import Model
+from trusted_router.config import Settings
 from trusted_router.dashboard import PUBLIC_PAGES
 from trusted_router.homepage import public_catalog_claim
 from trusted_router.pricing import (
@@ -195,7 +196,8 @@ def test_signup_grant_amount_is_not_advertised(client: TestClient) -> None:
     ]:
         response = client.get(path)
         assert response.status_code == 200, f"{path} returned {response.status_code}"
-        rendered = response.text.lower()
+        # The homepage's skyline test puts model prices such as $0.10 in the page as data.
+        rendered = re.sub(r'<script id="skyline-data".*?</script>', "", response.text, flags=re.DOTALL).lower()
         # The grant amounts, not a listed model price such as $0.1055/1m.
         assert not re.search(r"\$0\.[13]0(?![0-9])", rendered), path
         assert "ten cents" not in rendered
@@ -464,7 +466,7 @@ def test_choose_app_static_asset_is_served(client: TestClient) -> None:
     assert 'id="providerCount"' in response.text
     assert "/static/fonts/pelikan.css?v=1" in response.text
     assert "/static/choose-app.css?v=9" in response.text
-    assert "/static/choose-app.js?v=19" in response.text
+    assert "/static/choose-app.js?v=21" in response.text
     assert '<h2 id="chartTitle">Intelligence, cost &amp; speed</h2>' in response.text
     assert "https://epoch.ai/eci" in response.text
     assert 'id="routeSearch"' in response.text
@@ -940,6 +942,33 @@ def test_polyphemus_publisher_does_not_invent_an_available_route(monkeypatch: Mo
     assert "no Credits provider route" in faq[f"Which providers serve {model.name}?"]
 
 
+@pytest.mark.parametrize("model_id", sorted(set(META_MODEL_IDS) & set(MODELS)))
+def test_an_alias_page_gives_one_price_everywhere(model_id: str) -> None:
+    """The answers and the search data said $0 and "no public price" beside the right range."""
+    from trusted_router import dashboard
+
+    model = MODELS[model_id]
+    shown = dashboard._model_view(model)
+    faq = dict(dashboard._model_faq_items(model, route_evidence=dashboard._model_route_evidence(model)))
+    cost = next(answer for question, answer in faq.items() if question.startswith("How much"))
+    offer = dashboard._model_service_node(Settings(), model, "https://example.test").get("offers")
+    lowest = str(shown["prompt_price"]).split("/1M")[0]
+    # The table of all models prefers the price it sorts by to the range.
+    in_table = [shown[f"{side}_price_sort"] for side in ("prompt", "completion")]
+    for price, side in zip(in_table, ("prompt", "completion"), strict=True):
+        text = str(shown[f"{side}_price"])
+        assert (price is None) is (not text.startswith("$")), side
+        assert price is None or text.split(" to ")[0] == dashboard._price(int(str(price))), side
+    if lowest.startswith("$"):
+        assert f"{shown['prompt_price']}" in cost
+        assert isinstance(offer, dict)
+        assert dashboard._price(round(float(offer["price"]) * 1_000_000)) == f"{lowest}/1M"
+    else:
+        # The panel or the free models of the day decide: a search result must not say $0.
+        assert offer is None
+        assert "$" not in cost
+
+
 def test_public_model_detail_uses_service_structured_data(client: TestClient) -> None:
     response = client.get("/models/moonshotai/kimi-k2.6")
 
@@ -1027,6 +1056,7 @@ def test_revenue_loop_docs_define_google_sheet_and_interview_rules() -> None:
     assert "opt_out" in sheet_csv
 
 
+@pytest.mark.live_catalog
 def test_media_catalog_prices_match_provider_and_model_pages(client: TestClient) -> None:
     from trusted_router.catalog import MODELS
     from trusted_router.model_kinds import media_price

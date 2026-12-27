@@ -1,0 +1,295 @@
+{
+  "provider": "near-ai",
+  "models": [
+    {
+      "display_name": "deepseek-ai/DeepSeek-V4-Flash",
+      "title": "deepseek-ai/DeepSeek-V4-Flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4-flash",
+      "upstream_id": "deepseek-ai/DeepSeek-V4-Flash",
+      "retirement_at": "2026-09-17T13:00:00Z",
+      "replacement_model_id": "z-ai/glm-5.3-flash",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "input_token_price_per_m": 170000,
+      "output_token_price_per_m": 350000,
+      "cached_input_token_price_per_m": 35000,
+      "routable": false,
+      "routable_reason": "retired-upstream",
+      "missing_since": "2026-09-17"
+    },
+    {
+      "display_name": "google/gemma-4-31B-it",
+      "title": "google/gemma-4-31B-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-31b-it",
+      "upstream_id": "google/gemma-4-31B-it",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "routable": false,
+      "routable_reason": "direct-endpoint-retired"
+    },
+    {
+      "display_name": "openai/gpt-oss-120b",
+      "title": "openai/gpt-oss-120b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-oss-120b",
+      "upstream_id": "openai/gpt-oss-120b",
+      "confidential_compute": true,
+      "context_length": 131072,
+      "routable": false,
+      "routable_reason": "direct-endpoint-retired"
+    },
+    {
+      "display_name": "Qwen/Qwen3-VL-30B-A3B-Instruct",
+      "title": "Qwen/Qwen3-VL-30B-A3B-Instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-vl-30b-a3b-instruct",
+      "upstream_id": "Qwen/Qwen3-VL-30B-A3B-Instruct",
+      "confidential_compute": true,
+      "context_length": 16384,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 550000,
+      "cached_input_token_price_per_m": 30000,
+      "routable": false,
+      "routable_reason": "attestation-tcb-out-of-date"
+    },
+    {
+      "display_name": "Qwen/Qwen3.5-122B-A10B",
+      "title": "Qwen/Qwen3.5-122B-A10B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.5-122b-a10b",
+      "upstream_id": "Qwen/Qwen3.5-122B-A10B",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "routable": false,
+      "routable_reason": "direct-endpoint-retired"
+    },
+    {
+      "display_name": "Qwen/Qwen3.6-27B-FP8",
+      "title": "Qwen/Qwen3.6-27B-FP8",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.6-27b",
+      "upstream_id": "Qwen/Qwen3.6-27B-FP8",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "routable": false,
+      "routable_reason": "direct-endpoint-retired"
+    },
+    {
+      "display_name": "Qwen/Qwen3.6-35B-A3B-FP8",
+      "title": "Qwen/Qwen3.6-35B-A3B-FP8",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.6-35b-a3b",
+      "upstream_id": "Qwen/Qwen3.6-35B-A3B-FP8",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "input_token_price_per_m": 170000,
+      "output_token_price_per_m": 1100000,
+      "cached_input_token_price_per_m": 56000,
+      "routable": false,
+      "routable_reason": "attestation-tcb-out-of-date"
+    },
+    {
+      "display_name": "Qwen/Qwen3.8-27B",
+      "title": "Qwen/Qwen3.8-27B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3.8-27b",
+      "upstream_id": "Qwen/Qwen3.8-27B",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 1350000,
+      "cached_input_token_price_per_m": 18000,
+      "routable": false,
+      "routable_reason": "attestation-tcb-out-of-date"
+    },
+    {
+      "display_name": "zai-org/GLM-5.1-FP8",
+      "title": "zai-org/GLM-5.1-FP8",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.1",
+      "upstream_id": "zai-org/GLM-5.1-FP8",
+      "confidential_compute": true,
+      "context_length": 202752,
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000,
+      "missing_since": "2026-09-11",
+      "routable": false,
+      "routable_reason": "retired-upstream"
+    },
+    {
+      "display_name": "z-ai/glm-5.2",
+      "title": "z-ai/glm-5.2",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.2",
+      "upstream_id": "z-ai/glm-5.2",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 300000,
+      "missing_since": "2026-09-11",
+      "routable": false,
+      "routable_reason": "retired-upstream"
+    },
+    {
+      "display_name": "z-ai/glm-5.3-flash",
+      "title": "z-ai/glm-5.3-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3-flash",
+      "upstream_id": "z-ai/glm-5.3-flash",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "input_token_price_per_m": 80000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 12000
+    },
+    {
+      "display_name": "Levanto Sage 2",
+      "title": "levanto/sage2",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "levanto/sage2",
+      "upstream_id": "levanto/sage2",
+      "context_length": 32768,
+      "confidential_compute": false,
+      "provider_output_price_per_m": 1000000,
+      "pricing_source": "https://cloud-api.near.ai/v1/model/levanto%2Fsage2",
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 0
+    }
+  ],
+  "source": "https://cloud-api.near.ai/v1/models",
+  "pricing_source": "https://cloud-api.near.ai/v1/models",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 12
+}

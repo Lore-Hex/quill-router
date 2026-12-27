@@ -31,14 +31,10 @@ _ANTHROPIC_MESSAGES_PARAM_FIELDS = (
 
 
 def resolve_max_output_tokens(body: Mapping[str, Any]) -> int | None:
-    # Honor all three documented output-limit spellings; precedence:
-    # max_tokens (legacy/explicit) > max_completion_tokens (modern OpenAI
-    # chat; gpt-5.x requires it) > max_output_tokens (Responses/Gemini).
-    for key in _OUTPUT_TOKEN_FIELDS:
-        value = body.get(key)
-        if value is not None:
-            return int(value)
-    return None
+    limits = {int(body[key]) for key in _OUTPUT_TOKEN_FIELDS if body.get(key) is not None}
+    if len(limits) > 1:
+        raise api_error(400, "output token limits must agree", "bad_request")
+    return next(iter(limits), None)
 
 
 def _resolve_route_max_output_tokens(body: Mapping[str, Any]) -> int | None:

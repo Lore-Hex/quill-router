@@ -364,3 +364,7 @@ body.auth {
 .auth-card .dev-link {
   word-break: break-all;
 }
+
+.claim-warning {
+  margin: 14px 0;
+}

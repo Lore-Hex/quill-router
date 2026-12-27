@@ -14,6 +14,7 @@ func TestEveryAlertHasAKindOfItsOwn(t *testing.T) {
 		"a record the auditor cannot read":                                                   "unreadable_record",
 		"a record the auditor cannot apply":                                                  "unappliable_record",
 		"a record of a lease the store does not have":                                        "record_of_no_lease",
+		"a record of a lease of another region":                                              "record_of_other_region",
 		"a gap in the lease's records stopped it":                                            "gap",
 		"an audit fault: the owner's checkpoint disagrees with its records":                  "audit_fault",
 		"a charge past the lease's allocation":                                               "fault_usage",
@@ -33,15 +34,16 @@ func TestEveryAlertHasAKindOfItsOwn(t *testing.T) {
 		"a settle's full record was ready past two minutes after terminal time":              "record_compare_late",
 		"a won settle was quarantined: the auditor did not write its rows, or not its usage": "settle_quarantined",
 	}
-	if len(want) != 21 {
-		t.Fatalf("expected 21 alert kinds, got %d", len(want))
+	if len(want) != 22 {
+		t.Fatalf("expected 22 alert kinds, got %d", len(want))
 	}
 	if got := AlertKinds(); !maps.Equal(got, want) {
 		t.Fatalf("the kinds are %v, want %v", got, want)
 	}
 	for message, kind := range map[string]string{AlertUnreadableRecord: "unreadable_record",
 		AlertUnappliableRecord: "unappliable_record", AlertNoSuchLease: "record_of_no_lease", AlertGap: "gap",
-		AlertAuditFault: "audit_fault", AlertFaultUsage: "fault_usage", AlertUnknownRecordKind: "unknown_record_kind",
+		AlertOtherRegion: "record_of_other_region",
+		AlertAuditFault:  "audit_fault", AlertFaultUsage: "fault_usage", AlertUnknownRecordKind: "unknown_record_kind",
 		AlertNoLeaseAuth: "full_record_of_no_authorization", AlertFullRecordNoLease: "full_record_of_no_lease",
 		AlertUnreadableWork: "unreadable_pending_work", AlertNoBootBinding: "no_boot_binding",
 		AlertDrainOverdue: "drain_overdue", AlertPendingWorkOverdue: "pending_work_overdue",

@@ -15,6 +15,7 @@ import yaml
 
 from scripts.pricing import quarantine
 from scripts.pricing import refresh_inputs as module
+from trusted_router import refreshed_data
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/refresh-prices.yml"
@@ -65,7 +66,7 @@ def test_every_published_path_is_a_refresh_input() -> None:
     staged = re.search(r"git add \\\n(.*?)\n\n", publication["run"], re.S)
     assert staged
     paths = [line.strip().rstrip("\\").strip() for line in staged.group(1).splitlines()]
-    assert len(paths) == 13
+    assert len(paths) == 12
     assert "src/trusted_router/data/featherless_directory.json" in paths
     assert "src/trusted_router/data/model_routing_evidence.json" in paths
     specs = module.refresh_inputs()
@@ -84,8 +85,11 @@ def test_static_inputs_cover_dynamic_and_data_reads() -> None:
         "src/trusted_router/static/fonts/archivo-latin.woff2",
         "uv.lock",
         ".github/workflows/refresh-prices.yml",
+        "tests/test_live_catalog.py",  # what every snapshot must pass
+        "tests/test_provider_wave3_catalogs.py",
     ):
         assert covered(path, specs), path
+    assert not covered("tests/test_billing.py", specs)
 
 
 def test_static_pages_are_not_refresh_inputs() -> None:
@@ -272,12 +276,10 @@ CATALOG_STEPS = """
 from datetime import UTC, datetime
 
 import scripts.check_price_coverage as coverage
-import scripts.fastpath.model_alias_vectors as vectors
 import scripts.generate_provider_og as cards
 from scripts.pricing import origin_review, unserved_route_holds
 
 coverage._run_audit(30, datetime.now(UTC), check_model_discovery=False)
-assert vectors.render()
 assert cards.all_provider_og_facts()
 assert unserved_route_holds.served_routes()
 assert origin_review.catalog_ids()
@@ -308,7 +310,7 @@ def test_only_the_model_change_record_loads_the_checked_inputs() -> None:
     # A checked module runs only if catalog.py's two lazy imports do. Every
     # entry point that loads the catalog, except the one --check repeats:
     assert entries_reaching("src/trusted_router/catalog.py") == {
-        "scripts/check_price_coverage.py", "scripts/fastpath/model_alias_vectors.py",
+        "scripts/check_price_coverage.py",
         "scripts/generate_provider_og.py", "scripts/pricing/unserved_route_holds.py",
         "scripts/pricing/origin_review.py",
         "scripts/update_model_changes.py", "scripts/pricing/refresh_inputs.py",
@@ -455,3 +457,47 @@ def test_carry_replays_the_full_plan_after_model_changes(
     monkeypatch.setattr(quarantine, "tests_pass", replay)
     assert module.main(["--verify-carry", str(plan)]) == (0 if result == "pass" else 1)
     assert checks == ([] if result == "stale" else ["model"] if result == "model_change" else ["model", "lift"])
+
+
+def test_a_live_test_brings_the_test_modules_it_imports() -> None:
+    listed = module.live_tests()
+    assert {"tests/conftest.py", "tests/test_live_catalog.py", "tests/test_models_list_projection.py"} <= set(listed)
+    # Not what those import in turn: the carried commit's own CI run tests it.
+    assert "tests/test_authorize_hold_time.py" not in listed
+
+
+def test_the_scripts_that_write_the_catalog_refuse_another_ones_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = str(ROOT / "scripts/pricing/refresh.py")
+    monkeypatch.setattr(refreshed_data, "DIRECTORY", refreshed_data.directory("live"))
+    refreshed_data.require_checkout_of(script)
+    with pytest.raises(SystemExit, match="refusing to run"):
+        refreshed_data.require_checkout_of("/elsewhere/scripts/pricing/refresh.py")
+    for elsewhere in (refreshed_data.directory("frozen"), Path("/elsewhere/site-packages/trusted_router/data")):
+        monkeypatch.setattr(refreshed_data, "DIRECTORY", elsewhere)
+        with pytest.raises(SystemExit, match="refusing to run"):
+            refreshed_data.require_checkout_of(script)
+    # Every script that takes a path of the catalog from trusted_router, or from
+    # another script that does.
+    scripts = {path: path.read_text(encoding="utf-8") for path in (ROOT / "scripts").rglob("*.py")}
+
+    def has_the_catalog(module: str) -> bool:
+        return module.startswith("trusted_router") or "refreshed_data" in scripts.get(
+            ROOT / (module.replace(".", "/") + ".py"), "")
+
+    def takes_a_path(node: ast.AST) -> bool:
+        if not isinstance(node, ast.ImportFrom) or not node.module:
+            return False
+        names = {name.name for name in node.names}
+        return (
+            has_the_catalog(node.module)
+            and any(name == "refreshed_data" or name.endswith(("_PATH", "_DIR")) for name in names)
+            or node.module == "scripts.pricing" and "refresh" in names
+        )
+
+    writers = {path: text for path, text in scripts.items() if '__name__ == "__main__"' in text
+               and any(takes_a_path(node) for node in ast.walk(ast.parse(text)))}
+    assert {path.stem for path in writers} >= {
+        "refresh", "speech", "transcription", "openrouter_reasoning", "quarantine", "sync_azure_foundry",
+        "update_model_changes", "update_model_routing_evidence", "backfill_model_changes"}
+    for path, text in writers.items():
+        assert "    refreshed_data.require_checkout_of(__file__)\n" in text.split('__name__ == "__main__"')[1], path

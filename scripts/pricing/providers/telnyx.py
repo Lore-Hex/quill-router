@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import (
@@ -32,6 +31,7 @@ from scripts.pricing.base import (
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import positive_int
+from trusted_router import refreshed_data
 
 SLUG = "telnyx"
 BASE_URL = "https://api.telnyx.com/v2/ai/openai"
@@ -39,14 +39,7 @@ MODELS_URL = f"{BASE_URL}/models"
 PRICING_URL = "https://telnyx.com/pricing/inference-api"
 PRODUCT_PRICING_URL = "https://api.telnyx.com/v2/pricing/products/inference"
 URL = PRICING_URL
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "telnyx.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "telnyx.json"
 
 _NATIVE_TO_OR_ID = {
     "google/gemma-2b-it": "google/gemma-2b-it",

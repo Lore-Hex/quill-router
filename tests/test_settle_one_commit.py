@@ -51,6 +51,7 @@ from tests.fakes.spanner import (
     make_fake_store,
 )
 from tests.fakes.spanner_order import credit_before_key, record_statements, transaction_statements
+from tests.patience import HANG
 from tests.test_authorize_speculative_batch import configured_sdk  # noqa: F401  (fixture)
 from tests.test_settle_speculative_batch import clone, invoke
 from tests.test_settle_speculative_batch import state as finalize_state
@@ -573,7 +574,7 @@ def _settle_route(
 
 def _run_background(tasks: BackgroundTasks) -> None:
     anyio.run(tasks)
-    assert POST_COMMIT.wait_idle(10)
+    assert POST_COMMIT.wait_idle(HANG)
 
 
 def _money(db: FakeSpannerDatabase, ws: str, key_hash: str) -> tuple[int, int, int, int]:
@@ -1037,7 +1038,7 @@ def test_concurrent_duplicate_deliveries_charge_exactly_once(
             result = fn(txn)
             if first[0]:
                 first[0] = False
-                barrier.wait(timeout=10)  # both claims staged before either commits
+                barrier.wait(timeout=HANG)  # both claims staged before either commits
             return result
 
         return original_run(database, staged_then_meet, **kwargs)

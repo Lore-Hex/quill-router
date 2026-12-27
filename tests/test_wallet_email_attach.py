@@ -19,13 +19,24 @@ from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
 
 from tests.wallet_email_helpers import WalletMailbox
+from trusted_router import storage_rate_limits
 from trusted_router.billing_policy import is_wallet_only_user
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes import email_verify
+from trusted_router.services import verification_send_guard
 from trusted_router.storage import STORE, User
 
 PRIVATE_KEY = "0x" + "4" * 64
+
+
+@pytest.fixture(autouse=True)
+def _rate_limit_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Mid-window, so a send or attempt limit cannot roll over between the
+    # requests. The send guard passes its own time to the same store.
+    now = dt.datetime.now(dt.UTC).replace(minute=5, second=30)
+    monkeypatch.setattr(storage_rate_limits, "utcnow", lambda: now)
+    monkeypatch.setattr(verification_send_guard, "utcnow", lambda: now)
 
 
 @pytest.fixture
@@ -128,6 +139,7 @@ def test_active_wallet_session_attaches_verified_email_and_unlocks_byok(
     workspace = STORE.list_workspaces_for_user(user.id)[0]
     saved = client.post(
         "/console/byok",
+        headers={"Origin": "http://testserver"},
         data={"provider": "openai", "api_key": "sk-test-0123456789abcdef"},
         follow_redirects=False,
     )

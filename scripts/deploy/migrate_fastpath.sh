@@ -99,6 +99,15 @@ column_exists() {
   [ "${n:-0}" != "0" ]
 }
 
+column_has_default() {
+  local table="$1" column="$2" n
+  n=$(gcloud spanner databases execute-sql "$DATABASE" \
+        --instance="$INSTANCE" "${PROJECT_ARG[@]}" \
+        --sql="SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE table_schema='' AND table_name='${table}' AND column_name='${column}' AND column_default IS NOT NULL" \
+        --format='value(rows[0])') || exit $?
+  [ "${n:-0}" != "0" ]
+}
+
 wait_index_read_write() {
   local name="$1" state=""
   for _ in $(seq 1 360); do
@@ -218,6 +227,23 @@ if column_exists tr_lease admit_floor; then
 else
   apply_ddl "ALTER TABLE tr_lease ADD COLUMN admit_floor TIMESTAMP"
   log "tr_lease.admit_floor: added"
+fi
+
+# Section 4.8 (Retention): when the lease was granted, Spanner's time. Added in
+# two statements so existing leases keep NULL, which a refill refuses, while
+# later inserts take CURRENT_TIMESTAMP() without naming the column.
+if column_exists tr_lease granted_at; then
+  log "tr_lease.granted_at: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease ADD COLUMN granted_at TIMESTAMP"
+  log "tr_lease.granted_at: added"
+fi
+
+if column_has_default tr_lease granted_at; then
+  log "tr_lease.granted_at default: already set"
+else
+  apply_ddl "ALTER TABLE tr_lease ALTER COLUMN granted_at SET DEFAULT (CURRENT_TIMESTAMP())"
+  log "tr_lease.granted_at default: set"
 fi
 
 if table_exists tr_lease_donor; then

@@ -157,14 +157,14 @@ old = '''
     /\ mem' = [mem EXCEPT ![m] = Blank]
     /\ pos' = [pos EXCEPT ![m] = acked + 1]
     /\ dpos' = [dpos EXCEPT ![m] = 1]
-    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, done, crashes, ghosts >>'''
+    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, done, crashes, refills, ghosts >>'''
 new = '''
     /\ ver # mem[m].ver
     /\ mem' = [mem EXCEPT ![m] = Blank]
     /\ pos' = [pos EXCEPT ![m] = acked + 1]
     /\ dpos' = [dpos EXCEPT ![m] = 1]
     /\ done' = [done EXCEPT ![m] = pos[m] - 1]
-    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, crashes, ghosts >>'''
+    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, crashes, refills, ghosts >>'''
 
 # A member whose memory another's commit overtook re-reads even with nothing
 # to commit: the lease can come back to it, and its reap or close is refused.
@@ -216,11 +216,11 @@ cfg = "again"
 violates_property = "AuditsEachCheckpoint"
 old = '''
     /\ dpos' = [dpos EXCEPT ![m] = 1]
-    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, done, crashes, ghosts >>'''
+    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, done, crashes, refills, ghosts >>'''
 new = '''
     /\ dpos' = [dpos EXCEPT ![m] = 1]
     /\ alert' = (alert \/ mem[m].fault)
-    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, done, crashes, gap >>'''
+    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, done, crashes, refills, gap >>'''
 
 # A drain-log row is decided only once S is stored, in memory too.
 [[AuditorCommit.mutants]]
@@ -332,12 +332,12 @@ violates_property = "AuditsEachCheckpoint"
 old = '''
     /\ log[pos[m]].seq <= mem[m].prog \/ mem[m].S # NoS
     /\ pos' = [pos EXCEPT ![m] = @ + 1]
-    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, mem, dpos, done, crashes, ghosts >>'''
+    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, mem, dpos, done, crashes, refills, ghosts >>'''
 new = '''
     /\ log[pos[m]].seq <= mem[m].prog \/ mem[m].S # NoS
     /\ pos' = [pos EXCEPT ![m] = @ + 1]
     /\ mem' = [mem EXCEPT ![m].osum = IF OwnerTerminal(log[pos[m]]) THEN @ + log[pos[m]].c ELSE @]
-    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, dpos, done, crashes, ghosts >>'''
+    /\ UNCHANGED << ownerv, logv, row, drainv, pubsub, dpos, done, crashes, refills, ghosts >>'''
 
 [[AuditorCommit.mutants]]
 name = "audit-keeps-only-the-last-terminal"
@@ -357,6 +357,83 @@ IssueCheckpoint ==
 new = '''
 IssueCheckpoint ==
     /\ st = "open"'''
+
+# Assumption A2: the archive holds every record received before the fence
+# tick, resting on the margin within which Pub/Sub's servers agree.
+[[AuditorCommit.mutants]]
+name = "incomplete-archive"
+cfg = "refill"
+violates = "NoChargeLost"
+old = '''
+    /\ LET A == Archive'''
+new = '''
+    /\ \E drop \in 0..MaxSeq : LET A == { q \in Archive : q.seq # drop }'''
+
+# A refill commit is conditional on the commit version it read: of two
+# refills at once, one commits and the other must re-read rather than
+# booking the same records again.
+[[AuditorCommit.mutants]]
+name = "refill-without-the-version"
+cfg = "refill"
+violates = "BookedIsWinners"
+old = '''
+RefillFinish(r) ==
+    /\ ref[r].active
+    /\ gap
+    /\ st = "draining"
+    /\ S = NoS
+    /\ ver = ref[r].ver'''
+new = '''
+RefillFinish(r) ==
+    /\ ref[r].active
+    /\ gap
+    /\ st = "draining"
+    /\ S = NoS'''
+
+# A partial refill commit leaves the gap set until S is stored: clearing it
+# early lets a member apply a tick with some records applied and store a
+# wrong boundary.
+[[AuditorCommit.mutants]]
+name = "refill-clears-gap-before-s"
+cfg = "refill"
+violates = "BoundaryIsS"
+old = '''
+          /\ refillProg' = IF M.prog > refillProg THEN M.prog ELSE refillProg
+          /\ ref' = [ref EXCEPT ![r] = NoRefill]
+    /\ UNCHANGED << ownerv, logv, st, raised, S, drainv, pubsub, members, gap, gapSeq, refillTop >>'''
+new = '''
+          /\ refillProg' = IF M.prog > refillProg THEN M.prog ELSE refillProg
+          /\ gap' = FALSE
+          /\ gapSeq' = 0
+          /\ ref' = [ref EXCEPT ![r] = NoRefill]
+    /\ UNCHANGED << ownerv, logv, st, raised, S, drainv, pubsub, members, refillTop >>'''
+
+# A refill stores S at the highest number its archive had, not at the tick's
+# boundary when it applied records beyond that.
+[[AuditorCommit.mutants]]
+name = "refill-stores-s-at-the-tick"
+cfg = "refill"
+violates = "BoundaryIsS"
+old = "          /\\ S' = M.prog"
+new = "          /\\ S' = Bound"
+
+# A refill writes nothing if any sequence number from prog + 1 to the
+# archive's highest is missing: skipping a missing number leaves a record
+# that lands later unbooked below S.
+[[AuditorCommit.mutants]]
+name = "refill-skips-a-missing-number"
+cfg = "refill"
+violates = "NoChargeLost"
+old = '''
+             IN /\ top >= gapSeq
+                /\ \A s \in (prog + 1)..top : s \in ArchiveSeqs(A)'''
+new = '''
+             IN /\ top >= gapSeq'''
+
+# Note: removing `st = "draining"` from a refill cannot be shown as a mutant
+# in this model, because FenceTick requires `st = "draining"` and Close
+# requires `~gap`, so `gap /\ Tick \in Archive` already implies
+# `st = "draining"` in every reachable state.
 
 [AutoRefillHandoff]
 state = "implemented"

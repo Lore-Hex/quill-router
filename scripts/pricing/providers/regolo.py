@@ -6,7 +6,6 @@ import json
 import os
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -17,13 +16,14 @@ from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from scripts.pricing.openai_catalog import dollars_per_token_to_micro_per_m, positive_int
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "regolo"
 BASE_URL = "https://api.regolo.ai/v1"
 URL = "https://api.regolo.ai/model_group/info"
 PRICING_URL = "https://docs.regolo.ai/models/catalog/"
 ECB_FX_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/regolo.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "regolo.json"
 MANIFEST_STALE_FALLBACK = True
 DECISION_MODEL_ID = "cloudflare/clef-flash"
 

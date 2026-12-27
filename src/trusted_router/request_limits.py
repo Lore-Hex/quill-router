@@ -33,17 +33,20 @@ AUTHENTICATED_LIMITER_STATE = "authenticated_rate_limits"
 _AUTHENTICATED_LIMIT_APPLIED_STATE = "authenticated_rate_limit_applied"
 
 
-def normalized_client_identity(request: Request, settings: Settings) -> str:
+def normalized_client_identity(
+    request: Request, settings: Settings, *, ingress: bool = False
+) -> str:
     """Return the only identity that an ingress limiter may use.
 
     Local/test use the ASGI peer so TestClient and direct developer servers work
     without load balancer setup. Deployed services default to one untrusted
-    aggregate; only ``edge_header`` mode consults the dedicated overwritten
-    header. Forwarding headers are always ignored.
+    aggregate. The combined bridge trusts the overwritten header only for
+    ingress buckets, not attribution or signup. Never use forwarding headers.
     """
 
     if settings.environment.casefold() not in {"local", "test"}:
-        if settings.rate_limit_client_ip_mode != "edge_header":
+        mode = settings.rate_limit_client_ip_mode
+        if mode != "edge_header" and not (ingress and mode == "ingress_edge_header"):
             return UNTRUSTED_LOAD_BALANCER_SUBJECT
         # The edge contract is exactly one overwritten header. Treat duplicates
         # as a broken trust boundary instead of accepting whichever value the

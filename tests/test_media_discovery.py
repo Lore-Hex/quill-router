@@ -12,12 +12,15 @@ from trusted_router.speech import SPEECH_MODELS, speech_metadata
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 
 
+@pytest.mark.live_catalog
 def test_two_catalogs_agree_on_every_video(client: TestClient) -> None:
     resp = client.get("/v1/videos/models")
     assert resp.status_code == 200
     videos = {r["id"]: r for r in resp.json()["data"]}
+    # A retired model keeps its row in /v1/models, without a route to buy.
     listed = {r["id"]: r for r in client.get("/v1/models").json()["data"]
-              if "video" in r["architecture"]["output_modalities"]}
+              if "video" in r["architecture"]["output_modalities"]
+              and r["trustedrouter"]["prepaid_available"]}
     assert videos and videos.keys() == listed.keys()
     for key, row in videos.items():
         assert row["trustedrouter"]["media"] == listed[key]["trustedrouter"]["media"]
@@ -49,10 +52,12 @@ def test_magi_media_contract(client: TestClient, monkeypatch: pytest.MonkeyPatch
         assert params["input_references"]["reference_types"] == ["image", "audio", "video"]
         routes = media["pricing"]["routes"]
         assert set(routes) == {"fal"}
-        example, = routes["fal"]["examples"]
-        assert Decimal(example["usd_per_second"]) == Decimal("0.12")
-        assert Decimal(example["cost_usd"]) == Decimal("0.60")
-        assert example["priced_durations"] == list(range(4, 31))
+        examples = routes["fal"]["examples"]
+        assert [example["generate_audio"] for example in examples] == [True, False]
+        for example in examples:
+            assert Decimal(example["usd_per_second"]) == Decimal("0.12")
+            assert Decimal(example["cost_usd"]) == Decimal("0.60")
+            assert example["priced_durations"] == list(range(4, 31))
 
 
 def test_job_token_live_and_unavailable_prices_are_distinct(

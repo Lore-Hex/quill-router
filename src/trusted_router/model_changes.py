@@ -6,21 +6,22 @@ import json
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
-DATA_DIR = Path(__file__).with_name("data")
+from trusted_router import refreshed_data
+
+DATA_DIR = refreshed_data.DIRECTORY
 HISTORY_PATH = DATA_DIR / "model_changes.jsonl"
 STATE_PATH = DATA_DIR / "model_changes_state.json"
 PRICE_TYPES = frozenset({"pricing_schedule_changed"})
-# The grade routing pools (catalog_data.GRADE_MEMBERS). Their members come from
+# The grade routing pools (catalog_data.GRADE_MEMBERS) and `cheap`. Their members come from
 # data/grade_members.json, which the daily NYTE index refresh rewrites. The hourly
 # price refresh records the resulting route change, so the CI check leaves their
 # current state out (scripts/update_model_changes.py --check; their scheduled
 # events are still checked) and a refresh PR carries no history.
 GRADE_POOL_IDS = frozenset({
     "trustedrouter/frontier", "trustedrouter/advanced",
-    "trustedrouter/professional", "trustedrouter/efficient",
+    "trustedrouter/professional", "trustedrouter/efficient", "trustedrouter/cheap",
 })
 ROUTE_TYPES = frozenset({
     "model_added", "model_removed", "endpoint_added", "endpoint_removed", "endpoint_changed",

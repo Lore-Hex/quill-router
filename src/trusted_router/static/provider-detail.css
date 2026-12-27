@@ -152,7 +152,11 @@
 }
 
 /* Keep long API identifiers inside the BytePlus catalog on phones. */
+#digitalocean-models,
+#digitalocean-models .model-table-wrap,
 #byteplus-models,
 #byteplus-models .model-table-wrap { min-width: 0; max-width: 100%; }
+#digitalocean-models code,
 #byteplus-models code { white-space: normal; overflow-wrap: anywhere; }
+.digitalocean-facts :is(a, code, td),
 .byteplus-facts :is(a, code, td) { overflow-wrap: anywhere; white-space: normal; }

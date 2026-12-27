@@ -5,6 +5,8 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 )
 
 const (
@@ -76,9 +78,11 @@ type Env struct {
 	Lookup           EndpointLookup
 }
 
-// Verdict is the edge's pre-owner heartbeat verdict.
+// Verdict is the edge's pre-owner heartbeat verdict. NeedsOpenRow is true for
+// refusals that Python evaluates only after confirming the row is not settled.
 type Verdict struct {
 	Accepted       bool
+	NeedsOpenRow   bool
 	Status         int
 	Reason         string
 	Seq            int64
@@ -376,26 +380,26 @@ func EvaluatePure(
 	if row.Settled {
 		return Verdict{Status: http.StatusConflict, Reason: ReasonAlreadyTerminal}
 	}
-	if row.PricingSnapshot == nil || !stream {
-		return Verdict{Status: http.StatusConflict, Reason: ReasonOutOfCohort}
+	if row.PricingSnapshot == nil || row.StageDReason == gwauth.StageDLeasedNotStreaming || !stream {
+		return Verdict{Status: http.StatusConflict, Reason: ReasonOutOfCohort, NeedsOpenRow: true}
 	}
 	if seq == nil || seq.Cmp(bigOne) < 0 || seq.Cmp(bigMaxInt64) > 0 {
-		return Verdict{Status: http.StatusConflict, Reason: ReasonEndpointMismatch}
+		return Verdict{Status: http.StatusConflict, Reason: ReasonEndpointMismatch, NeedsOpenRow: true}
 	}
 	if UsageExceedsAuthorizedTokens(row, usage, selectedEndpointID, lookup) {
-		return Verdict{Status: http.StatusConflict, Reason: ReasonUsageExceedsCap}
+		return Verdict{Status: http.StatusConflict, Reason: ReasonUsageExceedsCap, NeedsOpenRow: true}
 	}
 	provider, modelID := SelectedEndpointIdentity(lookup, row.Provider, row.ModelID, selectedEndpointID)
 	runningMicro, err := DeliveredUsageChargeMicrodollars(row, provider, modelID, selectedEndpointID, usage)
 	if err != nil {
-		return Verdict{Status: http.StatusConflict, Reason: ReasonEndpointMismatch}
+		return Verdict{Status: http.StatusConflict, Reason: ReasonEndpointMismatch, NeedsOpenRow: true}
 	}
 	ceilingMicro, err := StageDCeilingMicrodollars(row, provider, modelID, selectedEndpointID, usage)
 	if err != nil {
-		return Verdict{Status: http.StatusConflict, Reason: ReasonEndpointMismatch}
+		return Verdict{Status: http.StatusConflict, Reason: ReasonEndpointMismatch, NeedsOpenRow: true}
 	}
 	if runningMicro.Cmp(ceilingMicro) > 0 {
-		return Verdict{Status: http.StatusConflict, Reason: ReasonUsageExceedsCap}
+		return Verdict{Status: http.StatusConflict, Reason: ReasonUsageExceedsCap, NeedsOpenRow: true}
 	}
 	capMicro := row.EstimatedMicrodollars
 	return Verdict{

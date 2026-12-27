@@ -354,6 +354,7 @@ def test_earnings_console_renders_and_transfers_with_idempotent_flash(
     }
     accepted = client.post(
         "/console/earnings/transfer",
+        headers={"Origin": "http://testserver"},
         data=form,
         follow_redirects=False,
     )
@@ -361,6 +362,7 @@ def test_earnings_console_renders_and_transfers_with_idempotent_flash(
     assert accepted.headers["location"] == "/console/earnings?saved=transferred"
     duplicate = client.post(
         "/console/earnings/transfer",
+        headers={"Origin": "http://testserver"},
         data=form,
         follow_redirects=False,
     )

@@ -1,5 +1,9 @@
 # P5 input provenance and consumption audit
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 This table is checked against every dataclass field in `gate_inputs.py`, including inherited fields. It describes the production original-byte loader boundary, not permission to construct arbitrary trusted typed views in a caller. Ports and release pins are explicit trust roots. Schema validation alone is not semantic approval; the listed P5 checks bind the original bytes.
 
 All package-owned original-byte JSON decoding passes through `gate_loading.decode_original`: strict standard decoding (duplicate pairs and nonfinite numbers rejected, original byte limit) must agree with the local decoder on values, key order and number types for a clean result. Local issues preserve independently framed siblings. An otherwise clean disagreement adds the fixed root subject `transport/decoder-disagreement` with `evidence_schema_gap`. The internal `DecoderStatus.DISAGREEMENT` marker is separate from member-path tuples and is rendered only by `transport_children`. An ordinary malformed member named `decoder-disagreement` keeps the same single `transport/extra` subject as any unknown member. Default regressions check the exact byte limit and one byte over it at all four loading entry points, with neither decoder called for oversized bytes. The decoder-call inventory test enumerates local scanner calls and the unchanged retained v1 tool exceptions; frozen contract schema parsers retain their own boundary.

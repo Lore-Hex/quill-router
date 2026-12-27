@@ -1,5 +1,9 @@
 # Shadow v2 runtime incident stop
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 Use this separately reviewed operations path on **any Spanner API-failure or
 session incident** during a canary. Do not wait for a rollout. The only entity
 written is `tr_entities('async_settle_shadow_control_v2', 'stop-v2')`.

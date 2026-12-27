@@ -41,6 +41,7 @@ import trusted_router.token_auction.schema_cli as schema_cli
 import trusted_router.token_auction.service as service_mod
 import trusted_router.token_auction.tick_cli as tick_cli
 from tests.fakes.production_storage import PRODUCTION_SPANNER_STORAGE
+from tests.patience import HANG
 from trusted_router.config import (
     AUCTION_MAX_OFFERED_GRANT_AGE_SECONDS,
     SERVICE_SURFACE_SECRET_OWNERS,
@@ -106,7 +107,7 @@ from trusted_router.token_auction.service import (
 from trusted_router.typed_balance import live_credit_summary
 
 # Pool's money path with made-up sellers: see pool_sells_any_model in tests/conftest.py.
-pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
+pytestmark = pytest.mark.usefixtures("pool_sells_any_model", "pool_pause_emails_on")
 
 
 def _production_control_kwargs(**overrides: object) -> dict[str, object]:
@@ -2066,7 +2067,7 @@ def test_index_level_reads_all_four_grades_from_real_token_index_shape(
         AS_OF_ISO="2026-12-02",
         QUOTES={
             "ALL": {"label": "NYTE Token Index", "value": 320, "change_7d": 8.3},
-            "AAA": {"label": "AAA Frontier", "value": 1922, "change_7d": 6.7},
+            "AAA": {"label": "AAA SOTA", "value": 1922, "change_7d": 6.7},
             "A": {"label": "A Advanced", "value": 981.5, "change_7d": 10.7},
             "B": {"label": "B Professional", "value": 133, "change_7d": -4.9},
             "C": {"label": "C Efficient", "value": 32.125, "change_7d": 0.0},
@@ -5062,6 +5063,48 @@ def test_tick_cli_happy_path_never_prints_or_logs_dsn_or_iam_token(
         for secret in (dsn, dsn_pw, iam_tok):
             assert secret not in combined
 
+@pytest.mark.parametrize("all_failed", [False, True])
+def test_tick_cli_sends_no_pause_email_by_default(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, all_failed: bool
+) -> None:
+    """Nothing is sent, counted or logged about pause emails, and the exit
+    status and the heartbeat are what they are with the emails on."""
+    monkeypatch.delenv("TR_AUCTION_PAUSE_EMAILS")
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+    failure = "OperationalError" if all_failed else None
+    service = _FakeCliService(
+        report=_sample_tick_report(
+            round_outcomes=(RoundOutcome.ERROR if all_failed else RoundOutcome.CLEARED,),
+            sweep_error=failure,
+            ledger_error=failure,
+        )
+    )
+    heartbeats: list[str] = []
+
+    def _must_not_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("the email step ran")
+
+    with caplog.at_level(logging.INFO):
+        exit_code = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            store=InMemoryStore(),
+            service_factory=lambda _s, *, store: service,
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            announce_pauses=_must_not_run,
+            pending_pauses=_must_not_run,
+            sender_available=_must_not_run,
+        )
+
+    assert (exit_code, heartbeats) == ((1, []) if all_failed else (0, ["job:auction-tick"]))
+    assert not any("announce" in record.getMessage() for record in caplog.records)
+
+
 def test_tick_cli_runs_announce_step_after_success_partial_and_total_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -6547,7 +6590,7 @@ def test_concurrent_get_auction_service_and_lazy_pool_open_initialize_once(
 
     def _worker_singleton() -> None:
         try:
-            barrier1.wait(timeout=10.0)
+            barrier1.wait(timeout=HANG)
             svc = get_auction_service(cfg)
             with res_lock:
                 got_services.append(svc)
@@ -6559,7 +6602,7 @@ def test_concurrent_get_auction_service_and_lazy_pool_open_initialize_once(
     for t in threads1:
         t.start()
     for t in threads1:
-        t.join(timeout=10.0)
+        t.join(timeout=HANG)
         assert not t.is_alive()
 
     assert not got_errors
@@ -6595,7 +6638,7 @@ def test_concurrent_get_auction_service_and_lazy_pool_open_initialize_once(
 
     def _worker_open(idx: int) -> None:
         try:
-            barrier2.wait(timeout=10.0)
+            barrier2.wait(timeout=HANG)
             if idx % 3 == 0:
                 svc.open()
             elif idx % 3 == 1:
@@ -6610,7 +6653,7 @@ def test_concurrent_get_auction_service_and_lazy_pool_open_initialize_once(
     for t in threads2:
         t.start()
     for t in threads2:
-        t.join(timeout=10.0)
+        t.join(timeout=HANG)
         assert not t.is_alive()
 
     assert not open_errors

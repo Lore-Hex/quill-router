@@ -9,6 +9,7 @@ import anyio
 import pytest
 from starlette.background import BackgroundTasks
 
+from tests.patience import HANG
 from tests.test_gateway_fallback_billing import (
     test_gateway_refund_records_provider_benchmark_without_generation as refund_assertion_path,
 )
@@ -27,7 +28,7 @@ def test_refund_assertions_and_store_teardown_with_real_workers_occupied(
     release = threading.Event()
 
     def blocked() -> None:
-        entered.wait(timeout=5)
+        entered.wait(timeout=HANG)
         # Only the teardown below may release these workers. A timeout here
         # could let the missing-fixture mutation pass on a slow test runner.
         release.wait()
@@ -36,7 +37,7 @@ def test_refund_assertions_and_store_teardown_with_real_workers_occupied(
     try:
         for _ in range(post_commit.WORKERS):
             _REAL_EXECUTOR.submit(blocked)
-        entered.wait(timeout=5)
+        entered.wait(timeout=HANG)
         # Call the existing test unchanged, including its immediate row check.
         refund_assertion_path(monkeypatch)
         original = STORE.target

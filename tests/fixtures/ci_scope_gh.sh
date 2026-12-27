@@ -50,6 +50,10 @@ case "${endpoint}" in
     jq -r --arg sha "${merge_base}" --arg status "${status}" \
       '{merge_base_commit: {sha: $sha}, status: $status} | '"${filter}" <<<'{}'
     ;;
+  repos/*/commits/*)
+    parent=$("${REAL_GIT}" --git-dir="${TMPDIR}/origin.git" rev-parse -q --verify "${endpoint##*/}^") || parent=""
+    jq -r --arg sha "${parent}" '{parents: [{sha: $sha} | select(.sha != "")]} | '"${filter}" <<<'{}'
+    ;;
   repos/*/actions/workflows/ci.yml/runs\?status=success\&per_page=*)
     # Newest first, as the API lists them. The API keeps successful runs;
     # the step's jq applies its own selection too.

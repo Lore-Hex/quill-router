@@ -89,6 +89,7 @@ def _post_provider(console: TestClient, provider: str) -> str:
     """POST the console form and return the redirect target."""
     response = console.post(
         "/console/byok",
+        headers={"Origin": "http://testserver"},
         data={"provider": provider, "api_key": "sk-test-namespace-key-0001"},
         follow_redirects=False,
     )

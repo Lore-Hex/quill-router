@@ -13,7 +13,6 @@ import os
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -35,6 +34,7 @@ from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from scripts.pricing.model_ids import remember_upstream_id
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 from trusted_router.image_generation import ALIBABA_IMAGES
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 from trusted_router.provider_lifecycle import (
@@ -52,14 +52,10 @@ CACHE_URL = "https://www.alibabacloud.com/help/en/model-studio/context-cache.md"
 FLASH_NATIVE = DEEPSEEK_FLASH_1214.removeprefix("deepseek/")
 FRANKFURT = "https://ws-el6e4bpnggpx7g88.eu-central-1.maas.aliyuncs.com/compatible-mode/v1"
 URL = (os.environ.get("ALIBABA_BASE_URL") or FRANKFURT) + "/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "alibaba.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "alibaba.json"
+# Several older families have hand-verified prices by prompt length in the
+# manifest, while _price() has only the first of them.
+TIERS_KEPT_BY_HAND = True
 
 EXPECTED_MODELS = [
     "z-ai/glm-5.2",
@@ -332,10 +328,18 @@ def _omni_price(source: str) -> ModelPrice:
     return ModelPrice(prompt_micro_per_m=prompt, prompt_cached_micro_per_m=cached, completion_micro_per_m=completion)
 
 
+# The hours that provider_lifecycle bills by (_tencent_period), as Model Studio
+# states them. It keeps no calendar of the public holidays.
+_FLASH_PEAK_HOURS = (
+    "Peak hours are 9:00\u201312:00 and 14:00\u201318:00, Monday to Friday (UTC+8); all other times are off-peak "
+    "hours. Weekends (including makeup workdays) and Chinese public holidays are off-peak all day."
+)
+
+
 def _flash_tariff(source: str, cache: str) -> ModelPrice:
     """Verify both sides of the runtime schedule; snapshot the off-peak base."""
     section = re.search(r"(?ms)^### DeepSeek\b(.*?)(?:^#{1,3} |\Z)", source)
-    if not section or "Peak hours are 08:00 to 22:00 UTC+8, and off-peak hours are from 22:00 UTC+8 to 08:00 the next day." not in section[1]:
+    if not section or _FLASH_PEAK_HOURS not in section[1]:
         raise ValueError("alibaba: unexpected Flash 1214 price schedule")
     header = ["Model ID", "Service Deployment Scope", "Input unit price (per million tokens)",
               "Output unit price (per million tokens)"]
@@ -484,9 +488,7 @@ def _apply_price(row: dict[str, Any], price: ModelPrice) -> None:
         row.pop("cached_input_token_price_per_m", None)
 
     if len(price.tiers) == 1:
-        # Several older Alibaba families have hand-verified context tiers in
-        # the committed manifest while the public source parser currently
-        # exposes only the headline rate. Do not erase those safer tiers.
+        row.pop("price_tiers", None)
         return
     row["price_tiers"] = [
         {

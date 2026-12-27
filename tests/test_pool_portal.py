@@ -587,3 +587,9 @@ def test_utc_today_returns_plain_utc_date() -> None:
     after = datetime.now(UTC).date()
     assert type(got) is date
     assert before <= got <= after
+
+
+def test_top_grade_is_shown_as_sota() -> None:
+    from trusted_router.pool_portal import grade_title
+
+    assert [grade_title(g) for g in ("frontier", "advanced")] == ["SOTA", "Advanced"]

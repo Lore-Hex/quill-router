@@ -78,17 +78,6 @@ class Capture:
 
 def builder_cases() -> list[SQLCase]:
     cases = []
-    from trusted_router.async_settle_shadow_evidence import CONTROL, COUNTER, SAMPLE
-    from trusted_router.storage_gcp_async_settle_shadow import (
-        day_statement,
-        finalization_statement,
-        point_statement,
-    )
-    cases.extend([
-        SQLCase("shadow-finalization", [finalization_statement("shadow-auth")]),
-        *[SQLCase("shadow-day-" + kind, [day_statement(kind, "2026-10-06")]) for kind in (SAMPLE, COUNTER, CONTROL)],
-        *[SQLCase("shadow-point-" + kind, [point_statement(kind, "2026-10-06/key")]) for kind in (SAMPLE, COUNTER, CONTROL)],
-    ])
     from trusted_router.storage_gcp_async_admission import admission_statement
     cases.append(SQLCase("async_admission", [admission_statement("admission-ws")]))
     from trusted_router.storage_gcp_async_admission import (
@@ -383,6 +372,18 @@ def builder_cases() -> list[SQLCase]:
                              window_floors=window_floors(NOW))
         for index, statement in enumerate(capture.statements):
             cases.append(SQLCase(f"release-key-{byok}-{index}", [statement]))
+    # The Pool key hold's point lock: it matches the one row it names, and
+    # nothing for a shard the key does not have.
+    seed_key_row = (
+        "INSERT INTO tr_key_limit (key_hash, shard, usage, byok_usage, reserved, include_byok) "
+        "VALUES (@kh, 0, 0, 0, 0, FALSE)",
+        {"kh": "acceptance-key"}, {"kh": pt.STRING},
+    )
+    for shard in (0, 1):
+        cases.append(SQLCase(
+            f"pool-key-lock-{shard}", [counters.lock_key_row_statement(pt, "acceptance-key", shard)],
+            seed=[seed_key_row], expected_counts=[int(shard == 0)],
+        ))
     for enforce in (False, True):
         capture = Capture()
         reserve_strict_key(capture, pt, "acceptance-key", 1, is_byok=False, enforce_windows=enforce)
@@ -564,18 +565,6 @@ def builder_cases() -> list[SQLCase]:
         database = SimpleNamespace(snapshot=lambda capture=capture: nullcontext(capture))
         SpannerOperationalAnalyticsOutbox(database, pt).oldest_enqueued_at(floors=floors)
         cases.append(SQLCase(f"oldest-full-shards-{len(floors or {})}", capture.statements))
-    from trusted_router.storage_gcp_shadow_observation import (
-        read_shadow_health_statement,
-        shadow_health_claim_read,
-        shadow_health_previous,
-        shadow_health_publish_fence,
-    )
-    cases.extend([
-        SQLCase("shadow_health_claim_read", [shadow_health_claim_read()]),
-        SQLCase("shadow_health_publish_fence", [shadow_health_publish_fence()]),
-        SQLCase("shadow_health_previous", [shadow_health_previous()]),
-        SQLCase("read_shadow_health", [read_shadow_health_statement()]),
-    ])
     # The switch fixture's statements as the enabler executes them (its own
     # two writes), and the fixture's whole enable and disable, which Go runs.
     from trusted_router import fastpath_enabler

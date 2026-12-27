@@ -33,6 +33,7 @@ from trusted_router.schemas import (
 )
 from trusted_router.scopes import SCOPE_BALANCE_READ
 from trusted_router.services.adyen_billing import create_adyen_checkout_session
+from trusted_router.services.checkout_returns import default_checkout_returns
 from trusted_router.services.paypal_billing import (
     capture_paypal_order_for_workspace,
     create_paypal_checkout_session,
@@ -101,7 +102,9 @@ def register_billing_routes(router: APIRouter) -> None:
                 WALLET_ONLY_STABLECOIN_MESSAGE,
                 ErrorType.FORBIDDEN,
             )
-        body = _checkout_body_with_first_party_returns(body, request, settings)
+        body = _checkout_body_with_first_party_returns(
+            body, request, settings, workspace_id=workspace_id
+        )
         account = STORE.get_credit_account(workspace_id)
         initiating_user_id = _principal_user_id(principal)
         checkout_data = (
@@ -273,7 +276,7 @@ def register_billing_routes(router: APIRouter) -> None:
         body = await json_body(request)
         try:
             return_url = validate_billing_return_url(
-                str(body.get("return_url") or f"{request_control_origin(request, settings)}/billing")
+                str(body.get("return_url") or f"{request_control_origin(request, settings)}/console/credits")
             )
         except ValueError as exc:
             raise api_error(400, "return_url must be a valid absolute HTTP(S) URL", ErrorType.BAD_REQUEST) from exc
@@ -296,20 +299,15 @@ def register_billing_routes(router: APIRouter) -> None:
     ) -> JSONResponse:
         _reject_wallet_only_traditional_billing(principal)
         account = STORE.get_credit_account(principal.workspace.id)
+        credits_page = f"{request_control_origin(request, settings)}/console/credits"
         return JSONResponse(
             {
                 "data": create_payment_method_session(
                     workspace_id=principal.workspace.id,
                     customer_email=_checkout_customer_email(principal),
                     customer_id=account.stripe_customer_id if account else None,
-                    success_url=(
-                        f"{request_control_origin(request, settings)}"
-                        "/billing/payment-methods/success"
-                    ),
-                    cancel_url=(
-                        f"{request_control_origin(request, settings)}"
-                        "/billing/payment-methods"
-                    ),
+                    success_url=f"{credits_page}?payment_method=success",
+                    cancel_url=f"{credits_page}?payment_method=cancel",
                     settings=settings,
                 )
             },
@@ -352,17 +350,14 @@ def _checkout_body_with_first_party_returns(
     body: CheckoutRequest,
     request: Request,
     settings: Settings,
+    *,
+    workspace_id: str,
 ) -> CheckoutRequest:
-    origin = request_control_origin(request, settings)
-    if body.payment_method == "paypal":
-        default_success = f"{origin}/billing/paypal/success"
-        default_cancel = f"{origin}/billing/paypal/cancel"
-    elif body.payment_method == "adyen":
-        default_success = f"{origin}/billing/adyen/return"
-        default_cancel = f"{origin}/billing"
-    else:
-        default_success = f"{origin}/billing/success"
-        default_cancel = f"{origin}/billing"
+    default_success, default_cancel = default_checkout_returns(
+        request_control_origin(request, settings),
+        payment_method=body.payment_method,
+        workspace_id=workspace_id,
+    )
     return body.model_copy(
         update={
             "success_url": body.success_url or default_success,

@@ -33,7 +33,7 @@ from trusted_router.provider_lifecycle import (
     provider_model_retired,
 )
 
-_EXPECTED_AZURE_CHAT_IDS = frozenset(
+_EXPECTED_AZURE_OPENAI_IDS = frozenset(
     {
         "cohere/command-a",
         "moonshotai/kimi-k2.5",
@@ -46,6 +46,7 @@ _EXPECTED_AZURE_CHAT_IDS = frozenset(
         "x-ai/grok-4.20-reasoning",
     }
 )
+_EXPECTED_AZURE_CHAT_IDS = _EXPECTED_AZURE_OPENAI_IDS | {"anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6"}
 _EXPECTED_AZURE_LAUNCH_IDS = _EXPECTED_AZURE_CHAT_IDS | {azure.DECISION_MODEL_ID, "microsoft/microsoft-decision-1.1"}
 _EXPECTED_AZURE_HOLD_IDS = frozenset(
     {
@@ -702,12 +703,19 @@ def _assert_manifest_holds_the_launch_set(rows: list[dict[str, object]]) -> None
     )
 
 
+@pytest.mark.live_catalog
 def test_azure_manifest_versions_match_retail_contract() -> None:
     raw = json.loads(azure.MANIFEST_PATH.read_text(encoding="utf-8"))
 
     _assert_manifest_holds_the_launch_set(raw["models"])
     for row in raw["models"]:
         model_id = row["id"]
+        if model_id in azure.CLAUDE_CCU:
+            spec = azure.CLAUDE_CCU[model_id]
+            assert row["azure_model_version"] == spec.version
+            assert row["upstream_id"] == row["azure_model_name"] == spec.native
+            assert row["azure_model_format"] == "Anthropic"
+            continue
         assert row["azure_model_version"] in azure._ALLOWED_MODEL_VERSIONS[model_id]  # noqa: SLF001
 
 
@@ -717,6 +725,7 @@ def test_azure_fetch_uses_current_pricing_validation_contract(
     # Command A retires on 2027-02-15; this test is about its live price.
     pin_request_clock_before(monkeypatch, AZURE_COMMAND_A_RETIREMENT_AT)
     model_id = "cohere/command-a"
+    monkeypatch.setattr(azure, "admitted_ccu_ids", frozenset)
     monkeypatch.setattr(azure, "_manifest_model_versions", lambda: {model_id: "1"})
     monkeypatch.setattr(
         azure,
@@ -734,6 +743,7 @@ def test_azure_fetch_rejects_an_empty_retail_feed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(azure, "fetch_retail_rows", lambda: [])
+    monkeypatch.setattr(azure, "admitted_ccu_ids", frozenset)
 
     with pytest.raises(RuntimeError, match="empty pricing dict"):
         azure.fetch()
@@ -1060,12 +1070,12 @@ def test_azure_openai_tool_canary_forces_structured_zero_argument_pong_for_all_r
 
     monkeypatch.setattr(sync.httpx, "post", fake_post)
 
-    for model_id in sorted(_EXPECTED_AZURE_CHAT_IDS):
+    for model_id in sorted(_EXPECTED_AZURE_OPENAI_IDS):
         sync._tool_canary(_canary_candidate(model_id), account_key="test")  # noqa: SLF001
 
-    assert len(requests) == len(_EXPECTED_AZURE_CHAT_IDS) == 9
+    assert len(requests) == len(_EXPECTED_AZURE_OPENAI_IDS) == 9
     for model_id, (url, request, timeout) in zip(
-        sorted(_EXPECTED_AZURE_CHAT_IDS), requests, strict=True
+        sorted(_EXPECTED_AZURE_OPENAI_IDS), requests, strict=True
     ):
         assert url == f"{sync.OPENAI_BASE_URL}/chat/completions"
         assert timeout is sync.CANARY_TIMEOUT
@@ -1865,14 +1875,15 @@ def test_azure_openai_text_canary_requires_terminal_usage_for_all_launch_routes(
 
     monkeypatch.setattr(sync.httpx, "stream", fake_stream)
 
-    for model_id in sorted(_EXPECTED_AZURE_CHAT_IDS):
+    for model_id in sorted(_EXPECTED_AZURE_OPENAI_IDS):
         sync._text_canary(_canary_candidate(model_id), account_key="test")  # noqa: SLF001
 
-    assert len(requests) == len(seen_timeouts) == len(_EXPECTED_AZURE_CHAT_IDS) == 9
+    assert len(requests) == len(seen_timeouts) == len(_EXPECTED_AZURE_OPENAI_IDS) == 9
     assert all(timeout is sync.CANARY_TIMEOUT for timeout in seen_timeouts)
     assert all(request["stream_options"] == {"include_usage": True} for request in requests)
 
 
+@pytest.mark.live_catalog
 def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
     raw = json.loads(azure.MANIFEST_PATH.read_text(encoding="utf-8"))
     rows = raw["models"]
@@ -1882,7 +1893,7 @@ def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
     assert PROVIDERS["azure"].supports_byok is True
     assert raw["model_count"] == len(rows)
     _assert_manifest_holds_the_launch_set(rows)
-    assert azure.retail_model_ids() == {
+    assert azure.retail_model_ids() | azure.admitted_ccu_ids() == {
         model_id for model_id in _EXPECTED_AZURE_LAUNCH_IDS
         if not provider_model_retired("azure", model_id)
     }
@@ -1896,7 +1907,9 @@ def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
         for row in rows
     )
     assert all(row["azure_deployment_sku"] == "GlobalStandard" for row in rows)
-    assert all(not row["id"].startswith("anthropic/") for row in rows)
+    assert {row["id"] for row in rows if row["id"].startswith("anthropic/")} == {
+        "anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6",
+    }
     assert all(row["id"] != "openai/gpt-5.4-mini" for row in rows)
     assert all(row["id"] != "x-ai/grok-4.3" for row in rows)
     built = catalog_vehicles.registry_endpoints()
@@ -1921,6 +1934,7 @@ def test_azure_manifest_registers_prepaid_only_gateway_routes() -> None:
         assert (f"{model_id}@azure/byok" in built) == (model_id not in azure.DECISION_DEPLOYMENTS)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize(
     "model_id",
     [

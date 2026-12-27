@@ -16,6 +16,7 @@ from starlette.responses import StreamingResponse
 from starlette.types import Message, Receive, Scope, Send
 
 from tests.loop_clock import HANG_GUARD_SECONDS, skip_waits
+from tests.patience import HOLD
 from trusted_router import storage_rate_limits
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -952,7 +953,7 @@ def test_weighted_body_budget_refuses_overcommit_and_releases_exactly() -> None:
         admitted.append(accepted)
         reservations_done.wait()
         if accepted:
-            assert release.wait(timeout=HANG_GUARD_SECONDS)
+            assert release.wait(timeout=HOLD)
             budget.release(2)
 
     threads = [threading.Thread(target=contender) for _ in range(5)]

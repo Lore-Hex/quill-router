@@ -44,7 +44,7 @@ def test_post_is_routable_at_all(console: tuple[TestClient, str]) -> None:
     Asserting only on the rename would not name the original bug this directly.
     """
     client, _ = console
-    response = client.post("/console/settings", data={"name": "Anything"}, follow_redirects=False)
+    response = client.post("/console/settings", headers={"Origin": "http://testserver"}, data={"name": "Anything"}, follow_redirects=False)
     assert response.status_code != 405, "the Save button posts here; it must be handled"
 
 
@@ -92,7 +92,7 @@ def test_rename_persists_and_redirects(console: tuple[TestClient, str]) -> None:
     client, workspace_id = console
 
     response = client.post(
-        "/console/settings", data={"name": "Metalcraft Inc"}, follow_redirects=False
+        "/console/settings", headers={"Origin": "http://testserver"}, data={"name": "Metalcraft Inc"}, follow_redirects=False
     )
 
     # POST/redirect/GET, so a refresh does not re-submit.
@@ -129,7 +129,7 @@ def test_invalid_names_are_rejected_without_changing_anything(
     original_name = original.name
 
     response = client.post(
-        "/console/settings", data={"name": submitted}, follow_redirects=False
+        "/console/settings", headers={"Origin": "http://testserver"}, data={"name": submitted}, follow_redirects=False
     )
 
     assert response.status_code == 303
@@ -142,7 +142,7 @@ def test_invalid_names_are_rejected_without_changing_anything(
 def test_name_is_trimmed(console: tuple[TestClient, str]) -> None:
     client, workspace_id = console
 
-    client.post("/console/settings", data={"name": "  Padded Co  "}, follow_redirects=False)
+    client.post("/console/settings", headers={"Origin": "http://testserver"}, data={"name": "  Padded Co  "}, follow_redirects=False)
 
     workspace = STORE.get_workspace(workspace_id)
     assert workspace is not None
@@ -168,7 +168,7 @@ def test_non_manager_cannot_rename(
     monkeypatch.setattr(InMemoryStore, "user_can_manage", lambda *_a, **_k: False)
 
     response = client.post(
-        "/console/settings", data={"name": "Hostile Rename"}, follow_redirects=False
+        "/console/settings", headers={"Origin": "http://testserver"}, data={"name": "Hostile Rename"}, follow_redirects=False
     )
 
     assert response.status_code == 303

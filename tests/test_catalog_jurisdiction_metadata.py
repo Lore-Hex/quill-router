@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import warnings
 from collections import Counter
 
 import pytest
@@ -19,8 +20,8 @@ from fastapi.testclient import TestClient
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from tests.provider_holds import (
     manifest_rows,
-    row_delisted_by_refresh,
     vendor_prefixes_on_reviewed_hold,
+    why_dark,
 )
 from trusted_router import routing
 from trusted_router.catalog import MODELS, PROVIDERS, model_to_openrouter_shape
@@ -34,7 +35,7 @@ from trusted_router.catalog_data import (
     US_PROVIDER_ONLY_MODEL_IDS,
     model_origin_for_model_id,
 )
-from trusted_router.catalog_ingest import _PROVIDER_MODELS_DIR
+from trusted_router.catalog_ingest import _PROVIDER_MODELS_DIR, _is_provider_deprecated_model
 from trusted_router.provider_contracts import EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL
 
 _ISO_ALPHA2 = re.compile(r"^[A-Z]{2}$")
@@ -200,22 +201,20 @@ def test_model_origins_describe_vendors_the_catalog_serves_today() -> None:
     # A vendor dark only because a reviewed hold keeps its routes dark is held,
     # not gone: keep its origin row for when the hold is cleared.
     served = set(_vendor_prefix_counts()) | vendor_prefixes_on_reviewed_hold()
-    # Keep reviewed provenance for tombstones, not just the currently
-    # serving spelling of a lab. A newly lost family, a missing manifest or
-    # even one still-listed row with no serving route must keep alerting.
-    reviewed_last_miss = {
-        "Sao10K": "2026-11-26",
-        "minimaxai": "2026-11-27",
-        "kwaipilot": "2026-12-15",
-    }
-    unused = MODEL_ORIGINS.keys() - served
-    assert unused <= reviewed_last_miss.keys(), f"Unreviewed origin losses: {sorted(unused)}"
-    if unused:
-        rows = [row for path in _PROVIDER_MODELS_DIR.glob("*.json") for row in manifest_rows(path.stem)]
-        for prefix in unused:
-            family = [row for row in rows if row["id"].startswith(prefix + "/")]
-            assert family and all(row_delisted_by_refresh(row) for row in family), prefix
-            assert max(row["missing_since"] for row in family) == reviewed_last_miss[prefix], prefix
+    # The origin also describes the tombstones of a family that no provider
+    # serves any more: the refresh took each row down and says why, or our own
+    # list says that its provider retired it. A missing manifest still fails,
+    # and so does one listed row with no route and no such reason.
+    rows = [(path.stem, row) for path in _PROVIDER_MODELS_DIR.glob("*.json") for row in manifest_rows(path.stem)]
+    for prefix in sorted(MODEL_ORIGINS.keys() - served):
+        family = [(provider, row) for provider, row in rows if row["id"].startswith(prefix + "/")]
+        assert family, f"{prefix} has an origin, and no model anywhere"
+        unexplained = [
+            f"{row['id']}@{provider}" for provider, row in family
+            if not (why_dark(row) or _is_provider_deprecated_model(provider, row["id"], row.get("upstream_id")))
+        ]
+        assert unexplained == [], f"{prefix} has no route, and nothing on record says why"
+        warnings.warn(f"{prefix} has no route left: every model was delisted, held or retired", stacklevel=1)
 
 
 @pytest.mark.parametrize(("model_id", "country", "source"), [

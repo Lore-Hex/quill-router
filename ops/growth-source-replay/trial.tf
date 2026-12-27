@@ -78,7 +78,7 @@ resource "google_cloud_run_v2_job" "trial" {
     parallelism = 1
     template {
       service_account = google_service_account.reader.email
-      timeout         = "240s"
+      timeout         = "540s"
       max_retries     = 0
       vpc_access {
         egress = "PRIVATE_RANGES_ONLY"
@@ -92,7 +92,7 @@ resource "google_cloud_run_v2_job" "trial" {
         command = ["python"]
         args    = ["-m", "scripts.axiom_growth.writer_trial"]
         resources {
-          limits = { cpu = "1", memory = "2Gi" }
+          limits = { cpu = "2", memory = "8Gi" }
         }
         dynamic "env" {
           for_each = local.secrets

@@ -285,8 +285,12 @@ func TestAWorkspaceTurnedOffIsDoneOnlyOnceNothingIsLeft(t *testing.T) {
 	}
 	status("draining", WorkspaceStatus{Draining: 1, LeaseReserved: 10, CreditReserved: 10}, false)
 	zero := int64(0)
+	w, err := NewAuthorizationID(ref.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	got, _, err := s.Commit(ctx, []CommitRequest{{Ref: ref, Boundary: &Boundary{S: 0, T: time.Now()},
-		HoldsListedSeq: &zero}})
+		HoldsListedSeq: &zero, Winners: []Winner{{AuthorizationID: w, Kind: "refund", RecordID: "o1"}}}})
 	if err != nil || len(got) != 1 || got[0].Refused != "" {
 		t.Fatalf("S's commit: %+v %v", got, err)
 	}

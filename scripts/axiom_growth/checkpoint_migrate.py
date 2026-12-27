@@ -16,6 +16,9 @@ from scripts.axiom_growth.runtime import (
 
 STATE = 'state.json.gz'
 LOCK = 'lock.json.gz'
+# The gzip that an image from before December 24, 2026 reads. The inline format
+# is for such an image.
+MAX_INLINE_COMPRESSED_BYTES = 40_000_000
 
 
 def logical_digest(state):
@@ -39,6 +42,8 @@ def prepare(original, mode):
             'rows': len(state['hashes']), 'through': state['watermark'], 'before_bytes': original_size,
             'before_compressed': len(original)}
     candidate, size = pack_checkpoint(idx.compact(state) if use_compact else state)
+    if not use_compact and len(candidate) > MAX_INLINE_COMPRESSED_BYTES:
+        raise ValueError('Compressed state limit of the older reader exceeded')
     del state
     if logical_digest(idx.expand(unpack_checkpoint(candidate))) != expected:
         raise ValueError('checkpoint logical roundtrip differs')

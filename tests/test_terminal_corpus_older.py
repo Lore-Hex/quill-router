@@ -176,6 +176,7 @@ _PINNED_NAMED_EXAMPLE_KINDS: dict[str, str] = {
     "named:hosted_surcharge:responses_web_search_planner:fail_over_reservation": "settle",
     "named:hosted_surcharge:chat_web_search_planner:ok": "settle",
     "named:hosted_surcharge:chat_web_search_planner:fail_byok": "settle",
+    "named:hosted_surcharge:messages:ok": "settle",
     "named:hosted_surcharge:images:ok": "settle",
     "named:hosted_surcharge:images:fail_over_reservation": "settle",
     "named:hosted_surcharge:unsupported_route:fail": "settle",
@@ -453,6 +454,103 @@ def test_every_emitted_case_is_replayed_with_matching_signature_and_distinct_met
         base_obs = replay_bundle.by_tag[base_tag]
         assert obs.declared_signature == base_obs.declared_signature
         assert obs.case_index != base_obs.case_index
+
+
+def _observed_settles(
+    corpus: list[older.OlderCase], replay_bundle: older_replay.ReplayBundle,
+) -> list[tuple[older.OlderCase, older_replay.CaseObservation]]:
+    """The first settles that production counted, each with what it came to."""
+    return [(case, obs) for case, obs in zip(corpus, replay_bundle.observations, strict=True)
+            if case.tag.startswith("observed:") and case.kind == "settle" and not case.again]
+
+
+def test_every_observed_shape_is_settled_or_refunded(replay_bundle: older_replay.ReplayBundle) -> None:
+    """A shape that production counted runs with an authorization that fits it
+    (older._authorization_that_fits), so that its answer holds what it charges."""
+    observed = [obs for obs in replay_bundle.observations if obs.tag.startswith("observed:")]
+    assert len(observed) > 1_000 and not [obs.tag for obs in observed if obs.outcome_kind == "http_refusal"]
+
+
+def test_every_observed_additional_cost_is_charged(
+    corpus: list[older.OlderCase], replay_bundle: older_replay.ReplayBundle,
+) -> None:
+    """Whole, and beside what the same settle comes to without it. Audio at a
+    quote is charged that alone, and is refused without it."""
+    costly = [(case, obs, cost) for case, obs in _observed_settles(corpus, replay_bundle)
+              if (cost := case.body.get("additional_cost_microdollars") or 0)]
+    without = older_replay.replay_cases([
+        dataclasses.replace(case, body={**case.body, "additional_cost_microdollars": 0}) for case, _, _ in costly])
+    for (case, obs, cost), other in zip(costly, without.observations, strict=True):
+        quoted = obs.route_word in ("audio.speech", "audio.transcriptions")
+        assert other.outcome_kind == ("http_refusal" if quoted else "finalized_settle"), case.tag
+        assert obs.charge_microdollars == cost + (0 if quoted else other.charge_microdollars or 0), case.tag
+    assert {"audio.speech", "audio.transcriptions", "images", "messages", "videos"} < {
+        obs.route_word for _, obs, _ in costly}
+
+
+def _charge_by_tokens(case: older.OlderCase, input_rate: int, output_rate: int) -> int:
+    """What a settle's tokens cost: each kind is rounded by itself, and a charge
+    is a microdollar at least."""
+    reported = GatewaySettleRequest.model_validate(case.body)
+    return max(1, sum((tokens * rate + 500_000) // 1_000_000 for tokens, rate in (
+        (reported.input_count, input_rate), (reported.output_count, output_rate))))
+
+
+def test_every_observed_audio_and_video_token_is_charged(
+    corpus: list[older.OlderCase], replay_bundle: older_replay.ReplayBundle,
+) -> None:
+    metered = [(case, obs) for case, obs in _observed_settles(corpus, replay_bundle)
+               if case.authorization_requirement.pricing_fixture in ("speech_tokens", "transcription_tokens", "video_token_guard")
+               and not case.body.get("additional_cost_microdollars")]
+    for case, obs in metered:
+        endpoint = MODEL_ENDPOINTS[older_replay.primary_endpoint_id(case.authorization_requirement)]
+        assert obs.charge_microdollars == _charge_by_tokens(
+            case, endpoint.prompt_price_microdollars_per_million_tokens,
+            endpoint.completion_price_microdollars_per_million_tokens), case.tag
+    assert {obs.route_word for _, obs in metered} == {"audio.speech", "audio.transcriptions", "videos"}
+
+
+def test_observed_audio_is_charged_the_prices_of_its_admission(
+    corpus: list[older.OlderCase], replay_bundle: older_replay.ReplayBundle, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As production freezes them for audio that is billed by its tokens."""
+    metered = [(case, obs) for case, obs in _observed_settles(corpus, replay_bundle)
+               if case.authorization_requirement.pricing_fixture in ("speech_tokens", "transcription_tokens")]
+    built = {case.tag: older_replay.build_fixture(case, 0) for case, _ in metered}
+    assert {(obs.route_word, built[case.tag].authorization.stage_d_reason) for case, obs in metered} == {
+        ("audio.speech", stage_d.SPEECH_SNAPSHOT_REASON), ("audio.transcriptions", stage_d.TRANSCRIPTION_SNAPSHOT_REASON)}
+    for case, _ in metered:
+        name = older_replay.primary_endpoint_id(case.authorization_requirement)
+        monkeypatch.setitem(MODEL_ENDPOINTS, name, dataclasses.replace(
+            MODEL_ENDPOINTS[name], prompt_price_microdollars_per_million_tokens=90_002_000,
+            completion_price_microdollars_per_million_tokens=91_002_000))
+    cases = [case for case, _ in metered]
+    later = older_replay.replay_cases(cases, fixture_builder=lambda case, _index: built[case.tag])
+    assert [obs.charge_microdollars for obs in later.observations] == [obs.charge_microdollars for _, obs in metered]
+    # A hold made at the new prices is charged those: each kind of token at its
+    # own, rounded by itself. Together, or exchanged, they come to 45,342.
+    uneven = [dataclasses.replace(case, body={
+        **case.body, "actual_input_tokens": 250, "actual_output_tokens": 251}) for case in cases]
+    anew = [obs.charge_microdollars for obs in older_replay.replay_cases(uneven).observations]
+    assert anew == [_charge_by_tokens(case, 90_002_000, 91_002_000) for case in uneven] == [22_501 + 22_842] * len(metered)
+
+
+@pytest.mark.parametrize(("route", "body", "fixture"), [
+    ("audio.transcriptions", {"actual_input_tokens": 250, "actual_output_tokens": 0}, "transcription_tokens"),
+    ("audio.transcriptions", {"input_tokens": 250}, "transcription_tokens"),
+    ("audio.speech", {"output_tokens": 250}, "speech_tokens"),
+    ("audio.speech", {"actual_output_tokens": 250}, "speech_tokens"),
+    ("audio.speech", {"actual_input_tokens": 0, "output_tokens": None}, "speech_character_quote"),
+    ("audio.transcriptions", {}, "transcription_audio_quote"),
+    ("videos", {"output_tokens": 250}, "video_token_guard"),
+    ("videos", {"actual_input_tokens": 250}, "video_fixed_price"),
+    # What was counted goes before the estimate, also when it is nothing.
+    ("videos", {"actual_output_tokens": 0, "output_tokens": 250}, "video_fixed_price"),
+    ("audio.speech", {"actual_output_tokens": 0, "output_tokens": 250}, "speech_character_quote"),
+    ("audio.transcriptions", {"actual_input_tokens": 0, "input_tokens": 250}, "transcription_audio_quote"),
+])
+def test_tokens_are_seen_in_whichever_field_reports_them(route: str, body: dict[str, Any], fixture: str) -> None:
+    assert older._authorization_that_fits(route, body).pricing_fixture == fixture
 
 
 def test_schema_refused_cases_fail_before_reaching_handler() -> None:
@@ -1851,7 +1949,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("schemas.cache_creation_1h_count", GatewaySettleRequest.cache_creation_1h_count, _SCH, "GatewaySettleRequest.cache_creation_1h_count", "5acb2f5512860f23"),
     ("schemas.selected_model_id", GatewaySettleRequest.selected_model_id, _SCH, "GatewaySettleRequest.selected_model_id", "04b2403027cb1101"),
     ("schemas.selected_endpoint_id", GatewaySettleRequest.selected_endpoint_id, _SCH, "GatewaySettleRequest.selected_endpoint_id", "e49f1f3f7d669ed5"),
-    ("settle_outbox_apply.normalized_prompt_accounting", settle_outbox_apply.normalized_prompt_accounting, _SOA, "normalized_prompt_accounting", "a1285c468ea7cda4"),
+    ("settle_outbox_apply.normalized_prompt_accounting", settle_outbox_apply.normalized_prompt_accounting, _SOA, "normalized_prompt_accounting", "d675b988bbd06482"),
     ("gateway._select_authorized_endpoint", gateway._select_authorized_endpoint, _GW, "_select_authorized_endpoint", "7e7ab80b91f0384f"),
     ("gateway._authorized_endpoint_missing_here", gateway._authorized_endpoint_missing_here, _GW, "_authorized_endpoint_missing_here", "30d8c5376b4ca0ea"),
     ("gateway._authorized_user_model_pair", gateway._authorized_user_model_pair, _GW, "_authorized_user_model_pair", "9f1feb2f6b0c980d"),
@@ -1862,13 +1960,13 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "50d4af90a8e47003"),
     # Held chat routes, consulted only for an endpoint already found authorized
     # and absent: a refund may use one, a settle only with its frozen prices.
-    ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "4b72d2b32e424dc1"),
+    ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "84fc56c90fe70b19"),
     ("gateway._actual_service_tier_or_error", gateway._actual_service_tier_or_error, _GW, "_actual_service_tier_or_error", "d326d4337e31b884"),
     ("gateway._provider_price_tier_input_tokens", gateway._provider_price_tier_input_tokens, _GW, "_provider_price_tier_input_tokens", "168a2e85e8788cbe"),
     ("gateway._partner_billing_mode_or_error", gateway._partner_billing_mode_or_error, _GW, "_partner_billing_mode_or_error", "30b13eb09a0e9484"),
     ("gateway._native_batch_cost_or_error", gateway._native_batch_cost_or_error, _GW, "_native_batch_cost_or_error", "a9f233a3a487ad57"),
     ("gateway._require_native_batch_route_binding", gateway._require_native_batch_route_binding, _GW, "_require_native_batch_route_binding", "4efb528d4f2fd0ea"),
-    ("gateway._settled_replay_response", gateway._settled_replay_response, _GW, "_settled_replay_response", "0edb404ae71a64c1"),
+    ("gateway._settled_replay_response", gateway._settled_replay_response, _GW, "_settled_replay_response", "6894478d0eef3eb9"),
     ("gateway._settle_body_with_safe_attribution", gateway._settle_body_with_safe_attribution, _GW, "_settle_body_with_safe_attribution", "d59e9e08900de0f0"),
     ("gateway._settle_body_with_safe_client_context", gateway._settle_body_with_safe_client_context, _GW, "_settle_body_with_safe_client_context", "cdd361d5497a7184"),
     ("gateway._settle_repair_metadata", gateway._settle_repair_metadata, _GW, "_settle_repair_metadata", "8aa4ac1a16a1d47d"),
@@ -1876,11 +1974,12 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("catalog.effective_endpoint", catalog.effective_endpoint, "src/trusted_router/catalog.py", "effective_endpoint", "ff873214d154645c"),
     ("authorize_candidates.endpoint_cost_microdollars", authorize_candidates.endpoint_cost_microdollars, _AC, "endpoint_cost_microdollars", "0c4a78e55a92144c"),
     ("authorize_candidates.endpoint_cost_microdollars_from_document", authorize_candidates.endpoint_cost_microdollars_from_document, _AC, "endpoint_cost_microdollars_from_document", "cb1a331e28ee539f"),
-    ("stage_d.endpoint_pricing_candidate", stage_d.endpoint_pricing_candidate, _SD, "endpoint_pricing_candidate", "9724e9d0c3f78f5e"),
+    # The cache-write tariff now includes the model ID (Tencent Kimi K3.1).
+    ("stage_d.endpoint_pricing_candidate", stage_d.endpoint_pricing_candidate, _SD, "endpoint_pricing_candidate", "428a1dec5293eab8"),
     ("stage_d.endpoint_cost_microdollars_from_document", stage_d.endpoint_cost_microdollars_from_document, _SD, "endpoint_cost_microdollars_from_document", "e36ddd9a1234df22"),
     ("stage_d.pricing_candidate_for_endpoint", stage_d.pricing_candidate_for_endpoint, _SD, "pricing_candidate_for_endpoint", "7413574654d58964"),
     ("stage_d.endpoint_cost_microdollars_from_candidate", stage_d.endpoint_cost_microdollars_from_candidate, _SD, "endpoint_cost_microdollars_from_candidate", "e85ad191b3dc6c97"),
-    ("stage_d.billing_pricing_snapshot", stage_d.billing_pricing_snapshot, _SD, "billing_pricing_snapshot", "cdc735daf34d8234"),
+    ("stage_d.billing_pricing_snapshot", stage_d.billing_pricing_snapshot, _SD, "billing_pricing_snapshot", "d9a4e62b55ca0cfc"),
     ("openai_service_tiers._customer_priority_pricing", openai_service_tiers._customer_priority_pricing, _OST, "_customer_priority_pricing", "457e64c24a71ba02"),
     ("openai_service_tiers.openai_priority_pricing", openai_service_tiers.openai_priority_pricing, _OST, "openai_priority_pricing", "1e9d4ddc58ad4749"),
     ("openai_service_tiers.openai_priority_cost_microdollars", openai_service_tiers.openai_priority_cost_microdollars, _OST, "openai_priority_cost_microdollars", "09465c62b1086de5"),
@@ -1895,11 +1994,11 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
 )
 
 _PINNED_GATEWAY_REGION_FINGERPRINTS: tuple[tuple[str, str, str, str], ...] = (
-    ("gateway.replay_tags_and_attribution", "zero_reap_pending = authorization.settled", "settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)", "be0eef96ea097007"),
-    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "f60e26e76a8c7deb"),
-    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "0ffe320d86674aaa"),
-    ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "3db2d3a7a0156fb4"),
-    ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "a8805088fd240e24"),
+    ("gateway.replay_tags_and_attribution", "zero_reap_pending = authorization.settled", "settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)", "6866141a11c9320a"),
+    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "c46b9439fb127c1e"),
+    ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "9121fddf9ae29a31"),
+    ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "a00acdfeeddcc006"),
+    ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "075e2a260fc50268"),
     ("gateway.routing_observation", "if success and (not held_route) and (body.route_type in ", "if success and (not held_route) and (body.route_type in ", "3b347d976349adbf"),
 )
 
@@ -1993,7 +2092,7 @@ _DECISION_INVENTORY: tuple[DecisionArm, ...] = (
     DecisionArm("selection.unauthorized_400_raise", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise api_error(400, 'selected endpoint was not authorized for this gateway request'", "rejection_http", "invalid_rep", "invalid:endpoint", expected_http_status=400, expected_error_substring="selected endpoint was not authorized"),
     DecisionArm("selection.missing_in_catalog_503", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)", "rejection_http", "catalog_change", "catalog_change:missing_endpoint", parent_expr="if selected_endpoint is None and missing_here is not None:", expected_http_status=503, expected_error_substring="temporarily unavailable"),
     # Replay, tags, attribution, client context
-    DecisionArm("replay.already_settled", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Return, "return _settled_replay_response(authorization, body=body, settings=settings)", "replay", "word", "word:again:1", parent_expr="if authorization.settled and (not zero_reap_pending):"),
+    DecisionArm("replay.already_settled", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Return, "return _settled_replay_response(authorization)", "replay", "word", "word:again:1", parent_expr="if authorization.settled and (not zero_reap_pending):"),
     DecisionArm("tags.invalid_ignored", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.ExceptHandler, "except InvalidTags as exc:", "successful_record", "invalid_rep", "invalid:tags"),
     DecisionArm("attribution.invalid_dropped", _GW, _ATTR_FN, "_settle_body_with_safe_attribution", ast.For, "for key in attribution_keys:", "successful_record", "invalid_rep", "invalid:http_referer", parent_expr="except InvalidAttribution as exc:", behavioral_check=lambda o: o.finalization is not None and o.finalization.generation is not None and o.finalization.generation.user is None),
     DecisionArm("attribution.valid_retained", _GW, _ATTR_FN, "_settle_body_with_safe_attribution", ast.Call, "settle_body.update(attribution.body_fields())", "successful_record", "single", "single:user:p", behavioral_check=lambda o: o.finalization is not None and o.finalization.generation is not None and o.finalization.generation.user == "user-1"),
@@ -2847,15 +2946,14 @@ def test_pairwise_cases_cover_every_pair_of_producible_field_classes(
     #
     # pair:5:zero_surcharge_ok (Terra, inclusive):
     #   input=25,000, output=25,000, cache_read=25,000, cache_creation=25,000 (all 1h)
-    #   uncached = max(25,000 - 25,000 - 25,000, 0) = 0, total_input = 25,000
+    #   25,000 reads exhaust the prompt, leaving zero writes and zero uncached.
     #   output:     25,000 * 12,660,000 / 1,000,000 = 316,500
     #   cache_read: 25,000 *    211,000 / 1,000,000 =   5,275
-    #   write_1h:   25,000 *  4,220,000 / 1,000,000 = 105,500
-    #   total = 316,500 + 5,275 + 105,500 = 427,275 microdollars.
+    #   total = 316,500 + 5,275 = 321,775 microdollars.
     p5 = replay_bundle.by_tag["pair:5:zero_surcharge_ok"]
     assert p5.selected_endpoint_id == older_replay.DEFAULT_SECONDARY_ENDPOINT_ID
     assert p5.outcome_kind == "finalized_settle"
-    assert p5.charge_microdollars == 427_275
+    assert p5.charge_microdollars == 321_775
     assert p5.finalization is not None and p5.finalization.generation is not None
     assert p5.finalization.generation.tokens_prompt == 25_000
     assert p5.finalization.generation.tokens_completion == 25_000
@@ -2878,20 +2976,18 @@ def test_pairwise_cases_cover_every_pair_of_producible_field_classes(
     assert p52.finalization.generation.tokens_completion == 1
     assert p52.finalization.generation.cached_input_tokens == 250
 
-    # pair:6 (Luna > 272k upper tier: prompt 422,000/M, output 1,899,000/M,
-    # cached read 42,200/M, 1h cache write 2 * 422,000 = 844,000/M):
+    # pair:6 (Luna <= 272k tier: the same cached prompt cannot count twice
+    # and lift both input and output into the upper tier):
     #   input_tokens=250,000 (actual_input unset), actual_output=250,000,
     #   cache_read=250,000, cache_creation=250,000 (all 1h)
-    #   uncached = max(250,000 - 250,000 - 250,000, 0) = 0; total_input = 250,000
-    #   tier_prompt = 0 + 250,000 + 250,000 = 500,000 > 272,000 (upper tier)
-    #   output:     250,000 * 1,899,000 / 1,000,000 = 474,750
-    #   cache_read: 250,000 *    42,200 / 1,000,000 =  10,550
-    #   write_1h:   250,000 *   844,000 / 1,000,000 = 211,000
-    #   total = 474,750 + 10,550 + 211,000 = 696,300 microdollars.
+    #   tier_prompt = 250,000 reads, zero uncached and zero writes
+    #   output:     250,000 * 1,266,000 / 1,000,000 = 316,500
+    #   cache_read: 250,000 *    21,100 / 1,000,000 =   5,275
+    #   total = 316,500 + 5,275 = 321,775 microdollars.
     p6 = replay_bundle.by_tag["pair:6"]
     assert p6.selected_endpoint_id == older_replay.DEFAULT_PRIMARY_ENDPOINT_ID
     assert p6.outcome_kind == "finalized_settle"
-    assert p6.charge_microdollars == 696_300
+    assert p6.charge_microdollars == 321_775
     assert p6.finalization is not None and p6.finalization.generation is not None
     assert p6.finalization.generation.tokens_prompt == 250_000
     assert p6.finalization.generation.tokens_completion == 250_000
@@ -3018,13 +3114,14 @@ def test_crossings_cover_every_full_cartesian_product_in_generate_cases(
     assert excl_obs.finalization.generation.tokens_prompt == 16_000
     assert _hit(replay_bundle, replay_bundle.by_tag["named:cache_lifetime:zero"], "prompt_accounting.no_cache")
 
-    # 2 & 3. price_tier_prompt and price_tier_input_fallback (2,401 each, 343 shared): 940 / 1,461.
+    # 2 & 3. A positive tier hint can be at most the inclusive prompt:
+    # 1+2+3+4 valid pairs, independent of the 7 x 7 cache combinations.
     pt_actual = matched_products["price_tier_prompt"]
     pt_fallback = matched_products["price_tier_input_fallback"]
     for pt_map in (pt_actual, pt_fallback):
         _assert_outcomes(pt_map, {"finalized_settle": 2_401})
         hits, misses = _partition_by_arm(replay_bundle, pt_map, "stage_d.private_tier_prompt_assigned")
-        assert (len(hits), len(misses)) == (940, 1_461)
+        assert (len(hits), len(misses)) == (490, 1_911)
     assert len({o.case_index for o in pt_actual.values()} & {o.case_index for o in pt_fallback.values()}) == 343
 
     # 4. endpoint_model_selection (81): 45 explicit / 36 fallback (24 primary, 12 alternative).
@@ -3100,7 +3197,8 @@ def test_missing_products_in_generate_cases(
     assert prec_reject.finalization is not None and prec_reject.finalization.generation is not None
     assert prec_reject.finalization.generation.tokens_prompt == 250
 
-    # 2. priority_usage (2,401 on Luna Priority): 81 zero, >0 one-microdollar, 2,320 positive.
+    # 2. priority_usage: 3 x 3 absent/zero input and output states give
+    # zero for all 7 x 7 combinations of the two inclusive cache fields.
     prio_matched = matched_products["priority_usage"]
     _assert_outcomes(prio_matched, {"finalized_settle": 2_401})
     assert all(
@@ -3111,7 +3209,7 @@ def test_missing_products_in_generate_cases(
     prio_zero = sum(o.charge_microdollars == 0 for o in prio_matched.values())
     prio_one = sum(o.charge_microdollars == 1 for o in prio_matched.values())
     prio_gt_one = sum((o.charge_microdollars or 0) > 1 for o in prio_matched.values())
-    assert prio_zero == 81 and prio_one > 0 and prio_zero + prio_one + prio_gt_one == 2_401
+    assert prio_zero == 441 and prio_one > 0 and prio_zero + prio_one + prio_gt_one == 2_401
     # Concrete Priority witnesses on Luna Priority tariff (prompt 2,110,000/M,
     # cached read 211,000/M, 5m cache write 1.25x = 2,637,500/M, output 12,660,000/M):
     # 1) 250 input, 250 output:
@@ -3120,7 +3218,8 @@ def test_missing_products_in_generate_cases(
     assert prio_matched[("s", "s", "-", "-")].charge_microdollars == 3_693
     # 2) Pure 250-token 5m cache write (verifies the 1.25x cache-write multiplier):
     #    250 * 2,637,500 / 1,000,000 = 659.375 -> 659 microdollars (without 1.25x: 528).
-    assert prio_matched[("-", "-", "-", "s")].charge_microdollars == 659
+    assert prio_matched[("s", "-", "-", "s")].charge_microdollars == 659
+    assert prio_matched[("-", "-", "-", "s")].charge_microdollars == 0
     # 3) Mixed cached usage with output (25,000 input, 250 output, 250 read, 250 write):
     #    uncached = 25,000 - 250 - 250 = 24,500; total_input = 25,000
     #    uncached:   24,500 *  2,110,000 / 1,000,000 = 51,695
@@ -3985,7 +4084,8 @@ def test_boundary_cases_in_generate_cases_cover_int64_clamps_and_holds(
         _hit(replay_bundle, o, "schemas.cache_creation_1h.clamped") for o in (c1h_under, c1h_at, c1h_over)
     ) == (False, False, True)
 
-    # 2. Prompt uncached-input zero clamp on Terra: literal charges (118, 119, 121).
+    # 2. Terra includes cache tokens in the prompt: after 60 reads, only
+    #    40 writes can be charged, even if the provider reports a 41st.
     uc_under, uc_at, uc_over = (
         replay_bundle.by_tag[f"boundary:prompt_uncached_clamp:{rel}"] for rel in ("under", "at", "over")
     )
@@ -4000,12 +4100,13 @@ def test_boundary_cases_in_generate_cases_cover_int64_clamps_and_holds(
         assert obs.outcome_kind == "finalized_settle"
         assert _hit(replay_bundle, obs, "prompt_accounting.cache_inclusive_subtraction")
     assert (uc_under.charge_microdollars, uc_at.charge_microdollars, uc_over.charge_microdollars) == (
-        118, 119, 121
+        118, 119, 119
     )
     # Inclusive accounting preserves total prompt tokens (100) even when uncached clamps to 0.
     for obs in (uc_under, uc_at, uc_over):
         assert obs.finalization is not None and obs.finalization.generation is not None
         assert obs.finalization.generation.tokens_prompt == 100
+        assert obs.finalization.generation.cached_input_tokens == 60
 
     # 3. Private-tier prompt basis cap on Fugu (272,001 actual vs basis 272,000 / 272,001 / 272,002):
     #    literal charges (1,360,005, 2,720,010, 2,720,010), at vs over distinguished by tier assignment.
@@ -4319,6 +4420,14 @@ def test_named_examples_reach_branches_and_observable_boundaries(
     )
     _assert_rejection_companion("named:hosted_surcharge:chat_web_search_planner:ok", "named:hosted_surcharge:chat_web_search_planner:fail_byok", expected_usage_type="BYOK", expected_reservation=5_000, diff_keys=set())
     _expect_named(
+        "named:hosted_surcharge:messages:ok",
+        body_items={"route_type": "messages", "actual_input_tokens": 100, "actual_output_tokens": 50, "additional_cost_microdollars": 5_000},
+        endpoint_id=luna,
+        outcome_kind="finalized_settle",
+        charge=5_084,
+        hit_arms=("additional_cost.added",),
+    )
+    _expect_named(
         "named:hosted_surcharge:images:ok",
         body_items={"route_type": "images", "additional_cost_microdollars": 5_000},
         endpoint_id=luna,
@@ -4371,7 +4480,7 @@ def test_named_examples_reach_branches_and_observable_boundaries(
     # 250 * 4,220,000 / 1,000,000 = 1,055 microdollars (without 2x multiplier: 528).
     _expect_named(
         "named:priority:cache_write_1h",
-        body_items={"route_type": "chat.completions", "service_tier": "priority", "cache_creation_input_tokens": 250, "cache_creation_1h_input_tokens": 250},
+        body_items={"route_type": "chat.completions", "service_tier": "priority", "actual_input_tokens": 250, "cache_creation_input_tokens": 250, "cache_creation_1h_input_tokens": 250},
         endpoint_id=luna,
         outcome_kind="finalized_settle",
         charge=1_055,

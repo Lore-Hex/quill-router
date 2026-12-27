@@ -6,16 +6,20 @@ import os
 import sys
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from decimal import Decimal
 
 import httpx
 
-from trusted_router.catalog import endpoint_for_id
+from trusted_router.catalog import endpoints_for_model
 from trusted_router.config import get_settings
-from trusted_router.provider_contracts import (
-    PREPAID_PROVIDER_HOLD_REASONS,
-    provider_model_operator_held,
+from trusted_router.media_discovery import (
+    VIDEO_MODEL_IDS,
+    media_discovery,
+    video_maker_provider,
 )
 from trusted_router.synthetic.internal_auth import synthetic_observer_token
+from trusted_router.synthetic.media_probes import media_file, source_frame
+from trusted_router.synthetic.media_routes import MediaRoute, prepaid_media_routes
 from trusted_router.synthetic.probes import (
     SyntheticTarget,
     video_generation_probe,
@@ -28,51 +32,72 @@ class DailyVideoProfile:
     provider: str
     duration_seconds: int
     resolution: str
-    expected_cost_microdollars: int
+    # None when the price is only known once the provider quotes or meters it.
+    expected_cost_microdollars: int | None = None
     generate_audio: bool = False
+    # None for a model that edits a video: its shape follows the source.
+    aspect_ratio: str | None = "16:9"
+    edits_video: bool = False
+    requires_frame: bool = False
 
 
-# One shortest-valid direct generation per UTC day. The order is deliberately
-# stable so retries select the same provider and every route is exercised once
-# per rotation without multiplying the number of paid generations.
-DAILY_VIDEO_PROFILES: tuple[DailyVideoProfile, ...] = (
-    DailyVideoProfile("x-ai/grok-imagine-video", "grok", 1, "480p", 60_000),
-    DailyVideoProfile("runway/gen-4.5", "runway", 2, "720p", 288_000),
-    DailyVideoProfile("alibaba/wan-2.7", "alibaba", 2, "720p", 240_000),
-    DailyVideoProfile("kling/v3-pro", "kling", 3, "720p", 327_276),
-    DailyVideoProfile("lightricks/ltx-2.3-fast", "ltx", 6, "1080p", 432_000),
-    DailyVideoProfile(
-        "google/veo-3.1-fast",
-        "google-vertex",
-        4,
-        "720p",
-        480_000,
-        True,
-    ),
-    DailyVideoProfile("sand-ai/magi-2", "fal", 4, "1080p", 480_000),
-)
-_VIDEO_ROTATION_EPOCH = date(2026, 8, 3)
+def daily_video_profiles() -> list[DailyVideoProfile]:
+    """The cheapest valid request for every video model on sale.
+
+    Read from the catalog and the published request limits, so a new model
+    joins the rotation and a held or retired one leaves it by itself: probing a
+    held route would only report the hold as an outage.
+    """
+    return [
+        _cheapest_profile(route)
+        for route in prepaid_media_routes(VIDEO_MODEL_IDS, prefer=video_maker_provider)
+    ]
 
 
-def daily_video_profile_held(profile: DailyVideoProfile) -> bool:
-    """A held provider or a held route is not in the catalog, so probing it
-    would only report the hold as an outage. The same goes for a route the
-    provider lifecycle has retired (e.g. Alibaba's Wan 2.7 on 2027-02-28),
-    which the catalog drops at its cutover."""
-    return (
-        profile.provider in PREPAID_PROVIDER_HOLD_REASONS
-        or provider_model_operator_held(profile.provider, profile.model)
-        or endpoint_for_id(f"{profile.model}@{profile.provider}/prepaid") is None
+def _cheapest_profile(route: MediaRoute) -> DailyVideoProfile:
+    media = media_discovery(route.model, endpoints_for_model(route.model), {})
+    if media is None:
+        raise RuntimeError(f"{route.model} has no published video request limits")
+    parameters = media["parameters"]
+    # Listed from smallest to largest.
+    resolution = parameters["resolution"]["values"][0]
+    least = parameters["resolution"].get("requires_duration_seconds", {}).get(resolution, 0)
+    duration = parameters["duration"]
+    seconds = (
+        min(value for value in duration["values"] if value >= least)
+        if "values" in duration else max(duration["min"], least)
+    )
+    shapes = parameters.get("aspect_ratio", {}).get("values", [None])
+    # Sound is off wherever the model allows that; some always make it.
+    audio = parameters.get("generate_audio", {}).get("values") == [True]
+    per_second = [
+        example["usd_per_second"]
+        for example in media["pricing"]["routes"][route.provider].get("examples", ())
+        if example["resolution"] == resolution
+        and example["generate_audio"] == audio
+        and example.get("usd_per_second")
+    ]
+    references = parameters.get("input_references", {})
+    return DailyVideoProfile(
+        route.model,
+        route.provider,
+        seconds,
+        resolution,
+        round(Decimal(per_second[0]) * seconds * 1_000_000) if per_second else None,
+        audio,
+        aspect_ratio="16:9" if "16:9" in shapes else shapes[0],
+        edits_video=references.get("required_reference_type") == "video",
+        requires_frame=parameters.get("frame_images", {}).get("required", False),
     )
 
 
 def daily_video_profile(day: date) -> DailyVideoProfile:
-    offset = day.toordinal() - _VIDEO_ROTATION_EPOCH.toordinal()
-    for advance in range(len(DAILY_VIDEO_PROFILES)):
-        profile = DAILY_VIDEO_PROFILES[(offset + advance) % len(DAILY_VIDEO_PROFILES)]
-        if not daily_video_profile_held(profile):
-            return profile
-    raise RuntimeError("No unheld prepaid video provider is configured for the daily canary")
+    """One model a day, each in turn. The day alone decides, so a retry of the
+    same day repeats the same request instead of paying for a second video."""
+    profiles = daily_video_profiles()
+    if not profiles:
+        raise RuntimeError("No video model is on sale for the daily canary")
+    return profiles[day.toordinal() % len(profiles)]
 
 
 async def run() -> int:
@@ -89,24 +114,6 @@ async def run() -> int:
     monitor_region = os.environ.get("TR_SYNTHETIC_MONITOR_REGION", "us-central1")
     run_day = datetime.now(UTC).date()
     profile = daily_video_profile(run_day)
-    model = os.environ.get("TR_SYNTHETIC_VIDEO_MODEL", profile.model)
-    provider = os.environ.get("TR_SYNTHETIC_VIDEO_PROVIDER", profile.provider)
-    duration_seconds = max(
-        1,
-        int(
-            os.environ.get(
-                "TR_SYNTHETIC_VIDEO_DURATION_SECONDS",
-                str(profile.duration_seconds),
-            )
-        ),
-    )
-    resolution = os.environ.get("TR_SYNTHETIC_VIDEO_RESOLUTION", profile.resolution)
-    audio_override = os.environ.get("TR_SYNTHETIC_VIDEO_GENERATE_AUDIO")
-    generate_audio = (
-        profile.generate_audio
-        if audio_override is None
-        else audio_override.strip().casefold() in {"1", "true", "yes", "on"}
-    )
     timeout_seconds = float(os.environ.get("TR_SYNTHETIC_VIDEO_TIMEOUT_SECONDS", "900"))
     poll_interval_seconds = max(
         0.0,
@@ -134,11 +141,14 @@ async def run() -> int:
             monitor_region=monitor_region,
             api_key=api_key,
             idempotency_key=idempotency_key,
-            model=model,
-            provider=provider,
-            duration_seconds=duration_seconds,
-            resolution=resolution,
-            generate_audio=generate_audio,
+            model=profile.model,
+            provider=profile.provider,
+            duration_seconds=profile.duration_seconds,
+            resolution=profile.resolution,
+            generate_audio=profile.generate_audio,
+            aspect_ratio=profile.aspect_ratio,
+            input_video=media_file("square.mp4") if profile.edits_video else None,
+            first_frame=source_frame() if profile.requires_frame else None,
             poll_interval_seconds=poll_interval_seconds,
             total_timeout_seconds=timeout_seconds,
         )

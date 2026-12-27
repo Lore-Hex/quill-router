@@ -231,7 +231,7 @@ def test_the_money_flags_wait_for_metadata_and_a_release_that_takes_them() -> No
     script = SCRIPT.read_text(encoding="utf-8")
     for attribute in _MONEY_ATTRIBUTES:
         assert f"$(attribute {attribute})" in script, attribute
-    unit_line = re.search(r"^  -subscriptions auditor,stager \$edge_flags \$snapshot_flags( \$\w+)*$",
+    unit_line = re.search(r"^  -subscriptions \$\{subscriptions\} \$edge_flags \$snapshot_flags( \$\w+)*$",
                           script, re.M)
     assert unit_line and "$money_flags" in unit_line.group(0).split(), unit_line
     flags = {"required-tier", "allowance", "floor"}
@@ -298,6 +298,7 @@ def _hold_passes_the_floor(rate: int) -> bool:
     return HOLD_OUTPUT_TOKENS * rate > FLOOR * 1_000_000
 
 
+@pytest.mark.live_catalog
 def test_the_largest_ordinary_hold_fits_under_the_floor() -> None:
     """The largest ordinary output hold, capped at 16,384 tokens or the
     lower enforced fixed image budget, fits under the

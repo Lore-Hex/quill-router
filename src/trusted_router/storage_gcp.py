@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, TypeVar, cast
 
-from trusted_router import phone_verification
+from trusted_router import phone_verification, pool_budget
 from trusted_router import storage_gcp_credit_transfer as spanner_credit_transfer
 from trusted_router.creator_identity import local_creator_username, validate_creator_username
 from trusted_router.credit_refusal_read import HEAL as HEAL_READ
@@ -169,7 +169,9 @@ from trusted_router.storage_gcp_counter_dml import (
     credit_credit_shard,
     debit_credit_shard,
     debit_workspace_credit,
+    delete_entity_dml,
     insert_entity_dml_at,
+    lock_key_row_statement,
     update_entity_body_dml,
 )
 from trusted_router.storage_gcp_counters import (
@@ -274,6 +276,7 @@ from trusted_router.storage_models import (
     can_claim_topup_failure_notice,
     document_pause_causes,
     format_topup_failure_timestamp,
+    merge_gateway_boot,
     owner_workspace_record,
     shard_pause_causes,
     topup_failure_recipient_eligible,
@@ -2796,6 +2799,7 @@ class SpannerStore(OperationalAnalyticsReads):
         spawn_cloud: str | None = None,
         client_app_id: str = "",
         scopes: list[str] | None = None,
+        raw_code: str | None = None,
     ) -> tuple[str, OAuthAuthorizationCode]:
         return self.oauth_code_store.create(
             workspace_id=workspace_id,
@@ -2813,6 +2817,7 @@ class SpannerStore(OperationalAnalyticsReads):
             spawn_cloud=spawn_cloud,
             client_app_id=client_app_id,
             scopes=scopes,
+            raw_code=raw_code,
         )
 
     def consume_oauth_authorization_code(self, raw_code: str) -> OAuthAuthorizationCode | None:
@@ -4011,6 +4016,144 @@ class SpannerStore(OperationalAnalyticsReads):
             },
         )
 
+    def _hold_pool_key_tx(
+        self, tx: Any, workspace_id: str, key_hash: str, amount: int,
+    ) -> dict[str, Any]:
+        """Book a Pool order to its key in the debit's transaction.
+
+        Returns the budget the hold marker remembers, or raises KeyRefused to
+        roll the debit back. Every shard is read (the lifetime limit is
+        checked for the whole key), so every shard is locked first.
+        """
+        key = self._read_entity_tx(tx, "api_key", key_hash, ApiKey)
+        needed = pool_budget.counters_needed(key, workspace_id, key_hash)
+        rows = self._pool_counters_tx(tx, key_hash, list(range(needed))) if needed else []
+        budget = pool_budget.reserve(key, rows, workspace_id, key_hash, amount, pool_budget.clock())
+        if budget is None:
+            raise pool_budget.KeyRefused
+        self._write_pool_counters_tx(tx, key_hash, rows, set(pool_budget.part_shards(budget)))
+        if budget["booked"]:
+            self._note_pool_open_tx(tx, key_hash, 1)
+        return budget
+
+    def _note_pool_open_tx(self, tx: Any, key_hash: str, change: int) -> None:
+        """Count a Pool order booked to the key (+1) or closed (-1), in that
+        hold's or close's transaction (``pool_budget.POOL_OPEN_KIND``)."""
+        kind = pool_budget.POOL_OPEN_KIND
+        record = self._read_entity_tx(tx, kind, key_hash, dict)
+        count = (0 if record is None else int(record.get("open") or 0)) + change
+        if count < 0:
+            log.error("pool_budget.open_count_negative key_hash=%s", key_hash)
+            count = 0
+        now = dt.datetime.now(dt.UTC)
+        if record is None:
+            if count:
+                insert_entity_dml_at(tx, self._param_types, kind, key_hash, _json_body({"open": count}), now)
+        elif count == 0:
+            delete_entity_dml(tx, self._param_types, kind, key_hash)
+        elif update_entity_body_dml(
+            tx, self._param_types, kind, key_hash, _json_body({"open": count}), now,
+        ) != 1:
+            raise RuntimeError("Pool open count disappeared")
+
+    def _remember_refusal_tx(self, tx: Any, workspace_id: str, event_id: str) -> str:
+        """Record a refused guarded debit unless the id already has an answer."""
+        marker = self._read_entity_tx(tx, "stripe_event", event_id, dict)
+        if marker is not None:
+            return "refused" if marker.get("outcome") == "refused" else "duplicate"
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        insert_entity_dml_at(
+            tx,
+            self._param_types,
+            "stripe_event",
+            event_id,
+            _json_body(
+                {"created_at": _iso_timestamp(now), "workspace_id": workspace_id, "outcome": "refused"}
+            ),
+            now,
+        )
+        return "refused"
+
+    def _pool_counters_tx(
+        self, tx: Any, key_hash: str, shards: list[int],
+    ) -> list[pool_budget.Counter]:
+        """Lock, in shard order, then read the key's counter rows ``shards``.
+
+        One hinted single-row lock each (lock_key_row_statement), in one batch
+        RPC, so the writes that follow never upgrade a shared lock. A missing
+        row matches nothing; the caller decides what that means.
+        """
+        from trusted_router.storage_gcp_batch_dml import execute_batch_dml
+
+        pt = self._param_types
+        execute_batch_dml(
+            tx,
+            [lock_key_row_statement(pt, key_hash, shard) for shard in shards],
+            [(0, 1)] * len(shards),
+        )
+        counters = []
+        for shard in shards:
+            for row in tx.execute_sql(
+                "SELECT shard, limit_micro, usage, byok_usage, reserved, include_byok, "
+                "day_start, day_usage, week_start, week_usage, month_start, month_usage "
+                "FROM tr_key_limit WHERE key_hash=@kh AND shard=@shard",
+                params={"kh": key_hash, "shard": shard},
+                param_types={"kh": pt.STRING, "shard": pt.INT64},
+            ):
+                counters.append(pool_budget.Counter.from_row(row))
+        return counters
+
+    def _write_pool_counters_tx(
+        self, tx: Any, key_hash: str, rows: list[pool_budget.Counter], shards: set[int],
+    ) -> None:
+        """Write back usage and window usage of the rows locked and read in
+        this transaction: a Pool order is booked as usage, never as
+        ``reserved`` (pool_budget)."""
+        pt = self._param_types
+        for row in rows:
+            if row.shard not in shards:
+                continue
+            params: dict[str, Any] = {"kh": key_hash, "shard": row.shard, "usage": row.usage}
+            types = {"kh": pt.STRING, "shard": pt.INT64, "usage": pt.INT64}
+            for name in pool_budget.WINDOWS:
+                params[name], params[name + "_usage"] = row.windows[name]
+                types[name], types[name + "_usage"] = pt.TIMESTAMP, pt.INT64
+            if tx.execute_update(
+                "UPDATE tr_key_limit SET usage=@usage, "
+                "day_start=@daily, day_usage=@daily_usage, week_start=@weekly, week_usage=@weekly_usage, "
+                "month_start=@monthly, month_usage=@monthly_usage, updated_at=CURRENT_TIMESTAMP() "
+                "WHERE key_hash=@kh AND shard=@shard", params=params, param_types=types,
+            ) != 1:
+                raise RuntimeError("lost Pool key counter")
+
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None:
+        def finish(tx: Any) -> None:
+            marker = self._read_entity_tx(tx, "stripe_event", event_id, dict)
+            budget = pool_budget.pending(marker, workspace_id, key_hash, held, actual)
+            if budget is None:
+                return
+            key = self._read_entity_tx(tx, "api_key", key_hash, ApiKey)
+            # Spanner keeps a deleted key's rows for settlements in flight.
+            shards = pool_budget.settle_shards(key, budget, held, actual, rows_outlive_key=True)
+            if shards:
+                rows = self._pool_counters_tx(tx, key_hash, shards)
+                changed = pool_budget.settle(rows, budget, held, actual)
+                self._write_pool_counters_tx(tx, key_hash, rows, changed)
+            if budget["booked"]:
+                self._note_pool_open_tx(tx, key_hash, -1)
+            budget["actual"] = actual
+            # DML, like every other write here: these transactions never mix
+            # in mutations (storage_gcp_counter_dml).
+            if update_entity_body_dml(
+                tx, self._param_types, "stripe_event", event_id, _json_body(marker),
+                dt.datetime.now(dt.UTC),
+            ) != 1:
+                raise RuntimeError("Pool hold marker disappeared")
+
+        self._run_in_transaction(finish)
+
     def debit_workspace_guarded(
         self,
         workspace_id: str,
@@ -4021,8 +4164,11 @@ class SpannerStore(OperationalAnalyticsReads):
         custom_model_id: str | None = None,
         authorization_id: str | None = None,
         remember_refusal: bool = False,
+        pool_key_hash: str | None = None,
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
+        if pool_key_hash is not None:
+            pool_budget.require_pool_hold(kind, remember_refusal, pool_key_hash)
         if remember_refusal:
             require_remembered_refusal_id(event_id, kind)
 
@@ -4118,6 +4264,12 @@ class SpannerStore(OperationalAnalyticsReads):
                     raise _GuardedDebitInvariantError(
                         f"unexpected rebalance outcome: {outcome!r}"
                     )
+            accepted: dict[str, Any] = {"created_at": _iso_timestamp(now), "workspace_id": workspace_id}
+            if pool_key_hash is not None:
+                # After the credit row, as every transaction that takes both.
+                accepted["pool_budget"] = self._hold_pool_key_tx(
+                    transaction, workspace_id, pool_key_hash, amount,
+                )
             self._insert_credit_movement_tx(
                 transaction,
                 account_id=workspace_id,
@@ -4133,7 +4285,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 self._param_types,
                 "stripe_event",
                 event_id,
-                _json_body({"created_at": _iso_timestamp(now), "workspace_id": workspace_id}),
+                _json_body(accepted),
                 now,
             )
             return "accepted", shard_count
@@ -4144,19 +4296,25 @@ class SpannerStore(OperationalAnalyticsReads):
         def txn_last(transaction: Any) -> tuple[str, int]:
             return attempt(transaction, final=True)
 
-        status, shard_count = self._run_in_transaction(txn)
-        if status == "insufficient" and shard_count > 1:
-            from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
+        try:
+            status, shard_count = self._run_in_transaction(txn)
+            if status == "insufficient" and shard_count > 1:
+                from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
 
-            rebalance_mod.rebalance_credit_for_estimate(
-                self._database,
-                self._param_types,
-                workspace_id=workspace_id,
-                shard_count=shard_count,
-                target_shard=0,
-                estimate=amount,
-            )
-            status, _ = self._run_in_transaction(txn_last)
+                rebalance_mod.rebalance_credit_for_estimate(
+                    self._database,
+                    self._param_types,
+                    workspace_id=workspace_id,
+                    shard_count=shard_count,
+                    target_shard=0,
+                    estimate=amount,
+                )
+                status, _ = self._run_in_transaction(txn_last)
+        except pool_budget.KeyRefused:
+            # The debit rolled back with the key hold; remember the refusal.
+            return str(self._run_in_transaction(
+                lambda transaction: self._remember_refusal_tx(transaction, workspace_id, event_id)
+            ))
         return status
 
     def credit_user_earnings(
@@ -4776,6 +4934,8 @@ class SpannerStore(OperationalAnalyticsReads):
             )
             if existing is None:
                 return None
+            if increment_attempts and not existing.can_submit_payable():
+                return existing
             payable_id = routable_payable_id or existing.routable_payable_id
             link: dict[str, Any] | None = None
             if payable_id:
@@ -4894,6 +5054,8 @@ class SpannerStore(OperationalAnalyticsReads):
                 return "not_found", None
             if existing.balance_status == "released":
                 return "duplicate", existing
+            if state == "rejected" and routable_status is None and not existing.can_release_rejected_create():
+                return "unconfirmed", existing
             now = dt.datetime.now(dt.UTC).replace(microsecond=0)
             pt = self._param_types
             updated_rows = transaction.execute_update(
@@ -6928,6 +7090,7 @@ class SpannerStore(OperationalAnalyticsReads):
         stage_d_prompt_tokens: int | None = None,
         stage_d_max_output_tokens: int | None = None,
         stage_d_boot_kid: str | None = None,
+        peanut_open_ms: int | None = None,
         invocation_nonce: str | None = None,
         gateway_request_id: str | None = None,
         created_at: dt.datetime | None = None,
@@ -7010,7 +7173,7 @@ class SpannerStore(OperationalAnalyticsReads):
                     # removed. Do not let the fresh reservation reach the hold
                     # DML with an authorization object tied to the old hold.
                     # The typed signal below rebuilds once, then the atomic
-                    # transaction's first read returns the stored winner.
+                    # transaction's idempotency guard returns the winner.
                     raise _AuthorizationReplay(authorization_id)
                 return existing
             built = GatewayAuthorization(
@@ -7060,6 +7223,11 @@ class SpannerStore(OperationalAnalyticsReads):
                 invocation_nonce=invocation_nonce,
                 gateway_request_id=gateway_request_id,
             )
+            if (peanut_open_ms is not None and fastpath_envelope is None
+                    and self.request_record_write_mode == "typed"):
+                from trusted_router.peanut_open import prepare_opening
+
+                prepare_opening(built, peanut_open_ms)
             built_authorizations[authorization_id] = built
             return built
 
@@ -7235,8 +7403,8 @@ class SpannerStore(OperationalAnalyticsReads):
             except _AuthorizationReplay as replay:
                 # authorize_atomic builds its response object before opening
                 # the transaction. Drop that stale object and enter once more:
-                # the transaction's first operation is the scoped idempotency
-                # read, so a winner replays before any new key/credit hold DML.
+                # the scoped read or a unique-index collision returns the
+                # winner without committing any new key or credit hold.
                 built_authorizations.pop(replay.authorization_id, None)
                 return invoke()
 
@@ -8849,25 +9017,7 @@ class SpannerStore(OperationalAnalyticsReads):
             existing = self._read_entity_tx(
                 transaction, GATEWAY_BOOT_KIND, record.kid, GatewayBoot
             )
-            if existing is not None and (
-                existing.jwk != record.jwk
-                or existing.image_digest != record.image_digest
-                or existing.attestation_kind != record.attestation_kind
-            ):
-                raise ValueError("spend-lease boot kid collision")
-            merged = record
-            if existing is not None:
-                merged = dataclasses.replace(
-                    existing,
-                    approved=existing.approved or record.approved,
-                    verified=existing.verified or record.verified,
-                    image_digest=record.image_digest or existing.image_digest,
-                    # Replaced, never merged: a declaration can be withdrawn.
-                    declares_usage_heartbeat=record.declares_usage_heartbeat,
-                    declares_stream_open_heartbeat=record.declares_stream_open_heartbeat,
-                    declares_idempotency_key_source=record.declares_idempotency_key_source,
-                    declares_settle_outbox=record.declares_settle_outbox,
-                )
+            merged = merge_gateway_boot(existing, record)
             self._write_entity_tx(transaction, GATEWAY_BOOT_KIND, record.kid, merged)
             return merged
 

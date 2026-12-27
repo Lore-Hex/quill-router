@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import dataclasses
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import cbor2
@@ -14,9 +17,11 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
+from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from trusted_router import receipt_keys
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import (
+    GATEWAY_BOOT_KIND,
     BootAuthHeader,
     GatewayBoot,
     boot_auth_digest,
@@ -32,6 +37,7 @@ from trusted_router.receipt_keys import (
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayAuthorizeRequest, GatewayBootRegistrationRequest
 from trusted_router.storage import STORE
+from trusted_router.storage_errors import StoreConflict
 from trusted_router.storage_models import decode_auth_record
 
 
@@ -729,7 +735,13 @@ def test_boot_reregistration_replaces_the_declarations(
 @pytest.mark.parametrize("value", ["true", 1, "yes", None, [True]])
 @pytest.mark.parametrize(
     "capability",
-    ["usage_heartbeat", "stream_open_heartbeat", "idempotency_key_source", "settle_outbox"],
+    [
+        "usage_heartbeat",
+        "stream_open_heartbeat",
+        "idempotency_key_source",
+        "settle_outbox",
+        "messages_heartbeat",
+    ],
 )
 def test_boot_registration_refuses_a_declaration_that_is_not_a_boolean(
     capability: str, value: object,
@@ -819,9 +831,16 @@ def test_boot_registration_wire_contract_without_the_e4_declarations(
         {
             "declares_usage_heartbeat", "declares_stream_open_heartbeat",
             "declares_idempotency_key_source", "declares_settle_outbox",
+            "declares_messages_heartbeat",
         },
         # A body written by the release before R2.
-        {"declares_idempotency_key_source", "declares_settle_outbox"},
+        {
+            "declares_idempotency_key_source",
+            "declares_settle_outbox",
+            "declares_messages_heartbeat",
+        },
+        # A body written before step 15 increment 1.
+        {"declares_messages_heartbeat"},
     ],
 )
 def test_boot_record_stored_before_the_declaration_reads_as_undeclared(
@@ -834,6 +853,288 @@ def test_boot_record_stored_before_the_declaration_reads_as_undeclared(
     assert decoded.declares_stream_open_heartbeat is False
     assert decoded.declares_idempotency_key_source is False
     assert decoded.declares_settle_outbox is False
+    assert decoded.declares_messages_heartbeat is False
+
+
+def test_boot_registration_route_stores_messages_heartbeat_and_defaults_false(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    STORE.reset()
+    monkeypatch.setattr(gateway, "attestation_commits_to_jwk", lambda *_args: True)
+    monkeypatch.setattr(gateway, "verify_gcp_attestation_chain", lambda _att: None)
+    monkeypatch.setattr(gateway, "gcp_attestation_image_digest", lambda _att: "sha256:" + "11" * 32)
+
+    def post_boot(capabilities: dict[str, Any] | None) -> tuple[str, Any]:
+        jwk = _jwk(Ed25519PrivateKey.generate())
+        kid = receipt_kid(jwk)
+        payload: dict[str, Any] = {
+            "kid": kid,
+            "receipt_public_key": jwk,
+            "attestation_evidence": "<...>",
+            "attestation_kind": "gcp",
+        }
+        if capabilities is not None:
+            payload["capabilities"] = capabilities
+        resp = client.post(
+            "/internal/gateway/spend-lease/register-boot",
+            content=json.dumps(payload),
+            headers={"content-type": "application/json"},
+        )
+        return kid, resp
+
+    declared_kid, declared_resp = post_boot(
+        {"usage_heartbeat": True, "messages_heartbeat": True}
+    )
+    assert declared_resp.status_code == 200, declared_resp.text
+    declared_boot = STORE.get_gateway_boot(declared_kid)
+    assert declared_boot is not None
+    assert declared_boot.declares_usage_heartbeat is True
+    assert declared_boot.declares_messages_heartbeat is True
+
+    without_field_kid, without_field_resp = post_boot({"usage_heartbeat": True})
+    assert without_field_resp.status_code == 200, without_field_resp.text
+    without_field_boot = STORE.get_gateway_boot(without_field_kid)
+    assert without_field_boot is not None
+    assert without_field_boot.declares_usage_heartbeat is True
+    assert without_field_boot.declares_messages_heartbeat is False
+
+    older_body_kid, older_body_resp = post_boot(None)
+    assert older_body_resp.status_code == 200, older_body_resp.text
+    older_body_boot = STORE.get_gateway_boot(older_body_kid)
+    assert older_body_boot is not None
+    assert older_body_boot.declares_messages_heartbeat is False
+
+
+def test_boot_registration_route_answers_400_on_messages_heartbeat_collision(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    STORE.reset()
+    monkeypatch.setattr(gateway, "attestation_commits_to_jwk", lambda *_args: True)
+    monkeypatch.setattr(gateway, "verify_gcp_attestation_chain", lambda _att: None)
+    monkeypatch.setattr(gateway, "gcp_attestation_image_digest", lambda _att: "sha256:" + "11" * 32)
+
+    def post_boot(jwk: dict[str, str], capabilities: dict[str, Any] | None) -> Any:
+        payload: dict[str, Any] = {
+            "kid": receipt_kid(jwk),
+            "receipt_public_key": jwk,
+            "attestation_evidence": "<...>",
+            "attestation_kind": "gcp",
+        }
+        if capabilities is not None:
+            payload["capabilities"] = capabilities
+        return client.post(
+            "/internal/gateway/spend-lease/register-boot",
+            content=json.dumps(payload),
+            headers={"content-type": "application/json"},
+        )
+
+    jwk_declared = _jwk(Ed25519PrivateKey.generate())
+    kid_declared = receipt_kid(jwk_declared)
+    first = post_boot(jwk_declared, {"usage_heartbeat": True, "messages_heartbeat": True})
+    assert first.status_code == 200, first.text
+
+    same = post_boot(jwk_declared, {"usage_heartbeat": True, "messages_heartbeat": True})
+    assert same.status_code == 200, same.text
+
+    changed_other = post_boot(jwk_declared, {"usage_heartbeat": False, "messages_heartbeat": True})
+    assert changed_other.status_code == 400
+    assert "spend-lease boot kid collision" in changed_other.text
+
+    withdrawn = post_boot(jwk_declared, {"usage_heartbeat": True})
+    assert withdrawn.status_code == 400
+    assert "spend-lease boot kid collision" in withdrawn.text
+
+    kept = STORE.get_gateway_boot(kid_declared)
+    assert kept is not None
+    assert kept.declares_usage_heartbeat is True
+    assert kept.declares_messages_heartbeat is True
+
+    jwk_legacy = _jwk(Ed25519PrivateKey.generate())
+    kid_legacy = receipt_kid(jwk_legacy)
+    assert post_boot(jwk_legacy, {"usage_heartbeat": True}).status_code == 200
+    added = post_boot(jwk_legacy, {"usage_heartbeat": True, "messages_heartbeat": True})
+    assert added.status_code == 400
+    assert "spend-lease boot kid collision" in added.text
+    legacy_kept = STORE.get_gateway_boot(kid_legacy)
+    assert legacy_kept is not None and legacy_kept.declares_messages_heartbeat is False
+
+
+class _RacingBootConn:
+    """Connection wrapper that hides a configured number of boot reads.
+
+    The winning boot row is already committed in the underlying SQLite table.
+    Hiding the first SELECT reproduces a concurrent first registration that
+    commits after the loser's initial FOR UPDATE read: the real ON CONFLICT
+    DO NOTHING insert sees the winner and returns rowcount 0, the second
+    FOR UPDATE read sees the winner, and a rollback on collision leaves the
+    winner committed in the table.
+    """
+
+    def __init__(self, inner: Any, *, hidden_reads: int = 1) -> None:
+        self._inner = inner
+        self._hidden_reads = hidden_reads
+        self.statements: list[tuple[str, tuple[Any, ...]]] = []
+
+    def transaction(self) -> Any:
+        @contextlib.contextmanager
+        def _txn() -> Iterator[_RacingBootConn]:
+            with self._inner.transaction():
+                yield self
+
+        return _txn()
+
+    def execute(self, sql: str, params: tuple[Any, ...] = (), **kwargs: Any) -> Any:
+        self.statements.append((sql, params))
+        if (
+            self._hidden_reads > 0
+            and sql.startswith("SELECT body FROM tr_entities")
+            and params[:1] == (GATEWAY_BOOT_KIND,)
+        ):
+            self._hidden_reads -= 1
+            return SimpleNamespace(fetchone=lambda: None)
+        return self._inner.execute(sql, params, **kwargs)
+
+
+def _assert_first_registration_race_sql(statements: list[tuple[str, tuple[Any, ...]]]) -> None:
+    assert len(statements) >= 3
+    assert statements[0][0].startswith("SELECT body FROM tr_entities")
+    assert statements[0][0].endswith("FOR UPDATE")
+    assert "ON CONFLICT (kind, id) DO NOTHING" in statements[1][0]
+    assert statements[2][0].startswith("SELECT body FROM tr_entities")
+    assert statements[2][0].endswith("FOR UPDATE")
+
+
+@pytest.mark.parametrize("winner_verdicts", [(False, True), (True, False), (False, False)])
+@pytest.mark.parametrize("incoming_verdicts", [(False, True), (True, False)])
+def test_postgres_observe_gateway_boot_race_merges_upward(
+    winner_verdicts: tuple[bool, bool],
+    incoming_verdicts: tuple[bool, bool],
+) -> None:
+    _private, base_boot, _raw_body, _auth = _boot_auth_fixture()
+    winner = dataclasses.replace(
+        base_boot,
+        approved=winner_verdicts[0],
+        verified=winner_verdicts[1],
+        registered_at="2026-10-19T00:00:00Z",
+        declares_usage_heartbeat=True,
+        declares_messages_heartbeat=True,
+    )
+    incoming = dataclasses.replace(
+        winner, approved=incoming_verdicts[0], verified=incoming_verdicts[1], registered_at="2026-10-19T00:05:00Z",
+    )
+
+    raw_conn = sqlite_postgres_conn()
+    try:
+        seed_store = postgres_store_on(raw_conn)
+        assert seed_store.observe_gateway_boot(winner) == winner
+
+        racing_conn = _RacingBootConn(raw_conn, hidden_reads=1)
+        racing_store = postgres_store_on(racing_conn)
+        merged = racing_store.observe_gateway_boot(incoming)
+
+        expected = dataclasses.replace(
+            winner,
+            approved=winner_verdicts[0] or incoming_verdicts[0],
+            verified=winner_verdicts[1] or incoming_verdicts[1],
+        )
+        assert merged == expected
+        assert seed_store.get_gateway_boot(base_boot.kid) == expected
+        _assert_first_registration_race_sql(racing_conn.statements)
+        assert len(racing_conn.statements) == 4
+        assert "ON CONFLICT (kind, id) DO UPDATE" in racing_conn.statements[3][0]
+    finally:
+        raw_conn._raw.close()
+
+
+def test_postgres_observe_gateway_boot_race_refuses_another_jwk() -> None:
+    _private, winner, _raw_body, _auth = _boot_auth_fixture()
+    other_jwk = _jwk(Ed25519PrivateKey.generate())
+    incoming = dataclasses.replace(winner, jwk=other_jwk)
+
+    raw_conn = sqlite_postgres_conn()
+    try:
+        seed_store = postgres_store_on(raw_conn)
+        assert seed_store.observe_gateway_boot(winner) == winner
+
+        racing_conn = _RacingBootConn(raw_conn, hidden_reads=1)
+        racing_store = postgres_store_on(racing_conn)
+        with pytest.raises(ValueError, match="spend-lease boot kid collision"):
+            racing_store.observe_gateway_boot(incoming)
+
+        assert seed_store.get_gateway_boot(winner.kid) == winner
+        _assert_first_registration_race_sql(racing_conn.statements)
+        assert len(racing_conn.statements) == 3
+    finally:
+        raw_conn._raw.close()
+
+
+@pytest.mark.parametrize(
+    ("winner_changes", "incoming_changes"),
+    [
+        # Winner declares messages_heartbeat and incoming changes another capability.
+        (
+            {"declares_usage_heartbeat": True, "declares_messages_heartbeat": True},
+            {"declares_usage_heartbeat": False, "declares_messages_heartbeat": True},
+        ),
+        # Winner declares messages_heartbeat and incoming omits it.
+        (
+            {"declares_usage_heartbeat": True, "declares_messages_heartbeat": True},
+            {"declares_usage_heartbeat": True, "declares_messages_heartbeat": False},
+        ),
+        # Winner omits messages_heartbeat and incoming declares it.
+        (
+            {"declares_usage_heartbeat": True, "declares_messages_heartbeat": False},
+            {"declares_usage_heartbeat": True, "declares_messages_heartbeat": True},
+        ),
+    ],
+)
+def test_postgres_observe_gateway_boot_race_refuses_capability_collision(
+    winner_changes: dict[str, bool],
+    incoming_changes: dict[str, bool],
+) -> None:
+    _private, base_boot, _raw_body, _auth = _boot_auth_fixture()
+    winner = dataclasses.replace(base_boot, **winner_changes)
+    incoming = dataclasses.replace(base_boot, **incoming_changes)
+
+    raw_conn = sqlite_postgres_conn()
+    try:
+        seed_store = postgres_store_on(raw_conn)
+        assert seed_store.observe_gateway_boot(winner) == winner
+
+        racing_conn = _RacingBootConn(raw_conn, hidden_reads=1)
+        racing_store = postgres_store_on(racing_conn)
+        with pytest.raises(ValueError, match="spend-lease boot kid collision"):
+            racing_store.observe_gateway_boot(incoming)
+
+        assert seed_store.get_gateway_boot(winner.kid) == winner
+        _assert_first_registration_race_sql(racing_conn.statements)
+        assert len(racing_conn.statements) == 3
+    finally:
+        raw_conn._raw.close()
+
+
+def test_postgres_observe_gateway_boot_missing_after_conflict_fails_closed() -> None:
+    _private, winner, _raw_body, _auth = _boot_auth_fixture()
+    other_jwk = _jwk(Ed25519PrivateKey.generate())
+    incoming = dataclasses.replace(winner, jwk=other_jwk)
+
+    raw_conn = sqlite_postgres_conn()
+    try:
+        seed_store = postgres_store_on(raw_conn)
+        assert seed_store.observe_gateway_boot(winner) == winner
+
+        racing_conn = _RacingBootConn(raw_conn, hidden_reads=2)
+        racing_store = postgres_store_on(racing_conn)
+        with pytest.raises(StoreConflict, match="missing after insert conflict"):
+            racing_store.observe_gateway_boot(incoming)
+
+        assert seed_store.get_gateway_boot(winner.kid) == winner
+        _assert_first_registration_race_sql(racing_conn.statements)
+        assert len(racing_conn.statements) == 3
+    finally:
+        raw_conn._raw.close()
 
 
 def test_authorize_gateway_forwards_exact_cached_body_bytes(

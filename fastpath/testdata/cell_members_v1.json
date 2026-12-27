@@ -1,0 +1,21 @@
+{
+  "about": "Which members are of the cell of this range, to the nodes (fastpath/internal/ring/cell.go, Within) and to Python (services/fastpath_frontdoor.py, _is_in). Tests of both read it.",
+  "range": "10.128.0.0/20",
+  "members": [
+    {"address": "10.128.0.2:8080", "within": true},
+    {"address": "10.128.15.255:8080", "within": true},
+    {"address": "10.128.16.0:8080", "within": false},
+    {"address": "10.142.0.2:8080", "within": false},
+    {"address": "[::ffff:10.128.0.7]:8080", "within": true},
+    {"address": "[::ffff:10.142.0.7]:8080", "within": false},
+    {"address": "auditor-1", "within": false},
+    {"address": "10.128.0.9", "within": false},
+    {"address": "10.128.0.9:", "within": false},
+    {"address": "10.128.0.9:http", "within": false},
+    {"address": "10.128.0.9:65536", "within": false},
+    {"address": "10.128.0.9:+80", "within": false},
+    {"address": "[10.128.0.9]:8080", "within": false},
+    {"address": "::ffff:10.128.0.9:8080", "within": false},
+    {"address": "[fd00::9]:8080", "within": false}
+  ]
+}

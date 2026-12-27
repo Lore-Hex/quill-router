@@ -6,7 +6,6 @@ import json
 import os
 import re
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -26,18 +25,12 @@ from scripts.pricing.manifest import (
 )
 from scripts.pricing.model_ids import remember_upstream_id
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 
 SLUG = "relace"
 BASE_URL = "https://models.relace.ai/v1"
 URL = "https://docs.relace.ai/docs/open-models/quickstart.md"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "relace.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "relace.json"
 EXPLICIT_MODEL_MAP = {
     "deepseek-ai/DeepSeek-V4-Flash-0731": "deepseek/deepseek-v4-flash-0731",
     "moonshotai/kimi-k3": "moonshotai/kimi-k3",

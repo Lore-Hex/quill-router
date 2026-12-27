@@ -14,7 +14,8 @@ from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.manifest import guard_fixed_output_prices
 from scripts.pricing.providers import bfl, fal, krea, recraft
 from tests.lifecycle_clock import catalog_predates
-from trusted_router import provider_lifecycle
+from tests.provider_holds import assert_still_served
+from trusted_router import provider_lifecycle, refreshed_data
 from trusted_router.catalog_data import GATEWAY_PREPAID_PROVIDER_SLUGS
 from trusted_router.catalog_ingest import _supplemental_provider_models_and_endpoints
 from trusted_router.image_generation import (
@@ -23,7 +24,7 @@ from trusted_router.image_generation import (
 )
 
 MANIFEST_DIR = (
-    Path(__file__).resolve().parents[1] / "src" / "trusted_router" / "data" / "provider_models"
+    refreshed_data.PROVIDER_MODELS
 )
 
 
@@ -444,8 +445,7 @@ def test_media_providers_are_refreshable_prepaid_gateway_routes() -> None:
 def test_media_provider_serves_its_route(model_id: str, provider: str) -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    _models, endpoints = _supplemental_provider_models_and_endpoints()
-    assert f"{model_id}@{provider}/prepaid" in endpoints
+    assert_still_served(f"{model_id}@{provider}/prepaid")
 
 
 def test_fixed_media_price_change_fails_before_manifest_write(tmp_path: Path) -> None:

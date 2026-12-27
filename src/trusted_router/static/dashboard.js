@@ -12,11 +12,17 @@
  */
 function requestedSigninTarget() {
     const value = new URLSearchParams(location.search).get("next");
-    if (!value || !value.startsWith("/") || value.startsWith("//") || value.includes("\\")) {
+    if (!value || value.length > 2048 || !value.startsWith("/") || value.startsWith("//") ||
+        value.includes("\\") || Array.from(value).some(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) {
+        return null;
+    }
+    const path = value.split(/[?#]/, 1)[0];
+    if (/%(?:25|2f|5c|0[0-9a-f]|1[0-9a-f]|7f)/i.test(path) ||
+        path.replace(/%2e/gi, ".").split("/").some(part => part === "." || part === "..")) {
         return null;
     }
     const target = new URL(value, location.origin);
-    if (target.origin !== location.origin)
+    if (target.origin !== location.origin || target.pathname.startsWith("//"))
         return null;
     return `${target.pathname}${target.search}${target.hash}`;
 }
@@ -136,7 +142,7 @@ function trackFunnelEvent(event) {
 // Template markup names a control with data-track-element. A named container
 // that opens on click, such as a provider row, counts as a control too.
 const CLICKABLE = "a[href], button, summary, [role='button'], [data-track-element]";
-const CLICK_ELEMENTS = ["hero", "quickstart", "closing", "provider_sort", "provider_details", "code_tab"];
+const CLICK_ELEMENTS = ["hero", "quickstart", "closing", "provider_sort", "provider_details", "code_tab", "model_bar"];
 // Caps one page view's events, so repeated copy or tab clicks cannot flood the feed.
 const MAX_TRACKED_CLICKS = 30;
 let trackedClicks = 0;

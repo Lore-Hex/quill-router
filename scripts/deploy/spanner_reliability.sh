@@ -225,6 +225,7 @@ ensure_alerts() {
         --policy-from-file="$policy_file" \
         --set-notification-channels="$channel"
     fi
+    [ "$APPLY" -eq 0 ] || require_alert_policy_on source_gc "$display_name"
   done
 }
 

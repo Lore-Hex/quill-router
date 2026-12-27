@@ -9,10 +9,11 @@ import pytest
 
 from scripts import check_price_spike
 from scripts.check_price_spike import _load_provider_manifests, _summary_line, check
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 ROOT = Path(__file__).parents[1]
-AZURE_MANIFEST = ROOT / "src" / "trusted_router" / "data" / "provider_models" / "azure.json"
+AZURE_MANIFEST = refreshed_data.PROVIDER_MODELS / "azure.json"
 AZURE_OPENROUTER_ABSENT_IDS = frozenset(
     {
         "cohere/command-a",
@@ -633,7 +634,16 @@ def test_provider_manifest_loader_covers_azure_chat_and_decision() -> None:
         for row in manifest["models"]
         if "cached_input_token_price_per_m" in row
     }
-    assert len(expected_cached_routes) == 4
+    assert expected_cached_routes == {
+        f"{model} [azure:azure:{native}] cached-input" for model, native in {
+            "moonshotai/kimi-k2.5": "kimi-k2-5",
+            "moonshotai/kimi-k2.6": "kimi-k2-6",
+            "moonshotai/kimi-k2.7-code": "kimi-k2-7-code",
+            "openai/gpt-5-mini": "gpt-5-mini",
+            "anthropic/claude-opus-5.6": "claude-opus-5-6",
+            "anthropic/claude-sonnet-5.6": "claude-sonnet-5-6",
+        }.items()
+    }
     assert expected_cached_routes <= loaded.keys()
 
 
@@ -941,6 +951,211 @@ def test_removed_model_does_not_fail_but_is_listed() -> None:
     failures, _, removed = check(before, after)
     assert failures == []
     assert "c/d" in removed
+
+
+@pytest.mark.parametrize(("provider", "cached", "fails"), [
+    # Cached input now costs the input price, 1.35 a million.
+    ("chutes", "0.000000135", True),
+    ("chutes", "0.00000135", False),
+    # A provider with a standing discount: a tenth of the input price.
+    ("mistral", "0.000000135", False),
+    ("mistral", "0.0000000135", True),
+])
+@pytest.mark.parametrize("tier", ["", " tier[max=200000]"])
+def test_a_route_that_loses_its_cached_price_is_judged_by_what_cached_input_costs_then(
+    provider: str, cached: str, fails: bool, tier: str,
+) -> None:
+    route = f"a/b [{provider}:{provider}:a/b]{tier}"
+    kept = {route: {"prompt": "0.00000135", "completion": "0.000004"}}
+    failures, _, removed = check(
+        {**kept, f"{route} cached-input": {"prompt": cached, "completion": "0"}}, kept)
+    assert (len(failures), removed) == (int(fails), [])
+    if fails:
+        assert check_price_spike.route_provider(f"{route} cached-input") == provider
+    # The route itself gone: nothing is sold, at any price.
+    before = {**kept, f"{route} cached-input": {"prompt": cached, "completion": "0"}}
+    assert check(before, {}) == ([], [], list(before))
+
+
+@pytest.mark.parametrize(("cached", "fails"), [
+    (None, True), ("0.000000019", True), ("0.000000018", False), ("0", False)])
+def test_cached_input_that_was_free_is_judged_from_the_least_a_customer_pays(
+    cached: str | None, fails: bool,
+) -> None:
+    # A customer pays $0.01 a million for what the provider gives away.
+    route = "a/b [reka:reka:a/b]"
+    kept = {route: {"prompt": "0.0000001", "completion": "0.0000002"}}
+    before = {**kept, f"{route} cached-input": {"prompt": "0", "completion": "0"}}
+    after = kept if cached is None else {
+        **kept, f"{route} cached-input": {"prompt": cached, "completion": "0"}}
+    assert bool(check(before, after)[0]) is fails
+    # The refresh holds the provider by the same rule.
+    assert check_price_spike.failing_routes(before, after) == ({f"{route} cached-input"} if fails else set())
+
+
+def _by_length(*tiers: tuple[str, str, str, str | None]) -> dict[str, dict[str, str]]:
+    """A route whose price depends on the prompt's length: (up to, prompt,
+    completion, cached), in dollars per million; "" is a price for any length."""
+    out = {}
+    for upto, prompt, completion, cached in [("", *tiers[0][1:]), *(tier for tier in tiers if tier[0])]:
+        name = LONG + (f" tier[{upto}]" if upto else "")
+        out[name] = {"prompt": str(Decimal(prompt) / 10**6), "completion": str(Decimal(completion) / 10**6)}
+        if cached is not None:
+            out[f"{name} cached-input"] = {"prompt": str(Decimal(cached) / 10**6), "completion": "0"}
+    return out
+
+
+LONG = "a/b [parasail:parasail:a/b]"
+SHORT = ("0.3", "1.2", "0.06")
+DOUBLE = ("0.6", "2.4", "0.12")
+
+
+@pytest.mark.parametrize(("before", "after", "held"), [
+    # The boundary moves down: prompts between the two now cost double.
+    ([("max=512000", *SHORT), ("uncapped", *DOUBLE)], [("max=256000", *SHORT), ("uncapped", *DOUBLE)],
+     ["tier[max=512000]", "tier[max=512000] cached-input"]),
+    # The same boundary, said another way.
+    ([("max=272000", *SHORT), ("uncapped", *DOUBLE)], [("max=271999", *SHORT), ("uncapped", *DOUBLE)], []),
+    ([("max=524288", *SHORT), ("uncapped", *DOUBLE)], [("max=512000", *SHORT), ("uncapped", *DOUBLE)], []),
+    ([("max=1048576", *SHORT), ("uncapped", *DOUBLE)], [("max=1000000", *SHORT), ("uncapped", *DOUBLE)], []),
+    # It moves up: some prompts cost half.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("max=512000", *SHORT), ("uncapped", *DOUBLE)], []),
+    # One price for every length, and then a higher one for long prompts.
+    ([("", *SHORT)], [("max=256000", *SHORT), ("uncapped", *DOUBLE)], ["", "cached-input"]),
+    ([("", *SHORT)], [("max=256000", *SHORT), ("uncapped", "0.5", "2", "0.1")], []),
+    # The tiers go: long prompts cost less, or short ones more.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("", *SHORT)], []),
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("", *DOUBLE)],
+     ["tier[max=256000]", "tier[max=256000] cached-input"]),
+    # A tier in between: only the prompts that it covers are dearer.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=32000", "0.1", "0.4", "0.02"), ("max=128000", *SHORT), ("max=256000", *DOUBLE), ("uncapped", *DOUBLE)],
+     ["tier[max=256000]", "tier[max=256000] cached-input"]),
+    # Close to the end of a tier that is still there: its last prompts are dearer.
+    ([("max=511999", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=500000", *SHORT), ("max=511999", *DOUBLE), ("uncapped", *DOUBLE)],
+     ["tier[max=511999]", "tier[max=511999] cached-input"]),
+    # Every length twice as dear: one line for each tier, none for the headline.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)], [("max=256000", *DOUBLE), ("uncapped", "1.2", "4.8", "0.24")],
+     ["tier[max=256000]", "tier[max=256000] cached-input", "tier[uncapped]", "tier[uncapped] cached-input"]),
+    # Only the long prompts lose their discount on cached input.
+    ([("max=256000", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=256000", *SHORT), ("uncapped", "0.6", "2.4", None)], ["tier[uncapped] cached-input"]),
+    # A tier narrower than the tolerance is still judged.
+    ([("max=100000", *SHORT), ("max=104000", *SHORT), ("uncapped", *DOUBLE)],
+     [("max=102000", *SHORT), ("uncapped", *DOUBLE)],
+     ["tier[max=104000]", "tier[max=104000] cached-input"]),
+])
+def test_a_price_by_prompt_length_is_judged_by_what_the_same_prompts_cost_now(
+    before: list[tuple[str, ...]], after: list[tuple[str, ...]], held: list[str],
+) -> None:
+    old, new = _by_length(*before), _by_length(*after)  # type: ignore[arg-type]
+    routes = {f"{LONG} {tier}".strip() for tier in held}
+    failures = check(old, new)[0]
+    assert {line.split(" prompt: ")[0].split(" completion: ")[0] for line in failures} == routes
+    assert check_price_spike.failing_routes(old, new) == routes
+    assert check(old, old)[0] == check(new, new)[0] == []
+
+
+def test_a_route_whose_tiers_go_is_not_removed_and_one_that_goes_is() -> None:
+    tiers = _by_length(("max=256000", *SHORT), ("uncapped", *DOUBLE))
+    assert check(tiers, _by_length(("", *SHORT)))[2] == []
+    assert set(check(tiers, {})[2]) == set(tiers)
+
+
+def test_one_approval_covers_a_headline_and_its_first_tier(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = _by_length(("max=256000", *SHORT), ("uncapped", *DOUBLE))
+    new = _by_length(("max=256000", "0.6", "1.2", "0.06"), ("uncapped", *DOUBLE))
+    assert len(check(old, new)[0]) == 1
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset({
+        (f"{LONG} tier[max=256000]", "prompt", Decimal("0.0000003"), Decimal("0.0000006"))}))
+    assert check(old, new)[0] == []
+    # A headline that says something else than its first tier speaks for itself.
+    new[LONG] = {"prompt": "0.0000009", "completion": "0.0000012"}
+    assert len(check(old, new)[0]) == 1
+
+
+def _sold(tmp_path: Path, name: str, *, snapshot: str | None, manifest: str | None,
+          slug: str = "parasail") -> tuple[Path, Path]:
+    """A snapshot and a manifest directory whose one route states these cached
+    prices, in dollars per million."""
+    root = tmp_path / name
+    (root / "manifests").mkdir(parents=True)
+    pricing = {"prompt": "0.0000013", "completion": "0.000004"}
+    if snapshot is not None:
+        pricing["input_cache_read"] = str(Decimal(snapshot) / 10**6)
+    (root / "snapshot.json").write_text(json.dumps({"models": [{"id": "a/b", "endpoints": [
+        {"tr_provider_slug": slug, "model_id": "a/b", "tag": slug, "pricing": pricing}]}]}))
+    row = {"id": "a/b", "upstream_id": "A/B", "input_token_price_per_m": 1300000, "output_token_price_per_m": 4000000}
+    if manifest is not None:
+        row["cached_input_token_price_per_m"] = int(Decimal(manifest) * 10**6)
+    other = {"id": "c/d", "input_token_price_per_m": 1, "output_token_price_per_m": 1}
+    (root / "manifests" / f"{slug}.json").write_text(json.dumps(
+        {"provider": slug, "models": [other if manifest == "0" else row]}))
+    return root / "snapshot.json", root / "manifests"
+
+
+@pytest.mark.parametrize(("before", "after", "held"), [
+    # (snapshot, manifest) cached prices; "0": the manifest does not sell it.
+    (("0.5", "0"), ("1.2", "0"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    (("0.5", "0"), (None, "0"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    # The same change in both files is one change, and takes one approval.
+    (("0.5", "0.5"), ("1.2", "1.2"), ["a/b [parasail:parasail:A/B] cached-input"]),
+    (("0.5", "0.5"), (None, None), ["a/b [parasail:parasail:A/B] cached-input"]),
+    # Not the same change: the snapshot's side is dearer.
+    (("0.5", "0.5"), ("1.3", "1.2"), [
+        "a/b [parasail:parasail:a/b] cached-input", "a/b [parasail:parasail:A/B] cached-input"]),
+    (("0.5", "0.5"), ("1.3", "0.5"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    # The manifest stops selling it; what the snapshot still sells has lost its discount.
+    (("0.5", "0.5"), (None, "0"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    (("0.5", "1.2"), ("1.2", "1.2"), ["a/b [parasail:parasail:a/b] cached-input"]),
+    (("0.5", "0.5"), ("0.6", "0.6"), None),
+])
+def test_the_same_change_of_a_cached_price_in_both_files_is_judged_once(
+    tmp_path: Path, before: tuple[str | None, str | None], after: tuple[str | None, str | None],
+    held: list[str] | None,
+) -> None:
+    old = _sold(tmp_path, "before", snapshot=before[0], manifest=before[1])
+    new = _sold(tmp_path, "after", snapshot=after[0], manifest=after[1])
+    grouped = check_price_spike.spiking_providers(old[0], new[0], old[1], new[1])
+    assert grouped == ({"parasail": held} if held else {})
+    assert check_price_spike.main([
+        str(old[0]), str(new[0]), "--before-provider-manifests", str(old[1]),
+        "--after-provider-manifests", str(new[1])]) == (1 if held else 0)
+
+
+@pytest.mark.parametrize(("stated", "held"), [
+    # Mistral's input costs $1.30, and cached input a tenth of that while no
+    # price for it is stated: $0.13.
+    ("0.13", False), ("0.05", False), ("0.25", False), ("0.26", True), ("0.52", True),
+])
+def test_a_cached_price_stated_for_the_first_time_is_judged_by_what_it_cost_until_then(
+    tmp_path: Path, stated: str, held: bool,
+) -> None:
+    old = _sold(tmp_path, "before", snapshot=None, manifest=None, slug="mistral")
+    new = _sold(tmp_path, "after", snapshot=stated, manifest=stated, slug="mistral")
+    grouped = check_price_spike.spiking_providers(old[0], new[0], old[1], new[1])
+    assert grouped == ({"mistral": ["a/b [mistral:mistral:A/B] cached-input"]} if held else {})
+    # The same with the snapshot alone, and where only the snapshot states it.
+    assert bool(check_price_spike.spiking_providers(old[0], new[0])) is held
+    alone = _sold(tmp_path, "alone", snapshot=stated, manifest=None, slug="mistral")
+    grouped = check_price_spike.spiking_providers(old[0], alone[0], old[1], alone[1])
+    assert grouped == ({"mistral": ["a/b [mistral:mistral:a/b] cached-input"]} if held else {})
+
+
+@pytest.mark.parametrize(("stated", "held"), [("0.06", False), ("0.13", True)])
+def test_the_first_cached_price_of_one_tier_is_judged_by_that_tier(stated: str, held: bool) -> None:
+    route = "a/b [mistral:mistral:a/b]"
+    def sold(cached: str | None) -> dict[str, dict[str, str]]:
+        rates = {route: "0.3", f"{route} tier[max=256000]": "0.3", f"{route} tier[uncapped]": "0.6"}
+        if cached is not None:
+            rates[f"{route} tier[uncapped] cached-input"] = cached
+        return {name: {"prompt": str(Decimal(rate) / 10**6), "completion": "0"} for name, rate in rates.items()}
+    old, new = sold(None), sold(stated)
+    completed = check_price_spike._with_cached(old, new)
+    assert old.items() <= completed.items()
+    assert check_price_spike.failing_routes(completed, new) == (
+        {f"{route} tier[uncapped] cached-input"} if held else set())
 
 
 def test_mass_model_removal_fails_the_gate(tmp_path: Path, capsys) -> None:
@@ -2416,3 +2631,49 @@ def test_the_cli_fails_a_large_drop_and_rejects_a_bad_drop_ratio(tmp_path, capsy
     assert check_price_spike.main([str(before), str(after), "--drop-ratio", "1"]) == 2
     for ratio in ("inf", "1e309", "nan"):
         assert check_price_spike.main([str(before), str(after), "--drop-ratio", ratio]) == 2
+
+
+@pytest.mark.parametrize(("field", "before", "after", "said"), [
+    # A misread 1080p rate; the headline is the 720p one and stays.
+    ("output_token_price_per_m_by_resolution", {"720p": 10_700_000, "1080p": 11_700_000},
+     {"720p": 10_700_000, "1080p": 117_000_000},
+     "output_token_price_per_m_by_resolution.1080p prompt: 0.0000117 → 0.000117 (×10.00 ≥ ×2.0)"),
+    ("fixed_output_price_microdollars", {"1k": 24_000}, {"1k": 240},
+     "fixed_output_price_microdollars.1k prompt: 0.024 → 0.00024 (÷100.00 ≥ ÷100.0)"),
+    ("audio_minute_price_microdollars", 3_000, 6_000,
+     "audio_minute_price_microdollars prompt: 0.003 → 0.006 (×2.00 ≥ ×2.0)"),
+    ("settlement_prices", {"input_token_price_per_m": 38_000}, {"input_token_price_per_m": 80_000},
+     "settlement_prices.input_token_price_per_m prompt: 3.8E-8 → 8E-8 (×2.11 ≥ ×2.0)"),
+    # No list names it: a kind of price nobody has thought of yet.
+    ("sound_price_by_channel", [{"microdollars": 5}], [{"microdollars": 50}],
+     "sound_price_by_channel[0].microdollars prompt: 0.000005 → 0.00005 (×10.00 ≥ ×2.0)"),
+])
+def test_every_price_a_row_states_is_compared(tmp_path, monkeypatch, field, before, after, said) -> None:
+    route = "acme/clip [acme:acme:clip-1]"
+
+    def rates(name: str, value: object) -> dict[str, dict[str, str]]:
+        directory = tmp_path / name
+        directory.mkdir(exist_ok=True)
+        (directory / "acme.json").write_text(json.dumps({"provider": "acme", "models": [
+            {"id": "acme/clip", "upstream_id": "clip-1", "input_token_price_per_m": 0,
+             "output_token_price_per_m": 10_700_000, "context_length": 5, field: value}]}))
+        return check_price_spike._load_provider_manifests(directory)
+
+    old, new = rates("before", before), rates("after", after)
+    failures, _changes, removed = check_price_spike.check(old, new)
+    assert failures == [f"{route} {said}"] and removed == []
+    assert check_price_spike.check(old, old) == ([], [], [])
+    assert check_price_spike.failing_routes(old, new) == {f"{route} {said.split(' ')[0]}"}
+    assert check_price_spike.route_provider(f"{route} {said.split(' ')[0]}") == "acme"
+    # An exact approval clears it, as for any other price.
+    name, price_before, _, price_after, *_ = said.replace(" prompt:", "").split(" ")
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset(
+        {(f"{route} {name}", "prompt", Decimal(price_before), Decimal(price_after))}))
+    assert check_price_spike.check(old, new)[0] == []
+
+
+def test_a_number_without_price_in_its_name_is_no_price(tmp_path) -> None:
+    (tmp_path / "acme.json").write_text(json.dumps({"provider": "acme", "models": [
+        {"id": "acme/clip", "input_token_price_per_m": 1, "output_token_price_per_m": 2, "context_length": 9,
+         "pricing_source": "https://acme.test", "fixed_output_price_microdollars": {"1k": None, "2k": True}}]}))
+    assert list(check_price_spike._load_provider_manifests(tmp_path)) == ["acme/clip [acme:acme:acme/clip]"]

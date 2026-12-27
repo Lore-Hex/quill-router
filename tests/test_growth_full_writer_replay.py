@@ -139,6 +139,31 @@ def test_frozen_seed_and_private_cas_only_advance_after_end_to_end_parity(tmp_pa
         writer_trial.next_step(store, inp, generation, later)
 
 
+@pytest.mark.parametrize('seconds,steps', [(10, 12), (60, 4), (120, 2), (121, 1), (290, 1)])
+def test_a_step_begins_only_if_it_would_end_before_the_next_run(monkeypatch, seconds, steps):
+    time = [1000]
+
+    def step(*args, **kwargs):
+        time[0] += seconds
+        return {'event': 'growth.independent_writer_verified', 'full_writer_parity': False}
+    monkeypatch.setattr(writer_trial, 'next_step', step)
+    seen = []
+    assert writer_trial.catch_up(None, None, '1', emit=seen.append, clock=lambda: time[0]) == 0
+    assert len(seen) == steps
+
+
+def test_the_longest_step_counts_and_not_the_last(monkeypatch):
+    time, lasts = [0], iter((100, *[30] * 11))
+
+    def step(*args, **kwargs):
+        time[0] += next(lasts)
+        return {'event': 'growth.independent_writer_verified', 'full_writer_parity': False}
+    monkeypatch.setattr(writer_trial, 'next_step', step)
+    seen = []
+    assert writer_trial.catch_up(None, None, '1', emit=seen.append, clock=lambda: time[0]) == 0
+    assert len(seen) == 3
+
+
 def test_waiting_is_not_a_qualifying_receipt(monkeypatch):
     def pending(*args, **kwargs):
         raise writer_trial.NoNextCut

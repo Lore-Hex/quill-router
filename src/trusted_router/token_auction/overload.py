@@ -20,12 +20,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
+from trusted_router.safe_logging import safe_log
 from trusted_router.services.email import (
     EmailMessage,
     alert_sender_configured,
     get_email_service,
 )
 from trusted_router.token_auction import cooldown
+from trusted_router.token_auction.alerts import PauseCause, log_field
 from trusted_router.token_auction.book import NotFoundError, RuleError
 from trusted_router.token_auction.lifecycle import (
     OFFER_PAUSED_FOR_ERRORS,
@@ -296,7 +298,8 @@ class OverloadWatch:
                            SELECT COALESCE(max(event_id), 0)
                            FROM auction_events
                            WHERE kind = 'offer_resumed' AND offer_id = %s
-                       )
+                       ),
+                       provider
                 FROM auction_offers
                 WHERE offer_id = %s
                 """,
@@ -306,6 +309,7 @@ class OverloadWatch:
                 raise NotFoundError(f"offer {offer_id!r} does not exist")
             offer_status = OfferStatus(offer_row[0])
             resume_event_id = int(offer_row[1])
+            offer_provider = str(offer_row[2])
             counted = counts_when_live and offer_status is OfferStatus.LIVE
 
             conn.execute(
@@ -333,14 +337,34 @@ class OverloadWatch:
                 if report_count >= (1 if timed else self._threshold):
                     should_pause = True
 
-        if not counts_when_live:
-            logger.info(
-                "auction_overload.report_uncounted offer_id=%s status_code=%d",
-                offer_id,
+        def log_report() -> None:
+            # One line per stored report, so why an offer paused (or did not) is
+            # in the logs and not only in the exchange database; the pause itself
+            # is logged as pool.offer_turned_off. Written after the pause was
+            # tried, whatever came of it, so no log handler can hold it up. The
+            # gateway's detail is free text: only whether it named the provider's
+            # account is logged, and the gateway is not named.
+            safe_log(
+                logger,
+                logging.INFO,
+                "auction_overload.report offer_id=%s provider=%s grant_id=%s "
+                "status_code=%d counted=%s provider_account=%s offer_status=%s "
+                "threshold_reached=%s",
+                log_field(offer_id),
+                log_field(offer_provider),
+                log_field(grant_id),
                 status_code,
+                counted,
+                provider_account,
+                offer_status.value,
+                should_pause,
             )
-        elif should_pause:
+
+        if should_pause:
+            cause: PauseCause | None = None
+
             def guard(conn: psycopg.Connection[Any], locked_offer: Offer) -> bool:
+                nonlocal cause
                 if locked_offer.status is not OfferStatus.LIVE:
                     return False
                 marker_row = conn.execute(
@@ -371,6 +395,11 @@ class OverloadWatch:
                     return False
                 status_codes_text = ", ".join(str(code) for code in distinct_codes)
                 last_status = newest_status if newest_status is not None else status_code
+                cause = PauseCause(
+                    status_codes=distinct_codes,
+                    last_status_code=last_status,
+                    account_reports=account_reports,
+                )
                 inserted = conn.execute(
                     """
                     INSERT INTO auction_overload_pauses (
@@ -408,9 +437,14 @@ class OverloadWatch:
                     offer_id,
                     paused_for=OFFER_PAUSED_FOR_ERRORS,
                     only_if=guard,
+                    cause=lambda: cause,
                 )
             except RuleError:
                 pass
+            finally:
+                log_report()
+        else:
+            log_report()
 
         offer = self._book.get_offer(offer_id)
         offer_paused = (

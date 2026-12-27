@@ -26,6 +26,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
@@ -2293,4 +2294,184 @@ func TestPendingWorkIsolationEmulator(t *testing.T) {
 			}
 		}
 	})
+}
+
+// sharedPacks is a PendingStore that several auditors sweep. Each pack has one
+// refund, which needs no staged record. A pack that is marked done goes on
+// being listed unless hide is set, as it does for a sweep that read its page
+// before the mark.
+type sharedPacks struct {
+	PendingStore
+	rows  []store.PendingPack
+	hide  bool
+	paged func()
+	marks map[store.PendingPack][]string
+}
+
+// packsOf has the packs first..last of each of a number of leases.
+func packsOf(leases, last int) *sharedPacks {
+	s := &sharedPacks{marks: map[store.PendingPack][]string{}}
+	for l := range leases {
+		for v := 1; v <= last; v++ {
+			s.rows = append(s.rows, store.PendingPack{
+				Ref: store.LeaseRef{Workspace: "ws", LeaseID: fmt.Sprintf("lease-%02d", l)}, CommitVersion: int64(v)})
+		}
+	}
+	return s
+}
+
+// member is s as one auditor has it; its marks carry its name.
+type member struct {
+	*sharedPacks
+	name string
+}
+
+func (m member) PendingPacks(_ context.Context, after store.PendingPack, limit int) ([]store.PendingPack, error) {
+	var page []store.PendingPack
+	for _, r := range m.rows {
+		if keyAfter(r, after) && len(page) < limit && !(m.hide && len(m.marks[r]) > 0) {
+			page = append(page, r)
+		}
+	}
+	if m.paged != nil {
+		m.paged()
+	}
+	return page, nil
+}
+
+func (m member) LoadWinners(_ context.Context, ref store.LeaseRef) ([]store.Pack, time.Time, error) {
+	var packs []store.Pack
+	for _, r := range m.rows {
+		if r.Ref == ref {
+			packs = append(packs, store.Pack{CommitVersion: r.CommitVersion, Winners: []store.Winner{{
+				AuthorizationID: fmt.Sprintf("%s/%d", ref.LeaseID, r.CommitVersion), Kind: "refund",
+				Work: encoded(Work{V: 1, Boot: boot})}}})
+		}
+	}
+	return packs, time.Time{}, nil
+}
+
+func (m member) WriteRecords(context.Context, []store.LeaseRecord) error { return nil }
+func (m member) DropStaged(context.Context, ...store.StagedKey) error    { return nil }
+
+func (m member) MarkPackDone(_ context.Context, ref store.LeaseRef, v int64) (bool, error) {
+	pp := store.PendingPack{Ref: ref, CommitVersion: v}
+	m.marks[pp] = append(m.marks[pp], m.name)
+	return len(m.marks[pp]) == 1, nil
+}
+
+// sweeper is one auditor over s, one lease at a time.
+func sweeper(t *testing.T, s *sharedPacks, name string, limit int, clock func() time.Time, rank func(string) int,
+	alert func(string, string)) *Pending {
+	t.Helper()
+	p, err := NewPending(PendingConfig{Store: member{s, name}, Records: &fakeTopic{}, Every: time.Hour, Limit: limit,
+		Wait: time.Second, Workers: 1, Overdue: 10 * time.Minute, Clock: clock, Alert: alert, Rank: rank})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestAuditorsDivideThePendingWork: two auditors that read the same packs work
+// each lease once between them, by its order in the ring.
+func TestAuditorsDivideThePendingWork(t *testing.T) {
+	var view ring.View
+	for _, address := range []string{"a:1", "b:1"} {
+		view.Members = append(view.Members, store.Member{Address: address, Roles: []string{ring.AuditorRole},
+			State: store.Serving, Live: true})
+	}
+	s := packsOf(20, 2)
+	for _, m := range view.Members {
+		sweeper(t, s, m.Address, 5, func() time.Time { return start },
+			func(leaseID string) int { return view.Rank(ring.AuditorRole, m.Address, leaseID) },
+			func(key, what string) { t.Errorf("told %s: %s", key, what) }).sweepPacks(context.Background())
+	}
+	share := map[string]int{}
+	for _, r := range s.rows {
+		by := s.marks[r]
+		if len(by) != 1 || view.Rank(ring.AuditorRole, by[0], r.Ref.LeaseID) != 0 {
+			t.Fatalf("pack %v was worked by %v, want the lease's first auditor alone", r, by)
+		}
+		share[by[0]]++
+	}
+	if len(share) != 2 {
+		t.Fatalf("the work was not divided: %v", share)
+	}
+}
+
+// TestALeaseLeftToAnotherIsTakenOver: the second auditor of a lease works it once
+// a pack has waited two minutes, and the third once it has waited four. All of
+// the lease's packs are worked then, the newer ones too.
+func TestALeaseLeftToAnotherIsTakenOver(t *testing.T) {
+	for _, rank := range []int{1, 2} {
+		s, now := packsOf(1, 1), start
+		p := sweeper(t, s, "late", 1, func() time.Time { return now }, func(string) int { return rank },
+			func(key, what string) { t.Errorf("told %s: %s", key, what) })
+		p.sweepPacks(context.Background())
+		s.rows = append(s.rows, store.PendingPack{Ref: s.rows[0].Ref, CommitVersion: 2})
+		now = start.Add(time.Duration(rank)*2*time.Minute - time.Nanosecond)
+		p.sweepPacks(context.Background())
+		if len(s.marks) != 0 {
+			t.Fatalf("place %d worked before its time: %v", rank, s.marks)
+		}
+		now = now.Add(time.Nanosecond)
+		p.sweepPacks(context.Background())
+		if len(s.marks) != 2 {
+			t.Fatalf("place %d worked %v, want both packs", rank, s.marks)
+		}
+	}
+}
+
+// TestATakeOverCountsTheTimeOfTheSweepItself: the last lease of a page is judged
+// after the next page is read, by the time it is then.
+func TestATakeOverCountsTheTimeOfTheSweepItself(t *testing.T) {
+	s, now := packsOf(2, 1), start
+	p := sweeper(t, s, "second", 1, func() time.Time { return now }, func(leaseID string) int {
+		if leaseID == s.rows[0].Ref.LeaseID {
+			return 1
+		}
+		return 100
+	}, func(key, what string) { t.Errorf("told %s: %s", key, what) })
+	p.sweepPacks(context.Background())
+	now = start.Add(takeOver - 10*time.Second)
+	pages := 0
+	s.paged = func() {
+		if pages++; pages == 2 {
+			now = now.Add(15 * time.Second)
+		}
+	}
+	p.sweepPacks(context.Background())
+	if len(s.marks) != 1 || len(s.marks[s.rows[0]]) != 1 {
+		t.Fatalf("worked %v, want the first lease alone", s.marks)
+	}
+}
+
+// TestAPackLeftToAnotherIsStillToldOf: a pack that another auditor should work and
+// does not is told of as overdue by each that sees it, from when it first saw it,
+// and forgotten once it is done.
+func TestAPackLeftToAnotherIsStillToldOf(t *testing.T) {
+	s, now := packsOf(1, 1), start
+	s.hide = true
+	var told []string
+	p := sweeper(t, s, "watcher", 5, func() time.Time { return now }, func(string) int { return 100 },
+		func(_, what string) { told = append(told, what) })
+	for _, step := range []struct {
+		at   time.Duration
+		told int
+	}{{0, 0}, {5 * time.Minute, 0}, {10 * time.Minute, 0}, {10*time.Minute + time.Second, 1},
+		{70*time.Minute + time.Second, 2}} {
+		now = start.Add(step.at)
+		p.sweepPacks(context.Background())
+		if len(told) != step.told {
+			t.Fatalf("at %v told %v, want %d", step.at, told, step.told)
+		}
+	}
+	if len(s.marks) != 0 || told[0] != AlertPendingWorkOverdue {
+		t.Fatalf("worked %v, told %v", s.marks, told)
+	}
+	s.marks[s.rows[0]] = []string{"first"}
+	p.sweepPacks(context.Background())
+	if len(p.firstSaw) != 0 || len(p.told) != 0 {
+		t.Fatalf("a pack that is done is remembered: %v, %v", p.firstSaw, p.told)
+	}
 }

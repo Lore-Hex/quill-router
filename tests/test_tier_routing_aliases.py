@@ -74,7 +74,9 @@ def test_tier_order_and_metadata(alias: str) -> None:
     assert orchestration_primitive(alias) is None
     assert alias not in ROUTING_MODEL_MIN_PRIVACY_TIERS
     model = MODELS[alias]
-    assert model.name == f"TrustedRouter {alias.split('/', 1)[1].title()}"
+    # The top grade is named SOTA; its routing id keeps the earlier name.
+    grade = alias.split("/", 1)[1].title()
+    assert model.name == f"TrustedRouter {'SOTA' if grade == 'Frontier' else grade}"
     assert model.provider == "trustedrouter"
     assert model.prepaid_available is True
     assert model.byok_available is True

@@ -83,6 +83,7 @@ def test_decide_docs_separate_dedicated_models_from_the_measured_table(
     assert clef not in {cell.get_text() for cell in soup.select("table td span.mono")}
 
 
+@pytest.mark.live_catalog
 def test_decide_directory_covers_the_whole_public_decision_catalog(client: TestClient) -> None:
     page = BeautifulSoup(client.get("/docs/decide").text, "html.parser")
     directory = page.select_one("#decision-catalog[open]")

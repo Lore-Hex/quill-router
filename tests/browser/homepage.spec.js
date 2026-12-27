@@ -59,6 +59,102 @@ const scenarios = () => {
     await expect(signin.getByRole("button", { name: "Continue with MetaMask" })).toBeVisible();
   });
 
+  test("newest models scroll sideways inside their own row", async ({ page, isMobile }) => {
+    const events = [];
+    await page.route("**/analytics/events", (route) => {
+      events.push(route.request().postDataJSON().event);
+      return route.fulfill({ status: 204 });
+    });
+    // Arrow clicks then jump at once, so nothing here waits on an animation.
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    // Half of visitors do not get the section; this link always shows it.
+    await page.goto("/?show=newest-models");
+    const section = page.locator("#newest-models");
+    // Picks leave 60 days after listing. With none left there is no section, and
+    // with three or four the row fits a desktop screen and has nothing to scroll.
+    test.skip(await section.count() === 0, "no current picks");
+    const row = section.locator(".trn-row");
+    test.skip(await row.evaluate((el) => el.scrollWidth <= el.clientWidth), "every card fits");
+    await row.scrollIntoViewIfNeeded();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    const copyTops = await section.locator("li p").evaluateAll((all) => all.map((el) => Math.round(el.getBoundingClientRect().top)));
+    expect(new Set(copyTops).size, "copy starts at one height on every card").toBe(1);
+    const next = section.getByRole("button", { name: "More models" });
+    const previous = section.getByRole("button", { name: "Previous models" });
+    if (isMobile) {
+      await expect(next).toBeHidden();
+      await row.evaluate((el) => el.scrollTo({ left: el.scrollWidth }));
+    } else {
+      await expect(previous).toHaveAttribute("aria-disabled", "true");
+      await next.click();
+      await expect.poll(() => row.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+      // By keyboard to the end, with presses to spare: a dimmed arrow does nothing.
+      for (let i = 0; i < 6; i += 1) await next.press("Enter");
+      await expect(next).toHaveAttribute("aria-disabled", "true");
+      await expect(next).toBeFocused();
+      await expect(previous).toHaveAttribute("aria-disabled", "false");
+    }
+    await expect(section.locator("li").last()).toBeInViewport({ ratio: 0.9 });
+    await expect.poll(() => events.filter((name) => name === "home.newest_models_scrolled").length).toBe(1);
+    await section.locator("[data-newest-model]").last().click();
+    await expect(page).toHaveURL(/\/models\//);
+    expect(events).toContain("home.newest_model_opened");
+  });
+
+  test("skyline hero filters, describes and pauses its models", async ({ page, isMobile }, testInfo) => {
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto("/?show=skyline");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Every AI model. Secure by design.");
+    await expect(page.locator("#top .hero .button-primary")).toHaveText("Start building");
+    // Phones get a shorter line under the headline.
+    await expect(page.locator("#top .sky-phone")).toBeVisible({ visible: isMobile });
+    await expect(page.locator("#top .sky-wide")).toBeVisible({ visible: !isMobile });
+    await expect.poll(() => page.evaluate(() => window.__skyline?.running)).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("skyline.png") });
+
+    // The card names the window under the pointer, at the level its blinds show.
+    const card = page.locator(".sky-card");
+    const target = await page.evaluate(() => {
+      const w = window.__skyline.city.windows.find((each) => each.model.level === 3), box = document.getElementById("top").getBoundingClientRect();
+      return { x: box.left + w.x + w.w / 2, y: box.top + w.y + w.h / 2, name: w.model.name, provider: w.model.rows[0].provider };
+    });
+    await page.evaluate((y) => scrollTo({ top: Math.max(0, y - innerHeight / 2), behavior: "instant" }), target.y);
+    const y = target.y - await page.evaluate(() => scrollY);
+    if (isMobile) await page.touchscreen.tap(target.x, y);
+    else await page.mouse.move(target.x, y);
+    await expect(card).toBeVisible();
+    await expect(card.locator("b")).toHaveText(target.name);
+    await expect(card.locator("div").first()).toContainText(`Trusted, ${target.provider}`);
+    await page.keyboard.press("Escape");
+    await expect(card).toBeHidden();
+
+    // Filter to Trusted by keyboard, then go through what is left with the arrow keys.
+    const trusted = page.locator(".sky-filter button").last();
+    await trusted.focus();
+    await page.keyboard.press("Enter");
+    await expect(trusted).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator("#sky-key")).toHaveText(/^Trusted: Confidential, from operators we reviewed/);
+    await page.keyboard.press("Tab");
+    await expect(page.locator("#skyline")).toBeFocused();
+    for (const key of ["ArrowRight", "ArrowRight", "End"]) {
+      await page.keyboard.press(key);
+      await expect(page.locator(".sky-spoken")).toHaveText(/^.+\. Trusted, .+\$/);
+    }
+
+    await page.locator(".site-footer").scrollIntoViewIfNeeded();
+    await expect.poll(() => page.evaluate(() => window.__skyline.running)).toBe(false);
+    expect(errors).toEqual([]);
+  });
+
+  test("skyline hero stands still when the visitor asks for less motion", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto("/?show=skyline");
+    await expect.poll(() => page.evaluate(() => window.__skyline?.city.windows.length)).toBeGreaterThan(20);
+    expect(await page.evaluate(() => window.__skyline.running)).toBe(false);
+  });
+
   test("responsive navigation and customer disclosure remain usable", async ({ page, isMobile }) => {
     await page.goto("/");
     const customer = page.locator(".customer-details");

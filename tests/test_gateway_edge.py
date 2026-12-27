@@ -161,7 +161,7 @@ def test_other_edge_cutovers_preserve_gateway(tmp_path, edge):
     authorize = {
         "paths": ["/internal/gateway/authorize"],
         "routeAction": {"timeout": {"seconds": 24}, "weightedBackendServices": [
-            {"backendService": f"{BASE}/global/backendServices/trusted-router-control-backend", "weight": 0},
+            {"backendService": f"{BASE}/global/backendServices/trusted-router-control-backend"},
             {"backendService": f"{BASE}/global/backendServices/tr-fastpath-edge-backend", "weight": 100},
         ]},
     }
@@ -648,8 +648,9 @@ def test_split_settle_rule_through_all_python_callers(tmp_path, monkeypatch, cal
         "routeAction": {
             "timeout": {"seconds": 24},
             "weightedBackendServices": [
-                {"backendService": terminal_link, "weight": 100 - edge_weight},
-                {"backendService": edge_link, "weight": edge_weight},
+                # As the live map is read, a weight of 0 is left out.
+                {"backendService": link, **({"weight": weight} if weight else {})}
+                for link, weight in ((terminal_link, 100 - edge_weight), (edge_link, edge_weight))
             ],
         },
     }
@@ -680,5 +681,8 @@ def test_split_settle_rule_through_all_python_callers(tmp_path, monkeypatch, cal
     )
     tests_by_path = {entry["path"]: entry["service"] for entry in rendered["tests"]}
     fallback = GATEWAY if caller == "gateway" else internal
+    if enabled and edge_weight != 50:
+        assert _resolve_backend(rendered, "trustedrouter.com", URL_MAP.SETTLE_PATH) == (
+            edge_link if edge_weight else terminal_link)
     assert tests_by_path["/internal/gateway/settle"] == (edge_link if enabled else fallback)
     assert tests_by_path["/v1/internal/gateway/settle"] == (terminal_link if enabled else fallback)

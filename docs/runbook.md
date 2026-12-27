@@ -463,12 +463,18 @@ regional revisions are warm, and `us-central1` has completed its 10/50/100 ramp
 and unchanged three-minute canary (normally about nine minutes). The
 `rollout-secondaries` follow-on job imports the same generation fence, keeps the
 same lock held while the three secondary ramps, the synthetic-monitor job
-deploy, and the opt-in trust-job re-image converge, and releases it only after
-that work finishes or fails. Thus another
-cloud's rollout cannot interleave in the middle of GCP convergence.
-`verify-cloud-complete` still gates full-cloud convergence after the follow-on;
-the public-surface companion remains outside the mutex and starts only after
-the locked convergence job finishes.
+deploy, and the opt-in trust-job re-image converge. Thus another cloud's rollout
+cannot interleave in the middle of GCP convergence.
+`verify-cloud-complete` still gates full-cloud convergence after the follow-on.
+The public-surface companion starts only after the locked convergence job
+finishes and also runs **inside** the gcp reservation: it imports the same
+fence and `public_surface.sh` asserts it. `finalize-cloud` runs after all of them
+and releases the lease when they succeeded, or for the few early stops its script
+lists. After any other failure, even one before the rollout, it keeps the
+reservation, and the queue stays blocked until someone recovers it (above). The
+companion cannot move outside the lease, because it switches live traffic on the
+service behind `trustedrouter.com`
+([why](design/per-component-leases.md#the-public-surface-step)).
 
 ### Holding regional traffic during an incident
 
@@ -1126,12 +1132,28 @@ its park falls due (at most five minutes) and count it from then. A record
 with `p95_age_seconds` near zero, `oldest_unresolved_age_seconds` in the
 thousands and admission open is therefore expected while such a row waits; it
 is not a broken publisher. The row still counts in `backlog_count`,
-`sample_count` and `frozen_micro`. The drain parks a row this way only until
-it is three hours old (it then spends its attempts, toward `dead` and its
-alert), so the exception ends when the last such park falls due, between
-3 h and about 3 h 5 min. It is not applied at all when more than 100
-unresolved rows are between 5 s and about 3 h 5 min old: every age then
-counts, so a fast path deciding nothing for many requests closes admission.
+`sample_count` and `frozen_micro`. The drain parks a row with this note only
+until it is three hours old, so the exception ends when the last such park
+falls due, between 3 h and about 3 h 5 min. After that the drain still asks the
+fast path every five minutes and spends no attempt, but the note is `fast path
+undecided for over three hours` and the row counts from its creation. The
+exception is not applied at all when more than 100 unresolved rows are between
+5 s and about 3 h 5 min old: every age then counts, so a fast path deciding
+nothing for many requests closes admission.
+
+With the note `fast path undecided for over three hours`, the last try had no
+answer of the lease that it could book. Read the authorization and both its
+rows in `tr_settle_outbox`, by their keys. If the row is a refund and there is a
+settle's row too, look at that one: the lease may have decided for the settle,
+which a refund cannot book. The other row's status and `last_error` say what it
+waits for, and `dead` needs a person. Otherwise look at the lease. Most often no
+front door answers the drain, or the lease has not closed, because its auditor
+stopped there or none runs
+([fastpath-alerts.md](runbooks/fastpath-alerts.md)). Do not resolve the row by
+hand: the next try that gets an answer it can book finishes it. The overdue
+alert below reports such a row. A row with no creation time, which that alert
+cannot report, is not kept waiting: it spends its attempts, toward `dead` and
+its alert.
 If the read behind this fails, the publisher publishes the ages without it.
 
 The worker's logs do not say why such a row waits. Its `settle outbox leased
@@ -1223,7 +1245,8 @@ What the email means: pending settle or refund work has stayed unresolved past
 60 s after inline-grace and leased-wait exclusions. This catches rows parked
 without an attempt limit under `PARK_TYPED_UNAVAILABLE` (so uncertain
 read/write failures or temporary capability outages do not push recoverable
-rows to `dead`), overdue retries, and expired leased-wait parks. Note that a
+rows to `dead`), overdue retries, expired leased-wait parks, and intents that
+the fast path has left undecided for over three hours. Note that a
 row leaves the leased-wait exclusion immediately when its `last_error` changes:
 one `PARK_TYPED_UNAVAILABLE` failure (or other non-leased-wait park) after an
 hour-long legitimate leased wait can report roughly `oldest_seconds=3600` at
@@ -1789,7 +1812,11 @@ revert merge's hot-region rollout completes so cold regions also return to
 flag-off.
 
 Emergency rollback in the same minute: move traffic to the previous pinned
-revision in every affected region, then pause the scheduler:
+revision in every affected region, then pause the scheduler. A revision without
+the network tag `tr-fastpath-client` cannot reach the fast path's nodes, and its
+leased calls time out. `docs/runbooks/fastpath-deploy.md`, "The nodes' internal
+port", says how to see the tag, and how to open the port first where it is
+missing:
 
 ```bash
 gcloud run services update-traffic trusted-router --region=<r> \
@@ -2063,6 +2090,174 @@ The reads are made one after another, a few for each item, and nothing is writte
 before the last one. A job of the largest size takes hours from a workstation, and
 an interrupted run can be started again.
 
+**Sealed Pool order compensation**: the same script gives back what the order of a
+sealed Pool job was charged, on the request of the job's owner. Such a job's id is
+`batch_pool_` and 32 hex digits. The exchange's book charges an order by portions, each
+as a whole, so the ledger does not say what one item cost. There are two claims:
+
+- Errors. Answers that can be read are errors although their items were charged. The
+  owner names each of these items by its index, counted from 0. One amount is agreed
+  for all of them, also when nobody knows in which portion an item was. Nobody opens
+  anything that is stored for the job. Pass `--agreed-amount`.
+- The whole order. The owner could use no answer in the time for reading. Pass
+  `--whole-order`: all that is left of what the order was charged goes back. There are
+  three reasons for this claim:
+  - The job's key was lost. The owner reads the job, and again an hour or more later,
+    and both reads are answered `410 sealing_key_lost`. Both are made within the time
+    for reading. Later the same `410` proves nothing, because what a finished job
+    stored may be deleted.
+  - A stored answer that the job's summary names is gone for good. One read that broke
+    off does not show that.
+  - The results were there to be read only when the time for reading was over, whatever
+    time the summary gives.
+
+  When a read came too late to show the reason, an amount is agreed instead.
+
+A claim is made within a year after the batch's create time. The results can be read
+until 25 days after the batch's summary was made, or after its hard end if that is
+earlier. The hard end is the create time plus the order's `finish_within` plus 25 hours.
+It counts too when there is no summary, as for a job whose key was lost.
+
+The command cannot tell which job it is: neither the ledger nor the book tells a sealed
+Pool job from another one, and nothing goes back this way for one that is not sealed.
+Either of these shows that the batch is sealed, and the order is its own:
+
+- The batch as the API shows it to its owner, while it can be read: `sealed` is `true`,
+  and `id` is the batch id that the owner named. Until the batch has ended, `order_id`
+  in its `pool` block is that id without `batch_`.
+- The values of `header` and `enc` in the client's job file. The owner sends these two
+  and never the file, which can hold the key that opens the answers. They are not
+  secret, and a sealed batch's id is made from them, so these lines print its 32 digits.
+  The digits of another job's id are drawn at random, and no such values give them:
+
+```bash
+python3 - '<header>' '<enc>' <<'EOF'
+import base64, hashlib, sys
+values = [base64.b64decode(value, validate=True) for value in sys.argv[1:]]
+fields = b"".join(len(value).to_bytes(4, "big") + value for value in values)
+print(hashlib.sha256(b"trustedrouter-sealed-v1/batch-id\0" + fields).hexdigest()[:32])
+EOF
+```
+
+The id of the book and its state are in the line that the fence's `status` prints ("The
+fence", below), as `book_id` and what follows it:
+
+```bash
+gcloud run jobs execute trusted-router-pool-round \
+  --project=quill-cloud-proxy --region=us-central1 --wait \
+  --args=-m,trusted_router.token_auction.fence_cli,status
+gcloud logging read \
+  'resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-pool-round" AND "auction_fence.status"' \
+  --project=quill-cloud-proxy --freshness=10m --limit=1 --format='value(timestamp,textPayload)'
+```
+
+One person at a time works on the claims of an order. Every claim takes these steps:
+
+1. Take the claim. The request comes from the workspace's owner, as in point 1 above.
+   Write down at once:
+   - the date and time of the claim, with the time zone;
+   - the owner, the workspace, the batch id, and how the batch was checked;
+   - the batch's create time: `created_at` of the batch as the API shows it, which is in
+     `final` once the batch has ended. When the batch cannot be read any more, the
+     answer to the create has it, if the owner kept that. The client's job file has none;
+   - the items, or the reason for the whole order;
+   - the id of the book, and the order's hold with its time. The command shows the hold
+     without `--apply`, also when the order is not final or the workspace is deleted.
+
+   The hold's time is only a bound: the create came before it, by about an hour at most.
+   When nothing better is known and the hour matters, the claim counts as in time, and
+   so does a read near the hard end.
+
+   The ledger deletes a hold after 400 days, and it does not say for which items an
+   amount went back. Only the records of the claims do. So keep all of them for an order
+   until a year after its hold, the last day on which a claim can count as in time, and
+   until its last claim is settled if that is later.
+2. Find the items that are left. Go through every claim of this order in the record,
+   paid and waiting, and take out what they cover. Each grant that the command lists
+   belongs to one of these claims. When one has no claim in the record, this claim waits
+   until it is known what that grant was for. Write down the items that are left, the
+   amount and the number of the grant together. The grants of an order are numbered from
+   1: take the lowest number that no grant has yet, as the command lists them, and no
+   other claim.
+3. Make the dry run when the claims with lower numbers are paid or withdrawn. It has
+   exactly the options that will be applied, but no `--apply`. `--after` is the number of
+   grants before this one, so one less than its number, and is left out for the first.
+   After any change, make the dry run again.
+4. Run `status` again right before each `--apply`, a repeat too, and read the new line of
+   this book. The claim waits when that job failed, whatever it printed, and when the line
+   has a `stopped_at`, a `ledger_mark` above its `book_mark`, `null` for `book_mark`,
+   `ledger_mark` or `rounds_paused`, or rounds that are paused for a reason that nobody
+   knows. "After a restore", below, says why.
+5. Run the same command with `--apply`, and keep what it printed with the record.
+
+```bash
+uv run python scripts/sealed_batch_compensation.py \
+  --workspace-id <workspace id> --batch-id <batch id> --book-id <book id> \
+  --agreed-amount <USD> --after <N>
+uv run python scripts/sealed_batch_compensation.py \
+  --workspace-id <workspace id> --batch-id <batch id> --book-id <book id> \
+  --whole-order --after <N>
+```
+
+`--help` explains these options when it comes with a Pool job's `--batch-id`.
+
+What the order was charged is its hold less its release. The book makes the release
+once, when the order is final: it has ended, and nothing more can be charged to it. The
+ledger gets it after every charge. As long as there is none, the command refuses and the
+claim waits: the order is not final yet, or its release is still on its way.
+
+Only an order that was charged its whole hold never gets a release, because a release of
+nothing leaves no row. When the release stays away, look the order up in one of two
+places:
+
+- The log line `auction_ledger.applied` with `kind=release` and the order's `order_id`.
+  The search is in step 5 of "Going live", below: add `AND "<order id>"` to its filter,
+  and give it a longer `--freshness`. When it says `amount_microdollars=0`, nothing was
+  released.
+- The order's page in the owner's console, under Pool orders. It shows `Released` only
+  once the order is final, and `Released: $0.00` says the same. Any other amount is
+  still on its way to the ledger.
+
+When one of them shows it, and only then, add `--nothing-was-released`, and note in the
+record who looked and where. The command refuses the option for an order that has a
+release.
+
+One command makes one grant, for all items of the claim: it is paid as a whole or not at
+all. The grant's number, which its event id ends with, belongs to the claim. Every repeat
+has the same `--after`, and the ledger takes each number once. So a repeat cannot pay the
+claim twice, and a lost answer is never a reason for a new number.
+
+The command is refused when the order had other grants than `--after` says. So `--apply`
+pays the total that the dry run showed: a hold, a release and a grant never change, and a
+grant that somebody else made in between is a refusal. All that goes back for an order is
+at most what it was charged, however two commands are timed. The usage that is booked to
+the workspace is no limit here, unlike for an amount agreed for a managed job: an order's
+charges are no part of it.
+
+After a refusal, or an `--apply` that was cut off:
+
+- When an `--apply` was cut off, or its answer was lost, go on with step 4 and the same
+  command. It makes the grant, or it is refused because the ledger has it, and shows what
+  it gave. Then the claim is paid.
+- When the grant under the claim's number is another claim's, as the record of that one
+  shows, this claim is not paid yet. Go back to step 2 for the next number.
+- When the order had fewer grants than `--after` says, a claim with a lower number is not
+  paid yet, and comes first. If it was withdrawn, this claim takes its number.
+- When less is left of the charge than was agreed, agree on another amount. When nothing
+  is left, everything has gone back.
+- When a row of the ledger is not what it should be, the command names it. Find out how
+  it came there before anything goes back.
+- When the ledger has no hold for the order, check the three ids. When the claim came in
+  time and its record has a hold that is more than 400 days old, pass that hold:
+  `--recorded-hold <USD>@<time>`, with the time as the record has it, as in
+  `2026-12-24T10:15:00Z`. The command takes it only when the ledger has none and that
+  time is at least 400 days ago. A marker of the hold stays in the ledger, and the
+  command checks the three ids and the time with it. The amount is taken from the record
+  as it is.
+
+What is said above of a deleted workspace, of the lifetime top-up and of what the
+workspace owes holds for these grants too.
+
 **Retired JSON-field cleanup**: `scripts/cleanup_legacy_credit_json.py` verifies
 the typed invariant and every configured shard before removing the three stale
 money keys. It preserves the credit row's Stripe, auto-refill, shard, and future
@@ -2228,6 +2423,9 @@ inspects, it never applies.) Then:
   argument and workspace-resolution errors. So read the printed `BLOCKED:` lines
   rather than the exit code alone — a `wait for drain` reason on a key line is
   just as retriable as one on the credit line, despite the different code.
+  So is `Pool orders booked to this key are still open`: it clears once the
+  key's Pool orders end and the ledger worker applies their releases
+  (`docs/design/token-auction.md`, key budgets).
 - **`at_target=True` but `ready=False`** → the transition DID land and
   verification found something else wrong. Re-running `prepare` will not help;
   it re-inspects and returns the same unready status. Read the `BLOCKED:` lines
@@ -2647,7 +2845,7 @@ checks that the book has not been put back to an earlier moment ("The fence",
 below) and that the rounds are not paused ("Stopping"), and does nothing else
 when either is so or when it cannot tell. It clears each grade, then lapses
 grants and drains the exchange's ledger outbox inside a 40 second budget, and
-then spends up to about 20 seconds on pause emails that are still owed.
+then, when pause emails are on, spends up to about 20 seconds on those owed.
 
 - `trusted-router-pool-rounds` is the rounds worker, which runs the rounds:
   a Cloud Run service of one instance that is always up, that nothing calls
@@ -3134,8 +3332,8 @@ Going live lets orders in. Two things come first:
    Proof: the `describe` in step 2 of "First run" prints `PAUSED`, and the
    worker's lines go on.
 
-4. After the first test pause of an offer, do the two proofs under "The
-   pause email" below.
+4. If pause emails are on (`TR_AUCTION_PAUSE_EMAILS`), do the two proofs
+   under "The pause email" below after the first test pause of an offer.
 
 5. Before any planned stop of more than a few minutes (a pause of the
    rounds, or `dark`), cancel the test orders that rest first: what
@@ -3160,6 +3358,16 @@ Going live lets orders in. Two things come first:
    ```
 
 ### The pause email
+
+Off by default since December 2026: nothing is sent, and none of the lines
+below is logged. The pause ends by itself after 15 minutes, the portal shows
+it, and operators get the Sentry error.
+
+`TR_AUCTION_PAUSE_EMAILS` turns the emails on, for each process by itself:
+the service, the worker and the round job. One of them with the setting on is
+enough to send emails and raise the alerts below, so to stop them it must be
+off on all three. Turning it on also sends what is owed for pauses of the past
+24 hours, including pauses that have already ended. With the setting on:
 
 When too many requests to a provider's offer fail, the exchange pauses the
 offer (the rule is under "grants/overload" in the
@@ -3449,6 +3657,9 @@ The line is `auction_fence.status` with `book_id`, `book_mark`,
 This is a rule, not advice: the fence cannot see history lost since the last
 round, and step 3 is what makes it see a restore to any moment.
 
+From the decision to restore on, money goes back for no Pool order. "After a restore"
+says for how long.
+
 1. Stop the rounds, with the command under "Stopping", which has its proof.
    Then wait three minutes: a run that had already started could undo part
    of step 3, and none lasts longer.
@@ -3484,6 +3695,12 @@ paused; here that is expected. The pause outlives the restore: it is not in
 the exchange database.
 
 #### After a restore
+
+No claim for a Pool order is paid or repeated ("Sealed Pool order compensation", above)
+from the decision to restore until the book is reconciled and the stop is cleared, which
+is step 3 here. Finish an `--apply` that is under way first, or note in the claim's
+record that its answer is open. A book that was put back can show an order as open that
+has its release already.
 
 1. Stop the book (step 3 above), also if you stopped it before the restore:
    the book that was put back does not know that. The proof is the same. Do

@@ -81,11 +81,21 @@ def _fleet_decide(tf: str) -> str:
     return decide.group(1)
 
 
+_FLEET_WAIT = re.compile(r'^(\s*fastpath_edge_decide_cache_wait\s*=\s*)"([^"]*)"$', re.M)
+
+
+def _fleet_wait(tf: str) -> str:
+    [(_, wait)] = _FLEET_WAIT.findall(tf)
+    return str(wait)
+
+
 def _node_wait_problems(tf: str, script: str) -> list[str]:
+    """What is wrong with the wait that each node comes to, its own or the fleet's."""
     rule = _script_wait_rule(script)
     decide = _fleet_decide(tf)
     problems = []
-    for name, wait in _node_cache_waits(tf).items():
+    for name, own in _node_cache_waits(tf).items():
+        wait = own or _fleet_wait(tf)
         if wait == "":
             continue
         if not rule.fullmatch(wait):
@@ -128,9 +138,12 @@ def test_the_node_check_refuses_a_bad_value_an_early_node_and_the_decide_path_of
     is reported, and with every cache_wait "" there is nothing to report. No
     node from before 17 is left in the fleet, so the copy gains one for the
     early node's control."""
-    tf, script = TF.read_text(encoding="utf-8"), SCRIPT.read_text(encoding="utf-8")
+    script = SCRIPT.read_text(encoding="utf-8")
+    # Whatever the fleet has now, in the copy the decide path is on and one node waits.
+    tf = re.sub(r'(fastpath-edge-decide\s*=\s*)"false"', r'\1"true"', _FLEET_WAIT.sub(r'\1""', TF.read_text(encoding="utf-8")))
+    late = next(iter(_node_cache_waits(tf)))
+    tf = _with_wait(tf, late, "100ms")
     waits = _node_cache_waits(tf)
-    late = next(name for name, wait in waits.items() if wait)
     assert _node_wait_problems(_with_wait(tf, late, "300ms"), script) == [
         f"{late}: '300ms' is not 0 or 1ms to 250ms"]
     assert _node_wait_problems(_with_wait(tf, late, "100"), script) == [f"{late}: '100' is not 0 or 1ms to 250ms"]
@@ -152,6 +165,9 @@ def test_the_node_check_refuses_a_bad_value_an_early_node_and_the_decide_path_of
     for name in waits:
         cleared = _with_wait(cleared, name, "")
     assert _node_wait_problems(cleared, script) == []
+    # A node without a wait of its own has the fleet's, "0" too.
+    for wait in ("0", "100ms"):
+        assert _node_wait_problems(_FLEET_WAIT.sub(rf'\1"{wait}"', cleared), script) == [f"{name}: the decide path is off" for name in waits]
 
 
 def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
@@ -169,17 +185,17 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
     waits = _node_cache_waits(tf)
     assert [name for name, wait in waits.items() if wait and int(name.rsplit("-", 1)[1]) < FIRST_READING_NODE] == []
     # 17 was the canary, read beside 18 for an hour (the runbook's step 3).
-    # 19 and 20 carry the runbook's value and take the places of 17 and 18,
-    # which are removed: 20 was made by a change of its own, once 19 had
-    # served (docs/runbooks/fastpath-deploy.md, "A flag the unit passes").
-    assert waits == {f"tr-fastpath-{number}": "100ms" for number in (19, 20)}
-    # Each new node is where the one whose place it takes is, and of its size,
-    # so the two that stay are in two zones as the two before them were.
+    # 21 and 22 carry the runbook's value. They took the places of 19 and 20,
+    # each made by a change of its own (docs/runbooks/fastpath-deploy.md, "A
+    # flag the unit passes").
+    assert waits == {f"tr-fastpath-{number}": "100ms" for number in (21, 22)}
+    # Each is where the one whose place it took was, and of its size, so the
+    # two are in two zones as the two before them were.
     placed = dict(re.findall(
         r'^\s*"(tr-fastpath-\d+)"\s*=\s*\{\s*(zone\s*=\s*"[^"]*",\s*machine_type\s*=\s*"[^"]*"),', tf, re.M))
     assert placed == {
-        "tr-fastpath-19": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
-        "tr-fastpath-20": 'zone = "us-central1-b", machine_type = "e2-standard-4"',
+        "tr-fastpath-21": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
+        "tr-fastpath-22": 'zone = "us-central1-b", machine_type = "e2-standard-4"',
     }
     # And the instance is made where its entry says, and of that size: nothing
     # between the map and the machine chooses another for one of them.
@@ -247,7 +263,7 @@ def test_the_flag_waits_for_the_attribute_and_a_release_that_takes_it() -> None:
     or for one node, the pinned release must take it too: a flag it does
     not take stops the node before either role starts."""
     script = SCRIPT.read_text(encoding="utf-8")
-    unit_line = re.search(r"^  -subscriptions auditor,stager \$edge_flags \$snapshot_flags( \$\w+)*$", script, re.M)
+    unit_line = re.search(r"^  -subscriptions \$\{subscriptions\} \$edge_flags \$snapshot_flags( \$\w+)*$", script, re.M)
     assert unit_line and "$cache_wait_flags" in unit_line.group(0).split(), unit_line
     head = _command_flags((ROOT / "fastpath" / "cmd" / "fastpath" / "main.go").read_text(encoding="utf-8"))
     assert "edge-decide-cache-wait" in head
@@ -384,16 +400,14 @@ def test_a_nodes_own_wait_wins_over_the_fleets() -> None:
     absent. The control: with the node's map first, the fleet's would win."""
     real = TF.read_text(encoding="utf-8")
     waits = _node_cache_waits(real)
-    assert {name: _merged_cache_wait(real, name) for name, wait in waits.items() if wait} == {
-        name: wait for name, wait in waits.items() if wait
-    }
-    assert [name for name, wait in waits.items() if not wait and _merged_cache_wait(real, name) is not None] == []
+    assert {name: _merged_cache_wait(real, name) for name in waits} == {
+        name: wait or _fleet_wait(real) or None for name, wait in waits.items()}
     # The precedence is read on a copy where one node alone carries a wait and
     # another carries none, so the fleet value's reach to a node without one
     # shows. They are two of the map's, whichever it has: no node is named
     # here, so a change of the map changes the two inventories and no more.
     carrier, bare = sorted(waits)[:2]
-    tf = real
+    tf = _FLEET_WAIT.sub(r'\1""', real)
     for name in waits:
         tf = _with_wait(tf, name, "100ms" if name == carrier else "")
     assert _merged_cache_wait(tf, carrier) == "100ms"

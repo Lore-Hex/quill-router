@@ -23,6 +23,8 @@ def _write_harness(
     lease_assert_fails: bool = False,
     template_image: str = "img-serving",
     candidate_image: str = "",
+    template_tag: str = "tr-fastpath-client",
+    candidate_tag: str = "",
 ) -> tuple[Path, Path]:
     deploy = tmp_path / "deploy"
     deploy.mkdir()
@@ -77,7 +79,8 @@ if [ "$1 $2 $3" = "run services describe" ]; then
   revision="$(cat "$state/serving" 2>/dev/null || printf 'trusted-router-old')"
   # The template a `services update` builds from: the serving config unless a
   # staged or rejected deploy left another image there.
-  printf '{"spec":{"template":{"spec":{"containers":[{"image":"%s","env":[{"name":"TR_SERVICE_SURFACE","value":"%s"},{"name":"TR_ALLOW_DEPLOYED_COMBINED_SURFACE","value":"%s"}]}]}}},"status":{"traffic":[{"percent":100,"revisionName":"%s"}]}}\n' "${FAKE_TEMPLATE_IMAGE:-img-serving}" "${FAKE_SURFACE:-control}" "${FAKE_BRIDGE:-}" "$revision"
+  # The service writes its network without spaces, and a revision with them.
+  printf '{"spec":{"template":{"metadata":{"annotations":{"run.googleapis.com/network-interfaces":"[{\\"network\\":\\"default\\",\\"tags\\":[\\"%s\\"]}]"}},"spec":{"containers":[{"image":"%s","env":[{"name":"TR_SERVICE_SURFACE","value":"%s"},{"name":"TR_ALLOW_DEPLOYED_COMBINED_SURFACE","value":"%s"}]}]}}},"status":{"traffic":[{"percent":100,"revisionName":"%s"}]}}\n' "$FAKE_TEMPLATE_TAG" "${FAKE_TEMPLATE_IMAGE:-img-serving}" "${FAKE_SURFACE:-control}" "${FAKE_BRIDGE:-}" "$revision"
 elif [ "$1 $2 $3" = "run revisions describe" ]; then
   revision="$4"
   surface="${FAKE_SURFACE:-control}"
@@ -88,11 +91,12 @@ elif [ "$1 $2 $3" = "run revisions describe" ]; then
     surface=public
   fi
   gate="$(cat "$state/gate" 2>/dev/null || printf true)"
-  image=img-serving
+  image=img-serving tag=tr-fastpath-client
   if [ "$revision" != trusted-router-old ]; then
+    tag="${FAKE_CANDIDATE_TAG:-$FAKE_TEMPLATE_TAG}"
     image="$(cat "$state/candidate_image" 2>/dev/null || printf img-serving)"
   fi
-  printf '{"spec":{"containers":[{"image":"%s","env":[{"name":"TR_SERVICE_SURFACE","value":"%s"},{"name":"TR_NEW_SIGNUPS_ENABLED","value":"%s"},{"name":"TR_ALLOW_DEPLOYED_COMBINED_SURFACE","value":"%s"}]}]}}\n' "$image" "$surface" "$gate" "${FAKE_BRIDGE:-}"
+  printf '{"metadata":{"annotations":{"run.googleapis.com/network-interfaces":"[{\\"network\\": \\"default\\", \\"tags\\": [\\"%s\\"]}]"}},"spec":{"containers":[{"image":"%s","env":[{"name":"TR_SERVICE_SURFACE","value":"%s"},{"name":"TR_NEW_SIGNUPS_ENABLED","value":"%s"},{"name":"TR_ALLOW_DEPLOYED_COMBINED_SURFACE","value":"%s"}]}]}}\n' "$tag" "$image" "$surface" "$gate" "${FAKE_BRIDGE:-}"
 elif [ "$1 $2 $3" = "run services update" ]; then
   suffix="" desired=""
   probe="${FAKE_INHERITED_PROBE}"
@@ -191,6 +195,8 @@ else:
                 "FAKE_LEASE_ASSERT_FAILS": "1" if lease_assert_fails else "0",
                 "FAKE_TEMPLATE_IMAGE": template_image,
                 "FAKE_CANDIDATE_IMAGE": candidate_image,
+                "FAKE_TEMPLATE_TAG": template_tag,
+                "FAKE_CANDIDATE_TAG": candidate_tag,
             }
         ),
         encoding="utf-8",
@@ -377,6 +383,28 @@ def test_signup_operator_refuses_a_template_ahead_of_the_serving_revision(tmp_pa
     calls = _calls(tmp_path)
     assert not any(call.startswith("run services update") for call in calls)
     assert not any(call.startswith("lease ") for call in calls)
+
+
+def test_signup_operator_refuses_a_template_without_the_serving_network_tag(tmp_path: Path) -> None:
+    # Everything else is the same. Without its tag a router reaches no fast path
+    # node, and each leased call of it would wait until it times out.
+    script, env_file = _write_harness(tmp_path, template_tag="another-tag")
+
+    result = _run(script, env_file, "disable")
+
+    assert result.returncode != 0
+    assert "template differs from serving" in result.stderr
+    assert not any(call.startswith("run services update") for call in _calls(tmp_path))
+
+
+def test_signup_operator_never_promotes_a_candidate_without_the_network_tag(tmp_path: Path) -> None:
+    script, env_file = _write_harness(tmp_path, candidate_tag="another-tag")
+
+    result = _run(script, env_file, "disable")
+
+    assert result.returncode != 0
+    assert "does not match serving" in result.stderr
+    assert not any(call.startswith("run services update-traffic ") for call in _calls(tmp_path))
 
 
 def test_signup_operator_never_promotes_a_candidate_unlike_the_serving_revision(

@@ -1,0 +1,1696 @@
+{
+  "provider": "openai",
+  "models": [
+    {
+      "display_name": "chat-latest",
+      "title": "chat-latest",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/chat-latest",
+      "upstream_id": "chat-latest",
+      "created": 1777704602,
+      "routable": true,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 500000
+    },
+    {
+      "display_name": "gpt-4.1",
+      "title": "gpt-4.1",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-4.1",
+      "upstream_id": "gpt-4.1",
+      "created": 1744316542,
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 8000000,
+      "cached_input_token_price_per_m": 500000
+    },
+    {
+      "display_name": "gpt-4.1-mini",
+      "title": "gpt-4.1-mini",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-4.1-mini",
+      "upstream_id": "gpt-4.1-mini",
+      "created": 1744318173,
+      "routable": true,
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1600000,
+      "cached_input_token_price_per_m": 100000
+    },
+    {
+      "display_name": "gpt-4.1-nano",
+      "title": "gpt-4.1-nano",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-4.1-nano",
+      "upstream_id": "gpt-4.1-nano",
+      "retirement_at": "2026-10-23T00:00:00Z",
+      "created": 1744321707,
+      "routable": false,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 400000,
+      "cached_input_token_price_per_m": 25000,
+      "missing_since": "2026-11-17",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "gpt-4o",
+      "title": "gpt-4o",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-4o",
+      "upstream_id": "gpt-4o",
+      "created": 1715367049,
+      "routable": true,
+      "input_token_price_per_m": 2500000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 1250000
+    },
+    {
+      "display_name": "gpt-4o-mini",
+      "title": "gpt-4o-mini",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-4o-mini",
+      "upstream_id": "gpt-4o-mini",
+      "created": 1721172741,
+      "routable": true,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 75000
+    },
+    {
+      "display_name": "gpt-5.3-codex",
+      "title": "gpt-5.3-codex",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.3-codex",
+      "upstream_id": "gpt-5.3-codex",
+      "retirement_at": "2027-04-01T00:00:00Z",
+      "replacement_model_id": "openai/gpt-6-sol",
+      "created": 1770537915,
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "input_token_price_per_m": 1750000,
+      "output_token_price_per_m": 14000000,
+      "cached_input_token_price_per_m": 175000
+    },
+    {
+      "display_name": "gpt-5.6-luna",
+      "title": "gpt-5.6-luna",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.6-luna",
+      "upstream_id": "gpt-5.6-luna",
+      "created": 1782228658,
+      "routable": true,
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 20000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 200000,
+          "output_token_price_per_m": 1200000,
+          "cached_input_token_price_per_m": 20000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 400000,
+          "output_token_price_per_m": 1800000,
+          "cached_input_token_price_per_m": 40000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-5.6-sol",
+      "title": "gpt-5.6-sol",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.6-sol",
+      "upstream_id": "gpt-5.6-sol",
+      "created": 1782228018,
+      "routable": true,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 500000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 5000000,
+          "output_token_price_per_m": 30000000,
+          "cached_input_token_price_per_m": 500000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 10000000,
+          "output_token_price_per_m": 45000000,
+          "cached_input_token_price_per_m": 1000000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-5.6-terra",
+      "title": "gpt-5.6-terra",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.6-terra",
+      "upstream_id": "gpt-5.6-terra",
+      "created": 1782228459,
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 12000000,
+      "cached_input_token_price_per_m": 200000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 2000000,
+          "output_token_price_per_m": 12000000,
+          "cached_input_token_price_per_m": 200000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 4000000,
+          "output_token_price_per_m": 18000000,
+          "cached_input_token_price_per_m": 400000
+        }
+      ]
+    },
+    {
+      "display_name": "o1",
+      "title": "o1",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/o1",
+      "upstream_id": "o1",
+      "created": 1734375816,
+      "routable": false,
+      "input_token_price_per_m": 15000000,
+      "output_token_price_per_m": 60000000,
+      "cached_input_token_price_per_m": 7500000,
+      "missing_since": "2026-11-17",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "o3",
+      "title": "o3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/o3",
+      "upstream_id": "o3",
+      "retirement_at": "2026-12-11T00:00:00Z",
+      "replacement_model_id": "openai/gpt-5.6-sol",
+      "created": 1744225308,
+      "routable": false,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 8000000,
+      "cached_input_token_price_per_m": 500000,
+      "missing_since": "2026-12-11",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "o3-mini",
+      "title": "o3-mini",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/o3-mini",
+      "upstream_id": "o3-mini",
+      "created": 1737146383,
+      "routable": false,
+      "input_token_price_per_m": 1100000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 550000,
+      "missing_since": "2026-11-17",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "o4-mini",
+      "title": "o4-mini",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/o4-mini",
+      "upstream_id": "o4-mini",
+      "created": 1744225351,
+      "routable": false,
+      "input_token_price_per_m": 1100000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 275000,
+      "missing_since": "2026-11-17",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "gpt-5.4",
+      "title": "gpt-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.4",
+      "upstream_id": "gpt-5.4",
+      "created": 1772691852,
+      "routable": true,
+      "input_token_price_per_m": 2500000,
+      "output_token_price_per_m": 15000000,
+      "cached_input_token_price_per_m": 250000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 2500000,
+          "output_token_price_per_m": 15000000,
+          "cached_input_token_price_per_m": 250000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 5000000,
+          "output_token_price_per_m": 22500000,
+          "cached_input_token_price_per_m": 500000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-5.4-mini",
+      "title": "gpt-5.4-mini",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.4-mini",
+      "upstream_id": "gpt-5.4-mini",
+      "created": 1773451123,
+      "routable": true,
+      "input_token_price_per_m": 750000,
+      "output_token_price_per_m": 4500000,
+      "cached_input_token_price_per_m": 75000
+    },
+    {
+      "display_name": "gpt-5.4-nano",
+      "title": "gpt-5.4-nano",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.4-nano",
+      "upstream_id": "gpt-5.4-nano",
+      "retirement_at": "2027-04-01T00:00:00Z",
+      "replacement_model_id": "openai/gpt-6-luna",
+      "created": 1773450870,
+      "routable": true,
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 1250000,
+      "cached_input_token_price_per_m": 20000
+    },
+    {
+      "display_name": "gpt-5.4-pro",
+      "title": "gpt-5.4-pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.4-pro",
+      "upstream_id": "gpt-5.4-pro",
+      "created": 1772659601,
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "input_token_price_per_m": 30000000,
+      "output_token_price_per_m": 180000000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 30000000,
+          "output_token_price_per_m": 180000000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 60000000,
+          "output_token_price_per_m": 270000000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-5.5",
+      "title": "gpt-5.5",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.5",
+      "upstream_id": "gpt-5.5",
+      "created": 1776824847,
+      "routable": true,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 500000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 5000000,
+          "output_token_price_per_m": 30000000,
+          "cached_input_token_price_per_m": 500000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 10000000,
+          "output_token_price_per_m": 45000000,
+          "cached_input_token_price_per_m": 1000000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-5.5-pro",
+      "title": "gpt-5.5-pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.5-pro",
+      "upstream_id": "gpt-5.5-pro",
+      "created": 1776894349,
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "input_token_price_per_m": 30000000,
+      "output_token_price_per_m": 180000000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 30000000,
+          "output_token_price_per_m": 180000000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 60000000,
+          "output_token_price_per_m": 270000000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-3.5-turbo",
+      "title": "gpt-3.5-turbo",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-3.5-turbo",
+      "upstream_id": "gpt-3.5-turbo",
+      "created": 1677610602,
+      "routable": false,
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 1500000,
+      "missing_since": "2026-11-17",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "gpt-3.5-turbo-0125",
+      "title": "gpt-3.5-turbo-0125",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-3.5-turbo-0125",
+      "upstream_id": "gpt-3.5-turbo-0125",
+      "retirement_at": "2026-10-23T00:00:00Z",
+      "created": 1706048358,
+      "routable": false,
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 1500000,
+      "missing_since": "2026-11-17",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "gpt-3.5-turbo-1106",
+      "title": "gpt-3.5-turbo-1106",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-3.5-turbo-1106",
+      "upstream_id": "gpt-3.5-turbo-1106",
+      "retirement_at": "2026-09-28T00:00:00Z",
+      "replacement_model_id": "openai/gpt-5.6-terra",
+      "created": 1698959748,
+      "routable": false,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 2000000,
+      "missing_since": "2026-09-28",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "gpt-3.5-turbo-instruct",
+      "title": "gpt-3.5-turbo-instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-3.5-turbo-instruct",
+      "upstream_id": "gpt-3.5-turbo-instruct",
+      "retirement_at": "2026-09-28T00:00:00Z",
+      "replacement_model_id": "openai/gpt-5.6-terra",
+      "created": 1692901427,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 2000000,
+      "missing_since": "2026-08-13"
+    },
+    {
+      "display_name": "gpt-4-0613",
+      "title": "gpt-4-0613",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-4-0613",
+      "upstream_id": "gpt-4-0613",
+      "retirement_at": "2026-10-23T00:00:00Z",
+      "created": 1686588896,
+      "routable": false,
+      "input_token_price_per_m": 30000000,
+      "output_token_price_per_m": 60000000,
+      "missing_since": "2026-11-17",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "gpt-5",
+      "title": "gpt-5",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5",
+      "upstream_id": "gpt-5",
+      "retirement_at": "2026-12-11T00:00:00Z",
+      "replacement_model_id": "openai/gpt-5.6-sol",
+      "created": 1754425777,
+      "routable": false,
+      "input_token_price_per_m": 1250000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 125000,
+      "missing_since": "2026-12-11",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "gpt-5-mini",
+      "title": "gpt-5-mini",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5-mini",
+      "upstream_id": "gpt-5-mini",
+      "retirement_at": "2026-12-11T00:00:00Z",
+      "replacement_model_id": "openai/gpt-5.6-terra",
+      "created": 1754425928,
+      "routable": false,
+      "input_token_price_per_m": 250000,
+      "output_token_price_per_m": 2000000,
+      "cached_input_token_price_per_m": 25000,
+      "missing_since": "2026-12-11",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "gpt-5-nano",
+      "title": "gpt-5-nano",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5-nano",
+      "upstream_id": "gpt-5-nano",
+      "retirement_at": "2026-12-11T00:00:00Z",
+      "replacement_model_id": "openai/gpt-5.6-luna",
+      "created": 1754426384,
+      "routable": false,
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 400000,
+      "cached_input_token_price_per_m": 5000,
+      "missing_since": "2026-12-11",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "gpt-5-pro",
+      "title": "gpt-5-pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5-pro",
+      "upstream_id": "gpt-5-pro",
+      "retirement_at": "2026-12-11T00:00:00Z",
+      "replacement_model_id": "openai/gpt-5.6-sol",
+      "created": 1759469822,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "input_token_price_per_m": 15000000,
+      "output_token_price_per_m": 120000000,
+      "missing_since": "2026-12-11"
+    },
+    {
+      "display_name": "gpt-5.1",
+      "title": "gpt-5.1",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.1",
+      "upstream_id": "gpt-5.1",
+      "retirement_at": "2027-04-01T00:00:00Z",
+      "replacement_model_id": "openai/gpt-6-sol",
+      "created": 1762800673,
+      "routable": true,
+      "input_token_price_per_m": 1250000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 125000
+    },
+    {
+      "display_name": "gpt-5.2",
+      "title": "gpt-5.2",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.2",
+      "upstream_id": "gpt-5.2",
+      "created": 1765313051,
+      "routable": true,
+      "input_token_price_per_m": 1750000,
+      "output_token_price_per_m": 14000000,
+      "cached_input_token_price_per_m": 175000
+    },
+    {
+      "display_name": "gpt-5.2-pro",
+      "title": "gpt-5.2-pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.2-pro",
+      "upstream_id": "gpt-5.2-pro",
+      "created": 1765343983,
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "input_token_price_per_m": 21000000,
+      "output_token_price_per_m": 168000000
+    },
+    {
+      "display_name": "o1-pro",
+      "title": "o1-pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/o1-pro",
+      "upstream_id": "o1-pro",
+      "created": 1742251791,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "input_token_price_per_m": 150000000,
+      "output_token_price_per_m": 600000000,
+      "missing_since": "2026-11-17"
+    },
+    {
+      "display_name": "o3-pro",
+      "title": "o3-pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/o3-pro",
+      "upstream_id": "o3-pro",
+      "retirement_at": "2026-12-11T00:00:00Z",
+      "replacement_model_id": "openai/gpt-5.6-sol",
+      "created": 1748475349,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "input_token_price_per_m": 20000000,
+      "output_token_price_per_m": 80000000,
+      "missing_since": "2026-12-11"
+    },
+    {
+      "display_name": "gpt-6-astra",
+      "title": "gpt-6-astra",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6-astra",
+      "upstream_id": "gpt-6-astra",
+      "created": 1787853604,
+      "routable": true,
+      "input_token_price_per_m": 10000000,
+      "output_token_price_per_m": 50000000,
+      "cached_input_token_price_per_m": 1000000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 10000000,
+          "output_token_price_per_m": 50000000,
+          "cached_input_token_price_per_m": 1000000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 20000000,
+          "output_token_price_per_m": 75000000,
+          "cached_input_token_price_per_m": 2000000
+        }
+      ],
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ]
+    },
+    {
+      "display_name": "GPT Image 2.5 Flare",
+      "title": "gpt-image-2.5-flare",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "openai/gpt-image-2.5-flare",
+      "upstream_id": "gpt-image-2.5-flare",
+      "routable": true,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 1250000
+    },
+    {
+      "display_name": "GPT Image 2.5 Sunburst",
+      "title": "gpt-image-2.5-sunburst",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "openai/gpt-image-2.5-sunburst",
+      "upstream_id": "gpt-image-2.5-sunburst",
+      "routable": true,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 1250000
+    },
+    {
+      "display_name": "GPT Image 2.6 Flare",
+      "title": "gpt-image-2.6-flare",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "openai/gpt-image-2.6-flare",
+      "upstream_id": "gpt-image-2.6-flare",
+      "routable": true,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 1250000
+    },
+    {
+      "display_name": "GPT Image 2.6 Sunburst",
+      "title": "gpt-image-2.6-sunburst",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "openai/gpt-image-2.6-sunburst",
+      "upstream_id": "gpt-image-2.6-sunburst",
+      "routable": true,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 1250000
+    },
+    {
+      "display_name": "gpt-6-luna",
+      "title": "gpt-6-luna",
+      "model_type": "chat",
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6-luna",
+      "upstream_id": "gpt-6-luna",
+      "created": 1789406102,
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 10000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 100000,
+          "output_token_price_per_m": 500000,
+          "cached_input_token_price_per_m": 10000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 200000,
+          "output_token_price_per_m": 750000,
+          "cached_input_token_price_per_m": 20000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-6-sol",
+      "title": "gpt-6-sol",
+      "model_type": "chat",
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6-sol",
+      "upstream_id": "gpt-6-sol",
+      "created": 1789405937,
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 200000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 2000000,
+          "output_token_price_per_m": 10000000,
+          "cached_input_token_price_per_m": 200000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 4000000,
+          "output_token_price_per_m": 15000000,
+          "cached_input_token_price_per_m": 400000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-6.1-sol",
+      "title": "gpt-6.1-sol",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.1-sol",
+      "upstream_id": "gpt-6.1-sol",
+      "created": 1790552874,
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 100000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 2000000,
+          "output_token_price_per_m": 10000000,
+          "cached_input_token_price_per_m": 100000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 4000000,
+          "output_token_price_per_m": 15000000,
+          "cached_input_token_price_per_m": 200000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-6.2-astra",
+      "title": "gpt-6.2-astra",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.2-astra",
+      "upstream_id": "gpt-6.2-astra",
+      "created": 1793430042,
+      "routable": true,
+      "input_token_price_per_m": 8000000,
+      "output_token_price_per_m": 40000000,
+      "cached_input_token_price_per_m": 400000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 8000000,
+          "output_token_price_per_m": 40000000,
+          "cached_input_token_price_per_m": 400000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 16000000,
+          "output_token_price_per_m": 60000000,
+          "cached_input_token_price_per_m": 800000
+        }
+      ],
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ]
+    },
+    {
+      "display_name": "gpt-6.2-sol",
+      "title": "gpt-6.2-sol",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.2-sol",
+      "upstream_id": "gpt-6.2-sol",
+      "created": 1793642820,
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 100000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 2000000,
+          "output_token_price_per_m": 10000000,
+          "cached_input_token_price_per_m": 100000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 4000000,
+          "output_token_price_per_m": 15000000,
+          "cached_input_token_price_per_m": 200000
+        }
+      ],
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ]
+    },
+    {
+      "display_name": "gpt-5-search-api",
+      "title": "gpt-5-search-api",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5-search-api",
+      "upstream_id": "gpt-5-search-api",
+      "created": 1759514629,
+      "routable": true,
+      "input_token_price_per_m": 1250000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 125000
+    },
+    {
+      "display_name": "gpt-6.1-terra",
+      "title": "gpt-6.1-terra",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.1-terra",
+      "upstream_id": "gpt-6.1-terra",
+      "created": 1791908780,
+      "routable": true,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 5000000,
+      "cached_input_token_price_per_m": 50000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 1000000,
+          "output_token_price_per_m": 5000000,
+          "cached_input_token_price_per_m": 50000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 2000000,
+          "output_token_price_per_m": 7500000,
+          "cached_input_token_price_per_m": 100000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-6.3-astra",
+      "title": "gpt-6.3-astra",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.3-astra",
+      "upstream_id": "gpt-6.3-astra",
+      "created": 1796595975,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 8000000,
+      "output_token_price_per_m": 40000000,
+      "cached_input_token_price_per_m": 400000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 8000000,
+          "output_token_price_per_m": 40000000,
+          "cached_input_token_price_per_m": 400000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 16000000,
+          "output_token_price_per_m": 60000000,
+          "cached_input_token_price_per_m": 800000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-5.2-2025-12-11",
+      "title": "gpt-5.2-2025-12-11",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.2-2025-12-11",
+      "upstream_id": "gpt-5.2-2025-12-11",
+      "created": 1765313028,
+      "context_length": 400000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 1750000,
+      "output_token_price_per_m": 14000000,
+      "cached_input_token_price_per_m": 175000
+    },
+    {
+      "display_name": "gpt-5.4-2026-03-05",
+      "title": "gpt-5.4-2026-03-05",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.4-2026-03-05",
+      "upstream_id": "gpt-5.4-2026-03-05",
+      "created": 1772654062,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 2500000,
+      "output_token_price_per_m": 15000000,
+      "cached_input_token_price_per_m": 250000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 2500000,
+          "output_token_price_per_m": 15000000,
+          "cached_input_token_price_per_m": 250000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 5000000,
+          "output_token_price_per_m": 22500000,
+          "cached_input_token_price_per_m": 500000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-5.4-mini-2026-03-17",
+      "title": "gpt-5.4-mini-2026-03-17",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.4-mini-2026-03-17",
+      "upstream_id": "gpt-5.4-mini-2026-03-17",
+      "created": 1773451076,
+      "context_length": 400000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 750000,
+      "output_token_price_per_m": 4500000,
+      "cached_input_token_price_per_m": 75000
+    },
+    {
+      "display_name": "gpt-5.5-2026-04-23",
+      "title": "gpt-5.5-2026-04-23",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.5-2026-04-23",
+      "upstream_id": "gpt-5.5-2026-04-23",
+      "created": 1776839241,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 500000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 272000,
+          "input_token_price_per_m": 5000000,
+          "output_token_price_per_m": 30000000,
+          "cached_input_token_price_per_m": 500000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 10000000,
+          "output_token_price_per_m": 45000000,
+          "cached_input_token_price_per_m": 1000000
+        }
+      ]
+    },
+    {
+      "display_name": "gpt-4.1-2025-04-14",
+      "title": "gpt-4.1-2025-04-14",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-4.1-2025-04-14",
+      "upstream_id": "gpt-4.1-2025-04-14",
+      "created": 1744315746,
+      "context_length": 1047576,
+      "max_output_tokens": 32768,
+      "supported_features": [
+        "function-calling",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 8000000,
+      "cached_input_token_price_per_m": 500000
+    },
+    {
+      "display_name": "gpt-4.1-mini-2025-04-14",
+      "title": "gpt-4.1-mini-2025-04-14",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-4.1-mini-2025-04-14",
+      "upstream_id": "gpt-4.1-mini-2025-04-14",
+      "created": 1744317547,
+      "context_length": 1047576,
+      "max_output_tokens": 32768,
+      "supported_features": [
+        "function-calling",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1600000,
+      "cached_input_token_price_per_m": 100000
+    },
+    {
+      "display_name": "gpt-4o-2024-08-06",
+      "title": "gpt-4o-2024-08-06",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-4o-2024-08-06",
+      "upstream_id": "gpt-4o-2024-08-06",
+      "created": 1722814719,
+      "context_length": 128000,
+      "max_output_tokens": 16384,
+      "supported_features": [
+        "function-calling",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 2500000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 1250000
+    },
+    {
+      "display_name": "gpt-4o-2024-11-20",
+      "title": "gpt-4o-2024-11-20",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-4o-2024-11-20",
+      "upstream_id": "gpt-4o-2024-11-20",
+      "created": 1739331543,
+      "context_length": 128000,
+      "max_output_tokens": 16384,
+      "supported_features": [
+        "function-calling",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 2500000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 1250000
+    },
+    {
+      "display_name": "gpt-4o-mini-2024-07-18",
+      "title": "gpt-4o-mini-2024-07-18",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-4o-mini-2024-07-18",
+      "upstream_id": "gpt-4o-mini-2024-07-18",
+      "created": 1721172717,
+      "context_length": 128000,
+      "max_output_tokens": 16384,
+      "supported_features": [
+        "function-calling",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 75000
+    },
+    {
+      "display_name": "gpt-5.1-2025-11-13",
+      "title": "gpt-5.1-2025-11-13",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.1-2025-11-13",
+      "upstream_id": "gpt-5.1-2025-11-13",
+      "created": 1762800353,
+      "context_length": 400000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 1250000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 125000
+    },
+    {
+      "display_name": "gpt-5.4-nano-2026-03-17",
+      "title": "gpt-5.4-nano-2026-03-17",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-5.4-nano-2026-03-17",
+      "upstream_id": "gpt-5.4-nano-2026-03-17",
+      "created": 1773450837,
+      "context_length": 400000,
+      "max_output_tokens": 128000,
+      "supported_features": [
+        "function-calling",
+        "reasoning-effort",
+        "structured-output"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 1250000,
+      "cached_input_token_price_per_m": 20000
+    }
+  ],
+  "source": "https://api.openai.com/v1/models",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 58
+}

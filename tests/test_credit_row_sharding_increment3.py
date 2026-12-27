@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.patience import HANG
 from trusted_router.storage_errors import StoreUnavailable
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome, settle_atomic
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
@@ -393,7 +394,7 @@ def test_concurrent_fragmentation_repair_preserves_cap_and_accepts_at_most_one()
     lock = threading.Lock()
 
     def worker(index: int) -> None:
-        start.wait(timeout=10)
+        start.wait(timeout=HANG)
         try:
             outcome, _authorization = _typed_authorize(
                 store,
@@ -409,9 +410,9 @@ def test_concurrent_fragmentation_repair_preserves_cap_and_accepts_at_most_one()
     threads = [threading.Thread(target=worker, args=(index,)) for index in range(2)]
     for thread in threads:
         thread.start()
-    start.wait(timeout=10)
+    start.wait(timeout=HANG)
     for thread in threads:
-        thread.join(timeout=15)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
 
     assert outcomes.count(AuthorizeOutcome.ACCEPTED) == 1

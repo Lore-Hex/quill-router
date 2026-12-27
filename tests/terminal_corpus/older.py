@@ -1931,6 +1931,22 @@ _SPEECH_QUOTE_AUTH = AuthorizationRequirement(
     model_id="x-ai/grok-voice-tts-1.0",
     additional_cost_reservation_microdollars=ADDITIONAL_COST_RESERVATION,
 )
+# Billed by the tokens that they report, at the prices of their admission, with
+# nothing quoted beside them.
+_TRANSCRIPTION_METERED_AUTH = AuthorizationRequirement(
+    route_kind="transcription",
+    pricing_fixture="transcription_tokens",
+    pricing_snapshot="required",
+    usage_type="Credits",
+    model_id="google/gemini-3.5-transcribe",
+)
+_SPEECH_METERED_AUTH = AuthorizationRequirement(
+    route_kind="speech",
+    pricing_fixture="speech_tokens",
+    pricing_snapshot="required",
+    usage_type="Credits",
+    model_id="google/gemini-3.8-flash-tts",
+)
 _VIDEO_FIXED_AUTH = AuthorizationRequirement(
     route_kind="video",
     pricing_fixture="video_fixed_price",
@@ -2209,6 +2225,17 @@ NAMED_EXAMPLES: tuple[NamedExample, ...] = (
         authorization_requirement=_HOSTED_SURCHARGE_BYOK_AUTH,
     ),
     NamedExample(
+        tag="named:hosted_surcharge:messages:ok",
+        fields=(
+            ("route_type", "messages"),
+            ("actual_input_tokens", 100),
+            ("actual_output_tokens", 50),
+            ("additional_cost_microdollars", ADDITIONAL_COST_RESERVATION),
+        ),
+        location="src/trusted_router/routes/internal/gateway.py:4899-4918",
+        authorization_requirement=_HOSTED_SURCHARGE_CREDITS_AUTH,
+    ),
+    NamedExample(
         tag="named:hosted_surcharge:images:ok",
         fields=(
             ("route_type", "images"),
@@ -2253,6 +2280,7 @@ NAMED_EXAMPLES: tuple[NamedExample, ...] = (
         fields=(
             ("route_type", "chat.completions"),
             ("service_tier", "priority"),
+            ("actual_input_tokens", 250),
             ("cache_creation_input_tokens", 250),
             ("cache_creation_1h_input_tokens", 250),
         ),
@@ -2898,6 +2926,29 @@ def signature_of(case: OlderCase) -> str:
 _SETTLE_NAMES: Callable[[str], bool] = count_lines.SETTLE_NAMES
 
 
+def _authorization_that_fits(route_word: str, body: dict[str, Any]) -> AuthorizationRequirement:
+    """The kind of authorization that a request of this shape was made with: one
+    that its route settles, of audio and of a video by their tokens if it reports
+    any, and with the additional cost reserved that it reports. With another, the
+    settle is refused before anything is charged."""
+    fits = ROUTE_AUTHORIZATION_REQUIREMENTS.get(route_word, DEFAULT_AUTHORIZATION_REQUIREMENT)
+    cost = body.get("additional_cost_microdollars") or 0
+    reported = GatewaySettleRequest.model_validate({"authorization_id": "gwa_fits", **body})
+    output = reported.output_count
+    tokens = output + reported.input_count
+    if route_word == "audio.speech":
+        fits = _SPEECH_METERED_AUTH if tokens else _SPEECH_QUOTE_AUTH
+    elif route_word == "audio.transcriptions":
+        fits = _TRANSCRIPTION_METERED_AUTH if tokens else _TRANSCRIPTION_QUOTE_AUTH
+    elif route_word == "videos" and output:
+        fits = replace(VIDEO_GUARD_AUTHORIZATION_REQUIREMENT, video_output_token_limit=max(output, VIDEO_OUTPUT_TOKEN_LIMIT))
+    if not cost:
+        return fits
+    if fits is DEFAULT_AUTHORIZATION_REQUIREMENT:
+        fits = _HOSTED_SURCHARGE_CREDITS_AUTH
+    return replace(fits, additional_cost_reservation_microdollars=cost)
+
+
 def case_for(signature: str) -> OlderCase:
     """Invert an older-wire settle signature back to a concrete `OlderCase`.
 
@@ -2994,9 +3045,7 @@ def case_for(signature: str) -> OlderCase:
         again=again,
         endpoint_relation=endpoint_word,
         tag="case_for",
-        authorization_requirement=ROUTE_AUTHORIZATION_REQUIREMENTS.get(
-            route_word, DEFAULT_AUTHORIZATION_REQUIREMENT
-        ),
+        authorization_requirement=_authorization_that_fits(route_word, body),
     )
 
 

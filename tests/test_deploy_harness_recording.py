@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.patience import HANG
+
 from .deploy_script_harness import _STUB
 
 
@@ -32,7 +34,7 @@ def test_parallel_long_commands_are_recorded_without_interleaving(tmp_path: Path
                 stderr=subprocess.PIPE,
             ))
         for process in processes:
-            _, stderr = process.communicate(timeout=30)
+            _, stderr = process.communicate(timeout=HANG)
             assert process.returncode == 0, stderr.decode()
     finally:
         for process in processes:

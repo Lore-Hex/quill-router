@@ -2,29 +2,32 @@
 
 from __future__ import annotations
 
+import json
 import os
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
-from scripts.pricing.base import ModelPrice, ProviderPricingResult, validate
+from scripts.pricing.base import (
+    ModelPrice,
+    ProviderPricingResult,
+    emit_workflow_warning,
+    safe_exception_summary,
+    validate,
+)
 from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.openai_catalog import positive_int
+from trusted_router import refreshed_data
+from trusted_router.closed_weight_routes import closed_weight_route_disallowed
 from trusted_router.provider_lifecycle import provider_model_retired
+from trusted_router.venice_videos import MANIFEST_KEY, UNLISTED_ROUNDS, VIDEO_UPSTREAM_IDS
 
 SLUG = "venice"
 BASE_URL = "https://api.venice.ai/api/v1"
 URL = f"{BASE_URL}/models?type=text"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "venice.json"
-)
+VIDEO_URL = f"{BASE_URL}/models?type=video"  # Public: no key.
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "venice.json"
 EXPECTED_MODELS = ["z-ai/glm-5.2"]
 
 UPSTREAM_ID_MAP = {
@@ -177,10 +180,43 @@ def fetch() -> ProviderPricingResult:
     )
 
 
+def _listed_videos() -> set[str]:
+    rows = fetch_json(VIDEO_URL)["data"]
+    return {row["id"] for row in rows if row["model_spec"].get("offline") is not True}
+
+
+def _count_unlisted_videos() -> list[str]:
+    """Count the rounds in a row that a video we sell is not on Venice's list."""
+    sold = {
+        upstream_id for model_id, upstream_id in VIDEO_UPSTREAM_IDS.items()
+        if not closed_weight_route_disallowed(SLUG, model_id)
+        and not provider_model_retired(SLUG, model_id, upstream_id)
+    }
+    try:
+        missing = sold - _listed_videos()
+        if missing == sold:
+            raise ValueError("the list has none of the videos we sell")
+    except Exception as exc:  # noqa: BLE001 - says nothing about any video, nor about the text prices
+        emit_workflow_warning(f"venice: video list not read, nothing changed ({safe_exception_summary(exc)})")
+        return []
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    before = manifest.get(MANIFEST_KEY, {})
+    rounds = {video: min(before.get(video, 0) + 1, UNLISTED_ROUNDS) for video in sorted(missing)}
+    for video, count in rounds.items():
+        emit_workflow_warning(f"venice: {video} is not on the video list, round {count} of {UNLISTED_ROUNDS}"
+                              + (": off sale" if count == UNLISTED_ROUNDS else ""))
+    if rounds == before:
+        return []
+    manifest[MANIFEST_KEY] = rounds
+    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return [f"venice videos not listed: {', '.join(rounds) or 'none'}"]
+
+
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
-    return write_discovered_chat_manifest(
+    changes = write_discovered_chat_manifest(
         result,
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=URL,
     )
+    return changes + _count_unlisted_videos()

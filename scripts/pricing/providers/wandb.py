@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import cache
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -16,6 +15,7 @@ from scripts.pricing.providers._direct_openai import (
     DirectOpenAIProvider,
     DirectOpenAIProviderSpec,
 )
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 from trusted_router.provider_lifecycle import provider_model_retired
 
@@ -25,9 +25,7 @@ BASE_URL = "https://api.inference.wandb.ai/v1"
 URL = f"{BASE_URL}/models"
 MODEL_DOCS_URL = "https://docs.wandb.ai/inference/models"
 PRICING_URL = "https://wandb.ai/site/pricing/inference/"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/wandb.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "wandb.json"
 MANIFEST_STALE_FALLBACK = True
 # The live API can lead the model docs and pricing page. Preserve this
 # reviewed release through the price join so missing prices keep it dark.

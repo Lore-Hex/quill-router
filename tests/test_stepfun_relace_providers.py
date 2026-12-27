@@ -8,6 +8,7 @@ import pytest
 
 from scripts.pricing import refresh
 from scripts.pricing.providers import relace, stepfun
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog_data import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
     PROVIDER_JURISDICTION_CN,
@@ -187,6 +188,7 @@ _SAMPLE_ROUTES = (
 )
 
 
+@pytest.mark.live_catalog
 def test_stepfun_and_relace_committed_manifests_are_ingested() -> None:
     models, endpoints = _supplemental_provider_models_and_endpoints()
     for model_id, provider in _SAMPLE_ROUTES:
@@ -205,8 +207,7 @@ def test_stepfun_and_relace_committed_manifests_are_ingested() -> None:
 def test_stepfun_and_relace_serve_their_routes(model_id: str, provider) -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    _models, endpoints = _supplemental_provider_models_and_endpoints()
-    assert f"{model_id}@{provider.SLUG}/prepaid" in endpoints
+    assert_still_served(f"{model_id}@{provider.SLUG}/prepaid")
 
 
 def test_stepfun_and_relace_refresh_credentials_are_narrowly_wired() -> None:
@@ -246,6 +247,7 @@ def test_relace_apply_probe_sends_its_documented_task_input() -> None:
     assert "relace/relace-apply-3" not in rotation_candidates(include_task_input=False).get("relace", [])
 
 
+@pytest.mark.live_catalog
 def test_every_probed_task_input_route_documents_its_input() -> None:
     """A task-input route the rotation probes must have the input its probe sends."""
     from trusted_router.catalog import MODELS

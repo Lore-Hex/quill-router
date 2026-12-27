@@ -432,6 +432,7 @@ def test_verification_display_reuses_stale_total_but_post_gate_stays_strong(
     stale_flags.clear()
     start = client.post(
         "/console/account/verification/identity/start",
+        headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
     assert start.status_code == 303

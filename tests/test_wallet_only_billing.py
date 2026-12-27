@@ -157,15 +157,18 @@ def test_wallet_only_console_rejects_direct_card_and_auto_refill_posts() -> None
     with _wallet_client() as (client, _user, workspace, _session):
         checkout = client.post(
             "/console/credits/checkout",
+            headers={"Origin": "http://testserver"},
             data={"amount": "25", "payment_method": "card"},
             follow_redirects=False,
         )
         add_method = client.post(
             "/console/credits/payment-methods/add",
+            headers={"Origin": "http://testserver"},
             follow_redirects=False,
         )
         manage_method = client.post(
             "/console/credits/payment-methods/manage",
+            headers={"Origin": "http://testserver"},
             follow_redirects=False,
         )
         paypal_capture = client.get(
@@ -174,6 +177,7 @@ def test_wallet_only_console_rejects_direct_card_and_auto_refill_posts() -> None
         )
         auto_refill = client.post(
             "/console/credits/auto-refill",
+            headers={"Origin": "http://testserver"},
             data={"enabled": "1", "threshold": "10", "amount": "25"},
             follow_redirects=False,
         )
@@ -198,6 +202,7 @@ def test_wallet_only_console_stablecoin_checkout_still_works() -> None:
     with _wallet_client() as (client, _user, _workspace, _session):
         response = client.post(
             "/console/credits/checkout",
+            headers={"Origin": "http://testserver"},
             data={"amount": "25", "payment_method": "stablecoin"},
             follow_redirects=False,
         )
@@ -216,6 +221,7 @@ def test_wallet_only_console_can_remove_a_legacy_saved_card() -> None:
         page = client.get("/console/credits")
         response = client.post(
             "/console/credits/payment-methods/remove",
+            headers={"Origin": "http://testserver"},
             follow_redirects=False,
         )
         account = STORE.get_credit_account(workspace.id)

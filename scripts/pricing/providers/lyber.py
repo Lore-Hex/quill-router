@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 URL = "https://api.lyber.ai/v1/models"
 SLUG = "lyber"
 MANIFEST_STALE_FALLBACK = True
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/lyber.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "lyber.json"
 _OFFERING_POLICIES = {
     "hosted": "inference-net-usage-v1",
     "self_hosted": "self-hosted-cache-v1",

@@ -217,6 +217,28 @@ TRUST_FILE_URL="${TRUST_FILE_URL:-https://trust.trustedrouter.com/trust/gcp-rele
 log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
 gc() { gcloud --project "$PROJECT_ID" "$@"; }
 
+# When the job behind synthetic/media_rotation.py starts (UTC): an image model has
+# its turn in hours divisible by six, a speech or transcription model in hours
+# divisible by four.
+# shellcheck disable=SC2034 # used by the scripts that source this file
+MEDIA_CHECK_SCHEDULE="17 0,4,6,8,12,16,18,20 * * *"
+
+# Cloud Monitoring can take an update of an alert policy, answer success, and
+# leave the policy switched off with its old condition and a validity error (on
+# 2026-12-24 for a documentation text over its limit of 4,000 characters). So
+# read the policy back: exactly one of that name, enabled and with no error.
+# The first argument is the caller's gcloud function.
+require_alert_policy_on() {
+  local gcloud_function="$1" display_name="$2" state
+  state="$("$gcloud_function" monitoring policies list \
+    --filter="displayName=\"${display_name}\"" \
+    --format='csv[no-heading](enabled,validity.code,validity.message)')" || return 1
+  if [ "$state" != "True,," ]; then
+    log "ERROR: \"${display_name}\" is not on after it was applied, or is there more than once (enabled, error code, error of each): ${state:-no such policy}. Apply the last text that worked, or leave one policy of that name."
+    return 1
+  fi
+}
+
 # Google case 77055262: first-generation sandboxes pause under host contention;
 # gen2 runs a microVM. Pin every router revision to gen2 as recommended by Support.
 # Gen2 requires >=512 MiB; router revisions use 2 GiB.
