@@ -18,12 +18,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _named_in(folders: list[Path], name: str) -> list[Path]:
     """The files anywhere in the folders that name the setting, whichever way it
-    would be written: only a line that is all a remark may. They are read as
-    bytes, for a folder on somebody's machine holds more than text."""
+    would be written: only a line that is all a remark may, which no backslash
+    continues. They are read as bytes, for a folder on somebody's machine holds
+    more than text."""
     return sorted(
         path for folder in folders for path in folder.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts and name.upper().encode() in re.sub(
-            rb"[\"'\\]", b"", b"\n".join(line for line in path.read_bytes().splitlines() if not line.lstrip().startswith(b"#")),
+            rb"\\\n|[\"'\\]", b"", b"\n".join(line for line in path.read_bytes().splitlines() if not line.lstrip().startswith(b"#")),
         ).upper()
     )
 
@@ -34,6 +35,7 @@ def test_a_setting_is_found_in_whatever_file_names_it(tmp_path: Path) -> None:
         "rollout.sh": f'  "{setting}=true"\n', "a/b/c/no-suffix": f"x={setting}", ".hidden/env.yml": f"# why\n{setting}: on # off\n",
         "split.sh": 'P=TR_FASTPATH_\nX="TR_FASTPATH_""STRICT_STREAMS"=1', "lower.json": f'{{"{name}": true}}',
         "octets": f"\xff\x00{setting}\xfe",
+        "continued.sh": 'X="TR_FASTPATH_\\\nSTRICT_STREAMS=1"', "after-a-remark.sh": f"# why \\\n{setting}=1",
     }
     for file, text in named.items():
         (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)

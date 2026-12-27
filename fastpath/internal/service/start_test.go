@@ -541,12 +541,16 @@ func TestANodeWithARangeReadsWhatItPublishes(t *testing.T) {
 			{"no auditor", true, true, false, "us-central1", ""},
 		} {
 			t.Run(tc.name+"/"+node.name, func(t *testing.T) {
-				named := func(name string) string { // as the second region has it
-					for _, own := range []string{"settle-log", "records", "auditor", "stager"} {
-						name = strings.ReplaceAll(name, own+"-us-east4", own+"-us-east4-too")
-						name = regexp.MustCompile(own+`\b([^-]|$)`).ReplaceAllString(name, own+node.end+"$1")
-					}
-					return name
+				// As its region has it; and what the first region finds with the
+				// second's name, the second finds with the first's.
+				named := func(name string) string {
+					return regexp.MustCompile(`(settle-log|records|auditor|stager)(-us-east4)?\b`).ReplaceAllStringFunc(name, func(one string) string {
+						own, others := strings.CutSuffix(one, "-us-east4")
+						if others == (node.end == "") {
+							return own + "-us-east4"
+						}
+						return own
+					})
 				}
 				var asked []string
 				client := asksPubSub(t, func(_ context.Context, subscription string) (*pubsubpb.Subscription, error) {

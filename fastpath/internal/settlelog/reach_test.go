@@ -414,8 +414,17 @@ func TestACallMadeAfterAnAnswerIsNotOvertakenByIt(t *testing.T) {
 
 // TestAHedgeThatIsNotMadeHidesNoFailure: a batch's first call fails, and the
 // one beside it found no time left, so it is neither made nor counted. The
-// topic failed the first.
+// topic failed the first, whichever of the two the batch hears of last.
 func TestAHedgeThatIsNotMadeHidesNoFailure(t *testing.T) {
+	for _, order := range []struct {
+		name  string
+		after time.Duration // the end of the first call, after its deadline
+	}{{"the call fails last", 2 * hedging.Hedge}, {"the call fails first", 0}} {
+		t.Run(order.name, func(t *testing.T) { hedgeNotMade(t, order.after) })
+	}
+}
+
+func hedgeNotMade(t *testing.T, after time.Duration) {
 	const credit = 2 * hedgeShare
 	bubble.Test(t, func(t *testing.T) {
 		once := Settings{Deadline: 2 * hedging.Hedge, Hedge: hedging.Hedge} // time for one hedge
@@ -427,7 +436,7 @@ func TestAHedgeThatIsNotMadeHidesNoFailure(t *testing.T) {
 				t.Error("a call was made with no time left")
 			}
 			<-ctx.Done()
-			time.Sleep(once.Deadline) // so the batch hears first of the call that was not made
+			time.Sleep(after) // the hedge's look at the clock ends half of the deadline after it
 			return down
 		}}
 		// At the hedge's own time the only look at the clock is the hedge's,
