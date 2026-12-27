@@ -425,6 +425,13 @@ def test_broken_generation_chain_waits_from_first_visibility_and_rechecks_before
     }
 
 
+def test_a_writer_that_is_over_its_budget_is_named_in_the_log():
+    """What the runbook says of a seed that is too large for the trial."""
+    with pytest.raises(ValueError) as over:
+        ps.Transaction(writer_replay.PrivateFork(None), max_io_bytes=1).charge(2)
+    assert writer_trial.failure(over.value)['stage'] == 'writer_io_budget'
+
+
 def test_first_sight_and_log_delay_account_for_slow_lookups(tmp_path, monkeypatch):
     monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
     monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
@@ -1209,7 +1216,26 @@ def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch
     wanted.append(('google_cloud_run_v2_job_iam_member', {
         'name': 'trusted-router-growth-writer-trial', 'location': 'us-central1',
         'role': 'roles/run.invoker', 'member': 'google_service_account.trigger.member'}, []))
-    assert sorted(grants, key=repr) == sorted(wanted, key=repr)
+    assert sorted(json.dumps(one, sort_keys=True) for one in grants) == sorted(json.dumps(one, sort_keys=True) for one in wanted)
+
+    # And what the job runs with: this seed, both collectors, and the two secrets that it reads.
+    [job] = trial.of('google_cloud_run_v2_job.trial').values()
+    [outer] = job.blocks('template')
+    [inner] = outer.blocks('template')
+    [worker] = inner.blocks('containers')
+    env = []
+    for one in worker.blocks('env'):
+        source = [{what: secret.get(what) for what in secret.body.given}
+                  for of in one.blocks('value_source') for secret in of.blocks('secret_key_ref')]
+        env.append((one.get('name'), source[0] if source else one.get('value')))
+    assert sorted(env, key=lambda one: one[0]) == [
+        ('GROWTH_BILLING_OWNERS_ENABLED', 'true'),
+        ('GROWTH_CH_PASSWORD', {'secret': 'trustedrouter-growth-clickhouse-password', 'version': 'latest'}),
+        ('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true'),
+        ('GROWTH_PARITY_SOURCE_TOKEN', {'secret': 'trustedrouter-growth-parity-source', 'version': 'latest'}),
+        ('GROWTH_SEED_GENERATION', g_new),
+    ]
+    assert (worker.get('command'), worker.get('args')) == (['python'], ['-m', 'scripts.axiom_growth.writer_trial'])
 
 
 def test_single_trial_stops_at_36_hour_horizon_before_bucket_expiry(tmp_path, monkeypatch):

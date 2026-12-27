@@ -217,3 +217,15 @@ def test_kling_credit_drift_cannot_be_hidden_by_empty_guide() -> None:
     assert len(result.hard_failures) == 1
     assert result.hard_failures == result.warnings
     assert "does not match" in result.hard_failures[0]
+
+
+def test_a_provider_with_nothing_on_sale_is_not_asked() -> None:
+    asked: list[str] = []
+
+    def fetch(url: str) -> str:
+        asked.append(url)
+        return _official_documents(url)
+
+    result = audit_video_price_sources(fetch, on_sale={"ltx", "runway", "venice"})
+    assert not result.warnings
+    assert asked == [LTX_PRICING_URL, RUNWAY_PRICING_URL]

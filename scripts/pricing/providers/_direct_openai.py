@@ -87,6 +87,9 @@ class DirectOpenAIProviderSpec:
     canary_endpoint_path: str = "/chat/completions"
     canary_extra_body: dict[str, Any] = field(default_factory=dict)
     canary_prompt: str = "Reply PONG"
+    # Also ask a route that is on sale whose upstream ID is another than the
+    # published one: what passed was the other. For a list with one row a model.
+    canary_renamed: bool = False
 
 
 def _catalog_rows(payload: object, *, slug: str) -> list[dict[str, Any]]:
@@ -240,6 +243,8 @@ class DirectOpenAIProvider:
         checked = models_requiring_canary(
             self.manifest_path,
             (set(discovered) & set(prices)) - operator_holds.keys(),
+            **({"upstream_ids": {model_id: row["upstream_id"] for model_id, row in discovered.items()}}
+               if self.spec.canary_renamed else {}),
         )
         # A preserved unpriced row has never passed a paid-path canary.
         if self.spec.preserve_unpriced_model_ids:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from datetime import UTC, datetime
@@ -14,7 +15,7 @@ import google.auth
 import httpx
 from google.auth.transport.requests import Request
 
-from scripts.pricing import vertex_claude
+from scripts.pricing import vertex_claude, vertex_retirements
 from scripts.pricing.base import ProviderPricingResult, fetch_html, fetch_json, validate
 from scripts.pricing.manifest import (
     apply_canary_results,
@@ -22,7 +23,11 @@ from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
 from scripts.pricing.vertex_prices import cache_write_held, parse
-from trusted_router import refreshed_data
+from trusted_router import catalog, refreshed_data
+from trusted_router.provider_lifecycle import provider_model_retired
+from trusted_router.provider_manifest_policy import RETIREMENT_PAGE
+
+log = logging.getLogger("pricing")
 
 SLUG = "google-vertex"
 URL = "https://cloud.google.com/vertex-ai/generative-ai/pricing"
@@ -46,6 +51,7 @@ _RECOVERABLE_HOLDS = frozenset(
     }
 )
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
+_RETIREMENT_PAGE: dict[str, Any] | None = None
 
 
 def _authorization() -> tuple[dict[str, str], str]:
@@ -204,9 +210,33 @@ def _refuse_price_regressions(
         )
 
 
+def _native_ids_on_sale() -> set[str]:
+    """What the website sells at Vertex, video models too, less what has retired."""
+    return {
+        endpoint.upstream_id for endpoint in catalog.MODEL_ENDPOINTS.values()
+        if endpoint.provider == SLUG and endpoint.upstream_id
+        and not provider_model_retired(SLUG, endpoint.model_id, endpoint.upstream_id)
+    }
+
+
+def _read_retirement_page() -> dict[str, Any] | None:
+    """Prices do not wait for that page: if it cannot be read, the last good
+    reading stays, and an alert follows once it is days old
+    (report_listed_retirements)."""
+    try:
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")) if MANIFEST_PATH.exists() else {}
+        return vertex_retirements.reading(
+            fetch_html(vertex_retirements.URL), manifest.get(RETIREMENT_PAGE), _native_ids_on_sale(),
+        )
+    except Exception as exc:
+        log.warning("pricing.retirement_page_unread slug=%s err=%s message=%r", SLUG, type(exc).__name__, str(exc)[:300])
+        return None
+
+
 def fetch() -> ProviderPricingResult:
-    global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
+    global _DISCOVERED_MANIFEST_ROWS, _RETIREMENT_PAGE  # noqa: PLW0603
     _DISCOVERED_MANIFEST_ROWS = {}
+    _RETIREMENT_PAGE = None
     headers, project = _authorization()
     native_ids = _live_model_ids(headers)
     claude_rows = _live_claude_rows(headers)
@@ -287,6 +317,7 @@ def fetch() -> ProviderPricingResult:
     errors = validate(priced, [])
     if errors or not priced:
         raise RuntimeError(f"google-vertex: invalid or empty current prices: {errors}")
+    _RETIREMENT_PAGE = _read_retirement_page()
     _DISCOVERED_MANIFEST_ROWS = rows
     return ProviderPricingResult(
         slug=SLUG,
@@ -304,7 +335,7 @@ def fetch() -> ProviderPricingResult:
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
-    return write_discovered_chat_manifest(
+    notes = write_discovered_chat_manifest(
         result,
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
@@ -312,3 +343,8 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         pricing_source_url=URL,
         # Read off a page: long-context prices that a parser misses are not gone.
     )
+    if _RETIREMENT_PAGE is not None:
+        raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        raw[RETIREMENT_PAGE] = _RETIREMENT_PAGE
+        MANIFEST_PATH.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return notes

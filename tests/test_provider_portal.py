@@ -73,6 +73,7 @@ def test_hixtube_shows_peanut_without_traffic_or_operator_access(client: TestCli
     assert response.status_code == 200
     assert "<h2>Hixtube</h2>" in response.text
     assert 'href="/models/hixtube/peanut"' in response.text
+    assert 'href="/models/hixtube/walnut"' in response.text
     assert client.get("/provider/trustedrouter").status_code == 403
     assert client.get("/provider/requests.csv?provider=trustedrouter").status_code == 403
 

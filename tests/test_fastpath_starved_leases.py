@@ -66,7 +66,7 @@ def test_the_flag_waits_for_the_attribute_and_a_release_that_takes_it() -> None:
     take it too: a flag it does not take stops the node before either role
     starts."""
     script = SCRIPT.read_text(encoding="utf-8")
-    unit_line = re.search(r"^  -subscriptions auditor,stager \$edge_flags \$snapshot_flags( \$\w+)*$", script, re.M)
+    unit_line = re.search(r"^  -subscriptions \$\{subscriptions\} \$edge_flags \$snapshot_flags( \$\w+)*$", script, re.M)
     assert unit_line and "$starved_flags" in unit_line.group(0).split(), unit_line
     head = _command_flags((ROOT / "fastpath" / "cmd" / "fastpath" / "main.go").read_text(encoding="utf-8"))
     assert "starved-leases" in head

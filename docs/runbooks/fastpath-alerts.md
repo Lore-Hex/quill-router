@@ -15,7 +15,9 @@ policy opens an incident at `WARNING` and notifies no one:
   cannot use up another kind's notifications.
 - **TR Fast path: subscription lag**, when the stager's subscription's or
   an archive's oldest unacked message stays over ten minutes old for five
-  minutes: a reader gone or slow.
+  minutes: a reader gone or slow. This one and the four below watch us-east4's
+  subscriptions too, whose names end in the region; they are empty until that
+  region has nodes.
 - **TR Fast path: record subscription lag, one hour**, when the stager's or
   the records archive's oldest unacked message stays over an hour old for
   five minutes (`ERROR`): about fifty minutes past the ten-minute alert if a
@@ -23,9 +25,8 @@ policy opens an incident at `WARNING` and notifies no one:
   telemetry, though a backlog can sit above ten minutes for hours before
   reaching one hour (and a gap in the metric can delay either page), on the
   two subscriptions that hold a settled request's published record until the
-  stager stages it or the archive writes it (and, once Stage A's marked
-  settles run, the full record the auditor writes generation records and key
-  usage from). See
+  stager stages it or the archive writes it. The auditor writes a marked
+  settle's generation record and key usage from it. See
   [Record subscription lag at one hour](#record-subscription-lag-at-one-hour).
 - **TR Fast path: record subscription lag, seven days**, when the stager's or
   the records archive's oldest unacked message stays over seven days old for
@@ -37,8 +38,10 @@ policy opens an incident at `WARNING` and notifies no one:
   on its leases' ordered records while the others go on, or every member
   stuck.
 - **TR Fast path: auditor acknowledges nothing**, when messages wait on
-  the auditor's subscription for five minutes and not one is acknowledged
-  in that time: the whole subscription has stopped.
+  the auditor's subscription at every reading of the last five minutes and
+  not one is acknowledged in that time: the whole subscription has stopped.
+  After a gap in the metric one reading is enough, so look at the
+  subscription's age before anything else.
 - **TR Fast path: fleet_audit_stale, no summary**, when no node has
   written the fleet audit's line (each pass's start, its progress every 30
   minutes, its summary) for 90 minutes (a log-based
@@ -98,8 +101,10 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 A policy that reads the node's own lines (the differences, the silences) has no
 such label: its section below has the command.
 
-Then, on a node (`gcloud compute ssh tr-fastpath-17 --zone=us-central1-a
---project=quill-cloud-proxy --tunnel-through-iap`, with
+Then, on a node (one that `gcloud compute instances list
+--project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"'` names, by
+`gcloud compute ssh NODE --zone=ZONE --project=quill-cloud-proxy
+--tunnel-through-iap`, with
 `DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router`),
 the workspace's state and its audit, as `fastpath-p1.md` runs them:
 
@@ -576,7 +581,7 @@ then add the cause to the synthetic match corpus before restarting the hold.
 
 **TR Fast path: heartbeat_differs** matches every `fastpath.heartbeat_differs`
 line written by `fastpath.service` at `ERROR` or above, and every minute line
-with `differs` among its `ends`. Each difference line names the authorization,
+with `differs` among its `ends` or any entry in its `diffs`. Each difference line names the authorization,
 what differed and the edge's answer beside Python's, or beside the front door's.
 The line's fields, the counts beside it and the command
 that finds them are in the section on the edge's heartbeat lines below
@@ -603,11 +608,12 @@ stop").
 **TR Fast path: no settle compared** or **no heartbeat compared**. The edge
 counts a settle or a heartbeat that it compared as `same` or `differs` among the
 `ends` of its minute line, and for about twelve hours Monitoring has had no point of
-such a line. Read the lines of the route that the mail names (`heartbeats` in the place of
-`settles` for a heartbeat), one a minute from each node. First the last ten minutes:
+such a line from a node of the region that the balancer sends to. Read the lines of the
+route that the mail names (`heartbeats` in the place of `settles` for a heartbeat), one a
+minute from each node. First the last ten minutes:
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: "' \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-central1-" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: "' \
   --project=quill-cloud-proxy --freshness=10m \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
@@ -615,7 +621,7 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 Then the last minute in which the edge compared one:
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: .* ends=[{][^}]*\"(same|differs)\":[1-9]"' \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-central1-" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: .* ends=[{][^}]*\"(same|differs)\":[1-9]"' \
   --project=quill-cloud-proxy --freshness=3d --limit=1 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
@@ -970,11 +976,12 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
 `heartbeat_compare.go`), each node also logs three lines to
 `fastpath_journal` under `labels."unit"="fastpath.service"`:
 
-- `fastpath edge heartbeats: arrived=<n> ends={...} diffs={...} reasons={...}`:
+- `fastpath edge heartbeats: arrived=<n> answered=<n> ends={...} diffs={...} reasons={...}`:
   per-minute counts of heartbeats entering the edge comparison, their end
   head-words, difference classes (`accept_vs_refuse`, `refuse_vs_accept`,
   `refusal_status`, `refusal_reason`, `seq`, `cap_micro`, `running_micro`,
-  `clamped_running`, `answer_body`), and sub-reasons.
+  `clamped_running`, `answer_body`, `owner_accepted`, `owner_stale`,
+  `owner_rejected`, `owner_invalid`), and sub-reasons.
 - `fastpath edge heartbeats total: metric=edge_heartbeats process=<hex> last=<0|1> at_ms=<epoch> totals={...} held_back={...}`:
   cumulative per-process totals written whole once a minute (also when quiet,
   `totals={}`), with those of step 14's hundredth among them in `held_back`, and
@@ -982,7 +989,14 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
   `scripts/fastpath/comparison_day.py --of edge_heartbeat`.
 - `fastpath.heartbeat_differs authorization_id=<id> seq=<n> what=<class> edge_status=<n> edge_reason=<word> python_status=<n> python_reason=<word> trace=<id>[ reread=failed]`:
   one ERROR line per heartbeat where the edge's pre-owner verdict differed
-  from Python's after row-change reconciliation. No per-heartbeat apart lines
+  from Python's after row-change reconciliation. With `what=owner_answer` it is
+  of step 14 instead: what the node's front door answered is not what the edge's
+  rules expect, Python was asked and is not compared (`python_status=0
+  python_reason=owner.<status>`), and the line ends with
+  `owner_before=<number|unsaid> owner_rule=<rule|->`, the number that the lease's
+  owner had before this one and the rule that it named. With `unsaid` no owner may
+  have been asked: the front door itself gives `owner.invalid` for an envelope that
+  it cannot open. No per-heartbeat apart lines
   are written: owner refusals (`owner_refused`, by
   `X-TR-Heartbeat-Refusal-By: owner`), retries (`owner_retry`, `retry`),
   reconciled row races (`row_changed`), and `unanswered` are counted on the
@@ -1014,14 +1028,26 @@ such a lease has at most some days left.
 **Who runs it.** A person, with a login that may read the archive's bucket and
 the subscription's metric in Cloud Monitoring, and read and write the database
 (`roles/spanner.databaseUser`). One that can only read it gets as far as the
-question, and fails at the first write. The nodes' account may read neither the
-bucket nor the metric, on purpose. Use the `fastpathctl` of the release that the
-nodes run.
+question, and fails at the first write. The nodes' account may not read the
+bucket, on purpose. Use the `fastpathctl` of the release that the nodes run, or,
+while its usage has no `refill`, of the newest release.
 
 1. Read the lease. The alert has its id alone, and this finds the rest:
 
    ```bash
-   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low --timeout=15s --sql="SELECT workspace_id, state, gap_seq, applied_seq, boundary_seq, granted_at, CURRENT_TIMESTAMP() AS now FROM tr_lease@{FORCE_INDEX=tr_lease_by_id} WHERE lease_id='LEASE'"
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low --timeout=15s --sql="SELECT workspace_id, region, state, gap_seq, applied_seq, boundary_seq, granted_at, CURRENT_TIMESTAMP() AS now FROM tr_lease@{FORCE_INDEX=tr_lease_by_id} WHERE lease_id='LEASE'"
+   ```
+
+   Each region has a settle log and an archive of its own, and the refill reads
+   the one of the lease's `region`. Put that region in place of REGION, in the
+   shell that makes the reads of step 5:
+
+   ```bash
+   case REGION in
+     us-central1) TOPIC=settle-log ARCHIVE=settle-log-archive BUCKET=tr-fastpath-archive-settle-log-quill-cloud-proxy ;;
+     us-east4) TOPIC=settle-log-us-east4 ARCHIVE=settle-log-archive-us-east4 BUCKET=tr-fp-settle-log-us-east4-quill-cloud-proxy ;;
+     *) unset TOPIC ARCHIVE BUCKET; echo "not a region with an archive: stop" ;;
+   esac
    ```
 
    If it was granted 25 days ago or more, make the reads of step 5 now, before
@@ -1044,17 +1070,18 @@ nodes run.
    that it prints. Establish both before you type `yes`. FROM is the grant that
    it printed, and TO the sample.
    - **Nobody changed the settle log's topic or its archive subscription.** Its
-     settings are still those of `infra/fastpath.tf`. The first command prints
+     settings are still those of `infra/fastpath.tf` (us-east4's are in
+     `infra/fastpath_second_region.tf`). The first command prints
      the bucket, `maxDuration: 60s`, a retention of 31 days (2678400s), `ACTIVE`
      and the topic, and neither prints a filter, a transform, a schema or a
      dead-letter policy:
 
      ```bash
-     gcloud pubsub subscriptions describe settle-log-archive --project=quill-cloud-proxy --format='yaml(state,topic,messageRetentionDuration,filter,messageTransforms,deadLetterPolicy,cloudStorageConfig)'
+     gcloud pubsub subscriptions describe "${ARCHIVE:?}" --project=quill-cloud-proxy --format='yaml(state,topic,messageRetentionDuration,filter,messageTransforms,deadLetterPolicy,cloudStorageConfig)'
      ```
 
      ```bash
-     gcloud pubsub topics describe settle-log --project=quill-cloud-proxy --format='yaml(messageTransforms,schemaSettings)'
+     gcloud pubsub topics describe "${TOPIC:?}" --project=quill-cloud-proxy --format='yaml(messageTransforms,schemaSettings)'
      ```
 
      Two records that do not depend on each other have each change and each seek:
@@ -1066,50 +1093,52 @@ nodes run.
      it prints a time after the first one's:
 
      ```bash
-     gcloud pubsub topics get-iam-policy settle-log --project=quill-cloud-proxy
+     gcloud pubsub topics get-iam-policy "${TOPIC:?}" --project=quill-cloud-proxy
      ```
 
      ```bash
-     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log"' --project=quill-cloud-proxy --freshness=1h --limit=1 --format='value(timestamp,protoPayload.methodName)'
+     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Fdata_access" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName="projects/quill-cloud-proxy/topics/'"${TOPIC:?}"'"' --project=quill-cloud-proxy --freshness=1h --limit=1 --format='value(timestamp,protoPayload.methodName)'
      ```
 
      Wait ten minutes more. Then the logs must print nothing:
 
      ```bash
-     gcloud logging read 'logName:"cloudaudit.googleapis.com" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName:"settle-log" AND NOT protoPayload.methodName:("Get" OR "List" OR "IamPolicy") AND timestamp>="FROM" AND timestamp<="TO"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
+     gcloud logging read 'logName:"cloudaudit.googleapis.com" AND protoPayload.serviceName="pubsub.googleapis.com" AND protoPayload.resourceName=("projects/quill-cloud-proxy/topics/'"${TOPIC:?}"'" OR "projects/quill-cloud-proxy/subscriptions/'"${ARCHIVE:?}"'") AND NOT protoPayload.methodName:("Get" OR "List" OR "IamPolicy") AND timestamp>="FROM" AND timestamp<="TO"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
      ```
 
      and the metrics nothing but their three names:
 
      ```bash
-     for M in 'subscription/seek_request_count subscription_id="settle-log-archive"' 'subscription/config_updates_count subscription_id="settle-log-archive"' 'topic/config_updates_count topic_id="settle-log"'; do
+     (set -o pipefail
+     for M in "subscription/seek_request_count subscription_id=\"${ARCHIVE:?}\"" "subscription/config_updates_count subscription_id=\"${ARCHIVE:?}\"" "topic/config_updates_count topic_id=\"${TOPIC:?}\""; do
        echo "${M%% *}:"
-       curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+       curl -sS --fail-with-body -G -H "Authorization: Bearer $(gcloud auth print-access-token)" https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
          --data-urlencode "filter=metric.type=\"pubsub.googleapis.com/${M%% *}\" AND resource.labels.${M#* }" \
          --data-urlencode "interval.startTime=FROM" --data-urlencode "interval.endTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" |
-         jq -r '.error.message // if [.executionErrors, .unreachable, .nextPageToken] | any(. != null and . != [] and . != "") then "incomplete" else empty end, (.timeSeries[]? | (.metric.labels.operation_type // "seek") as $what | select($what != "get" and $what != "get_iam_policy") | .points[] | select(.value.int64Value != "0") | "\(.interval.endTime) \($what)")'
-     done
+         jq -nr '[inputs] | if map(type) == ["object"] then .[0] else error("no answer") end | .error.message // if [.executionErrors, .unreachable, .nextPageToken] | any(. != null and . != [] and . != "") then "incomplete" else empty end, (.timeSeries[]? | (.metric.labels.operation_type // "seek") as $what | select($what != "get" and $what != "get_iam_policy") | .points[] | select(.value.int64Value != "0") | "\(.interval.endTime) \($what)")' || echo incomplete
+     done)
      ```
 
      Anything else that either prints makes the answer no, whatever the change was
      for. A longer retention, say, does not bring back what had expired before it.
-     `incomplete` is no answer: ask again. It is also no while https://status.cloud.google.com shows an incident of Cloud
+     `incomplete` is no answer, with or without a reason before it: ask again. It
+     is also no while https://status.cloud.google.com shows an incident of Cloud
      Logging, Cloud Monitoring or Pub/Sub that is not over: an empty answer proves
      nothing then. Run the refill again when it is.
    - **Nobody deleted or replaced an object of the archive.** The bucket refuses
-     both for an object's first 35 days (`retention_policy` in
-     `infra/fastpath.tf`), so what is left to ask is whether it did so for all of
+     both for an object's first 35 days (`retention_policy` in the
+     same file), so what is left to ask is whether it did so for all of
      that time. The first of these gives the rule and since when it holds, which
      has to be 35 days (3024000 seconds) and before the grant, and no
      `versioning_enabled`, with which a delete would go through and leave an old
      version. The second prints nothing if nobody changed the bucket since:
 
      ```bash
-     gcloud storage buckets describe gs://tr-fastpath-archive-settle-log-quill-cloud-proxy --format='yaml(retention_policy,versioning_enabled)'
+     gcloud storage buckets describe "gs://${BUCKET:?}" --format='yaml(retention_policy,versioning_enabled)'
      ```
 
      ```bash
-     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Factivity" AND protoPayload.methodName:("storage.buckets.update" OR "storage.buckets.delete" OR "storage.buckets.create") AND protoPayload.resourceName:"tr-fastpath-archive-settle-log" AND timestamp>="FROM"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
+     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Factivity" AND protoPayload.methodName:("storage.buckets.update" OR "storage.buckets.delete" OR "storage.buckets.create") AND protoPayload.resourceName="projects/_/buckets/'"${BUCKET:?}"'" AND timestamp>="FROM"' --project=quill-cloud-proxy --format='value(timestamp,protoPayload.methodName,protoPayload.resourceName)'
      ```
 
    If you cannot establish either, type anything else. Nothing is written, and
@@ -1143,7 +1172,11 @@ nodes run.
 
 ## Subscription lag
 
-The incident's resource names the subscription:
+The incident's resource names the subscription. One of us-east4 has the same
+name with `-us-east4` at its end, and so do its topics. Its archives are the
+buckets `tr-fp-settle-log-us-east4-quill-cloud-proxy` and
+`tr-fp-records-us-east4-quill-cloud-proxy`. In the commands of this section and
+of the next two, put those names for such an incident.
 
 - `stager`: full records are not being staged, which can delay pending work
   for packs with a `settle` or `reap` winner waiting on a staged body
@@ -1269,8 +1302,8 @@ peaks.
 Check the subscription the incident names first:
 
 - `stager`: check whether any fast path node's stager is running and
-  acknowledging. On each node (`tr-fastpath-17`, `tr-fastpath-18`), check
-  that `fastpath` is active (`systemctl status fastpath`) and read the
+  acknowledging. On each node of the subscription's region (the list above has
+  their zones), check that `fastpath` is active (`systemctl status fastpath`) and read the
   auditor's lines (`sudo journalctl -u fastpath --since '-2h' --no-pager | grep -E 'auditor:|stager|stopped after'`,
   see [The auditor's own lines](#the-auditors-own-lines)). Failed staging
   reads or writes log `auditor: spanner find lease of lease ID failed: CLASS`
@@ -1430,10 +1463,14 @@ refuses: it is tried again in its turn, and is written once the cause is mended.
    refuses (`refused` in the `settle rows:` line, and an `auditor: settle rows refused:`
    line with the settle and the class of Spanner's error), or a staged record that it
    does not give (`auditor: a staged record refused:`).
-3. If the `stager` subscription still has messages older than `acked`, it is
-   behind, and the record is most likely among them: see
-   [Subscription lag](#subscription-lag). It is staged and written by itself.
-4. Only if the subscription has nothing that old, look in the archive. Its files
+3. If the `stager` subscription, or another region's (`stager-REGION`), still has
+   messages older than `acked`, it is behind, and the record is most likely among
+   them: see [Subscription lag](#subscription-lag). It is staged and written by
+   itself.
+4. Only if none of them has anything that old, look in the archive. Each region
+   has its own, and a front door sends a record to its own region's before it asks
+   the lease's owner. So once both regions have nodes, look in the other region's
+   too before you call a record lost: the lease's region does not say which. The files
    are named by the minute they were written: begin a minute before `began` and go
    on in the order of their names. Most records are there within minutes, and none
    comes later than 31 days and a minute after `acked`. The message is the one
@@ -1580,6 +1617,50 @@ later read succeeds. A node that restarts again and again with one of these
 Spanner lines points at Spanner from that node, as above, all but `the
 process had not started within its limit`, which names a Spanner call's
 deadline whatever held the start.
+
+A node with `-region-range` that runs the auditor asks one thing of Pub/Sub
+once its Spanner session is warm and before any of these: what its two
+subscriptions read. Both questions together
+have the 15 s of `service.StartDeadline`, inside the parts' `StartStall`. A node
+that does not get the answer it needs logs
+
+```
+fastpath: service: asking what its subscriptions read as the process started: settlelog: ...
+```
+
+and exits before it serves anything or takes its ring row, and systemd starts it
+again five seconds later. What stands after `settlelog:` says which it is:
+
+- `... reads projects/.../topics/OTHER, not projects/.../topics/OWN`: the
+  subscription was made on another topic. The node must not run with it, since it
+  would leave its own region's records unread.
+- `... reads ... in no order`: the settle log's subscription was made without
+  message ordering, and an auditor books a lease's records in their order.
+- `what ... reads: ... PermissionDenied`: the node's account may not ask. It
+  needs `pubsub.subscriptions.get` on both of its subscriptions.
+- `what ... reads: ... NotFound`: there is no subscription of that name.
+- `what ... reads: ... DeadlineExceeded`: Pub/Sub did not answer in time.
+
+A question deaf to its deadline trips the watch of the parts' start instead, and
+the line is `the process had not started within its limit, a Spanner call's
+deadline notwithstanding`. That line names Spanner whatever held the start: with
+`-region-range` it can be Pub/Sub too. Compare with what a person's own login is
+told, for the region's `auditor` and `stager` (in `us-central1` those are their
+names; in any other region they end in its name, as `auditor-REGION`):
+
+```bash
+gcloud pubsub subscriptions describe SUBSCRIPTION --project=quill-cloud-proxy --format='yaml(name,topic,enableMessageOrdering)'
+gcloud pubsub subscriptions get-iam-policy SUBSCRIPTION --project=quill-cloud-proxy
+```
+
+The auditor's has to print its own region's settle log and
+`enableMessageOrdering: true`, the stager's its own region's record topic. **Do
+not make a subscription again to mend it while its region has a lease that is
+not closed**: the new one has only what is published from then on, and an
+auditor can then close a lease without its charges
+(`docs/design/fast-admission-regions.md`, section 5, point 3). Take the node back
+to the settings that it last ran with, and mend the subscription in Terraform
+once no lease of its region is left open.
 
 The edge's start lines, and every line the process writes, go to its
 standard error, which the journal reads. A journal that takes no writes
@@ -1851,7 +1932,8 @@ curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
 ```
 
 Four lines, one per subscription, show the filter selects them all (seen
-2026-10-16, each at zero).
+2026-10-16, each at zero). us-east4's four, with `-us-east4` at the end of each
+name, are asked the same way.
 
 Verifying the deployed 31-day retentions (`records`, `stager`,
 `records-archive`) and the deployed one-hour and seven-day alert policies in
@@ -1861,13 +1943,26 @@ remains outstanding until Terraform is applied;
 the repository.
 
 The auditor's no-acks policy is a PromQL query (`fastpath_auditor_no_acks`
-in the Terraform). Once applied, its two halves are checked the same way:
-the first alone returns the auditor's series while it has messages waiting,
-and the whole query returns nothing while the auditor acknowledges.
+in the Terraform). Once applied, it is checked the same way, in two queries.
+Its first half alone returns each region's auditor that had messages waiting at
+every reading of the last five minutes: one reading of zero among them, and it
+is left out, though messages wait now. The whole query leaves out each auditor
+for which Cloud Monitoring reports an acknowledgement in those minutes. One
+whose acknowledgements it does not report stays in the answer while messages
+wait, whatever the reason for that. The names are by region: one that
+acknowledges says nothing of the other.
 
 ```bash
-q='min_over_time(pubsub_googleapis_com:subscription_num_undelivered_messages{monitored_resource="pubsub_subscription",subscription_id="auditor"}[5m]) > 0'
+q='min_over_time(pubsub_googleapis_com:subscription_num_undelivered_messages{monitored_resource="pubsub_subscription",subscription_id=~"auditor|auditor-us-east4"}[5m]) > 0'
 curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
   https://monitoring.googleapis.com/v1/projects/quill-cloud-proxy/location/global/prometheus/api/v1/query \
   --data-urlencode "query=$q"
+```
+
+The whole query, asked by the same `curl`:
+
+```bash
+q='min_over_time(pubsub_googleapis_com:subscription_num_undelivered_messages{monitored_resource="pubsub_subscription",subscription_id=~"auditor|auditor-us-east4"}[5m]) > 0
+unless on (subscription_id)
+sum by (subscription_id) (rate(pubsub_googleapis_com:subscription_ack_message_count{monitored_resource="pubsub_subscription",subscription_id=~"auditor|auditor-us-east4"}[5m])) > 0'
 ```

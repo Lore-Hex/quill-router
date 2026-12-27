@@ -5,41 +5,58 @@ for most of a day twice, on December 8 and 24, 2026, and nothing said so."""
 import datetime as dt
 import json
 import re
+from functools import cache
 from pathlib import Path
 
 import pytest
 
 from scripts.axiom_growth import checkpoint_index, gateway_attempts, runtime
-from tests import terraform_text
+from tests import terraform_eval, terraform_text
 from tests.test_axiom_growth_worker import NOW, FakeIO, cycle, event, state
 from tests.test_growth_completion import audit
 from tests.test_logging_sampling import matches
 
 ROOT = Path(__file__).resolve().parents[1]
-FILE = terraform_text.read((ROOT / "infra" / "growth_export_alerts.tf").read_text(encoding="utf-8"))
+INFRA = terraform_eval.Infra()
 
 
-def _policy(name: str) -> terraform_text.Body:
-    return FILE.only("resource", "google_monitoring_alert_policy", name)
+@cache
+def _made(name: str) -> terraform_eval.Resource:
+    """The one that an apply makes of a resource, with what its expressions come to."""
+    made = INFRA.of(name)
+    if not isinstance(made, terraform_eval.Resource):
+        made = list(made.values() if isinstance(made, dict) else made)
+        assert len(made) == 1, f"{len(made)} of {name}"
+        [made] = made
+    return made
 
 
-def _joined(value: str) -> list[str]:
-    """The terms that a filter is joined of."""
-    joined = re.fullmatch(r'join\("\s*AND\s*",(\[.*\])\)', value)
-    assert joined is not None, value
-    return json.loads(joined[1])
+def _policy(name: str) -> terraform_eval.Resource:
+    return _made(f"google_monitoring_alert_policy.{name}")
 
 
-def _filter(of: terraform_text.Body) -> str:
-    """A log filter of a metric or a policy, as Terraform gives it to Google."""
-    committed = " AND ".join(_joined(FILE.only("locals").given["growth_export_committed_filter"]))
-    text = json.loads(of.given["filter"]).replace("${local.growth_export_committed_filter}", committed)
-    assert "${" not in text
-    return text
+def _given(of: terraform_eval.Resource) -> dict[str, object]:
+    return {name: of.get(name) for name in of.body.given}
+
+
+def _only(of: terraform_eval.Resource, kind: str) -> terraform_eval.Resource:
+    [block] = of.blocks(kind)
+    return block
+
+
+def _condition(name: str, kind: str) -> terraform_eval.Resource:
+    """A policy's one condition, which has to be of this kind and to have nothing else."""
+    condition = _only(_policy(name), "conditions")
+    assert [names for names, _ in condition.body.blocks] == [(kind,)]
+    return _only(condition, kind)
+
+
+def _metric() -> terraform_eval.Resource:
+    return _made("google_logging_metric.growth_checkpoint_committed")
 
 
 def _saves() -> str:
-    return _filter(FILE.only("resource", "google_logging_metric", "growth_checkpoint_committed"))
+    return _metric().get("filter")
 
 
 def _entry(line: dict, *, kind: str = "cloud_run_job", job: str = "trusted-router-growth-sync", at: str = "us-central1") -> dict:
@@ -48,12 +65,12 @@ def _entry(line: dict, *, kind: str = "cloud_run_job", job: str = "trusted-route
 
 
 def _mailed(name: str, line: dict) -> bool:
-    return matches(_filter(_policy(name).only("conditions").only("condition_matched_log")), _entry(line))
+    return matches(_condition(name, "condition_matched_log").get("filter"), _entry(line))
 
 
 def _is_mailed_once_a_day(name: str) -> bool:
-    strategy = _policy(name).only("alert_strategy")
-    return strategy.only("notification_rate_limit").string("period") == strategy.string("auto_close") == "86400s"
+    strategy = _only(_policy(name), "alert_strategy")
+    return _only(strategy, "notification_rate_limit").get("period") == strategy.get("auto_close") == "86400s"
 
 
 def _saved(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str, events: int) -> list[dict]:
@@ -87,6 +104,22 @@ def test_committed_log_warns_at_70_percent(
 ) -> None:
     [line] = _saved(monkeypatch, capsys, "state.json.gz", events)
     assert line["severity"] == severity
+
+
+def test_a_share_below_the_threshold_is_not_said_to_be_at_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(gateway_attempts, "MAX_AUDITS", 20_000)
+    for audits, said in ((16_991, 84.9), (17_000, 85.0)):
+        worker = object.__new__(runtime.Sources)
+        worker._prepared = None
+        worker.compact_index = False
+        monkeypatch.setattr(worker, "write_wire", lambda *_: "2", raising=False)
+        worker.save("state.json.gz", {"events": [], "daily": [], "hashes": {}, "gateway_audits": [{}] * audits,
+                                      "watermark": "2026-12-24T04:20:51Z"}, "1")
+        [line] = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert (line["limiting_resource"], line["max_limit_pct"]) == ("gateway_audits", said)
+        assert _mailed("growth_export_near_limit", line) is (said == 85.0)
 
 
 @pytest.mark.parametrize("events, mailed", [(84, False), (85, True), (100, True)])
@@ -464,22 +497,18 @@ def test_stopped_is_an_hour_without_a_saved_state() -> None:
     counted, line = _saves(), {"event": "growth.checkpoint_committed"}
     assert matches(counted, _entry(line)) and matches(counted, _entry({**line, "replanned": False}))
     assert not matches(counted, _entry({**line, "replanned": True}))
-    policy = _policy("growth_export_stopped")
-    [(kind, absent)] = policy.only("conditions").blocks
-    assert kind == ("condition_absent",) and absent.given.keys() == {"filter", "duration"}
-    assert sorted(map(terraform_text.tokens, _joined(absent.given["filter"]))) == [
-        ["metric.type", "=", '"logging.googleapis.com/user/${google_logging_metric.growth_checkpoint_committed.name}"'],
+    absent = _condition("growth_export_stopped", "condition_absent")
+    assert absent.body.given.keys() == {"filter", "duration"}
+    assert sorted(map(terraform_text.tokens, absent.get("filter").split(" AND "))) == [
+        ["metric.type", "=", f'"logging.googleapis.com/user/{_metric().get("name")}"'],
         ["resource.type", "=", '"cloud_run_job"'],
     ]
-    assert absent.string("duration") == "3600s" and len(absent.blocks) == 2
-    assert absent.only("trigger").given == {"count": "1"}
-    assert absent.only("aggregations").given == {
-        "alignment_period": '"300s"', "per_series_aligner": '"ALIGN_SUM"', "cross_series_reducer": '"REDUCE_SUM"'}
+    assert absent.get("duration") == "3600s" and len(absent.body.blocks) == 2
+    assert _given(_only(absent, "trigger")) == {"count": 1}
+    assert _given(_only(absent, "aggregations")) == {
+        "alignment_period": "300s", "per_series_aligner": "ALIGN_SUM", "cross_series_reducer": "REDUCE_SUM"}
     # No data is the stop itself: it must not close the incident.
-    assert policy.only("alert_strategy").string("auto_close") == "604800s"
-    # The other three alerts are each of one line, and of that alone.
-    for other in ("growth_export_near_limit", "growth_export_gateway_stalled", "growth_export_directory_stale"):
-        assert [kind for kind, _ in _policy(other).only("conditions").blocks] == [("condition_matched_log",)]
+    assert _only(_policy("growth_export_stopped"), "alert_strategy").get("auto_close") == "604800s"
 
 
 def test_capacity_replans_recalculate_directory_staleness_and_exclude_stopped_metric(
@@ -623,9 +652,9 @@ BOOK = "docs/marketing/axiom-growth-refresh.md"
 @pytest.mark.parametrize("name", NAMED)
 def test_each_is_mailed_and_names_the_lines_and_the_runbook(name: str) -> None:
     policy = _policy(name)
-    assert policy.given["notification_channels"] == "[data.google_monitoring_notification_channel.security_alerts.name]"
-    assert policy.given.get("enabled", "true") == "true"
-    text = policy.only("documentation").string("content")
+    assert policy.get("notification_channels") == ["data.google_monitoring_notification_channel.security_alerts.name"]
+    assert _given(policy).get("enabled", True) is True
+    text = _only(policy, "documentation").get("content")
     assert BOOK in text
     assert {word for word in NAMED[name] if re.search(rf"(?<![\w.]){re.escape(word)}(?!\w)", text) is None} == set()
     titles = set(re.findall(r"^#+ (.+)$", (ROOT / BOOK).read_text(encoding="utf-8"), re.M))
@@ -633,4 +662,5 @@ def test_each_is_mailed_and_names_the_lines_and_the_runbook(name: str) -> None:
 
 
 def test_these_are_all_the_alerts() -> None:
-    assert {names[2] for names, _ in FILE.blocks if names[1:2] == ("google_monitoring_alert_policy",)} == NAMED.keys()
+    of = terraform_text.read((ROOT / "infra" / "growth_export_alerts.tf").read_text(encoding="utf-8"))
+    assert {names[2] for names, _ in of.blocks if names[1:2] == ("google_monitoring_alert_policy",)} == NAMED.keys()

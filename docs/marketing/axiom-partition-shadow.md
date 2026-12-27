@@ -303,6 +303,15 @@ release changes it, so start again any observation window that crosses one. The
 production writer emits a hash-only reference after both the delivery ACK and
 checkpoint CAS. Neither event starts the independent 12-hour clock.
 
+**Do not start the trial yet.** The writer that it tries reads and writes more in
+one transaction as more is stored, and stops at its own limit
+(`partition_store.MAX_IO_BYTES`). A seed of about 30,000 landing events of as many
+different visitors already does not get through the bootstrap, and production's has
+many more. Such a run logs `growth.independent_writer_failed` with
+`stage=writer_io_budget`, and so does each run after it. The writer has to do a
+bounded amount of work for each transaction first, whatever is stored; the limit is
+what the trial is to prove, so it is not raised for the trial.
+
 1. Verify a current source-reader smoke and seed inventory; both must pass.
    A seed with an output ID but no retained input cannot qualify. Never
    populate the candidate's index from the primary writer's output hashes.

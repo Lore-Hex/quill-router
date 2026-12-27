@@ -22,10 +22,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 900000,
-      "cached_input_token_price_per_m": 3000
+      "cached_input_token_price_per_m": 3000,
+      "missing_since": "2026-12-27",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "deepseek-ai/deepseek-v41-flash-1017",
@@ -79,10 +81,114 @@
       "input_token_price_per_m": 110000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 20000
+    },
+    {
+      "display_name": "deepseek-ai/deepseek-v4.1-flash-1214",
+      "title": "deepseek-ai/deepseek-v4.1-flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/deepseek-v4.1-flash-1214",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_sampling_parameters": [
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 900000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "moonshotai/kimi-k3",
+      "title": "moonshotai/kimi-k3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3",
+      "upstream_id": "moonshotai/kimi-k3",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_sampling_parameters": [
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 2280000,
+      "output_token_price_per_m": 11390000,
+      "cached_input_token_price_per_m": 230000
+    },
+    {
+      "display_name": "moonshotai/kimi-k3.1-pro",
+      "title": "moonshotai/kimi-k3.1-pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro",
+      "upstream_id": "moonshotai/kimi-k3.1-pro",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_sampling_parameters": [
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 2280000,
+      "output_token_price_per_m": 11390000,
+      "cached_input_token_price_per_m": 230000
+    },
+    {
+      "display_name": "particle-ai/particle-1",
+      "title": "particle-ai/particle-1",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "particle-ai/particle-1",
+      "upstream_id": "particle-ai/particle-1",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_sampling_parameters": [
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 70000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 30000
     }
   ],
-  "source": "https://api.particle.ai/v1/models",
-  "generated_at": "2026-12-14T18:30:47Z",
+  "source": "https://us.api.particle.ai/v1/models",
+  "generated_at": "2026-12-27T20:46:16Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 3
+  "model_count": 7
 }

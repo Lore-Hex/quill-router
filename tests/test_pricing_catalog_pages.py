@@ -176,7 +176,14 @@ def _list_log(caplog: pytest.LogCaptureFixture, answers: dict[str, Any]) -> list
 @pytest.mark.parametrize(
     ("row", "names"),
     [
-        ({"pricing": {"prompt": "0.1717"}}, "pricing"),
+        ({"pricing": {"prompt": "0.1717"}}, "pricing.prompt"),
+        ({"pricing": "0.1717"}, "pricing"),
+        ({"pricing": {}, "prices": [], "rates": [1717]}, "prices,pricing,rates"),
+        ({"pricing": {"asap": {"input": 1, "cached_input": 1}, "flex": [{"output": 1}]}},
+         "pricing.asap.cached_input,pricing.asap.input,pricing.flex.output"),
+        ({"price": {"input": {"text": {"long": {"max": 1}}}}}, "price.input.text.long"),  # No deeper than this.
+        # Within a price field a name that is not plain is there, and is not told.
+        ({"pricing": {"acme-secret-7b": {"input": 1}, "secret": 1}}, "pricing.?,pricing.?.input"),
         ({"offers": [{"inputPrice": 1717, "cost_per_token": 1717, "USD": 1717}]}, "USD,cost_per_token,inputPrice"),
         ({"inputTokenPricePer1M": 1, "pricePer1mPromptToken": 1, "output_price_per_1m": 1},
          "inputTokenPricePer1M,output_price_per_1m,pricePer1mPromptToken"),
@@ -217,10 +224,15 @@ def test_the_log_has_each_host_and_answer_once(caplog: pytest.LogCaptureFixture)
     ]
 
 
-def test_the_names_of_a_list_are_few_and_from_its_start() -> None:
-    assert catalog_pages.price_fields(b'"price":' + b" " * 199_992 + b'"cost":') == ["price"]
-    assert catalog_pages.price_fields(b'"price":' + b" " * 199_985 + b'"cost":') == ["cost", "price"]
+def test_the_names_of_a_list_are_few_and_from_its_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [{"price": 1}, {"cost": 1}]
+    monkeypatch.setattr(catalog_pages, "_MAX_FIELD_NODES", 2)  # The list, and its first row.
+    assert catalog_pages.price_fields(rows) == ["price"]
+    monkeypatch.setattr(catalog_pages, "_MAX_FIELD_NODES", 3)
+    assert catalog_pages.price_fields(rows) == ["cost", "price"]
     longest = "price_" * 6 + "cost"  # 40 characters
-    assert catalog_pages.price_fields(f'"{longest}":1,"{longest}s":1'.encode()) == [longest]
-    names = [f"{a}_{b}_price" for a in ("input", "output") for b in ("text", "image", "audio", "video", "page", "token", "unit")]
-    assert catalog_pages.price_fields("".join(f'"{name}":' for name in names).encode()) == sorted(names)[:12]
+    assert catalog_pages.price_fields({longest: 1, longest + "s": 1}) == [longest]
+    names = [f"{a}_{b}_price" for a in ("input", "output", "cached")
+             for b in ("text", "image", "audio", "video", "page", "token", "unit")]
+    assert catalog_pages.price_fields(dict.fromkeys(names, 1)) == sorted(names)[:20]
+

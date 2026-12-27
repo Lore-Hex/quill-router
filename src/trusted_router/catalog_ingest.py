@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from typing import Any
 
-from trusted_router import provider_contracts, refreshed_data
+from trusted_router import provider_contracts, refreshed_data, tencent_media
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
     union_supported_parameters,
@@ -125,6 +125,16 @@ def _modalities(value: object, *, default: tuple[str, ...]) -> tuple[str, ...]:
         )
     )
     return normalized or default
+
+
+def _merged_output_modalities(existing: Model, model: Model) -> tuple[str, ...]:
+    """What a model outputs once a second catalog row for the same id is merged in.
+
+    The merge keeps the first row's capability flags, so an embedding row must
+    not add "embeddings" to a chat model that shares its id, or the reverse."""
+    if existing.supports_embeddings != model.supports_embeddings:
+        return existing.output_modalities
+    return tuple(dict.fromkeys((*existing.output_modalities, *model.output_modalities)))
 
 
 def _model_documentation(value: object) -> ModelDocumentation | None:
@@ -1554,7 +1564,21 @@ def _supplemental_provider_models_and_endpoints(
             if not endpoint_types.intersection({"chat/completions", "images", "embeddings", "decide", "videos"}):
                 continue
             token_video = raw_model.get("model_type") == "video"
-            if token_video and (
+            hub_media = tencent_media.METERED.get(model_id)
+            if hub_media is not None:
+                kind = "video" if hub_media.seconds else "image"
+                if (
+                    provider_slug != "tencent" or model_id != f"tencent/{upstream_id}"
+                    or raw_model.get("model_type") != kind or endpoint_types != {kind + "s"}
+                    or raw_model.get("billing_unit") != "output_tokens" or "price_tiers" in raw_model
+                    or raw_model.get("input_token_price_per_m") != 0
+                    or raw_model.get("output_token_price_per_m") != tencent_media.RATE
+                    or raw_model.get("max_output_tokens") != hub_media.limit
+                    or (token_video and raw_model.get("output_token_price_per_m_by_resolution")
+                        != {hub_media.resolution: tencent_media.RATE})
+                ):
+                    continue
+            elif token_video and (
                 provider_slug != "byteplus" or endpoint_types != {"videos"}
                 or raw_model.get("billing_unit") != "output_tokens"
                 or model_id not in {"bytedance/seedance-2.5", "bytedance/seedance-2.0", "bytedance/seedance-2.0-fast"}
@@ -1608,7 +1632,7 @@ def _supplemental_provider_models_and_endpoints(
                     continue
             # These providers bill per generated image, through a fixed hold.
             fixed_price_image = (
-                raw_model.get("model_type") == "image" and model_id not in OPENAI_IMAGE_MODEL_IDS
+                raw_model.get("model_type") == "image" and model_id not in OPENAI_IMAGE_MODEL_IDS and hub_media is None
             )
             # Every other route is billed by tokens. A missing token price
             # would parse as zero and bill at the customer floor, or at zero
@@ -1636,7 +1660,7 @@ def _supplemental_provider_models_and_endpoints(
                 for resolution, raw_price in raw_resolution_prices.items():
                     price = _provider_manifest_exact_integer(raw_price)
                     if (
-                        resolution not in {"480p", "720p", "1080p"}
+                        (resolution not in {"480p", "720p", "1080p"} and hub_media is None)
                         or price is None or price <= 0
                         or (resolution in {"480p", "720p"} and price * price_scale != completion_cost)
                     ):
@@ -1714,7 +1738,7 @@ def _supplemental_provider_models_and_endpoints(
                     continue
                 completion_price = 0
                 tiers = _flat_tier(prompt_price, 0, cached_price if rune else None)
-            if token_video:
+            if token_video or hub_media is not None:
                 prompt_price, cached_price = 0, None
                 tiers = _flat_tier(0, completion_price)
             publisher = (
@@ -1761,7 +1785,7 @@ def _supplemental_provider_models_and_endpoints(
                     raw_model.get("input_modalities"),
                     default=("text",),
                 ),
-                output_modalities=("decision",) if decision else _modalities(
+                output_modalities=("video",) if token_video else ("decision",) if decision else ("embeddings",) if embedding else _modalities(
                     raw_model.get("output_modalities"),
                     default=("text",),
                 ),
@@ -1828,9 +1852,7 @@ def _supplemental_provider_models_and_endpoints(
                     input_modalities=tuple(
                         dict.fromkeys((*existing.input_modalities, *model.input_modalities))
                     ),
-                    output_modalities=tuple(
-                        dict.fromkeys((*existing.output_modalities, *model.output_modalities))
-                    ),
+                    output_modalities=_merged_output_modalities(existing, model),
                     documentation=existing.documentation or model.documentation,
                 )
             if (provider.supports_byok and model_id not in {"google/gemini-decision-1", *GOOGLE_SQUARE_IMAGES}
@@ -1979,6 +2001,7 @@ def _embedding_models() -> dict[str, Model]:
             supported_parameters=manifest_supported_parameters(
                 {}, supports_chat=False, supports_embeddings=True
             ),
+            output_modalities=("embeddings",),
             prepaid_available=True,
             byok_available=True,
             prompt_price_microdollars_per_million_tokens=prompt_price,

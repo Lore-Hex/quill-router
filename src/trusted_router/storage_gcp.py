@@ -7173,7 +7173,7 @@ class SpannerStore(OperationalAnalyticsReads):
                     # removed. Do not let the fresh reservation reach the hold
                     # DML with an authorization object tied to the old hold.
                     # The typed signal below rebuilds once, then the atomic
-                    # transaction's first read returns the stored winner.
+                    # transaction's idempotency guard returns the winner.
                     raise _AuthorizationReplay(authorization_id)
                 return existing
             built = GatewayAuthorization(
@@ -7403,8 +7403,8 @@ class SpannerStore(OperationalAnalyticsReads):
             except _AuthorizationReplay as replay:
                 # authorize_atomic builds its response object before opening
                 # the transaction. Drop that stale object and enter once more:
-                # the transaction's first operation is the scoped idempotency
-                # read, so a winner replays before any new key/credit hold DML.
+                # the scoped read or a unique-index collision returns the
+                # winner without committing any new key or credit hold.
                 built_authorizations.pop(replay.authorization_id, None)
                 return invoke()
 

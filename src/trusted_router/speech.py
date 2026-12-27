@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from trusted_router import refreshed_data
+from trusted_router import refreshed_data, tencent_media
 from trusted_router.money import format_money_precise
 from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.provider_contracts import (
@@ -41,8 +41,12 @@ class SpeechModel:
     cost_microdollars_per_million_bytes: int = 0
 
     @property
+    def music(self) -> bool:
+        return self.id == tencent_media.MUREKA
+
+    @property
     def default_response_format(self) -> str | None:
-        if self.provider == "minimax":
+        if self.provider == "minimax" or self.music:
             return "mp3"
         default = "wav" if self.provider in {"tinfoil", "deepinfra", "fish-audio"} else "pcm"
         return default if default in self.formats else None
@@ -184,6 +188,12 @@ SPEECH_MODELS = {
         ),
     )
 }
+SPEECH_MODELS[tencent_media.MUREKA] = SpeechModel(
+    tencent_media.MUREKA, "Mureka Music 9.5", "tencent", "mureka-music-v9.5", 0,
+    ("instrumental",), ("mp3",), 256, 1, 1,
+    "https://www.tencentcloud.com/document/product/1300/85441",
+    request_cost_microdollars=tencent_media.INSTRUMENTAL_MICROS,
+)
 for _id in sorted(MINIMAX_SPEECH_28):
     _native = _id.removeprefix("minimax/")
     SPEECH_MODELS[_id] = SpeechModel(
@@ -285,7 +295,7 @@ for _id, _name, _native, _voices in (
 def speech_metadata(model_id: str) -> dict[str, object]:
     spec = SPEECH_MODELS[model_id]
     return {
-        "endpoint": "/v1/audio/speech",
+        "endpoint": "/v1/audio/music" if spec.music else "/v1/audio/speech",
         "billing_unit": spec.billing_unit,
         **(
             {

@@ -1454,6 +1454,10 @@ ROLLING_ROW_DEADLINE_WARNING_HOURS = 6
 # hours old at most: refreshed every hour, then up to four hours until its
 # rollout starts and about three until every region runs it.
 PRICE_LIST_STUCK_HOURS = 24
+# A listed Google retirement is reported this long before its date, and this long after.
+LISTED_RETIREMENT_WARNING_DAYS = 60
+LISTED_RETIREMENT_PAST_DAYS = 14
+LISTED_RETIREMENT_PAGE_STALE_DAYS = 3
 # When a sale ends (SELF_RENEWING_SALE_ENDS), the refresh and its rollout bring
 # the next price within about seven hours. Later than this, they did not.
 SALE_END_GRACE_HOURS = 12
@@ -1586,6 +1590,66 @@ def report_catalog_freshness(
     return flagged
 
 
+def report_listed_retirements(now: dt.datetime | None = None) -> list[str]:
+    """Once a day, name each Google model on sale whose listed retirement date
+    is near while provider_lifecycle has no cutover for it, or whose cutover
+    there is not the listed date (Google extended it, or took it back).
+
+    A date that passed long ago is not repeated: the model's page says so, and
+    the route tests take the model off sale when Google does turn it off.
+    """
+    now = now or dt.datetime.now(dt.UTC)
+    if now.astimezone(dt.UTC).hour != DEGRADATION_DIGEST_HOUR_UTC:
+        return []
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.listed_retirements import PROVIDER, listed_retirements, page_read_at
+    from trusted_router.provider_lifecycle import provider_model_retired, provider_retirements
+    from trusted_router.synthetic.alerts import ops_alert
+
+    today = now.astimezone(dt.UTC).date()
+    on_sale = {
+        (endpoint.model_id, endpoint.upstream_id) for endpoint in MODEL_ENDPOINTS.values()
+        if endpoint.provider == PROVIDER
+        and not provider_model_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id, at=now)
+    }
+    entered: dict[str, set[dt.date]] = {}
+    for retirement in provider_retirements():
+        if retirement.provider == PROVIDER:
+            for model_id in retirement.model_ids:
+                entered.setdefault(model_id, set()).add(retirement.effective_at.astimezone(dt.UTC).date())
+    listed, read_at = listed_retirements(), page_read_at()
+    flagged = []
+    for model_id, native in sorted(on_sale, key=str):
+        if native not in listed:
+            continue  # Google's page leaves out previews and partner models.
+        date = listed[native].on
+        ours = entered.get(model_id, set())
+        if date in ours or (date is None and not ours):
+            continue
+        if not ours and date is not None and not (
+            -LISTED_RETIREMENT_PAST_DAYS <= (date - today).days <= LISTED_RETIREMENT_WARNING_DAYS
+        ):
+            continue
+        cutovers = ", ".join(str(day) for day in sorted(ours)) or "no cutover"
+        ops_alert(
+            f"listed-retirement: Google lists {date or 'no firm date'} for the retirement of {model_id} on Vertex; "
+            f"provider_lifecycle has {cutovers}. Check Google's model versions page and correct our date.",
+            fingerprint=["listed-retirement", PROVIDER, model_id, str(date)],
+            tags={"route_provider": PROVIDER},
+        )
+        flagged.append(model_id)
+    if read_at is None or now - read_at > dt.timedelta(days=LISTED_RETIREMENT_PAGE_STALE_DAYS):
+        ops_alert(
+            "listed-retirement: Google's model versions page was "
+            f"{f'last read on {read_at.date()}' if read_at else 'never read'}, so new retirement dates go "
+            "unseen. Repair scripts/pricing/vertex_retirements.py.",
+            fingerprint=["listed-retirement", PROVIDER, "page-unread"],
+            tags={"route_provider": PROVIDER},
+        )
+        flagged.append(PROVIDER)
+    return flagged
+
+
 def report_image_generation_failures(samples: list[SyntheticProbeSample]) -> None:
     """Report only image routes whose full confirmation batch failed."""
     grouped: dict[tuple[str, str], list[SyntheticProbeSample]] = {}
@@ -1622,6 +1686,28 @@ def report_image_generation_failures(samples: list[SyntheticProbeSample]) -> Non
             scope.set_tag("route_model", model)
             scope.set_tag("probe_error_type", error_type)
             sentry_sdk.capture_message(message, level="error")
+
+
+def report_media_route_failures(samples: list[SyntheticProbeSample]) -> None:
+    """Alert on each image, speech or transcription route that failed both tries."""
+    from trusted_router.synthetic.alerts import ops_alert
+    from trusted_router.synthetic.components import MEDIA_ROUTE_PROBE_TYPES
+
+    by_route: dict[tuple[str, str, str], list[SyntheticProbeSample]] = {}
+    for sample in samples:
+        if sample.probe_type in MEDIA_ROUTE_PROBE_TYPES:
+            key = (sample.provider or "unknown", sample.probe_type, sample.model or "unknown")
+            by_route.setdefault(key, []).append(sample)
+    for (provider, probe_type, model), tries in by_route.items():
+        # One failed try alone: the second worked and feeds the public row.
+        if len(tries) < 2 or any(sample.status == "up" for sample in tries):
+            continue
+        ops_alert(
+            f"media-route-check: {provider} {probe_type} failed twice: {model} "
+            f"({tries[-1].error_type or 'unknown'}, HTTP {tries[-1].http_status or 'none'})",
+            fingerprint=["media-route-check", provider, probe_type, model],
+            tags={"route_provider": provider},
+        )
 
 
 def report_video_generation_failures(samples: list[SyntheticProbeSample]) -> None:

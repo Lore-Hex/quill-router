@@ -144,6 +144,7 @@ from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
 from trusted_router.gift_catalog import gift_products
 from trusted_router.homepage import newest_models_shown
+from trusted_router.homepage_skyline import skyline_hero_shown
 from trusted_router.markdown_negotiation import MARKDOWN_CONTENT_TYPE
 from trusted_router.marketing_experiments import (
     GOOGLE_SEARCH_CELLS_BY_ID,
@@ -1417,11 +1418,12 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             )
         if hostname == "eu.trustedrouter.com":
             return public_page_html(settings, "eu", site_url="https://eu.trustedrouter.com/")
-        # Every brand follows the split, because analysis cannot tell their homepages apart.
-        # /?show=newest-models always has the section, for previews and tests.
-        show_newest_models = request.query_params.get("show") == "newest-models" or newest_models_shown(
-            request_visitor_fingerprint(request)
-        )
+        # Every brand follows the splits, because analysis cannot tell their homepages apart.
+        # /?show=newest-models and /?show=skyline always have theirs, for previews and tests.
+        fingerprint = request_visitor_fingerprint(request)
+        preview = request.query_params.get("show")
+        show_newest_models = preview == "newest-models" or newest_models_shown(fingerprint)
+        show_skyline = preview == "skyline" or skyline_hero_shown(fingerprint)
         alternate_brand = {
             "uptimerouter.com": "UptimeRouter",
             "www.uptimerouter.com": "UptimeRouter",
@@ -1436,8 +1438,11 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 brand_name=alternate_brand,
                 site_url=f"https://{canonical_host}/",
                 show_newest_models=show_newest_models,
+                show_skyline=show_skyline,
             )
-        return dashboard_html(settings, api_base_url=api_base_url, show_newest_models=show_newest_models)
+        return dashboard_html(
+            settings, api_base_url=api_base_url, show_newest_models=show_newest_models, show_skyline=show_skyline,
+        )
 
     @public_html_route("/trust")
     async def trust_page(request: Request) -> HTMLResponse:
@@ -2201,7 +2206,14 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return public_blog_index_html(settings)
 
     @public_html_route("/blog/{slug}")
-    def blog_post(slug: str) -> Any:
+    def blog_post(slug: str, request: Request) -> Any:
+        # Only former blog URLs with a published, same-topic Notes successor.
+        if slug in {
+            "local-llm-embeddings", "local-llm-model-license", "local-llm-offline",
+            "local-llm-ollama-or-llama-cpp", "local-llm-quantization", "local-llm-tool-use",
+        }:
+            suffix = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse(f"/notes/{slug}{suffix}", status_code=301)
         if slug == "trustedrouter-mcp-llm-advisor-ai-iq":
             return RedirectResponse(url="/blog/trustedrouter-mcp-llm-advisor", status_code=301)
         if slug == "models-we-have-not-verified":
@@ -2809,7 +2821,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return HTMLResponse(body)
 
     @public_html_route("/providers/{provider_slug}")
-    def provider_detail(provider_slug: str) -> Response:
+    def provider_detail(provider_slug: str, request: Request) -> Response:
+        if provider_slug == "vercel-ai-gateway" and provider_slug not in PROVIDERS:
+            query = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse("/compare/vercel-ai-gateway" + query, status_code=301)
         requested = provider_slug.strip()
         canonical = _canonical_public_provider_slug(requested)
         if redirect := provider_redirect(requested, canonical):
@@ -2842,6 +2857,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
 
     @public_html_route("/compare/models/{left_author}/{left_slug}/vs/{right_author}/{right_slug}")
     def model_compare(
+        request: Request,
         left_author: str,
         left_slug: str,
         right_author: str,
@@ -2851,18 +2867,33 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         requested_right_id = f"{right_author.strip()}/{right_slug.strip()}"
         left_id = _canonical_public_model_id(requested_left_id)
         right_id = _canonical_public_model_id(requested_right_id)
+        query = f"?{request.url.query}" if request.url.query else ""
+        if left_id == right_id and requested_left_id != requested_right_id:
+            single = MODELS.get(left_id)
+            if single is not None and is_publicly_listed(single):
+                return RedirectResponse(f"/models/{single.id}{query}", status_code=301)
+        # Match the temporary handoff on the preview's detail page. Never
+        # substitute a different release or change inference routing.
+        preview_id = "stepfun-ai/step-5-preview"
+        if preview_id in (left_id, right_id) and preview_id not in MODELS:
+            preview = MODELS.get("stepfun/step-5-preview")
+            peer = MODELS.get(right_id if left_id == preview_id else left_id)
+            if preview and peer and is_publicly_listed(preview) and is_publicly_listed(peer):
+                target = canonical_model_comparison_path(preview.id, peer.id)
+                if target:
+                    return RedirectResponse(target + query, status_code=302, headers={"Cache-Control": "no-store"})
         canonical_path = canonical_model_comparison_path(left_id, right_id)
         if canonical_path is not None:
             requested_path = f"/compare/models/{requested_left_id}/vs/{requested_right_id}"
             if requested_path != canonical_path:
-                return RedirectResponse(url=canonical_path, status_code=301)
+                return RedirectResponse(url=canonical_path + query, status_code=301)
         if canonical_path is None:
             ordered = tuple(sorted((left_id, right_id), key=str.casefold))
             archive = public_model_history_html(settings, ordered)
             if archive:
                 path = "/compare/models/" + "/vs/".join(ordered)
                 if path != f"/compare/models/{requested_left_id}/vs/{requested_right_id}":
-                    return RedirectResponse(url=path, status_code=301)
+                    return RedirectResponse(url=path + query, status_code=301)
                 return HTMLResponse(archive)
         body = public_model_compare_html(settings, left_id, right_id)
         if body is None:
@@ -2931,7 +2962,8 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             return RedirectResponse(url=section_redirect, status_code=301)
         if model_history(canonical_model_id):
             if cleaned != canonical_model_id:
-                return RedirectResponse(url=f"/models/{canonical_model_id}", status_code=301)
+                query = f"?{request.url.query}" if request.url.query else ""
+                return RedirectResponse(url=f"/models/{canonical_model_id}{query}", status_code=301)
             archive = public_model_history_html(settings, (canonical_model_id,))
             if archive:
                 return HTMLResponse(archive)
@@ -2940,11 +2972,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 f"/{maybe_section}" if separator and maybe_section in MODEL_SEO_SECTIONS else ""
             )
             return RedirectResponse(
-                url=f"/models/{canonical_model_id}{section_suffix}",
+                url=f"/models/{canonical_model_id}{section_suffix}" + (
+                    f"?{request.url.query}" if request.url.query else ""
+                ),
                 status_code=301,
             )
         if separator and maybe_section in MODEL_SEO_SECTIONS:
             body = public_model_section_html(settings, maybe_base_model_id, maybe_section)
+            if body is None and cleaned == "trustedrouter/polyphemus-1.0/performance":
+                model = MODELS.get(maybe_base_model_id)
+                if model and is_publicly_listed(model):
+                    query = f"?{request.url.query}" if request.url.query else ""
+                    return RedirectResponse(f"/models/{model.id}{query}", status_code=302)
             if body is None:
                 return HTMLResponse(
                     public_model_not_found_html(settings, cleaned),

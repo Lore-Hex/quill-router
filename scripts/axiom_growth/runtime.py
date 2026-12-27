@@ -6,6 +6,7 @@ import datetime as dt
 import gzip
 import io as streams
 import json
+import math
 import os
 import time
 import traceback
@@ -646,7 +647,7 @@ class Sources:
                 'checkpoint_format': 'compact_rows_v3' if self.compact_index else 'inline',
                 'checkpoint_pack_ms': pack_ms,
                 'compressed_bytes': len(data), 'event_rows': events,
-                'usage_rows': daily, 'max_limit_pct': round(100 * utilization, 1),
+                'usage_rows': daily, 'max_limit_pct': math.floor(1000 * utilization) / 10,
                 'limiting_resource': limiting,
             }
             if replanned:

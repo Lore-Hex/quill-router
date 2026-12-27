@@ -101,8 +101,22 @@ print(response.output_text)</code></pre>
   <p>Usage reports <code>web_search_engine</code> (<code>context.dev</code>), <code>web_search_credits</code>, <code>web_search_credit_microdollars</code> (6,000), and <code>web_search_pricing_basis</code> (<code>conservative_credit_tariff</code>). Model and search charges remain separate. context.dev supports <code>auto</code> mode, up to 25 results, and up to 20,000 highlight characters; Exa-only modes are rejected.</p>
 </section>
 
+<section style="margin-top:48px" aria-label="Claude's own web search">
+  <h2 id="claude" style="scroll-margin-top:16px">Claude's own web search on the Messages API</h2>
+  <p><code style="overflow-wrap:anywhere">POST https://api.trustedrouter.com/v1/messages</code>, on the Google Cloud gateway, accepts Anthropic's web search tool with Claude models that Anthropic or Azure serves. Claude searches while it answers, and Claude Code uses the same tool.</p>
+  <pre><code>{
+  "type": "web_search_20250305",
+  "name": "web_search",
+  "max_uses": 3
+}</code></pre>
+  <p>Each successful search costs <strong>$0.01055</strong>, plus model usage. The pages Claude reads count as input tokens. A failed search has no search fee. <code>max_uses</code> takes 1 to 10 and is 5 if you leave it out. We hold the cost of that many searches when the request starts and charge only for the successful ones. <code>usage.server_tool_use.web_search_requests</code> counts them and is missing if there were none.</p>
+  <p><strong>Disconnecting does not cancel the charge.</strong> If you close a stream early, Claude goes on, and you pay if the answer finishes. If the answer fails or times out, the charge is refunded. You also pay for an answer that is not streamed if it is ready within 10 minutes, even if you have disconnected.</p>
+  <p>Anthropic or Azure runs the model and the searches. Routes that serve Claude only from Amazon Bedrock or Google Vertex AI and requests for zero data retention (ZDR) are refused. To continue a conversation, send Claude's content blocks back unchanged, including the search results. If <code>stop_reason</code> is <code>pause_turn</code>, send the message back the same way to let Claude go on. Later versions of the tool, from <code>web_search_20260209</code> on, return a <code>400</code> error.</p>
+</section>
+
 <section style="margin-top:48px">
   <h2 class="section-center">Search controls</h2>
+  <p style="text-align:center">For Chat Completions and Responses. <a href="#claude">Claude's own web search</a> takes the settings of Anthropic's tool instead, such as <code>allowed_domains</code> and <code>user_location</code>.</p>
   <div class="marketing-grid three">
     <div class="marketing-card">
       <span class="card-label">Context</span>
@@ -126,7 +140,7 @@ print(response.output_text)</code></pre>
   <div class="marketing-copy">
     <span class="eyebrow">Streaming</span>
     <h2>Observe the search lifecycle.</h2>
-    <p>Streaming responses emit <code>response.web_search_call.in_progress</code>, <code>response.web_search_call.searching</code>, and <code>response.web_search_call.completed</code> before normal output text events and <code>response.completed</code>.</p>
+    <p>On <code>/v1/responses</code>, streams emit <code>response.web_search_call.in_progress</code>, <code>response.web_search_call.searching</code>, and <code>response.web_search_call.completed</code> before normal output text events and <code>response.completed</code>.</p>
   </div>
   <div class="copy-terminal">
     <div class="code-head"><span>Source filter</span><span>JSON</span></div>
@@ -150,8 +164,9 @@ print(response.output_text)</code></pre>
     <h2>Search is an explicit external disclosure.</h2>
   </div>
   <div>
-    <p>The model can derive search queries from your prompt. Exa receives those queries when selected; context.dev or Nimble receives them when you select that engine instead. The selected engine also receives configured filters and returns results to the enclave. No search engine receives the original request body directly, but generated queries can contain prompt-derived information. context.dev's standard policy permits retention and use for model training; this integration does not claim ZDR.</p>
-    <p>Only explicitly selected <a href="#webrouter">WebRouter</a> is available on ZDR routes. Hosted search remains blocked on Verified (<code>trustedrouter/e2e</code> or <code>trustedrouter/confidential</code>), Trusted, Green and <code>trustedrouter/eu</code> routes. Do not attach <code>web_search</code> to sensitive requests unless this disclosure is acceptable.</p>
+    <p>The model can derive search queries from your prompt. Exa receives those queries when selected; context.dev or Nimble receives them when you select that engine instead. The selected engine also receives configured filters and returns results to the enclave. None of these engines receives the original request body directly, but generated queries can contain prompt-derived information. context.dev's standard policy permits retention and use for model training; this integration does not claim ZDR.</p>
+    <p>With <a href="#claude">Claude's own web search</a>, the model provider, Anthropic or Azure, receives your conversation and tool settings, as it does without a search, and also performs the searches.</p>
+    <p>Only explicitly selected <a href="#webrouter">WebRouter</a> is available on ZDR routes; Claude's own web search is refused there too. Hosted search remains blocked on Verified (<code>trustedrouter/e2e</code> or <code>trustedrouter/confidential</code>), Trusted, Green and <code>trustedrouter/eu</code> routes. Do not attach <code>web_search</code> to sensitive requests unless this disclosure is acceptable.</p>
     <p><a class="btn" href="/legal/subprocessors">Review subprocessors</a> <a class="btn ghost" href="https://trust.trustedrouter.com">Verify the gateway</a></p>
   </div>
 </section>
@@ -162,7 +177,7 @@ print(response.output_text)</code></pre>
 <script nonce="{{ csp_nonce() }}">
 (() => {
   const fragment = location.hash;
-  if (!["#context-dev", "#nimble", "#nimbleway", "#webrouter"].includes(fragment)) return;
+  if (!["#claude", "#context-dev", "#nimble", "#nimbleway", "#webrouter"].includes(fragment)) return;
   let interrupted = false;
   const stop = () => { interrupted = true; };
   const events = ["wheel", "pointerdown", "keydown", "touchstart"];

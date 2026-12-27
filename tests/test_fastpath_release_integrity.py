@@ -12,9 +12,11 @@ in for the bucket, and each refusal is paired with the case that passes."""
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 import shutil
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -615,6 +617,69 @@ def test_the_workflow_builds_outside_the_checkout_and_checks_each_binary() -> No
     assert "vcs.modified=false" in build and "vcs.revision=%s" in build
 
 
+# As go: it builds in the module, asks git whether the tree is changed as it is then, and says of
+# each binary, or of those below a folder, how it was built. What is no binary it refuses.
+_AS_GO = r'''
+import os, subprocess, sys
+from pathlib import Path
+
+commit, words = os.environ["COMMIT"], sys.argv[1:]
+if words[0] == "build":
+    if not Path("go.mod").is_file():
+        sys.exit("go: no go.mod here")
+    out = Path(words[words.index("-o") + 1])
+    changed = subprocess.run(["git", "-C", os.environ["CHECKOUT"], "status", "--porcelain"], capture_output=True, text=True, check=True).stdout
+    out.write_text(f"{out.name} of {commit}\n" + "modified\n" * bool(changed))
+elif words[:2] == ["version", "-m"] and words[2:]:
+    refused = False
+    for of in map(Path, words[2:]):
+        for file in sorted(one for one in of.rglob("*") if one.is_file()) if of.is_dir() else [of]:
+            if file.is_file() and f" of {commit}\n" in (text := file.read_text()):
+                print(f"{file}: go1.26.10\n\tbuild\tvcs.revision={commit}\n\tbuild\tvcs.modified={str('modified' in text).lower()}")
+            elif not of.is_dir():
+                print(f"{file}: no binary", file=sys.stderr)
+                refused = True
+    sys.exit(refused)
+else:
+    sys.exit(f"go: {words}")
+'''
+
+
+def test_the_build_steps_sums_are_the_same_for_the_same_files(tmp_path: Path) -> None:
+    """A release that is made again is compared with what the bucket has byte
+    for byte, SHA256SUMS too: it has each file once and no other, in the order
+    in which every release has had them."""
+    files = _release(**{"load-mix.json": b"{}\n"})
+    # The runner's own folder is not the checkout, and the step runs where the workflow says.
+    runner, checkout = tmp_path / "runner", tmp_path / "checkout"
+    tree = {"README.md": b"one\n", "fastpath/go.mod": b"module example\n", "fastpath/testdata/load-mix.json": files["load-mix.json"]}
+    runner.mkdir()
+    for name, data in tree.items():
+        (checkout / name).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / name).write_bytes(data)
+    workflow = yaml.safe_load(_read(WORKFLOW))
+    step = _steps()["Build the node's binaries"]
+    [where, *_] = [str(of["working-directory"]) for of in (
+        step, *(one.get("defaults", {}).get("run", {}) for one in (workflow["jobs"]["release"], workflow)))
+        if "working-directory" in of] or ["."]
+    env = _env(tmp_path, RUNNER_TEMP=str(runner), CHECKOUT=str(checkout), COMMIT=RELEASE,
+               PYTHON=sys.executable, AS_GO=str(tmp_path / "go.py"),
+               GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    for words in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "one"]):
+        subprocess.run(["git", *words], cwd=checkout, env=env, check=True)  # noqa: S603, S607
+
+    (tmp_path / "go.py").write_text(_AS_GO)
+    ran = subprocess.run(  # noqa: S603 - bash on the repository's own workflow step
+        [_bash(), "-c", 'set -eo pipefail\ngo() { "$PYTHON" "$AS_GO" "$@"; }\n' + str(step["run"])],
+        capture_output=True, text=True, cwd=checkout / where, env=env, check=False)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    made = {path.name: path.read_bytes() for path in (runner / "release").iterdir()}
+    assert made == {**files, "SHA256SUMS": _sums(files)}
+    left = subprocess.run(["git", "status", "--porcelain", "--ignored"],  # noqa: S607
+                          cwd=checkout, env=env, capture_output=True, text=True, check=True)
+    assert left.stdout == ""
+
+
 def _run_vcs_check(tmp: Path, infos: dict[str, str]) -> subprocess.CompletedProcess[str]:
     """The build step's check of each binary's build information, with go
     version -m answering from the given text."""
@@ -658,7 +723,9 @@ class Upload:
     def __init__(self, tmp: Path) -> None:
         self.tmp = tmp
         self.bucket = tmp / "bucket"
-        self.prefix = self.bucket / "tr-fastpath-releases-quill-cloud-proxy" / "fastpath" / RELEASE
+        self.buckets = str(yaml.safe_load(_read(WORKFLOW))["jobs"]["release"]["env"]["BUCKETS"])
+        self.prefixes = [self.bucket / name / "fastpath" / RELEASE for name in self.buckets.split()]
+        assert len(self.prefixes) == 2
         self.release = tmp / "runner" / "release"
         self.release.mkdir(parents=True)
         self.uploads = tmp / "uploads"
@@ -667,15 +734,20 @@ class Upload:
             (self.release / name).write_bytes(data)
         (self.release / "SHA256SUMS").write_bytes(_sums(self.files))
 
-    def publish(self, name: str, data: bytes) -> None:
-        self.prefix.mkdir(parents=True, exist_ok=True)
-        (self.prefix / name).write_bytes(data)
+        self.whole = {**self.files, "SHA256SUMS": _sums(self.files)}
 
-    def published(self) -> dict[str, bytes]:
-        return {p.name: p.read_bytes() for p in self.prefix.iterdir()} if self.prefix.exists() else {}
+    def publish(self, bucket: int, name: str, data: bytes) -> None:
+        self.prefixes[bucket].mkdir(parents=True, exist_ok=True)
+        (self.prefixes[bucket] / name).write_bytes(data)
 
-    def uploaded(self) -> list[str]:
-        return self.uploads.read_text().split() if self.uploads.exists() else []
+    def published(self) -> list[dict[str, bytes]]:
+        """What each bucket holds of the release."""
+        return [{p.name: p.read_bytes() for p in prefix.iterdir()} if prefix.exists() else {} for prefix in self.prefixes]
+
+    def uploaded(self) -> list[tuple[int, str]]:
+        """The run's uploads, in order: the bucket's place, and the file."""
+        lines = self.uploads.read_text().split() if self.uploads.exists() else []
+        return [(self.prefixes.index((self.bucket / line).parent), Path(line).name) for line in lines]
 
     def run(self, hide_existing: bool = False) -> subprocess.CompletedProcess[str]:
         """hide_existing: the existence check misses every object, as a run
@@ -697,25 +769,40 @@ class Upload:
             '      [ ! -e "$object" ] || { echo "412 Precondition Failed: $2" >&2; return 1; }\n'
             '      mkdir -p "$(dirname "$object")"\n'
             '      cp "$1" "$object"\n'
-            '      printf "%s\\n" "${2##*/}" >> "$UPLOADS" ;;\n'
+            '      printf "%s\\n" "${2#gs://}" >> "$UPLOADS" ;;\n'
             '  esac\n'
             '}\n'
         )
         run = str(_steps()["Upload the release"]["run"])
         env = _env(self.tmp, BUCKET_DIR=str(self.bucket), UPLOADS=str(self.uploads), HIDE="1" if hide_existing else "",
-                   RUNNER_TEMP=str(self.tmp / "runner"), BUCKET="tr-fastpath-releases-quill-cloud-proxy",
+                   RUNNER_TEMP=str(self.tmp / "runner"), BUCKETS=self.buckets,
                    COMMIT=RELEASE, GITHUB_STEP_SUMMARY=str(self.tmp / "summary"))
         return subprocess.run(  # noqa: S603 - bash on the repository's own workflow step
             [_bash(), "-c", stub + run], capture_output=True, text=True, env=env, check=False,
         )
 
 
+def _in(bucket: int, *names: str) -> list[tuple[int, str]]:
+    return [(bucket, name) for name in names]
+
+
+def _in_their_order(uploaded: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """The files of a bucket in the order of FILES, whatever order they were sent
+    in; what comes before or after the sums, or in another bucket's turn, stays."""
+    found: list[tuple[int, str]] = []
+    for turn, of in itertools.groupby(uploaded, lambda one: (one[0], one[1] == "SHA256SUMS")):
+        sent = list(of)
+        found += sent if turn[1] else sorted(sent, key=lambda one: FILES.index(one[1]))
+    return found
+
+
 def test_the_workflow_publishes_a_new_release_with_its_sums_last(tmp_path: Path) -> None:
+    """To each region's bucket, the first region's whole before the next."""
     upload = Upload(tmp_path)
     ran = upload.run()
     assert ran.returncode == 0, ran.stdout + ran.stderr
-    assert upload.uploaded() == [*FILES, "SHA256SUMS"]
-    assert upload.published() == {**upload.files, "SHA256SUMS": _sums(upload.files)}
+    assert _in_their_order(upload.uploaded()) == [*_in(0, *FILES, "SHA256SUMS"), *_in(1, *FILES, "SHA256SUMS")]
+    assert upload.published() == [upload.whole] * 2
     assert f"published fastpath/{RELEASE}" in (tmp_path / "summary").read_text()
 
 
@@ -726,34 +813,42 @@ def test_the_workflow_leaves_an_identical_release_alone_and_completes_a_partial_
     ran = again.run()
     assert ran.returncode == 0, ran.stdout + ran.stderr
     assert again.uploaded() == []
-    assert ran.stdout.count("byte-identical; left alone") == 6
-    assert again.published() == {**again.files, "SHA256SUMS": _sums(again.files)}
-    partial = Upload(tmp_path / "partial")
-    partial.publish("fastpath", partial.files["fastpath"])
-    ran = partial.run()
-    assert ran.returncode == 0, ran.stdout + ran.stderr
-    assert partial.uploaded() == [*FILES[1:], "SHA256SUMS"]
+    assert ran.stdout.count("byte-identical; left alone") == 12
+    assert again.published() == [again.whole] * 2
+    for whole, bucket in ((), 0), ((0,), 1), ((1,), 0):
+        partial = Upload(tmp_path / f"partial-{bucket}-{len(whole)}")
+        for complete in whole:
+            for name, data in partial.whole.items():
+                partial.publish(complete, name, data)
+        partial.publish(bucket, "fastpath", partial.files["fastpath"])
+        ran = partial.run()
+        assert ran.returncode == 0, ran.stdout + ran.stderr
+        rest = [] if whole else _in(1, *FILES, "SHA256SUMS")
+        assert _in_their_order(partial.uploaded()) == [*_in(bucket, *FILES[1:], "SHA256SUMS"), *rest]
+        assert partial.published() == [partial.whole] * 2
 
 
 def test_the_workflow_never_overwrites_a_published_object(tmp_path: Path) -> None:
     """A published object that differs fails the run and stays as it was,
     whether the existence check sees it or a race hides it from the check
     (the upload's precondition refuses it then)."""
-    for hide in (False, True):
-        upload = Upload(tmp_path / f"hide-{hide}")
-        upload.publish("fastpathctl", b"published earlier\n")
+    for hide, bucket in itertools.product((False, True), (0, 1)):
+        upload = Upload(tmp_path / f"hide-{hide}-{bucket}")
+        upload.publish(bucket, "fastpathctl", b"published earlier\n")
         ran = upload.run(hide_existing=hide)
-        assert ran.returncode == 1, (hide, ran.stdout)
+        assert ran.returncode == 1, (hide, bucket, ran.stdout)
         if hide:
             assert "412 Precondition Failed" in ran.stderr, ran.stderr
         else:
             # The comparison stops the run itself, before any upload is tried.
             assert f"fastpath/{RELEASE}/fastpathctl is already published and differs from this build" in ran.stdout
             assert "412" not in ran.stderr, ran.stderr
-        assert (upload.prefix / "fastpathctl").read_bytes() == b"published earlier\n"
-        # SHA256SUMS, last, was not published: the nodes refuse the release.
-        assert "SHA256SUMS" not in upload.published()
-        assert "fastpathctl" not in upload.uploaded()
+        assert upload.published()[bucket]["fastpathctl"] == b"published earlier\n"
+        # SHA256SUMS, last, was not published there: that region's nodes refuse the
+        # release. The other bucket has it whole or not at all.
+        assert "SHA256SUMS" not in upload.published()[bucket]
+        assert (bucket, "fastpathctl") not in upload.uploaded()
+        assert upload.published()[1 - bucket] == (upload.whole if bucket else {})
 
 
 def test_the_workflow_refuses_a_build_its_own_sums_do_not_match(tmp_path: Path) -> None:
@@ -761,7 +856,7 @@ def test_the_workflow_refuses_a_build_its_own_sums_do_not_match(tmp_path: Path) 
     (upload.release / "loadgen").write_bytes(b"changed after the sums\n")
     ran = upload.run()
     assert ran.returncode == 1
-    assert upload.uploaded() == [] and upload.published() == {}
+    assert upload.uploaded() == [] and upload.published() == [{}, {}]
 
 
 # --- The pin process (docs/runbooks/fastpath-deploy.md) -----------------------

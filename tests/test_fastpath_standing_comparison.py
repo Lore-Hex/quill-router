@@ -24,17 +24,24 @@ def _joined(block: str, name: str) -> list[str]:
     return [part.replace("${local.gcp_project_id}", "quill-cloud-proxy") for part in parts]
 
 
+# The edge's own test writes each of these lines (fastpath/internal/edge/lines_test.go).
+LINES = json.loads(_read("fastpath", "testdata", "edge_lines_v1.json"))
 # How many arrived and how many the edge answered by itself, in a minute.
 COUNTS = ((0, 0), (7, 7), (12, 0), (0, 3), (1234, 56))
 
 
-def _minute(what: str, ends: dict[str, int], counts: tuple[int, int] = (7, 7)) -> str:
-    """A node's minute line, by the format that the Go code has for it. The Go
-    logger puts the date and the time before it. The maps beside its ends are
-    empty, or, when one arrived, have the ends' names in them; one that it
-    answered by itself is among the ends too."""
-    go = _read("fastpath", "internal", "edge", {"settles": "settle.go", "heartbeats": "heartbeat.go"}[what])
-    (form,) = re.findall(rf'"(fastpath edge {what}: [^"]*)"', go)
+def _minute(
+    what: str,
+    ends: dict[str, int],
+    counts: tuple[int, int] = (7, 7),
+    diffs: dict[str, int] | None = None,
+) -> str:
+    """A node's minute line, by the form that the edge's own test holds it to. The
+    Go logger puts the date and the time before it. For heartbeats, diffs defaults
+    to empty so only real differences populate it, while reasons still holds
+    differs and same when requests arrived."""
+    form = LINES[f"{what}_minute"]
+    assert form.startswith(f"fastpath edge {what}: ")
     assert form.count("ends=%s") == 1
     arrived, answered = counts
     if answered:
@@ -42,13 +49,16 @@ def _minute(what: str, ends: dict[str, int], counts: tuple[int, int] = (7, 7)) -
     said = form.replace("ends=%s", "ends=" + json.dumps(ends, separators=(",", ":")))
     said = said.replace("arrived=%d answered=%d", f"arrived={arrived} answered={answered}")
     assert "%d" not in said
+    if what == "heartbeats":
+        assert said.count("diffs=%s") == 1
+        said = said.replace("diffs=%s", "diffs=" + json.dumps(diffs or {}, separators=(",", ":")))
     return LOGGED + said.replace("%s", '{"differs":7,"same":7}' if arrived else "{}")
 
 
 def test_each_heartbeat_difference_pages() -> None:
-    compare = _read("fastpath", "internal", "edge", "heartbeat_compare.go")
-    forms = re.findall(r'"(fastpath\.heartbeat_differs [^"]*)"', compare)
-    assert len(forms) == compare.count("fastpath.heartbeat_differs") == 2
+    # Whatever a line says that it is of, a word that nobody has thought of too.
+    forms, kinds = LINES["heartbeat_differs"], ("seq", "answer_body", "owner_answer", "any_other")
+    assert len(forms) == 2 and all(form.startswith("fastpath.heartbeat_differs ") for form in forms)
     service = _read("fastpath", "internal", "service", "service.go")
     config = re.search(r"&edge\.HeartbeatConfig\{\n(.*?)\n\t\t\}", service, re.S)
     assert config and "LogDiff: func(line string) { writeError(alertOutput, line) }," in config[1]
@@ -57,8 +67,6 @@ def test_each_heartbeat_difference_pages() -> None:
     parts = _joined(tf, "fastpath_heartbeat_differs_filter")
     assert parts[:2] == [LOG, UNIT] and len(parts) == 3
     query = " AND ".join(parts)
-    kinds = re.findall(r'^\s+hbDiff\w+\s*=\s*"(\w+)"$', compare, re.M)
-    assert "owner_answer" in kinds and "answer_body" in kinds and "seq" in kinds
     for form in forms:
         for what in kinds:
             for edge, python in (("200", "200"), ("409", "200"), ("503", "200"), ("200", "409"), ("503", "0"), ("200", "0")):
@@ -73,15 +81,65 @@ def test_each_heartbeat_difference_pages() -> None:
                   journal("fastpath.settle_differs authorization_id=fastpath.heartbeat_differs what=answer", severity="ERROR")):
         assert not matches(query, other), other
 
-    # A line that a node dropped is in its minute's counts.
+    # A line that a node dropped is in its minute's counts, either under ends.differs
+    # or under diffs (including the four owner disagreement classes).
     for ends, counted in (({"passed": 42, "same": 3, "differs": 1}, True), ({"differs": 20}, True), ({"differs": 7, "same": 1}, True),
                           ({"passed": 42, "same": 12}, False), ({"differs": 0, "same": 1}, False), ({}, False)):
         for counts in COUNTS:
             minute = journal(_minute("heartbeats", ends, counts))
             assert matches(query, minute) is counted, (ends, counts)
             assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), minute)]
+
+    words = json.loads(_read("fastpath", "testdata", "edge_heartbeat_words_v1.json"))
+    owner_diff_classes: dict[str, str] = words["owner_diff_classes"]
+    assert set(owner_diff_classes) == {"asked.accepted", "asked.stale", "asked.rejected", "asked.invalid"}
+    for asked_word, diff_class in owner_diff_classes.items():
+        status = asked_word.removeprefix("asked.")
+        # Exact minute report shape Go writes for an owner disagreement whose diff line was dropped.
+        exact = journal(
+            f'{LOGGED}fastpath edge heartbeats: arrived=1 answered=0 ends={{"asked":1}} '
+            f'diffs={{"{diff_class}":1}} reasons={{"{status}":1}}'
+        )
+        assert matches(query, exact), (asked_word, diff_class)
+        assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), exact)]
+        # Any count but none, by itself and beside another class, whichever comes first.
+        for n in (1, 2, 9, 10, 20, 305):
+            for diffs in ({diff_class: n}, {"a": 0, diff_class: n}, {diff_class: n, "z": 0}, {"a": n, diff_class: n}):
+                for counts in COUNTS:
+                    minute = journal(_minute("heartbeats", {"asked": n}, counts, diffs=diffs))
+                    assert matches(query, minute), (diffs, counts)
+        for none in ({diff_class: 0}, {diff_class: 0, "z": 0}):
+            assert not matches(query, journal(_minute("heartbeats", {"asked": 1}, (1, 0), diffs=none)))
+
+    # A normal asked pass-through (empty diffs) or zero-count diffs never pages.
+    for status in ("retry", "decided", "deadline_passed"):
+        normal_asked = journal(
+            f'{LOGGED}fastpath edge heartbeats: arrived=1 answered=0 ends={{"asked":1}} '
+            f'diffs={{}} reasons={{"{status}":1}}'
+        )
+        assert not matches(query, normal_asked), status
+    # Nor does any other end that is no difference, by itself or beside others.
+    quiet = {word.partition(".")[0] for word in words["totals"]} - {"arrived", "differs"}
+    assert {"answered", "asked", "same", "row_changed", "owner_refused", "owner_retry", "retry"} < quiet
+    for end in quiet:
+        for ends in ({end: 4}, {end: 1, "same": 2}, {"passed": 42, end: 3}, dict.fromkeys(sorted(quiet), 5)):
+            for counts in COUNTS:
+                assert not matches(query, journal(_minute("heartbeats", ends, counts))), (ends, counts)
+    # Nor does it beside heartbeats that an owner's answer decided, which have that
+    # answer's word among the reasons too: a minute says of neither which end it is of.
+    for served in words["served"]:
+        for asked in sorted(set(words["asked"]) - set(owner_diff_classes)):
+            for reasons in ((served, asked), (asked, served)):
+                said = {word.partition(".")[2]: 3 for word in reasons}
+                for ends in ({"asked": 3, "answered": 3}, {"answered": 3, "asked": 3}, {"answered": 3, "asked": 3, "passed": 12, "same": 1}):
+                    mixed = journal(
+                        f'{LOGGED}fastpath edge heartbeats: arrived=6 answered=3 ends={json.dumps(ends, separators=(",", ":"))} '
+                        f'diffs={{}} reasons={json.dumps(said, separators=(",", ":"))}'
+                    )
+                    assert not matches(query, mixed), (served, asked)
+    assert matches(query, journal(_minute("heartbeats", {"passed": 1}, (1, 0), diffs={"seq": 1})))
     assert not matches(query, journal(_minute("settles", {"differs": 1})))
-    assert not matches(query, journal(f'{LOGGED}x fastpath edge heartbeats: arrived=1 ends={{"differs":1}}'))
+    assert not matches(query, journal(f'{LOGGED}x fastpath edge heartbeats: arrived=1 ends={{"differs":1}} diffs={{}} reasons={{}}'))
     # The totals of a process keep a difference until it ends.
     for prefix in ("heartbeats total: metric=edge_heartbeats process=a last=1 at_ms=1", "heartbeats: arrived=1 answered=0 ends={}"):
         assert not matches(query, journal(f'{LOGGED}fastpath edge {prefix} totals={{"differs":1}} held_back={{}}'))
@@ -110,7 +168,9 @@ def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> 
     query = " AND ".join(parts).replace("${each.value.line}", what)
     for ends, counted in (({"passed": 42, "same": 1}, True), ({"differs": 2}, True), ({"same": 120}, True), ({"same": 30, "x": 1}, True),
                           ({"differs": 9}, True), ({"same": 47, "differs": 5}, True),
-                          ({"passed": 42}, False), ({}, False), ({"same": 0, "undecided": 1, "failed": 2}, False)):
+                          ({"passed": 42}, False), ({}, False), ({"same": 0, "undecided": 1, "failed": 2}, False),
+                          # The ends of one that Python alone, or its owner, decided.
+                          ({"owner_refused": 2, "owner_retry": 3, "retry": 4, "row_changed": 5, "asked": 6, "gap": 7}, False)):
         for counts in COUNTS:
             assert matches(query, journal(_minute(what, ends, counts))) is counted, (ends, counts)
     other = next(word for word in KINDS.values() if word != what)
@@ -131,7 +191,8 @@ def test_twelve_hours_with_nothing_compared_page_while_the_route_carries_everyth
     assert condition and policy.count("conditions {") == 1
     assert re.sub(r"\s+", " ", re.sub(r"^\s+#.*\n", "", condition[1], flags=re.M)).strip() == (
         'filter = join(" AND ", [ "resource.type = \\"gce_instance\\"",'
-        ' "metric.type = \\"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\\"", ])'
+        ' "metric.type = \\"logging.googleapis.com/user/${google_logging_metric.fastpath_compared[each.key].name}\\"",'
+        ' "resource.labels.zone = starts_with(\\"${one(local.fastpath_edge_regions)}-\\")", ])'
         ' duration = "42600s" aggregations { alignment_period = "600s" per_series_aligner = "ALIGN_SUM"'
         ' cross_series_reducer = "REDUCE_SUM" } trigger { count = 1 }'
     )
@@ -162,6 +223,13 @@ def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
     section = RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0]
     now, last = re.findall(r"^gcloud logging read '([^']*)' \\\n  (--project.*) \\$", section, re.M)
     query = now[0]
+    # Only those of the region whose nodes the route goes to, as the policy has it.
+    for what in KINDS.values():
+        for its in (query.replace("edge settles:", f"edge {what}:"), last[0].replace("edge settles:", f"edge {what}:")):
+            for zone, read in (("us-central1-a", True), ("us-central1-f", True), ("us-east4-a", False), ("us-east4-b", False)):
+                line = journal(_minute(what, {"same": 1}))
+                line["resource"]["labels"]["zone"] = zone
+                assert matches(its, line) is read, (what, zone)
     # Each node writes one line a minute, so ten minutes of all of them, whole.
     assert now[1] == "--project=quill-cloud-proxy --freshness=10m"
     # The mail comes twelve hours after the last compared minute: its line is
@@ -169,7 +237,8 @@ def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
     assert last[1] == "--project=quill-cloud-proxy --freshness=3d --limit=1"
     for kind, what in KINDS.items():
         metric = " AND ".join(_joined(_resource(_tf(POLICIES), "google_logging_metric", "fastpath_compared"), "filter"))
-        assert last[0].replace("edge settles:", f"edge {what}:") == metric.replace("${each.value.line}", what), kind
+        asked = last[0].replace("edge settles:", f"edge {what}:").replace(' AND resource.labels.zone:"us-central1-"', "", 1)
+        assert asked == metric.replace("${each.value.line}", what), kind
     for what in KINDS.values():
         its = query.replace("edge settles:", f"edge {what}:")
         for ends in ({}, {"passed": 7}, {"same": 1}):

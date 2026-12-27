@@ -2287,6 +2287,10 @@ the binary published is the one its `SHA256SUMS` names. The entry:
 }
 ```
 
+The same files are in `gs://tr-fp-releases-us-east4-quill-cloud-proxy`, for the
+second region's nodes. The workflow writes that bucket after this one, so before
+a pin that a node there is to take, the three commands print the same of it.
+
 An entry stays while a rollback may return to its release. A pin whose
 release has no entry, or a digest that is not 64 lowercase hex characters,
 fails the plan (the precondition on the nodes and the load generator) and
@@ -2374,6 +2378,14 @@ mark's writers on the router before rolling back any Go release, roll back the
 router's heartbeat senders before their Go writers, and keep Go readers that
 accept the newer records rather than pinning back to `6cca24c2e` (see
 "Writing `lease_id` on leased rows: the release order" below).
+
+**A release that answers `Unpublished` comes after the routers.** A front door
+that has the field (`TerminalAnswer.Unpublished`) sends it with a settle that
+`failed` since its full record was not acknowledged. A router or a settle drain
+from before it takes no key that it does not know: it reads the answer as
+broken, not as `failed`. So pin such a release only once every region's routers
+and the settle drain (`trusted-router-settle-drain`) run a deploy that reads it.
+Going back, the nodes go first.
 
 For each node, one at a time, the other serving:
 
@@ -3716,6 +3728,50 @@ A node keeps the script it was created with (`ignore_changes =
 default, `log`: it takes `close` only once replaced ("For each node
 replaced").
 
+## The range of a region's nodes
+
+The member table says nothing of a node's region
+(`docs/design/fast-admission-regions.md`, section 5). A node that is given
+`-region-range`, its region's subnet, counts another as its own cell's only if
+its address is in it. Without the flag it counts them all, which is right while
+one region has nodes.
+
+So `fastpath_first_region_range` (`infra/fastpath_second_region.tf`) is true,
+and every node of us-central1 runs with it, before a node of us-east4 is made.
+The unit passes it only on a node made from the script that reads
+`fastpath-region-range`, and the pinned release has to take the flag. A node with
+the flag also publishes a marked message to a topic that it has lost (the
+design's section 5, point 6), which an auditor or a stager of an older release
+cannot read, and pages for. So the release comes first, everywhere, and the flag
+after it:
+
+1. A release that takes `-region-range` and knows the marked message (one that
+   has `fastpath/internal/settlelog/reach.go`) is pinned ("Pinning a release"),
+   with `fastpath_first_region_range` still `false`, and every node runs it.
+   **Gate:** steps 3 and 4 of "Taking a pinned release" on each node, and no
+   process of an older release is left: each node that went is off.
+2. Only then `fastpath_first_region_range` is set to `true`, in a change of its
+   own. Nothing that runs changes.
+3. New nodes take the places of those that run ("A flag the unit passes", with
+   its order). One node with the flag beside one without it is harmless: both
+   addresses are in the range, and both run the release of step 1.
+4. **Gate:** on every node this prints `10.128.0.0/20`:
+
+   ```bash
+   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | grep -x -A1 -e -region-range | tail -1
+   ```
+
+The way back is `false` and new nodes again, and only while us-east4 has no
+node.
+
+A node of us-east4 is given its range from the first, with what else its region
+decides (`local.fastpath_cells`): the topics and subscriptions, the bucket that
+it installs from, the control plane behind its edge, and `false` for the two
+audits that look at the whole database (`-fleet-audit`, `-compare-records`),
+which us-central1's nodes run. It is behind no balancer until
+`fastpath_edge_regions` (`infra/fastpath_edge_backend.tf`) names its region.
+What else has to be true before the first is made is in the design's section 9.
+
 ## The decide cache's wait
 
 The decide path reads a key's facts and its workspace's credit rows from
@@ -4832,7 +4888,8 @@ these is so:
    `asked.stale`, `asked.rejected`, `asked.invalid`); the edge answered a thousand
    or more by their owner's verdict (`served`), which leaves out what it refused
    by itself; and ten or more of the hundredth were compared
-   (`held_back_compared`). A process whose totals stop without `last=1` is
+   (`held_back_compared`). With `--tenth` a hundred answered are enough, and of
+   the hundredth none has to be compared. A process whose totals stop without `last=1` is
    explained as in step 13.
 3. In what it printed, the `asked.<reason>` ends and `unwritten` together are no
    more than one in a hundred of the `answered.<reason>` ends. More is no wrong
@@ -4840,8 +4897,33 @@ these is so:
    edge is not doing what the step is for: find out why before the next size.
 4. All of the list "While any stream is second-marked" held in the window, with
    its latencies read by step 4 of "Closing off a heartbeat gate day, or a size"
-   for this S and E. Its `comparison_day.py --of heartbeat --size` is of step 12's
-   sizes, and is not read again.
+   for this S and E, and Python's heartbeat counts (`hb_rules_size.txt` and
+   `hb_served_size.txt`, taken by step 1 of that section for this S and E) read
+   without step 12's traffic minimums:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of heartbeat --size --no-least \
+     --start 2026-12-30T14:00:00Z --end 2026-12-30T18:00:00Z \
+     --served hb_served_size.txt hb_rules_size.txt
+   ```
+
+   with S and E in place of the times. It exits 0 only when every router process
+   reported whole and nothing failed or differed, even when most routers saw no
+   heartbeat in the window. It reads a day at most. With an E later than that
+   (a tenth with too few), run it over parts of the window, with the same two
+   files: the first begins at S, each other where the one before it ended or
+   earlier, the last ends at E, and each is from four hours to a day long. Each
+   has to exit 0. Of the 25 hours from `2026-12-30T14:00:00Z` to
+   `2026-12-31T15:00:00Z`, they are:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of heartbeat --size --no-least \
+     --start 2026-12-30T14:00:00Z --end 2026-12-31T14:00:00Z \
+     --served hb_served_size.txt hb_rules_size.txt &&
+   python3 scripts/fastpath/comparison_day.py --of heartbeat --size --no-least \
+     --start 2026-12-31T11:00:00Z --end 2026-12-31T15:00:00Z \
+     --served hb_served_size.txt hb_rules_size.txt
+   ```
 
 **A deploy that ended on the way** is undone as in "Answering settles", with the
 heartbeat route in the place of the settle route.

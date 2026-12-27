@@ -69,7 +69,8 @@ def _authorize(
 
 
 def _body(
-    authorization_id: str, *, endpoint_id: str | None, model_id: str | None, path: str = "settle"
+    authorization_id: str, *, endpoint_id: str | None, model_id: str | None, path: str = "settle",
+    streamed: bool = True,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "authorization_id": authorization_id,
@@ -79,7 +80,7 @@ def _body(
         "status": "success" if path == "settle" else "error",
         "elapsed_seconds": 2.4,
         "route_type": "chat.completions",
-        "streamed": True,
+        "streamed": streamed,
     }
     if endpoint_id is not None:
         body["selected_endpoint"] = endpoint_id
@@ -96,10 +97,13 @@ def _terminal(
     model_id: str | None = None,
     path: str = "settle",
     prefix: str = "",
+    streamed: bool = True,
 ) -> Any:
     if endpoint_id is not None and model_id is None:
         model_id = MODEL
-    body = _body(authorization["authorization_id"], endpoint_id=endpoint_id, model_id=model_id, path=path)
+    body = _body(
+        authorization["authorization_id"], endpoint_id=endpoint_id, model_id=model_id, path=path, streamed=streamed,
+    )
     return client.post(f"{prefix}/internal/gateway/{path}", json=body)
 
 

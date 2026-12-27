@@ -11,6 +11,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Final
 
+from trusted_router import tencent_media
 from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.provider_contracts import (
     ATLAS_IMAGES,
@@ -29,8 +30,17 @@ HY_IMAGE_NATIVE: Final = "hy-image-v3.5-preview"
 NANO_BANANA_3: Final = "google/gemini-nano-banana-3"
 GOOGLE_SQUARE_IMAGES: Final = (NANO_BANANA_3, *GEMINI_1K_IMAGES)
 HY_IMAGE: Final = f"tencent/{HY_IMAGE_NATIVE}"
+HY_IMAGE_GA_NATIVE: Final = "hy-image-v3.5"
+HY_IMAGE_GA: Final = f"tencent/{HY_IMAGE_GA_NATIVE}"
+HY_IMAGES: Final = {HY_IMAGE: HY_IMAGE_NATIVE, HY_IMAGE_GA: HY_IMAGE_GA_NATIVE}
 # Tencent international image table: 15,000 tokens at $1.60/M, 1K only.
 HY_IMAGE_PRICES: Final = {"1k": 24_000}
+TENCENT_IMAGE_PRICES: Final = {
+    **dict.fromkeys(HY_IMAGES, HY_IMAGE_PRICES),
+    "tencent/seedream-image-v5.0-flash": {"1k": 18_000},
+    "tencent/seedream-image-v5.5": {"1k": 20_000},
+}
+TENCENT_IMAGES: Final = {mid: mid.removeprefix("tencent/") for mid in TENCENT_IMAGE_PRICES}
 # Variants implemented by the enclave. xAI's 1.5K and image-edit tariffs
 # are deliberately not advertised until both request validation and billing support them.
 XAI_IMAGE_PRICES: Final = {"low_1k": 40_000, "low_2k": 60_000, "medium_1k": 60_000, "medium_2k": 80_000}
@@ -48,7 +58,8 @@ IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
     *OPENAI_IMAGE_26,
     *ALIBABA_IMAGES,
     *GOOGLE_SQUARE_IMAGES,
-    HY_IMAGE,
+    *TENCENT_IMAGES,
+    *tencent_media.IMAGE,
     XAI_IMAGINE_2,
     "openai/gpt-image-2.5-flare",
     "openai/gpt-image-2.5-sunburst",
@@ -104,7 +115,7 @@ GEMINI_IMAGE_MODEL_IDS: Final[frozenset[str]] = frozenset(
 FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
     **{model: ATLAS_JOB_PRICES for model in ATLAS_IMAGES},
     XAI_IMAGINE_2: XAI_IMAGE_PRICES,
-    HY_IMAGE: HY_IMAGE_PRICES,
+    **TENCENT_IMAGE_PRICES,
     **{model: {"1k": price} for model, (_, price) in ALIBABA_IMAGES.items()},
     "recraft/recraftv4_1_pro": {"2k": 210_000},
     "recraft/recraftv4_1_utility_pro": {"2k": 210_000},
@@ -234,7 +245,17 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
     parameters: dict[str, dict[str, object]] = {
         "n": {"type": "range", "min": n, "max": n, "default": n},
     }
-    if model_id in OPENAI_IMAGE_26:
+    if product := tencent_media.IMAGE.get(model_id):
+        refs = int(product.source_image)
+        fmt = "jpeg" if model_id == "tencent/wand-vega-image-2.0-flash" else "png"
+        parameters.update({
+            "resolution": {"type": "enum", "values": [product.resolution], "default": product.resolution},
+            "output_format": {"type": "enum", "values": [fmt], "default": fmt},
+            "input_references": {"type": "range", "min": refs, "max": refs},
+        })
+        if model_id != tencent_media.KLING_LONG:
+            parameters["aspect_ratio"] = {"type": "enum", "values": ["1:1"], "default": "1:1"}
+    elif model_id in OPENAI_IMAGE_26:
         parameters.update({
             "size": {"type": "enum", "values": ["1024x1024"], "default": "1024x1024"},
             "aspect_ratio": {"type": "enum", "values": ["1:1"], "default": "1:1"},
@@ -335,7 +356,7 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
 
 
 def image_input_modalities(model_id: str) -> list[str]:
-    if model_id == "decart/lucy-image-2" or model_id in GEMINI_IMAGE_MODEL_IDS:
+    if model_id in {"decart/lucy-image-2", tencent_media.HIDREAM_EDIT} or model_id in GEMINI_IMAGE_MODEL_IDS:
         return ["text", "image"]
     return ["text"]
 
@@ -348,6 +369,9 @@ def image_pricing_by_resolution(
 ) -> list[dict[str, object]]:
     """Return input-token and exact resolution-tier output prices."""
 
+    if model_id in tencent_media.IMAGE:
+        return [{"billable": "output_image", "unit": "token",
+                 "cost_usd": completion_price_microdollars_per_million_tokens / 1_000_000_000_000}]
     if model_id in OPENAI_IMAGE_MODEL_IDS:
         rates = [
             ("input_text", prompt_price_microdollars_per_million_tokens),

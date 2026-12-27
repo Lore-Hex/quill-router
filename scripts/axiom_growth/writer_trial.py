@@ -417,7 +417,8 @@ def failure(exc):
               'private trial horizon exceeded': 'trial_expired',
               'workspace directory of this cut was never seen': 'directory_missed',
               'kept workspace directory differs': 'directory_kept',
-              'primary generation chain broken': 'generation_chain_broken'}
+              'primary generation chain broken': 'generation_chain_broken',
+              'partition transaction exceeds IO budget': 'writer_io_budget'}
     return {'event': 'growth.independent_writer_failed', 'stage': stages.get(str(exc), 'unclassified'),
             'error_type': type(exc).__name__, 'full_writer_parity': False}
 

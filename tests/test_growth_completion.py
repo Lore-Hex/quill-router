@@ -370,15 +370,21 @@ def _eval_workflow_env(env_map: dict[str, object] | None, inputs: dict[str, str]
     return resolved
 
 
-def _dispatched(workflow, given: dict[str, str]) -> dict[str, str]:
+def _dispatched(workflow, given: dict[str, str], *, offered: tuple[str, ...] = ()) -> dict[str, str]:
     """The inputs that a run has which is started by hand with these. One that does
-    not fit what the workflow declares is not started."""
+    not fit what the workflow declares is not started. `offered` are choices beside
+    those that it has today: what the steps do with one is a question of its own."""
     declared = workflow[True]['workflow_dispatch']['inputs']
     assert given.keys() <= declared.keys(), f'unexpected inputs: {given.keys() - declared.keys()}'
     inputs = {}
     for name, spec in declared.items():
-        inputs[name] = given.get(name, str(spec.get('default', '')))
+        default = spec.get('default', '')
+        inputs[name] = given.get(name, str(default).lower() if isinstance(default, bool) else str(default))
         assert inputs[name] or name in given or not spec.get('required'), f'{name} is not given'
+        kind = spec.get('type', 'string')
+        assert kind in ('string', 'choice', 'boolean'), f'{name}: {kind} is not read here'
+        fits = {'string': True, 'choice': inputs[name] in (*spec.get('options', ()), *offered), 'boolean': inputs[name] in ('true', 'false')}
+        assert fits[kind], f'{name}: {inputs[name]!r} is no {kind}'
     return inputs
 
 
@@ -547,7 +553,7 @@ def _made_ready(step):
 
 def _run_release(
     tmp_path, *, before_job, inputs: dict[str, str] | None = None,
-    answers: dict[str, list[object]] | None = None,
+    answers: dict[str, list[object]] | None = None, offered: tuple[str, ...] = (),
 ) -> _Ran:
     """The job as GitHub runs it, for one who has confirmed it if the inputs say no
     other: each step in its order, until one fails."""
@@ -561,7 +567,7 @@ def _run_release(
     # To check out, to ask what CI said, and to sign in.
     may = job.get('permissions', workflow.get('permissions'))
     assert may == {'contents': 'read', 'actions': 'read', 'id-token': 'write'}
-    workflow_inputs = _dispatched(workflow, {'confirmation': 'APPLY'} if inputs is None else inputs)
+    workflow_inputs = _dispatched(workflow, {'confirmation': 'APPLY'} if inputs is None else inputs, offered=offered)
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir(parents=True)
     log, github_env, summary = (tmp_path / name for name in ('commands.jsonl', 'github-env', 'summary.md'))
@@ -599,7 +605,7 @@ def _run_release(
         # A step runs when, and only when, all before it have succeeded, and ends the job when it fails.
         assert [_holds(step.get('if', 'success()'), _ON_MAIN, succeeded=went) for went in (True, False)] == [True, False], step
         assert step.get('continue-on-error', False) is False, step
-        assert step.get('timeout-minutes', 360) >= _RELEASE_MINUTES, step
+        assert step.get('timeout-minutes', 360) >= _STEP_MINUTES.get(step.get('id'), 2), step
         if 'run' not in step:
             ready.add(_made_ready(step))
             continue
@@ -626,6 +632,8 @@ def _run_release(
 _SHA = '1234567890' * 4
 # A quarter of an hour for the build and as long as the worker may run, and a minute to begin each.
 _RELEASE_MINUTES = 15 + 9 + 2
+# A step that has a time of its own: the build and the worker's run are the long ones.
+_STEP_MINUTES = {'build': 15 + 1, 'update': 9 + 1}
 
 
 def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
@@ -863,6 +871,16 @@ def test_worker_release_waits_a_quarter_of_an_hour_for_its_build_and_no_longer(t
     enough = 899 // slept[0]
     ran, slept = waited(['WORKING'] * enough + ['SUCCESS'])
     assert ran.failed is None and len(slept) == enough
+
+
+def test_a_release_is_started_only_with_what_its_inputs_take():
+    workflow, _ = _load_growth_deploy_workflow()
+    for given in ({'gateway_attempts': 'maybe'}, {'billing_owners': ''}, {'other': 'true'}, {}):
+        with pytest.raises(AssertionError):
+            _dispatched(workflow, {'confirmation': 'APPLY', **given} if given else {})
+    workflow[True]['workflow_dispatch']['inputs']['confirmation']['type'] = 'boolean'
+    with pytest.raises(AssertionError, match="'APPLY' is no boolean"):
+        _dispatched(workflow, {'confirmation': 'APPLY'})
 
 
 @pytest.mark.parametrize('confirmation', ['', 'apply', 'APPLY '])
@@ -1106,7 +1124,7 @@ def test_worker_release_stops_before_update_on_missing_or_malformed_field(tmp_pa
         else:
             pytest.fail(f'unhandled defect: {defect}')
 
-    ran = _run_release(tmp_path, before_job=before_job, inputs={'confirmation': 'APPLY', **(inputs or {})})
+    ran = _run_release(tmp_path, before_job=before_job, inputs={'confirmation': 'APPLY', **(inputs or {})}, offered=('maybe', ''))
     assert ran.failed == _UPDATE, ran.output
     assert [call[2] for call in ran.calls] == ['describe']
 
