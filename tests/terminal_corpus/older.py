@@ -23,8 +23,10 @@ import math
 import re
 import types
 import typing
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -34,15 +36,19 @@ from tests.terminal_corpus import count_lines
 from trusted_router.catalog_data import PARASAIL_LIBERTY_2_0_MODEL_ID
 from trusted_router.design_billing import MODEL as DESIGN_MODEL_ID
 from trusted_router.design_billing import ROUTE as DESIGN_ROUTE_TYPE
+from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS
 from trusted_router.partner_billing import (
     PARASAIL_LIBERTY_2_0_IDEMPOTENCY_PREFIX,
     PARASAIL_LIBERTY_2_0_INTERNAL_ROUTE_PREFIX,
     PARASAIL_LIBERTY_2_0_TOP_LEVEL_ROUTE,
 )
 from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
+from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.provider_contracts import SAKANA_FUGU_MODEL_ID
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.services import shape_counts
+from trusted_router.speech import SPEECH_MODELS
+from trusted_router.transcription import TRANSCRIPTION_MODELS
 from trusted_router.web_fetch import FETCH_MODEL_ID, FETCH_ROUTE_TYPE
 
 AUTH_ID = "$auth"
@@ -2926,22 +2932,133 @@ def signature_of(case: OlderCase) -> str:
 _SETTLE_NAMES: Callable[[str], bool] = count_lines.SETTLE_NAMES
 
 
+@dataclass(frozen=True)
+class _Video:
+    """A video that its provider makes: its length and its form."""
+
+    model_id: str
+    provider: str
+    seconds: int
+    resolution: str
+    aspect_ratio: str = "16:9"
+
+    def quote(self, sound: bool) -> int:
+        """What a customer is charged for it where its price is fixed."""
+        models = json.loads((Path(shape_counts.__file__).parents[1] / "data/video_discovery.json").read_text())["models"]
+        for example in models[self.model_id]["examples"][self.provider]:
+            if (example["resolution"], example["generate_audio"]) != (self.resolution, sound):
+                continue
+            if self.seconds == example["duration"]:
+                return int(Decimal(example["cost_usd"]) * 1_000_000)
+            if self.seconds in example.get("priced_durations", ()):
+                return int(Decimal(example["usd_per_second"]) * self.seconds * 1_000_000)
+        raise ValueError(f"no price for {self}")
+
+
+# By whether its tokens are billed, the size of its length in seconds, and
+# whether it has sound.
+_VIDEOS: dict[tuple[bool, str, bool], _Video] = {
+    (True, "1", False): _Video("tencent/vidu-video-q3-pro", "tencent", 1, "540p"),
+    (True, "s", False): _Video("bytedance/seedance-2.0", "byteplus", 4, "720p"),
+    (True, "s", True): _Video("bytedance/seedance-2.0", "byteplus", 4, "720p"),
+    (False, "1", False): _Video("decart/lucy-restyle-2", "decart", 1, "720p", "source"),
+    (False, "s", False): _Video("runway/gen-4.5", "runway", 5, "720p"),
+    (False, "s", True): _Video("sand-ai/magi-2", "fal", 5, "1080p"),
+}
+
+# An image at a fixed price, by the size of its price and whether its provider
+# reports tokens beside it.
+_FIXED_PRICE_IMAGES: dict[tuple[str, bool], tuple[str, str]] = {
+    ("m", False): ("recraft/recraftv4", "recraft"),
+    ("l", False): ("recraft/recraftv4_pro", "recraft"),
+    ("m", True): ("bytedance-seed/seedream-4.5", "byteplus"),
+}
+_METERED_IMAGE = AuthorizationRequirement(
+    route_kind="image",
+    pricing_fixture="image_tokens",
+    usage_type="Credits",
+    model_id="openai/gpt-image-2.5-flare",
+    provider="openai",
+)
+# Its provider reports no input.
+_OUTPUT_ONLY_IMAGE = replace(
+    _METERED_IMAGE, model_id="tencent/minimax-image-h3", provider="tencent",
+)
+
+
+@lru_cache
+def _least_audio_quote(route_word: str, size: str) -> int | None:
+    """The least amount of a size that a text, or a recording, is quoted at."""
+    if route_word == "audio.speech":
+        speech = SPEECH_MODELS[cast(str, _SPEECH_QUOTE_AUTH.model_id)]
+        quotes = (speech.quote(characters) for characters in range(1, speech.max_characters + 1))
+    else:
+        recording = TRANSCRIPTION_MODELS[cast(str, _TRANSCRIPTION_QUOTE_AUTH.model_id)]
+        quotes = (recording.quote(seconds * 1_000) for seconds in range(1, recording.max_duration_seconds + 1))
+    return next((quote for quote in quotes if shape_counts.size(quote) == size), None)
+
+
+def _tokens(body: Mapping[str, Any]) -> tuple[int, int]:
+    reported = GatewaySettleRequest.model_validate({"authorization_id": "gwa_fits", **body})
+    return reported.input_count, reported.output_count
+
+
+def _video_of(body: Mapping[str, Any]) -> _Video | None:
+    """The video whose settle reports what `body` does, but for its form."""
+    return _VIDEOS.get((
+        _tokens(body)[1] > 0,
+        shape_counts.size(body.get("video_duration_seconds") or 0),
+        body.get("video_generate_audio") is True,
+    ))
+
+
+def _fixed_price_image(body: Mapping[str, Any]) -> tuple[str, str] | None:
+    cost = body.get("additional_cost_microdollars") or 0
+    return _FIXED_PRICE_IMAGES.get((shape_counts.size(cost), sum(_tokens(body)) > 0))
+
+
+def _as_its_route_has_it(route_word: str, body: dict[str, Any]) -> dict[str, Any]:
+    """The body with a price, a length and a form that the route can have: they
+    are of the same sizes, so its signature stays what it is."""
+    real: dict[str, Any] = {}
+    cost = body.get("additional_cost_microdollars") or 0
+    if route_word == "videos" and (video := _video_of(body)) is not None:
+        real = {"video_duration_seconds": video.seconds, "video_resolution": video.resolution,
+                "video_aspect_ratio": video.aspect_ratio}
+        if cost:
+            real["additional_cost_microdollars"] = video.quote(body.get("video_generate_audio") is True)
+    elif route_word == "images" and cost and (image := _fixed_price_image(body)) is not None:
+        (price,) = FIXED_IMAGE_PRICES_MICRODOLLARS[image[0]].values()
+        real = {"additional_cost_microdollars": customer_fixed_price_microdollars(price)}
+    elif route_word in ("audio.speech", "audio.transcriptions") and cost:
+        quote = _least_audio_quote(route_word, shape_counts.size(cost))
+        real = {} if quote is None else {"additional_cost_microdollars": quote}
+    return {name: real.get(name, value) if value is not None else None for name, value in body.items()}
+
+
 def _authorization_that_fits(route_word: str, body: dict[str, Any]) -> AuthorizationRequirement:
     """The kind of authorization that a request of this shape was made with: one
-    that its route settles, of audio and of a video by their tokens if it reports
-    any, and with the additional cost reserved that it reports. With another, the
-    settle is refused before anything is charged."""
+    that its route settles, of audio, an image and a video by their tokens if it
+    reports any, and with the additional cost reserved that it reports. With
+    another, the settle is refused before anything is charged."""
     fits = ROUTE_AUTHORIZATION_REQUIREMENTS.get(route_word, DEFAULT_AUTHORIZATION_REQUIREMENT)
     cost = body.get("additional_cost_microdollars") or 0
-    reported = GatewaySettleRequest.model_validate({"authorization_id": "gwa_fits", **body})
-    output = reported.output_count
-    tokens = output + reported.input_count
+    given, output = _tokens(body)
+    tokens = output + given
     if route_word == "audio.speech":
         fits = _SPEECH_METERED_AUTH if tokens else _SPEECH_QUOTE_AUTH
     elif route_word == "audio.transcriptions":
         fits = _TRANSCRIPTION_METERED_AUTH if tokens else _TRANSCRIPTION_QUOTE_AUTH
-    elif route_word == "videos" and output:
-        fits = replace(VIDEO_GUARD_AUTHORIZATION_REQUIREMENT, video_output_token_limit=max(output, VIDEO_OUTPUT_TOKEN_LIMIT))
+    elif route_word == "videos":
+        if output:
+            fits = replace(VIDEO_GUARD_AUTHORIZATION_REQUIREMENT, video_output_token_limit=max(output, VIDEO_OUTPUT_TOKEN_LIMIT))
+        if (video := _video_of(body)) is not None:
+            fits = replace(fits, model_id=video.model_id, provider=video.provider)
+    elif route_word == "images":
+        if not cost:
+            fits = _METERED_IMAGE if given or not output else _OUTPUT_ONLY_IMAGE
+        elif (image := _fixed_price_image(body)) is not None:
+            fits = replace(_METERED_IMAGE, pricing_fixture="image_fixed_price", model_id=image[0], provider=image[1])
     if not cost:
         return fits
     if fits is DEFAULT_AUTHORIZATION_REQUIREMENT:
@@ -3038,6 +3155,7 @@ def case_for(signature: str) -> OlderCase:
 
     if has_extra:
         body[EXTRA_FIELD] = "x"
+    body = _as_its_route_has_it(route_word, body)
 
     return OlderCase(
         body=body,
