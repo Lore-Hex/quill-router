@@ -730,10 +730,10 @@
   },
   "openai": {
     "card_version": 2,
-    "model_count": 49,
+    "model_count": 47,
     "name": "OpenAI",
     "privacy": "TR-funded ZDR",
-    "route_count": 86,
+    "route_count": 84,
     "route_mode": "Prepaid + BYOK",
     "slug": "openai"
   },
