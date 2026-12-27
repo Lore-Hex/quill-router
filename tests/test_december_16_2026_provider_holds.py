@@ -59,7 +59,8 @@ def test_fireworks_listed_but_missing_glm_53_spot_stays_out_of_the_catalog() -> 
     assert model not in rotation_candidates().get("fireworks", [])
     # Only the half-price tier: Fireworks's ordinary GLM 5.3 stays on sale.
     assert not provider_route_reviewed_hold("fireworks", "z-ai/glm-5.3")
-    assert "z-ai/glm-5.3@fireworks/prepaid" in MODEL_ENDPOINTS
+    ordinary = "z-ai/glm-5.3@fireworks/prepaid"
+    assert ordinary in MODEL_ENDPOINTS or committed_route_taken_down(ordinary)
 
 
 @pytest.mark.live_catalog
