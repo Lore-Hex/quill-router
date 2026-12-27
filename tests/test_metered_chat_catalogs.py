@@ -114,10 +114,23 @@ def test_particle_reads_the_us_list_and_tests_on_the_address_we_sell_from(monkey
     monkeypatch.setenv("PARTICLE_API_KEY", "fixture")
     monkeypatch.setattr(_direct_openai, "fetch_json", lambda url, **_kw: {"data": lists[url]})
     tested = []
-    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: tested.append((kw["base_url"], kw["model"])) or True)
+
+    def post(url, **kwargs):
+        body = kwargs["json"]
+        tested.append((url, body["model"], body.get("stream", False)))
+        if body.get("stream"):
+            return httpx.Response(200, text="\n".join(_events(native)))
+        return httpx.Response(200, json={"model": native, "choices": [{"message": {"content": "PONG"}}],
+                                         "usage": {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4}})
+
+    monkeypatch.setattr(httpx, "post", post)
     adapter = _direct_openai.DirectOpenAIProvider(particle.CATALOG.spec, manifest_path=tmp_path / "models.json")
-    assert set(adapter.fetch().prices) == {"deepseek/deepseek-v4.1-flash-1017"}
-    assert tested == [("https://api.particle.ai/v1", native)]
+    result = adapter.fetch()
+    chat = "https://api.particle.ai/v1/chat/completions"
+    assert tested == [(chat, native, False), (chat, native, True)]
+    adapter.write_provider_manifest(result)
+    row, = json.loads(adapter.manifest_path.read_text())["models"]
+    assert (row["id"], row["routable"]) == ("deepseek/deepseek-v4.1-flash-1017", True)
 
 
 def test_stream_requires_exact_id_stop_usage_and_done():
