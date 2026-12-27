@@ -602,8 +602,13 @@ test("model picker copies the edited agent prompt and has a local clipboard fall
   expect(original).toContain("trustedrouter.com/choose");
   expect(original).toContain("50% more");
   expect(original).toContain("30% slower");
-  expect(original).toContain("representative evals");
-  expect(original).toContain("verified confidential and trusted privacy recommendations");
+  expect(original).toContain("representative tests using non-sensitive examples");
+  expect(original).toContain("Include Confidential and Trusted options");
+  expect(original).toContain("DeepSeek V4.1 Flash 1214");
+  expect(original).toContain("trustedrouter.com/leaderboard");
+  expect(original.split("\n\n").at(-1)).toContain("Make a PDF report I can share with my boss and coworkers");
+  await expect(page.getByRole("link", { name: "View sample recommendations (PDF)" }))
+    .toHaveAttribute("href", "/static/NYTE-TrustedRouter-Model-Review.pdf");
   await field.fill("  ");
   await expect(copy).toBeDisabled();
   const edited = original.replace("50%", "10%") + "\nFocus on summarization.";
@@ -621,13 +626,44 @@ test("model picker copies the edited agent prompt and has a local clipboard fall
   expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
 });
 
+test("model picker plots client tests only with timing and recommends neither automatically", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    const baseline = payload.models[0];
+    const tests = ["peanut", "walnut"].map((name, i) => ({
+      ...baseline, id: "hixtube/" + name, name, client_test_only: true, quality: null,
+      endpoints: [{
+        ...baseline.endpoints[0], provider: "hixtube", provider_name: "Hixtube",
+        performance: { p50_ttft_ms: 100 + i, estimated_ttlt_ms: null },
+      }],
+    }));
+    payload.models = [baseline, ...tests];
+    for (const model of tests) payload.picker_grades[model.id] = 1;
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  const points = page.locator('#triangle [data-model-id^="hixtube/"]');
+  await expect(page.locator("#loadState")).toContainText("comparable models");
+  await expect(points).toHaveCount(0);
+  await page.getByRole("button", { name: /First token/ }).click();
+  await expect(points).toHaveCount(2);
+  await expect(page.locator(".model-id")).toHaveCount(1);
+  await expect(page.locator(".model-id")).not.toContainText("hixtube/");
+  await page.locator('#routeRows button[title="hixtube/walnut"]').click();
+  await expect(page.locator(".model-id").first()).toHaveText("hixtube/walnut");
+  await expect(page.locator(".tier-label").first()).toContainText("Client test only");
+  await page.getByRole("button", { name: /Balanced/ }).click();
+  await expect(points).toHaveCount(0);
+  await expect(page.locator(".model-id")).not.toContainText("hixtube/");
+});
+
 test("model picker applies privacy to exact provider routes", async ({ page }) => {
   await page.goto("/choose");
   const picker = page.frameLocator("#tr-choose-frame");
 
   await expect(picker.locator("#loadState")).toContainText("comparable models");
   await expect(picker.locator("#providerCount")).not.toHaveText("...");
-  await expect(picker.locator(".route-recommendation")).toContainText("Verified Confidential or Trusted");
+  await expect(picker.locator(".route-recommendation")).toContainText("Confidential or Trusted");
   await picker.getByRole("button", { name: /All tiers/ }).click();
   await picker.getByRole("button", { name: /Any/ }).click();
   await picker.locator("#privacy").selectOption("3");
@@ -639,7 +675,7 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
   await expect(picker.locator(".model-card", { hasText: "DeepSeek V4 Pro" })).toHaveCount(0);
   const routeLabels = await picker.locator(".provider-route").allTextContents();
   expect(routeLabels.length).toBeGreaterThan(0);
-  expect(routeLabels.every((label) => /· (Verified Confidential|Trusted)$/.test(label))).toBe(true);
+  expect(routeLabels.every((label) => /· (Confidential|Trusted)$/.test(label))).toBe(true);
 
   await picker.locator("#privacy").selectOption("4");
   await expect(picker.locator(".route-recommendation code").first()).toHaveText(
@@ -682,9 +718,9 @@ test("model picker shows each provider once with the quoted offer's privacy, not
   await expect(page.locator("#tooltip")).toContainText("Open");
   await expect(page.locator("body")).not.toContainText(/\b(BYOK|Credits)\b/);
   await page.locator("#privacy").selectOption("3");
-  await expect(providers).toHaveText(["Example · Verified Confidential"]);
+  await expect(providers).toHaveText(["Example · Confidential"]);
   await expect(page.locator(".route-latency")).toContainText("500 ms TTFT");
-  await expect(page.locator(".privacy-badge")).toHaveText("Verified Confidential");
+  await expect(page.locator(".privacy-badge")).toHaveText("Confidential");
   await expect(page.locator("body")).not.toContainText(/\b(BYOK|Credits)\b/);
 });
 
