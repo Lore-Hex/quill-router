@@ -89,6 +89,7 @@ func TestSchemaIsAsWritten(t *testing.T) {
 	wantIndexes := "tr_gateway_authorization_by_lease ON tr_gateway_authorization IN  NULL_FILTERED, " +
 		"tr_gateway_authorization_by_mark ON tr_gateway_authorization IN  NULL_FILTERED, " +
 		"tr_gateway_authorization_by_zero_reap ON tr_gateway_authorization IN  NULL_FILTERED, " +
+		"tr_generation_by_end ON tr_generation IN , " +
 		"tr_lease_by_id ON tr_lease IN  UNIQUE, tr_lease_by_owner ON tr_lease IN , " +
 		"tr_lease_by_retirement ON tr_lease IN , tr_lease_by_state ON tr_lease IN , " +
 		"tr_lease_drain_by_commit ON tr_lease_drain IN tr_lease, " +
