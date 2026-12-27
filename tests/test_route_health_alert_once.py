@@ -116,11 +116,12 @@ def _client(monkeypatch: pytest.MonkeyPatch, evaluations: list[Any] | None = Non
     monkeypatch.setattr(synthetic_routes, "_route_holds", lambda: (_held_evidence(), frozenset(), {}))
     monkeypatch.setattr(synthetic_routes, "report_catalog_freshness", lambda: None)
     monkeypatch.setattr(synthetic_routes, "report_stuck_price_lists", lambda: None)
+    monkeypatch.setattr(synthetic_routes, "report_listed_retirements", lambda: None)
     monkeypatch.setattr(route_health, "dt", types.SimpleNamespace(**{**vars(dt), "datetime": _AtNow}))
     return TestClient(create_app(_benchmark_ingest_settings(), init_observability=False))
 
 
-def test_every_sweep_checks_expiry_and_stuck_price_lists(
+def test_every_sweep_checks_expiry_stuck_price_lists_and_listed_retirements(
     monkeypatch: pytest.MonkeyPatch, alerts: list[list[str]],
 ) -> None:
     from trusted_router.routes.internal import synthetic as synthetic_routes
@@ -129,7 +130,7 @@ def test_every_sweep_checks_expiry_and_stuck_price_lists(
     client = _client(monkeypatch, [[], []])
     # Both monitors post in one hour; the claims are of the hour.
     monkeypatch.setattr(synthetic_routes, "_sweep_hour", lambda now=None: "2026-11-21T08")
-    names = ["report_catalog_freshness", "report_stuck_price_lists"]
+    names = ["report_catalog_freshness", "report_stuck_price_lists", "report_listed_retirements"]
     checked: list[str] = []
 
     def report(name: str) -> None:

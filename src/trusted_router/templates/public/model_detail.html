@@ -36,6 +36,9 @@
   {% else %}
   <p class="md-lead">{{ page.sentence }}</p>
   {% endif %}
+  {% if passed_retirement %}
+  <p class="md-note" data-passed-retirement><strong>Google's retirement date has passed.</strong> Google listed {{ passed_retirement.date }} as the retirement date for {{ name }} on Vertex AI. You can still use it here, but Google can turn it off without further notice.{% if passed_retirement.replacements %} Google suggests {% for other in passed_retirement.replacements %}{% if not loop.first %} or {% endif %}<a href="{{ other.href }}">{{ other.name }}</a>{% endfor %} instead.{% endif %}</p>
+  {% endif %}
   {% if model.fetch %}
   <p class="md-note"><strong>Looking for the DeepSeek API for chat?</strong> Use <a href="/models/deepseek/deepseek-v4.1-flash">V4.1 Flash for chat completions</a> to answer a question or summarize text. Fetch takes a public URL and returns the page title and Markdown. You pay per successful fetch. <a href="/docs#web-fetch">See the Fetch request format</a>.</p>
   {% elif model.id == 'deepseek/deepseek-v4.1-flash' %}

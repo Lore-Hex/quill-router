@@ -1454,6 +1454,10 @@ ROLLING_ROW_DEADLINE_WARNING_HOURS = 6
 # hours old at most: refreshed every hour, then up to four hours until its
 # rollout starts and about three until every region runs it.
 PRICE_LIST_STUCK_HOURS = 24
+# A listed Google retirement is reported this long before its date, and this long after.
+LISTED_RETIREMENT_WARNING_DAYS = 60
+LISTED_RETIREMENT_PAST_DAYS = 14
+LISTED_RETIREMENT_PAGE_STALE_DAYS = 3
 # When a sale ends (SELF_RENEWING_SALE_ENDS), the refresh and its rollout bring
 # the next price within about seven hours. Later than this, they did not.
 SALE_END_GRACE_HOURS = 12
@@ -1583,6 +1587,59 @@ def report_catalog_freshness(
             )
         ops_alert(message, fingerprint=["catalog-freshness", provider], tags={"route_provider": provider})
         flagged.append(provider)
+    return flagged
+
+
+def report_listed_retirements(now: dt.datetime | None = None) -> list[str]:
+    """Once a day, name each Google model on sale whose listed retirement date
+    is near while provider_lifecycle has no cutover, or another date, for it.
+
+    A date that passed long ago is not repeated: the model's page says so, and
+    the route tests take the model off sale when Google does turn it off.
+    """
+    now = now or dt.datetime.now(dt.UTC)
+    if now.astimezone(dt.UTC).hour != DEGRADATION_DIGEST_HOUR_UTC:
+        return []
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.listed_retirements import PROVIDER, listed_retirements, page_read_at
+    from trusted_router.provider_lifecycle import provider_model_retired, provider_retirements
+    from trusted_router.synthetic.alerts import ops_alert
+
+    today = now.astimezone(dt.UTC).date()
+    on_sale = {
+        endpoint.model_id for endpoint in MODEL_ENDPOINTS.values()
+        if endpoint.provider == PROVIDER
+        and not provider_model_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id, at=now)
+    }
+    entered = {
+        model_id: retirement.effective_at.astimezone(dt.UTC).date()
+        for retirement in provider_retirements() if retirement.provider == PROVIDER
+        for model_id in retirement.model_ids
+    }
+    flagged = []
+    for model_id, listed in sorted(listed_retirements().items()):
+        days = (listed.on - today).days
+        ours = entered.get(model_id)
+        if model_id not in on_sale or ours == listed.on or not (
+            ours is not None or -LISTED_RETIREMENT_PAST_DAYS <= days <= LISTED_RETIREMENT_WARNING_DAYS
+        ):
+            continue
+        ops_alert(
+            f"listed-retirement: Google lists {listed.on} as the retirement date of {model_id} on Vertex; "
+            f"provider_lifecycle has {ours or 'no cutover'}. Check Google's model versions page and enter the date.",
+            fingerprint=["listed-retirement", PROVIDER, model_id, listed.on.isoformat()],
+            tags={"route_provider": PROVIDER},
+        )
+        flagged.append(model_id)
+    read_at = page_read_at()
+    if read_at is not None and now - read_at > dt.timedelta(days=LISTED_RETIREMENT_PAGE_STALE_DAYS):
+        ops_alert(
+            f"listed-retirement: Google's model versions page was last read on {read_at.date()}, so new "
+            "retirement dates go unseen. Repair scripts/pricing/vertex_retirements.py.",
+            fingerprint=["listed-retirement", PROVIDER, "page-unread"],
+            tags={"route_provider": PROVIDER},
+        )
+        flagged.append(PROVIDER)
     return flagged
 
 
