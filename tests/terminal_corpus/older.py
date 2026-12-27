@@ -2209,6 +2209,17 @@ NAMED_EXAMPLES: tuple[NamedExample, ...] = (
         authorization_requirement=_HOSTED_SURCHARGE_BYOK_AUTH,
     ),
     NamedExample(
+        tag="named:hosted_surcharge:messages:ok",
+        fields=(
+            ("route_type", "messages"),
+            ("actual_input_tokens", 100),
+            ("actual_output_tokens", 50),
+            ("additional_cost_microdollars", ADDITIONAL_COST_RESERVATION),
+        ),
+        location="src/trusted_router/routes/internal/gateway.py:4899-4918",
+        authorization_requirement=_HOSTED_SURCHARGE_CREDITS_AUTH,
+    ),
+    NamedExample(
         tag="named:hosted_surcharge:images:ok",
         fields=(
             ("route_type", "images"),

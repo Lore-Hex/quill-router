@@ -114,7 +114,7 @@ LIMIT_COLUMN_EXCEPTIONS = {
         'runs reserve_key_statement and reads limit_micro back to classify a refusal (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_key_reserve_writes_no_limit)'
     ),
     ('src/trusted_router/storage_gcp_strict_budget.py', 'reserve_strict_key'): (
-        'the strict hold: its UPDATE assigns reserved only, and its WHERE reads each limit column (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_strict_reserve_writes_no_limit)'
+        'the strict hold: its UPDATE assigns reserved only; its WHERE reads each limit column and its THEN RETURN gives them back (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_strict_reserve_writes_no_limit)'
     ),
     ('src/trusted_router/storage_postgres.py', 'PostgresStore.reserve_key_limit.reserve'): (
         "the Postgres hold: reads the key's limits and assigns reserved only (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_postgres_reserve_writes_no_limit)"
@@ -232,7 +232,7 @@ REVIEWED_FINGERPRINTS = {
     ('src/trusted_router/storage_gcp_counter_dml.py', 'release_key_statement'): "f43b7848bb2eb8558ee5f65d110a97b671c3caec9116ab47991f0ee977481d1d",
     ('src/trusted_router/storage_gcp_counter_dml.py', 'reserve_key_statement'): "3855ad0e192a7e2738c872c579e22ad686fa9fbf720280e5140edc30ead8820c",
     ('src/trusted_router/storage_gcp_counter_dml.py', 'reserve_key'): "9d548d5a2d1fe323bd268a853b5b6b4782bdf13bfa3c604c6a090e840fccab42",
-    ('src/trusted_router/storage_gcp_strict_budget.py', 'reserve_strict_key'): "3d24b509fb73e3daaf39a79af9cb47abe527eb4b6e005bda7c4c7452aecba872",
+    ('src/trusted_router/storage_gcp_strict_budget.py', 'reserve_strict_key'): "db424839b7cd0ea7de6aee0bcf090c1f6588e4fee200647463be61c5393d72d0",
     ('src/trusted_router/storage_postgres.py', 'PostgresStore.reserve_key_limit.reserve'): "eb608a54c788aa5cc60c0a28b35671d8ad0566707bfe8c813c616053e296f584",
     ('src/trusted_router/storage_gcp_key_shard_admin.py', 'reshard_key_usage.txn'): "10ad66628504f1d531e98c10e0a3d8b6c0d37881daa05a1830edefb60647b0aa",
     ('src/trusted_router/storage_gcp_speculation_shadow.py', 'SpannerSpeculationShadow.resolve'): "cc4882b4a82c2263e9004d90006842b0e0614b2ea30319c7dedefc43502ccda4",
@@ -253,7 +253,7 @@ REVIEWED_FINGERPRINTS = {
     ('fastpath/schema/fastpath.sql', '<file>'): "8760f9e18353c984eba8aa3a966f3d4987ae9c31564b6fac56284d7395b5e222",
     ('fastpath/internal/store/keyusage.go', '<file>'): "cd75f00dd3b8fc4bf67ee9dac099c2fd27cc3b90556e7285ffe31c47b1ac2f0f",
     ('fastpath/testdata/key_usage_v1.json', '<file>'): "d6fa73287df29f99730039e2c17a57ddec64febada31ae7d4a0c053abb519c15",
-    ('fastpath/testdata/leased_rows_v1.json', '<file>'): "5c9f6658fb6e5c1c87cc8db1e077b734416381c0177240f3d7e4f7bd974433f1",
+    ('fastpath/testdata/leased_rows_v1.json', '<file>'): "3f47112d20b1efa5e1fde8dd0af6d32a83344ea6ecb096b75ccdfecee54497e4",
     ('fastpath/testdata/marked_settle_v1.json', '<file>'): "d71d4b566a2cf7a642a976c87494424557aa9eadf998ec3e6afdcfe0cf9f5ce9",
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): "68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809",
     ('src/trusted_router/storage_gcp_counter_dml.py', 'lock_key_row_statement'): "f1eb9008b527b41f95c3949b3f4077d90def7320ec73a774c35b2477d3218cca",

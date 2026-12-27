@@ -1285,11 +1285,12 @@ func TestTheStrictKeysModeGatesALimitlessStrictKey(t *testing.T) {
 	}
 }
 
-// TestAStrictKeysStageDIsDisabledLikePythons: Python ANDs the Stage D switch
-// with not budget_strict, so a limitless strict key's stream is never
-// eligible: under the strict mode's enforce and the edge's streams on, it
-// passes as stream.stage_d:stage_d_disabled where the same uncapped key's
-// stream is composed (the streams' own control).
+// TestAStrictKeysStageDIsDisabledLikePythons: Python keeps a strict key out
+// of Stage D unless it has no limit and fastpath_strict_streams is on: under
+// the strict mode's enforce and the edge's streams on, a limitless strict
+// key's stream passes as stream.stage_d:stage_d_disabled without the member,
+// where the same uncapped key's stream does not, and goes the uncapped key's
+// way with it. A strict key with a window stays out whatever the member says.
 func TestAStrictKeysStageDIsDisabledLikePythons(t *testing.T) {
 	enforce := routingsnapshot.StrictKeysEnforce
 	streamed := func(in DecideInputs) DecideInputs {
@@ -1316,6 +1317,25 @@ func TestAStrictKeysStageDIsDisabledLikePythons(t *testing.T) {
 	}
 	if plain.Pass == strict.Pass {
 		t.Errorf("the control passed as the strict key did: %q", plain.Pass)
+	}
+	withMember := func(in DecideInputs) DecideInputs {
+		p := *in.Policy
+		on := true
+		p.FastpathStrictStreams = &on
+		in.Policy = &p
+		return in
+	}
+	joined := Decide(withMember(streamed(strictInputs(t, map[string]any{"budget_strict": true}, enforce, "",
+		strictRowOK))))
+	if joined.Pass != plain.Pass || joined.DecideGate != plain.DecideGate ||
+		(joined.ForShadow() != nil) != (plain.ForShadow() != nil) {
+		t.Errorf("a strict key's stream with the member: passed %q gate %q, the uncapped key's %q %q",
+			joined.Pass, joined.DecideGate, plain.Pass, plain.DecideGate)
+	}
+	windowed := Decide(withMember(streamed(strictInputs(t, map[string]any{"budget_strict": true,
+		"limit_daily_microdollars": 5_000_000}, enforce, routingsnapshot.KeyWindowsEnforce, strictRowOK))))
+	if windowed.Pass != PassKeyBudgetStrict || windowed.ForShadow() != nil {
+		t.Errorf("a strict key with a window: passed %q, decided %v", windowed.Pass, windowed.ForShadow() != nil)
 	}
 }
 

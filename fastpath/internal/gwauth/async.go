@@ -49,6 +49,9 @@ type AsyncRequest struct {
 	// InputModalities is "input_modalities" in body.model_fields_set:
 	// present, null included.
 	InputModalities bool
+	// TextAndImages is that member holding at least one name, and none but
+	// "text" and "image".
+	TextAndImages bool
 	// RouteType and ServiceTier are the stripped strings; nil when absent
 	// or null.
 	RouteType, ServiceTier *string
@@ -248,7 +251,7 @@ func asyncAdditions(in *AsyncInput, candidates []Candidate, at int64) (Async, er
 	case r.RouteType == nil || (*r.RouteType != "chat.completions" && *r.RouteType != "responses" &&
 		!(*r.RouteType == "decide" && in.Policy.SupportsDecide())):
 		return falseOnly(AsyncReasonRouteType), nil
-	case r.InputModalities:
+	case r.InputModalities && !(in.Policy.TakesImages() && r.TextAndImages && *r.RouteType != "decide"):
 		return falseOnly(AsyncReasonInputModalities), nil
 	}
 	for _, p := range r.RequestedParameters {

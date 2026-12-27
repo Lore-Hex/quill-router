@@ -62,8 +62,14 @@ def test_public_footer_external_links(client: TestClient, path: str) -> None:
     response = client.get(path)
     assert response.status_code == 200
     footer = response.text.split('<footer class="site-footer"', maxsplit=1)[1].split("</footer>", maxsplit=1)[0]
+    assert 'href="/leaderboard/ultrafast"' in footer
+    if path == "/":
+        soup = BeautifulSoup(response.text, "html.parser")
+        assert soup.select_one('#models a[href="/leaderboard/ultrafast"]')
+        assert soup.select_one('#model-search a[href="/leaderboard/ultrafast"]')
     assert footer.count('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>') == 1
     assert footer.count('href="https://jperla.com/">Created by Joseph Perla</a>') == 1
+    assert footer.count('href="https://apps.apple.com/us/app/lore-games/id6764746044">Lore Games for iPhone</a>') == 1
     assert 'letsencrypt.ai' not in footer
 
 
@@ -430,7 +436,7 @@ def test_openrouter_non_experiment_campaign_keeps_canonical_page(
     )
 
     assert response.status_code == 200
-    assert "OpenRouter Alternatives 2026: 10 Gateways by Price &amp; Privacy" in response.text
+    assert "OpenRouter Alternatives: OpenAI-Compatible Hosted APIs" in response.text
 
 
 def test_openrouter_experiment_assignment_reaches_every_arm() -> None:
@@ -659,7 +665,8 @@ def test_homepage_has_plain_llm_seo_positioning(client: TestClient) -> None:
     # a search for an AI router, gateway or private LLM API would use.
     assert "Encrypt all your" in response.text
     assert "Private routes available." in response.text
-    assert "Move over with one" in response.text
+    assert "Just change your" in response.text
+    assert "You set the privacy standard." in response.text
     assert "Verify." in response.text
     assert "See what your AI bill is made of." in response.text
     assert "What developers ask before routing." in response.text
@@ -2015,7 +2022,7 @@ def test_openrouter_alternatives_page_matches_comparison_intent(
 
     assert response.status_code == 200
     assert (
-        "<title>OpenRouter Alternatives 2026: 10 Gateways by Price &amp; Privacy</title>"
+        "<title>OpenRouter Alternatives: OpenAI-Compatible Hosted APIs</title>"
         in response.text
     )
     assert "TrustedRouter | TrustedRouter" not in response.text
@@ -2023,11 +2030,14 @@ def test_openrouter_alternatives_page_matches_comparison_intent(
         '<link rel="canonical" href="https://trustedrouter.com/openrouter-alternative">'
         in response.text
     )
-    assert "<h1>OpenRouter Alternatives: TrustedRouter vs 9 AI Gateways (2026)</h1>" in response.text
+    assert "<h1>OpenRouter alternatives for the OpenAI SDK</h1>" in response.text
     assert 'class="v2-dates"' not in response.text
     assert 'class="v2-section-date"' not in response.text
     assert "TrustedRouter is a hosted, OpenAI-compatible AI gateway" in response.text
     assert "TrustedRouter vs 9 OpenRouter alternatives" in response.text
+    assert "OpenAI-compatible hosted API" in response.text
+    assert "SiliconFlow vs OpenRouter" in response.text
+    assert "Eden AI vs OpenRouter" in response.text
     for path in [
         "/compare/openrouter",
         "/compare/litellm",
@@ -2047,6 +2057,9 @@ def test_openrouter_alternatives_page_matches_comparison_intent(
     main = soup.select_one("main")
     assert main is not None
     assert len(main.select("h1")) == 1
+    assert main.select_one('a[href="#openai-sdk"]')
+    assert "client.chat.completions.create" in main.select_one("#openai-sdk").get_text()
+    assert main.select_one('a[href="/leaderboard/ultrafast"]')
     assert main.select_one("#quick-answer-heading").get_text() == (
         "What is the best OpenRouter alternative in 2026?"
     )
@@ -2090,7 +2103,7 @@ def test_openrouter_alternatives_page_matches_comparison_intent(
         assert entry["name"] == visible.summary.get_text()
         assert entry["acceptedAnswer"]["text"] == visible.p.get_text()
     page = next(item for item in graph if item["@type"] == "WebPage")
-    assert page["dateModified"] == "2026-12-25"
+    assert page["dateModified"] == "2026-12-27"
     assert alternatives["itemListElement"][1]["name"] == "Requesty"
     assert alternatives["numberOfItems"] == 10
     assert "Which OpenRouter alternative can I self-host?" in response.text

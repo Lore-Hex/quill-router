@@ -290,7 +290,8 @@ def test_later_window_wins_regardless_of_line_order():
         assert prices["upstage/solar-pro4"] == ModelPrice(
             120_000, 480_000, prompt_cached_micro_per_m=24_000
         )
-        assert until == datetime(2026, 10, 10, tzinfo=UTC)
+        # The other window ends a day before, covered by this one: no change.
+        assert until == datetime(2026, 10, 11, tzinfo=UTC)
 
 
 def test_contributor_mode_rates_never_price_the_standard_model():
@@ -314,12 +315,38 @@ def test_contributor_mode_rates_never_price_the_standard_model():
         "|c-doc=javascript:alert(1)",
         "|c-doc=",
         "|c-surcharge=0.01",
+        "|c-until=soon",
+        "|c-until=",
+        "|c-until=2027-01-18T00:00:00",
+        "|c-until=2027-01-18T00:00:00Z|c-until=2027-01-19T00:00:00Z",
     ],
 )
 def test_malformed_contributor_fields_fail_closed(extra):
     schedule = "2026-11-23T05:00:00Z||input=0.15|cached=0.03|output=0.60" + extra
     with pytest.raises(RuntimeError):
         upstage._parse_pricing_document(document(schedule), now=_at("2026-12-04T00:00:00"))
+
+
+def test_the_end_of_the_contributor_rates_ends_no_standard_rate():
+    # Solar Mini 4.5's schedule as published on 2026-12-26. The windows of
+    # January 4 and 18 repeat the standard rates: only January 7 changes them.
+    contributor = "|c-doc=https://console.upstage.ai/docs/x"
+    schedule = (
+        "2026-12-16T00:00:00Z|2027-01-07T00:00:00Z|input=0.03|cached=0.003|output=0.12|note=short\n"
+        "2027-01-04T05:00:00Z|2027-01-07T00:00:00Z|input=0.03|cached=0.003|output=0.12|note=short"
+        "|c-input=0.01|c-cached=0.001|c-output=0.04|c-until=2027-01-18T00:00:00Z" + contributor + "\n"
+        "2027-01-07T00:00:00Z||input=0.08|cached=0.008|output=0.32"
+        "|c-input=0.01|c-cached=0.001|c-output=0.04|c-until=2027-01-18T00:00:00Z" + contributor + "\n"
+        "2027-01-18T00:00:00Z||input=0.08|cached=0.008|output=0.32|c-input=0.03|c-cached=0.003|c-output=0.12" + contributor
+    )
+    for day, rates, until in (
+        ("2026-12-26T00:00:00", (30_000, 120_000, 3_000), _at("2027-01-07T00:00:00")),
+        ("2027-01-05T00:00:00", (30_000, 120_000, 3_000), _at("2027-01-07T00:00:00")),
+        ("2027-01-08T00:00:00", (80_000, 320_000, 8_000), None),
+    ):
+        prices, valid_until = upstage._parse_pricing_document(document(schedule), now=_at(day))
+        assert prices["upstage/solar-pro4"] == ModelPrice(rates[0], rates[1], prompt_cached_micro_per_m=rates[2])
+        assert valid_until == until
 
 
 def test_same_start_duplicate_listing_is_not_ambiguous():

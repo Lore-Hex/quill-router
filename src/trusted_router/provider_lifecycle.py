@@ -78,6 +78,9 @@ NEBIUS_NOVEMBER_9_RETIREMENT_AT = datetime(2026, 11, 9, 0, 0, tzinfo=UTC)
 # Decision Models (Passau, CET): pinned ids answer through 30 Nov 2026 and
 # return 410 from 1 Dec; retire at 1 Dec 00:00 CET.
 DECISIONMODELS_PINNED_S1_PRO_RETIREMENT_AT = datetime(2026, 11, 30, 23, 0, tzinfo=UTC)
+# They extended s1-pro-3 (read 2026-12-26 in their catalog: "available through at
+# least 27 January 2027", retires_at 2027-01-28).
+DECISIONMODELS_S1_PRO_3_RETIREMENT_AT = datetime(2027, 1, 27, 23, 0, tzinfo=UTC)
 # Anthropic retires claude-sonnet-4-5 on 30 Nov 2026 at 9AM PT (PST, UTC-8).
 ANTHROPIC_SONNET_45_RETIREMENT_AT = datetime(2026, 11, 30, 17, 0, tzinfo=UTC)
 # Anthropic retires claude-opus-4-5 on 22 Jan 2027 at 12PM PT (PST, UTC-8).
@@ -341,15 +344,13 @@ class ProviderPrice:
 
 
 # Model Studio Frankfurt, Global scope. Rounded independently, not a 2x
-# multiplier. The hourly adapter checks both periods and the cache tariff.
+# multiplier. The hourly adapter checks both periods, their hours and the cache
+# tariff. The peak hours are Tencent's, _tencent_period; until 2026-12 they were
+# 08:00 to 22:00 every day.
 ALIBABA_FLASH_1214_PRICES = {
     "peak": ProviderPrice(283_000, 1_131_000, 6_000),
     "off_peak": ProviderPrice(141_000, 565_000, 3_000),
 }
-
-
-def _alibaba_flash_period(at: datetime) -> str:
-    return "peak" if 8 <= at.astimezone(_BEIJING_TIME).hour < 22 else "off_peak"
 
 
 # Tencent Singapore prices its own routes independently of DeepSeek direct.
@@ -378,6 +379,11 @@ def _toolcall_promotion(at: datetime) -> bool:
 
 
 def _tencent_period(at: datetime) -> str:
+    """The peak hours of Tencent and Alibaba, Monday to Friday in Beijing.
+
+    Chinese public holidays are off-peak at both all day. They are billed as
+    the weekday they fall on: no calendar of them is kept here.
+    """
     local = at.astimezone(_BEIJING_TIME)
     return "peak" if local.weekday() < 5 and (9 <= local.hour < 12 or 14 <= local.hour < 18) else "off_peak"
 
@@ -1510,7 +1516,8 @@ _RETIREMENTS = (
     ),
     # Decision Models' October 29 notice (re-sent from info@decisionmodels.io)
     # retires the pinned s1-pro-2 and s1-pro-3 ids: available through
-    # 30 November, HTTP 410 model_retired from 1 December. The unpinned
+    # 30 November, HTTP 410 model_retired from 1 December. s1-pro-3 was
+    # extended later, see its date above. The unpinned
     # s1-pro alias moves to mammoth-1 on 5 November and keeps routing, as
     # Joseph decided for unversioned aliases (2026-10-29).
     _Retirement(
@@ -1524,7 +1531,7 @@ _RETIREMENTS = (
         provider="decisionmodelsio",
         model_ids=frozenset({"decisionmodelsio/s1-pro-3"}),
         upstream_ids=frozenset({"s1-pro-3"}),
-        effective_at=DECISIONMODELS_PINNED_S1_PRO_RETIREMENT_AT,
+        effective_at=DECISIONMODELS_S1_PRO_3_RETIREMENT_AT,
         replacement_model_ids=("decisionmodelsio/s1-pro",),
     ),
     _Retirement(
@@ -1538,7 +1545,7 @@ _RETIREMENTS = (
         provider="decisionmodelsio-eu",
         model_ids=frozenset({"decisionmodelsio-eu/s1-pro-3"}),
         upstream_ids=frozenset({"s1-pro-3"}),
-        effective_at=DECISIONMODELS_PINNED_S1_PRO_RETIREMENT_AT,
+        effective_at=DECISIONMODELS_S1_PRO_3_RETIREMENT_AT,
         replacement_model_ids=("decisionmodelsio-eu/s1-pro",),
     ),
     # Nebius's October 30 notice retires these Token Factory Serverless models
@@ -3172,8 +3179,9 @@ def provider_pricing_schedule(
     if provider_slug == "alibaba" and model_id == DEEPSEEK_FLASH_1214:
         return {
             "kind": "time_of_day", "timezone": "Asia/Shanghai",
-            "current_period": _alibaba_flash_period(effective_at),
-            "peak_windows": [{"start": "08:00", "end": "22:00"}],
+            "current_period": _tencent_period(effective_at),
+            "peak_windows": [{"start": "09:00", "end": "12:00"}, {"start": "14:00", "end": "18:00"}],
+            "weekend_off_peak": {"timezone": "Asia/Shanghai", "days": ["Saturday", "Sunday"]},
             "rate_locked_at": "authorization",
         }
 
@@ -3301,7 +3309,7 @@ def provider_price_microdollars(
     """
     effective_at = _effective_time(at)
     if provider_slug == "alibaba" and model_id == DEEPSEEK_FLASH_1214:
-        return ALIBABA_FLASH_1214_PRICES[_alibaba_flash_period(effective_at)]
+        return ALIBABA_FLASH_1214_PRICES[_tencent_period(effective_at)]
     if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
         return ProviderPrice(0, 0) if _toolcall_promotion(effective_at) else None
     if provider_slug == "tencent" and model_id == "tencent/hy4":

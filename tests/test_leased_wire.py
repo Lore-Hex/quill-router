@@ -986,3 +986,46 @@ def test_authorize_response_without_request_skips_leased_wire_count(door: Any) -
     )
     assert response["data"]["authorization_id"] == hold.id
     assert shape_counts.LEASED.pending() == {}
+
+
+def test_step_17_held_back_settle_logs_step_17_and_is_not_counted_as_step_8() -> None:
+    """A settle of step 17's hundredth logs under step=17 admitted=... on
+    HELD_BACK, never under step=8, and close_off's step=8 pattern refuses it."""
+    from scripts.fastpath import close_off
+    from trusted_router.stage_d import NOT_STREAMING_SNAPSHOT_REASON
+
+    cfg = marks._not_streaming_settings()
+    held17 = marks._first_of_share(zero=True, step=17)
+    not_held17 = marks._first_of_share(zero=False, step=17)
+    row = marks._authorization(
+        held17,
+        stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
+        fastpath_envelope="sealed",
+        created_at=CREATED,
+    )
+    leased_wire.settled(row, wire=leased_wire.WIRE_ASYNC, settings=cfg, arrived_at=_after(1))
+    expected_name = "step=17 admitted=2026-12-12T10"
+    assert shape_counts.HELD_BACK.totals() == {expected_name: 1}
+    assert close_off.HELD_BACK_NAME.fullmatch(expected_name) is None
+
+    # Closed, marked, non-held-back, or step-17-off settles are not added.
+    leased_wire.settled(row, wire=leased_wire.WIRE_ASYNC, settings=cfg, arrived_at=_after(1), closed=True)
+    leased_wire.settled(
+        marks._authorization(
+            held17, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON, lease_mark="settle",
+            fastpath_envelope="sealed", created_at=CREATED,
+        ),
+        wire=leased_wire.WIRE_ASYNC, settings=cfg, arrived_at=_after(1),
+    )
+    leased_wire.settled(
+        marks._authorization(
+            not_held17, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
+            fastpath_envelope="sealed", created_at=CREATED,
+        ),
+        wire=leased_wire.WIRE_ASYNC, settings=cfg, arrived_at=_after(1),
+    )
+    leased_wire.settled(
+        row, wire=leased_wire.WIRE_ASYNC, settings=marks._not_streaming_settings(fastpath_not_streaming_percent=0),
+        arrived_at=_after(1),
+    )
+    assert shape_counts.HELD_BACK.totals() == {expected_name: 1}

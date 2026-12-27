@@ -21,7 +21,11 @@ from tests.test_settle_outbox_drain import _seed_credit
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_marks, fastpath_shares
-from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
+from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
+    canonical_pricing_snapshot,
+    endpoint_pricing_document,
+)
 from trusted_router.storage_gcp_request_records import (
     gateway_authorization_insert_statement,
     merge_authorization_typed_columns,
@@ -827,3 +831,186 @@ def test_heartbeat_held_back_of_matches_step_12_hundredth(
         fastpath_marked_heartbeats=False, fastpath_heartbeat_mark_workspaces="",
     )
     assert not fastpath_marks.heartbeat_held_back_of(off, row)
+
+
+def test_leased_not_streaming_gets_no_mark_and_is_not_held_back() -> None:
+    both_settings = _heartbeat_mark_settings()
+    percent_settings = _heartbeat_mark_settings(
+        fastpath_settle_mark_workspaces="",
+        fastpath_settle_mark_percent=100,
+        fastpath_heartbeat_mark_workspaces="",
+        fastpath_heartbeat_mark_percent=100,
+    )
+    both_num = _first_of_shares(step8_zero=False, step12_zero=False)
+    held8_num = _first_of_shares(step8_zero=True, step12_zero=False)
+    held12_num = _first_of_shares(step8_zero=False, step12_zero=True)
+
+    for cfg in (_settings(), both_settings, percent_settings):
+        row = _authorization(both_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+        assert fastpath_marks.lease_mark(cfg, row) is None
+
+        held8_row = _authorization(held8_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+        assert fastpath_marks.held_back_of(cfg, held8_row) is False
+
+    held12_row = _authorization(
+        held12_num,
+        stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON,
+        lease_mark=fastpath_marks.SETTLES,
+        fastpath_envelope="v1.env.sig",
+        created_at="2026-12-28T10:35:12.123456789Z",
+    )
+    assert fastpath_marks.heartbeat_held_back_hour(both_settings, held12_row) is None
+    assert fastpath_marks.heartbeat_held_back_of(both_settings, held12_row) is False
+    assert fastpath_marks.heartbeat_held_back_hour(percent_settings, held12_row) is None
+    assert fastpath_marks.heartbeat_held_back_of(percent_settings, held12_row) is False
+
+
+def _not_streaming_settings(**changes: Any) -> Settings:
+    options: dict[str, Any] = {
+        "environment": "test",
+        "fastpath_full_record": True,
+        "fastpath_marked_settles": True,
+        "fastpath_settle_followups": True,
+        "fastpath_pilot_enabled": True,
+        "fastpath_pilot_workspaces": f"{WORKSPACE},{OTHER}",
+        "fastpath_settle_mark_workspaces": "",
+        "fastpath_settle_mark_percent": 100,
+        "fastpath_not_streaming_percent": 100,
+    }
+    return Settings(_env_file=None, **{**options, **changes})
+
+
+def test_step_17_shares_are_independent_and_monotonic() -> None:
+    assert fastpath_shares.STEP_NOT_STREAMING == 17
+    ids = [f"gwa-{n:032x}" for n in range(10_000)]
+    ns = {i for i in ids if fastpath_shares.held_back(i, fastpath_shares.STEP_NOT_STREAMING)}
+    assert 60 < len(ns) < 140
+    assert {fastpath_shares.share(i, fastpath_shares.STEP_NOT_STREAMING) for i in ids} == set(range(100))
+    for earlier in (
+        fastpath_shares.STEP_SETTLES,
+        fastpath_shares.STEP_ANSWERS,
+        fastpath_shares.STEP_HEARTBEATS,
+        fastpath_shares.STEP_HEARTBEAT_ANSWERS,
+    ):
+        other = {i for i in ids if fastpath_shares.held_back(i, earlier)}
+        assert len(ns & other) < 10
+    workspaces = [f"ws-{n}" for n in range(500)]
+    covered = [
+        {w for w in workspaces if fastpath_shares.freezes_not_streaming_of(w, percent=percent)}
+        for percent in (0, 1, 10, 50, 100)
+    ]
+    assert all(a < b for a, b in zip(covered, covered[1:], strict=False))
+    assert not covered[0] and covered[-1] == set(workspaces)
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"fastpath_settle_mark_percent": 0}, "fastpath_settle_mark_percent of 100"),
+    ({"fastpath_settle_mark_percent": 99}, "fastpath_settle_mark_percent of 100"),
+    ({"fastpath_not_streaming_percent": -1}, "greater than or equal to 0"),
+    ({"fastpath_not_streaming_percent": 101}, "less than or equal to 100"),
+])
+def test_not_streaming_percent_settings_that_cannot_hold_do_not_start(
+    changes: dict[str, Any], message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _not_streaming_settings(**changes)
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"fastpath_edge_settles": False, "fastpath_edge_settle_workspaces": "", "fastpath_edge_settle_percent": 0,
+      "fastpath_edge_settle_not_streaming": True}, "fastpath_edge_settle_not_streaming requires"),
+    ({"fastpath_edge_settle_workspaces": "", "fastpath_edge_settle_percent": 0,
+      "fastpath_edge_settle_not_streaming": True}, "fastpath_edge_settle_not_streaming requires"),
+    ({"fastpath_edge_settle_workspaces": "", "fastpath_edge_settle_percent": 99,
+      "fastpath_edge_settle_not_streaming": True}, "fastpath_edge_settle_not_streaming requires"),
+    ({"fastpath_edge_settle_workspaces": WORKSPACE, "fastpath_edge_settle_percent": 50,
+      "fastpath_edge_settle_not_streaming": True}, "fastpath_edge_settle_not_streaming requires"),
+])
+def test_edge_settle_not_streaming_settings_that_cannot_hold_do_not_start(
+    changes: dict[str, Any], message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _edge_settle_settings(**changes)
+
+
+def test_not_streaming_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("TR_FASTPATH_NOT_STREAMING_PERCENT", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"):
+        monkeypatch.delenv(name, raising=False)
+    defaults = Settings(_env_file=None, environment="test")
+    assert defaults.fastpath_not_streaming_percent == 0
+    assert defaults.fastpath_edge_settle_not_streaming is False
+    assert not any(defaults.fastpath_freezes_not_streaming_of(w) for w in edge_policy_vectors.MARKS_ASKED)
+
+    monkeypatch.setenv("TR_FASTPATH_NOT_STREAMING_PERCENT", "10")
+    monkeypatch.setenv("TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING", "true")
+    loaded = Settings(
+        _env_file=None,
+        environment="test",
+        read_only=False,
+        async_settle_enabled=True,
+        async_settle_protection=True,
+        fastpath_full_record=True,
+        fastpath_marked_settles=True,
+        fastpath_settle_followups=True,
+        fastpath_pilot_enabled=True,
+        fastpath_pilot_workspaces=f"{WORKSPACE},{OTHER}",
+        fastpath_settle_mark_percent=100,
+        fastpath_edge_settles=True,
+        fastpath_edge_settle_percent=100,
+    )
+    assert loaded.fastpath_not_streaming_percent == 10
+    assert loaded.fastpath_edge_settle_not_streaming is True
+    in_ten = next(w for w in edge_policy_vectors.MARKS_ASKED if fastpath_shares.share(w, 17) < 10)
+    out_ten = next(w for w in edge_policy_vectors.MARKS_ASKED if fastpath_shares.share(w, 17) >= 10)
+    assert loaded.fastpath_freezes_not_streaming_of(in_ten) and not loaded.fastpath_freezes_not_streaming_of(out_ten)
+
+
+def test_leased_not_streaming_mark_and_step_17_hundredth() -> None:
+    """A row with NOT_STREAMING_SNAPSHOT_REASON gets 'settle' (never 'settle,hb')
+    by step 17's workspace share and step 17's hundredth, ignoring step 8's."""
+    ns_num = next(
+        n for n in range(10_000)
+        if fastpath_shares.held_back(f"gwa-{n:032x}", fastpath_shares.STEP_SETTLES)
+        and not fastpath_shares.held_back(f"gwa-{n:032x}", fastpath_shares.STEP_NOT_STREAMING)
+    )
+    held17_num = next(
+        n for n in range(10_000)
+        if not fastpath_shares.held_back(f"gwa-{n:032x}", fastpath_shares.STEP_SETTLES)
+        and fastpath_shares.held_back(f"gwa-{n:032x}", fastpath_shares.STEP_NOT_STREAMING)
+    )
+    # Even with heartbeat marks at 100%, a non-streaming row gets "settle" alone.
+    cfg = _heartbeat_mark_settings(
+        fastpath_settle_mark_workspaces="",
+        fastpath_settle_mark_percent=100,
+        fastpath_heartbeat_mark_workspaces="",
+        fastpath_heartbeat_mark_percent=100,
+        fastpath_not_streaming_percent=100,
+    )
+    # Held back at step 8 only: still marked at step 17!
+    row_step8_held = _authorization(ns_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+    assert fastpath_marks.lease_mark(cfg, row_step8_held) == fastpath_marks.SETTLES
+    assert fastpath_marks.not_streaming_held_back_of(cfg, row_step8_held) is False
+    assert fastpath_marks.held_back_of(cfg, row_step8_held) is False
+
+    # Held back at step 17: not marked, and counted by not_streaming_held_back_of.
+    row_step17_held = _authorization(held17_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+    assert fastpath_marks.lease_mark(cfg, row_step17_held) is None
+    assert fastpath_marks.not_streaming_held_back_of(cfg, row_step17_held) is True
+    assert fastpath_marks.held_back_of(cfg, row_step17_held) is False
+    # Already marked rows are not held back.
+    assert fastpath_marks.not_streaming_held_back_of(
+        cfg, dataclasses.replace(row_step17_held, lease_mark="settle"),
+    ) is False
+    # Failed not_admitted_so is neither marked nor held back.
+    bad_fee = _authorization(ns_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON, receipt_fee_basis_points=100)
+    assert fastpath_marks.lease_mark(cfg, bad_fee) is None
+    bad_held = _authorization(held17_num, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON, receipt_fee_basis_points=100)
+    assert fastpath_marks.not_streaming_held_back_of(cfg, bad_held) is False
+    # Uncovered workspace at step 17 gets neither mark nor held-back.
+    ws_share = fastpath_shares.share(WORKSPACE, fastpath_shares.STEP_NOT_STREAMING)
+    uncovered = _not_streaming_settings(fastpath_not_streaming_percent=ws_share)
+    assert fastpath_marks.lease_mark(uncovered, row_step8_held) is None
+    assert fastpath_marks.not_streaming_held_back_of(uncovered, row_step17_held) is False
+    # Step-8 stream rows are never counted as step 17 held back.
+    stream_row = _authorization(held17_num, stage_d_reason="ok")
+    assert fastpath_marks.not_streaming_held_back_of(cfg, stream_row) is False

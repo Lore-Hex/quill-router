@@ -157,9 +157,11 @@ def _settings(key: tuple[Path, str, str], **overrides: Any) -> Settings:
         "fastpath_marked_heartbeats": False,
         "fastpath_heartbeat_mark_workspaces": "",
         "fastpath_heartbeat_mark_percent": 0,
+        "fastpath_not_streaming_percent": 0,
         "fastpath_edge_settles": False,
         "fastpath_edge_settle_workspaces": "",
         "fastpath_edge_settle_percent": 0,
+        "fastpath_edge_settle_not_streaming": False,
         "fastpath_edge_heartbeats": False,
         "fastpath_edge_heartbeat_workspaces": "",
         "fastpath_edge_heartbeat_percent": 0,
@@ -2715,7 +2717,7 @@ def test_every_stream_ceiling_member_vector_is_what_python_reads() -> None:
     published = [c for c in cases if c["setting"] is not None]
     assert [c["setting"] for c in published] == [False, True]
     assert [c["stream_ceiling"] for c in published] == [False, True]
-    assert len(cases) - len(published) == len(VECTORS.STREAM_CEILING_REFUSED)
+    assert len(cases) - len(published) == len(VECTORS.FLAG_REFUSED)
     # Off, the body is the golden body from before the member: byte for byte.
     assert published[0]["body"].encode("ascii") == VECTORS.OUTPUT_BODY.read_bytes()
     for case in cases:
@@ -2727,6 +2729,48 @@ def test_every_stream_ceiling_member_vector_is_what_python_reads() -> None:
         assert (parsed.fastpath_stream_ceiling is True) is case["stream_ceiling"], case["name"]
         assert ("fastpath_stream_ceiling" in case["body"]) is case["stream_ceiling"], case["name"]
         assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+
+
+# ----------------------------------------- the fastpath_strict_streams member --
+
+
+def test_the_strict_streams_member_vectors_are_what_the_python_publisher_writes_now() -> None:
+    # fastpath/testdata/edge_policy_strict_streams_v1.json is the member's
+    # shared vector (docs/design/fast-admission-e2-strict-keys.md section 10);
+    # the Go reader holds every case too (routingsnapshot's
+    # TestTheStrictStreamsMemberVectors).
+    assert VECTORS.OUTPUT_STRICT_STREAMS.read_text() == VECTORS.render_strict_streams(), (
+        "fastpath/testdata/edge_policy_strict_streams_v1.json is stale: run "
+        "`uv run python scripts/fastpath/edge_policy_vectors.py` and check the Go reader"
+    )
+
+
+def test_every_strict_streams_member_vector_is_what_python_reads() -> None:
+    cases = json.loads(VECTORS.OUTPUT_STRICT_STREAMS.read_text())["cases"]
+    published = [c for c in cases if c["setting"] is not None]
+    assert [(c["setting"], c["strict_streams"]) for c in published] == [(False, False), (True, True)]
+    assert len(cases) - len(published) == len(VECTORS.FLAG_REFUSED) > 0
+    # Off, the body is the golden body from before the member: byte for byte.
+    assert published[0]["body"].encode("ascii") == VECTORS.OUTPUT_BODY.read_bytes()
+    for case in cases:
+        if not case["accept"]:
+            with pytest.raises(ValidationError):
+                parse_edge_policy(case["body"])
+            continue
+        parsed = parse_edge_policy(case["body"])
+        assert (parsed.fastpath_strict_streams is True) is case["strict_streams"], case["name"]
+        assert ("fastpath_strict_streams" in case["body"]) is case["strict_streams"], case["name"]
+        assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+
+
+def test_strict_streams_is_off_by_default_and_in_every_deploy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A node that does not know the member refuses the whole policy, so no
+    deploy may carry it before every node reads it."""
+    monkeypatch.delenv("TR_FASTPATH_STRICT_STREAMS", raising=False)
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is False  # type: ignore[call-arg]
+    monkeypatch.setenv("TR_FASTPATH_STRICT_STREAMS", "true")
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is True  # type: ignore[call-arg]
+    assert "TR_FASTPATH_STRICT_STREAMS" not in (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
 
 
 # ------------------------------------------------- the settle marks' two members --
@@ -2993,6 +3037,19 @@ def test_hosted_decide_policy_dormancy_and_current_vectors():
     for decide in (False, True):
         cfg = VECTORS.fixture_settings(fastpath_edge_hosted_decide="off", async_settle_decide_route=decide)
         assert canonical_edge_policy_bytes(VECTORS.policy(cfg)) == VECTORS.OUTPUT_BODY.read_bytes()
+
+
+def test_the_image_input_member_is_what_the_setting_says_and_true_only():
+    text = VECTORS.OUTPUT_IMAGE_INPUT.read_text()
+    assert text == VECTORS.render_image_input()
+    for case in json.loads(text)["cases"]:
+        if case["accept"]:
+            read = parse_edge_policy(case["body"].encode())
+            assert (read.async_settle.image_input is True) is case["image_input"], case["name"]
+            assert canonical_edge_policy_bytes(read).decode() == case["body"]
+        else:
+            with pytest.raises(ValueError, match="image_input"):
+                parse_edge_policy(case["body"].encode())
 
 
 def test_hosted_decide_setting_default_and_environment(monkeypatch):
@@ -3544,6 +3601,57 @@ def test_edge_policy_docstring_optional_field_count_matches_schema() -> None:
     from trusted_router.edge_policy import EdgePolicyV1
 
     optional_count = sum(1 for field in EdgePolicyV1.model_fields.values() if not field.is_required())
-    assert optional_count == 14
+    assert optional_count == 17
     doc = edge_policy_module.__doc__ or ""
-    assert "Fourteen top-level fields are optional:" in doc
+    assert "Seventeen top-level fields are optional:" in doc
+
+
+def test_the_not_streaming_member_vectors(key: tuple[Path, str, str]) -> None:
+    """Both readers accept or refuse every vector in edge_policy_not_streaming_v1.json,
+    and publisher output respects read_only and ticket authority."""
+    from trusted_router.services.fastpath_shares import freezes_not_streaming_of
+
+    assert VECTORS.OUTPUT_NOT_STREAMING.read_text() == VECTORS.render_not_streaming()
+    vectors = json.loads(VECTORS.OUTPUT_NOT_STREAMING.read_text())
+    asked = vectors["asked"]
+    accepted = refused = 0
+    for case in vectors["cases"]:
+        if case["accept"]:
+            parsed = parse_edge_policy(case["body"])
+            assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+            percent = parsed.fastpath_not_streaming_percent or 0
+            assert [w for w in asked if freezes_not_streaming_of(w, percent=percent)] == case["freezes"], case["name"]
+            assert bool(parsed.fastpath_edge_settle_not_streaming) is case["answers_not_streaming"], case["name"]
+            accepted += 1
+        else:
+            with pytest.raises(ValidationError):
+                parse_edge_policy(case["body"])
+            refused += 1
+    assert accepted == 11 and refused == 21
+    # Publisher omits fastpath_edge_settle_not_streaming under read_only and missing runtime.
+    s1, _ = VECTORS.ticket_key_pair(1, "ticket-key-a")
+    rt1 = VECTORS.ticket_runtime(signer=s1)
+    base_cfg = _settings(
+        key,
+        async_settle_enabled=True,
+        async_settle_protection=True,
+        fastpath_full_record=True,
+        fastpath_marked_settles=True,
+        fastpath_settle_followups=True,
+        fastpath_settle_mark_percent=100,
+        fastpath_not_streaming_percent=25,
+        fastpath_edge_settles=True,
+        fastpath_edge_settle_percent=100,
+        fastpath_edge_settle_not_streaming=True,
+    )
+    pub_on = json.loads(_publisher(base_cfg, Clock(T0), runtime=lambda: rt1).current().body)
+    assert pub_on["fastpath_not_streaming_percent"] == 25
+    assert pub_on["fastpath_edge_settle_not_streaming"] is True
+    pub_ro = json.loads(_publisher(base_cfg.model_copy(update={"read_only": True}), Clock(T0), runtime=lambda: rt1).current().body)
+    assert pub_ro["fastpath_not_streaming_percent"] == 25
+    assert "fastpath_edge_settle_not_streaming" not in pub_ro
+    assert "answer_percent" not in pub_ro["fastpath_edge_settles"]
+    pub_no_rt = json.loads(_publisher(base_cfg, Clock(T0), runtime=lambda: None).current().body)
+    assert pub_no_rt["fastpath_not_streaming_percent"] == 25
+    assert "fastpath_edge_settle_not_streaming" not in pub_no_rt
+    assert "fastpath_edge_settles" not in pub_no_rt

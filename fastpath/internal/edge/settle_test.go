@@ -1208,8 +1208,15 @@ func withSealedEnvelope(t *testing.T, c settleVectorCase, leaseAuthID string) (s
 
 // mintSettleRequest creates a fresh signed async-v1 settle request, row, and
 // rules for an arbitrary authorizationID and workspaceID (used for testing
-// marks.HeldBack).
+// marks.HeldBack). The request streams.
 func mintSettleRequest(t *testing.T, pub ed25519.PublicKey, priv ed25519.PrivateKey, authID, workspaceID string, now int64) settleVectorCase {
+	t.Helper()
+	return mintSettle(t, pub, priv, authID, workspaceID, now, true)
+}
+
+// mintSettle is mintSettleRequest for a request that streams or does not. The
+// row of one that does not has the reason that its prices are frozen under.
+func mintSettle(t *testing.T, pub ed25519.PublicKey, priv ed25519.PrivateKey, authID, workspaceID string, now int64, streamed bool) settleVectorCase {
 	t.Helper()
 	base := settleVectorNamed(t, "chat_stream_minimal")
 	kid := "test-mint-kid"
@@ -1267,7 +1274,7 @@ func mintSettleRequest(t *testing.T, pub ed25519.PublicKey, priv ed25519.Private
 		SettleOrigin:     "typed",
 		SnapshotHash:     snapHash,
 		SnapshotVersion:  1,
-		Streamed:         true,
+		Streamed:         streamed,
 		WorkspaceID:      workspaceID,
 	}
 	hdr := `{"alg":"EdDSA","kid":"` + kid + `","typ":"tr-async-settle-v1"}`
@@ -1288,14 +1295,14 @@ func mintSettleRequest(t *testing.T, pub ed25519.PublicKey, priv ed25519.Private
 			"fusion": false, "image_cost": false, "liberty": false, "native_batch": false,
 			"partner": false, "polyphemus": false, "private_tier_basis": false, "receipt_fee": 0,
 			"request_fee": 0, "route_type": "chat.completions", "search_cost": false, "service_tier": nil,
-			"streamed": true, "tool_cost": false, "typed": true, "usage_type": "Credits",
+			"streamed": streamed, "tool_cost": false, "typed": true, "usage_type": "Credits",
 			"user_model": false, "video_cost": false,
 		},
 		"terminal": map[string]any{
 			"authorization_id": authID, "billing_authority": "local", "charge_micro": 200, "epoch": 1,
 			"generation_id": genID, "invocation_nonce": nonce, "journal_region": "us-central1",
 			"key_id": "key-vec-1", "route_type": "chat.completions", "selected_endpoint": endpoint,
-			"snapshot_hash": snapHash, "snapshot_version": 1, "streamed": true, "terminal_kind": "settle",
+			"snapshot_hash": snapHash, "snapshot_version": 1, "streamed": streamed, "terminal_kind": "settle",
 			"usage": map[string]any{
 				"cache_creation_tokens": 0, "cache_read_tokens": 0, "output_tokens": 50,
 				"reasoning_tokens": 0, "total_prompt_tokens": 100, "uncached_input_tokens": 100,
@@ -1311,6 +1318,13 @@ func mintSettleRequest(t *testing.T, pub ed25519.PublicKey, priv ed25519.Private
 	rowPayload := *base.Row.Payload
 	rowPayload = strings.ReplaceAll(rowPayload, base.Row.AuthorizationID, authID)
 	rowPayload = strings.ReplaceAll(rowPayload, base.Row.WorkspaceID, workspaceID)
+	if !streamed {
+		ok := `"stage_d_reason":"` + gwauth.StageDOK + `"`
+		if strings.Count(rowPayload, ok) != 1 {
+			t.Fatalf("the base row has no %s", ok)
+		}
+		rowPayload = strings.Replace(rowPayload, ok, `"stage_d_reason":"`+gwauth.StageDLeasedNotStreaming+`"`, 1)
+	}
 	// Ensure canonical JSON order for open marked row check.
 	tree, err := pyjson.Decode([]byte(rowPayload))
 	if err != nil {
@@ -1612,7 +1626,8 @@ func TestSettleVectors(t *testing.T) {
 						t.Fatalf("compare ended: %+v, want %q", ended, wantCompareEnd)
 					}
 
-					// Answering mode hands the settle on to Python with passed.<reason> and asks nobody.
+					// Answering mode hands a stream's settle on to Python with passed.<reason> and asks
+					// nobody. One that does not stream is compared there too.
 					hAns := newSettleHarness(t, c, nil, func(p *routingsnapshot.EdgePolicy) {
 						ws := []string{c.Settle.WorkspaceID}
 						p.FastpathEdgeSettles.AnswerWorkspaces = &ws
@@ -1631,7 +1646,10 @@ func TestSettleVectors(t *testing.T) {
 						t.Fatalf("answer go-pass called front door: settles=%d dispositions=%d", sCount, dCount)
 					}
 					endedAns := hAns.assertPairs(t)
-					wantPassEnd := "passed." + c.Expect.GoPassReason
+					wantPassEnd := wantCompareEnd
+					if c.Settle.Streamed {
+						wantPassEnd = "passed." + c.Expect.GoPassReason
+					}
 					if len(endedAns) != 1 || endedAns[0]["end"] != wantPassEnd ||
 						endedAns[0]["authorization_id"] != c.Settle.AuthorizationID {
 						t.Fatalf("answer ended: %+v, want %q", endedAns, wantPassEnd)
@@ -1696,14 +1714,18 @@ func TestSettleVectors(t *testing.T) {
 							Digest: sum[:],
 						}, ""
 					}
-					if handoff, listed := answerModePythonHandoffs[c.Name]; listed {
+					handoff, listed := answerModePythonHandoffs[c.Name]
+					if listed {
 						if handoff.kind != "held_back" {
 							t.Fatalf("case %q listed for answering-mode handoff kind %q without matching path", c.Name, handoff.kind)
 						}
 						seenHandoffs[c.Name] = true
-						if !marks.HeldBack(c.Settle.AuthorizationID, marks.StepAnswers) {
-							t.Fatalf("case %q listed as held_back (%s), but marks.HeldBack is false", c.Name, handoff.why)
+						if !c.Settle.Streamed || !marks.HeldBack(c.Settle.AuthorizationID, marks.StepAnswers) {
+							t.Fatalf("case %q listed as held_back (%s), but the edge holds none such back", c.Name, handoff.why)
 						}
+					}
+					// The edge answers streams alone, so one that does not stream goes the same way.
+					if listed || !c.Settle.Streamed {
 						respAns, bodyAns := hAns.post(t, c.Body, asyncCallerHeaders)
 						hAns.waitInflight()
 						if respAns.StatusCode != http.StatusOK || string(bodyAns) != c.Expect.Ask.Won {
@@ -1732,8 +1754,11 @@ func TestSettleVectors(t *testing.T) {
 							ansLines[0].ByName["wires"]["async_v1"] != 1 {
 							t.Fatalf("answer held-back counts: %+v", ansLines)
 						}
-						totals := hAns.linesWith(settlesTotalPrefix)
-						if len(totals) != 1 || logFields(totals[0])["held_back"] != `{"same":1}` {
+						totals, wantHeldBack := hAns.linesWith(settlesTotalPrefix), "{}"
+						if listed {
+							wantHeldBack = `{"same":1}`
+						}
+						if len(totals) != 1 || logFields(totals[0])["held_back"] != wantHeldBack {
 							t.Fatalf("answer held-back totals: %v", totals)
 						}
 						return
@@ -3997,6 +4022,49 @@ func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
 		})
 	})
 
+	t.Run("caller leaves while the row is read ends unanswered", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, answerAll, nil)
+			reading := make(chan struct{})
+			read := make(chan error, 1)
+			h.rows.hook = func(ctx context.Context, _ string) (store.SettleRow, bool, error) {
+				close(reading)
+				<-ctx.Done()
+				read <- ctx.Err()
+				return store.SettleRow{}, false, ctx.Err()
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, h.server.URL+settlePath, strings.NewReader(base.Body))
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				resp, _ := h.client.Do(req)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			<-reading
+			cancel()
+			// Canceled, and not the read's own deadline.
+			if err := <-read; !errors.Is(err, context.Canceled) {
+				t.Fatalf("the read's context: %v", err)
+			}
+			<-done
+			h.waitInflight()
+			if settles, _ := h.admitter.counts(); settles != 0 {
+				t.Fatalf("the owner was asked %d times", settles)
+			}
+			ended := h.assertPairs(t)
+			if len(ended) != 1 || ended[0]["end"] != "unanswered" ||
+				ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+				t.Fatalf("ended=%+v", ended)
+			}
+		})
+	})
+
 	t.Run("non-answering workspace is still compared when another workspace answers", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			otherOnly := func(p *routingsnapshot.EdgePolicy) {
@@ -4928,14 +4996,16 @@ func TestSettleChecksTicketExpiryAfterBodyArrives(t *testing.T) {
 // TestSettleTotalsHeldBackCountsAnsweringCohortOnly: held_back on the totals
 // line counts only the ends of settles whose workspace is in the answering
 // cohort and whose authorization id is held back by StepAnswers, is taken
-// under the same lock as totals and at_ms, and is {} when there is none.
+// under the same lock as totals and at_ms, and is {} when there is none. One
+// that does not stream is Python's and compared whatever its id: the edge
+// answers none, so it holds none back.
 func TestSettleTotalsHeldBackCountsAnsweringCohortOnly(t *testing.T) {
 	var heldIDs []string
 	var normalID string
-	for i := 0; len(heldIDs) < 3 || normalID == ""; i++ {
+	for i := 0; len(heldIDs) < 4 || normalID == ""; i++ {
 		id := fmt.Sprintf("gwa-hb-test-%d", i)
 		if marks.HeldBack(id, marks.StepAnswers) {
-			if len(heldIDs) < 3 {
+			if len(heldIDs) < 4 {
 				heldIDs = append(heldIDs, id)
 			}
 		} else if normalID == "" {
@@ -4953,6 +5023,11 @@ func TestSettleTotalsHeldBackCountsAnsweringCohortOnly(t *testing.T) {
 	aHeldLost := mintSettleRequest(t, pub, priv, heldIDs[1], wsA, now)
 	bHeldSame := mintSettleRequest(t, pub, priv, heldIDs[2], wsB, now)
 	bNormal := mintSettleRequest(t, pub, priv, "gwa-b-normal", wsB, now)
+	aNormalWhole := mintSettle(t, pub, priv, "gwa-a-whole", wsA, now, false)
+	aHeldWhole := mintSettle(t, pub, priv, heldIDs[3], wsA, now, false)
+	if marks.HeldBack(aNormalWhole.Settle.AuthorizationID, marks.StepAnswers) {
+		t.Fatal("gwa-a-whole unexpectedly held back")
+	}
 	if marks.HeldBack(bNormal.Settle.AuthorizationID, marks.StepAnswers) {
 		t.Fatal("gwa-b-normal unexpectedly held back")
 	}
@@ -4963,7 +5038,7 @@ func TestSettleTotalsHeldBackCountsAnsweringCohortOnly(t *testing.T) {
 			p.FastpathEdgeSettles.AnswerWorkspaces = &ws
 		}
 		h := newSettleHarness(t, aNormal, nil, answerA, nil)
-		allCases := []settleVectorCase{aNormal, aHeldSame, aHeldLost, bHeldSame, bNormal}
+		allCases := []settleVectorCase{aNormal, aHeldSame, aHeldLost, bHeldSame, bNormal, aNormalWhole, aHeldWhole}
 		digests := map[string][]byte{}
 		wons := map[string]string{}
 		for _, c := range allCases {
@@ -4973,10 +5048,10 @@ func TestSettleTotalsHeldBackCountsAnsweringCohortOnly(t *testing.T) {
 			wons[c.Settle.AuthorizationID] = c.Expect.Ask.Won
 		}
 
-		// Before any settle, held_back is {}.
+		// Before any settle, held_back is {} and not_streaming is absent.
 		h.edge.settles.flush(false)
 		first := logFields(h.linesWith(settlesTotalPrefix)[0])
-		if first["totals"] != "{}" || first["held_back"] != "{}" {
+		if first["totals"] != "{}" || first["held_back"] != "{}" || first["not_streaming"] != "" {
 			t.Fatalf("empty flush: %v", first)
 		}
 
@@ -5017,6 +5092,14 @@ func TestSettleTotalsHeldBackCountsAnsweringCohortOnly(t *testing.T) {
 			_, _ = w.Write([]byte(wons[bNormal.Settle.AuthorizationID]))
 		})
 		h.post(t, bNormal.Body, nil)
+		// 6. Workspace A's two that do not stream: compared, same, NOT in held_back.
+		for _, c := range []settleVectorCase{aNormalWhole, aHeldWhole} {
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(wons[c.Settle.AuthorizationID]))
+			})
+			h.post(t, c.Body, nil)
+		}
 
 		h.waitInflight()
 		h.assertPairs(t)
@@ -5037,7 +5120,7 @@ func TestSettleTotalsHeldBackCountsAnsweringCohortOnly(t *testing.T) {
 		lastLine := lines[len(lines)-1]
 		wantLine := settlesTotalPrefix + "process=" + h.edge.settles.process + " last=1 at_ms=" +
 			strconv.FormatInt(now*1000, 10) +
-			` totals={"answered":1,"arrived":5,"lost":1,"same":3} held_back={"lost":1,"same":1}`
+			` totals={"answered":1,"arrived":7,"lost":1,"same":5} held_back={"lost":1,"same":1} not_streaming={"same":2}`
 		if !lockHeld || lastLine != wantLine {
 			t.Fatalf("lockHeld=%v\ngot:  %s\nwant: %s", lockHeld, lastLine, wantLine)
 		}
@@ -6284,6 +6367,204 @@ func TestSettleTryPostReturnsErrorThroughChannel(t *testing.T) {
 			res := <-done
 			if res.err == nil {
 				t.Fatal("expected read error from truncated response, got nil")
+			}
+		})
+	})
+}
+
+// TestSettleNotStreamingAnsweringAndTotals verifies Decision 6 of step 17:
+//   - Streams and unmarked non-streaming settles keep not_streaming omitted from
+//     the totals line (byte-for-byte identical to today).
+//   - Without fastpath_edge_settle_not_streaming, marked non-streaming settles
+//     pass to Python, compare (same), stay out of held_back, and are counted in
+//     both totals and not_streaming.
+//   - With fastpath_edge_settle_not_streaming and answer_percent 100, marked
+//     non-streaming settles are answered by the edge (counted in totals and
+//     not_streaming), except step 11's hundredth which compares and is counted
+//     in totals, held_back and not_streaming.
+func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
+	var heldID, normalID, unmarkedID, streamID string
+	for i := 0; heldID == "" || normalID == "" || unmarkedID == "" || streamID == ""; i++ {
+		id := fmt.Sprintf("gwa-ns-settle-%d", i)
+		if marks.HeldBack(id, marks.StepAnswers) {
+			if heldID == "" {
+				heldID = id
+			}
+		} else {
+			switch {
+			case normalID == "":
+				normalID = id
+			case unmarkedID == "":
+				unmarkedID = id
+			case streamID == "":
+				streamID = id
+			}
+		}
+	}
+	now := int64(1791979200)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := "ws-vec-1"
+	nsNormal := mintSettle(t, pub, priv, normalID, ws, now, false)
+	nsHeld := mintSettle(t, pub, priv, heldID, ws, now, false)
+	nsUnmarked := mintSettle(t, pub, priv, unmarkedID, ws, now, false)
+	nsUnmarked.Row.LeaseMark = nil
+	if nsUnmarked.Row.Payload != nil {
+		cleaned := strings.ReplaceAll(*nsUnmarked.Row.Payload, `"lease_mark":"settle",`, "")
+		nsUnmarked.Row.Payload = &cleaned
+	}
+	streamNormal := mintSettle(t, pub, priv, streamID, ws, now, true)
+
+	t.Run("unmarked_and_streams_omit_not_streaming", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			answerAll := func(p *routingsnapshot.EdgePolicy) {
+				pct := int64(100)
+				p.FastpathEdgeSettles.AnswerPercent = &pct
+			}
+			h := newSettleHarness(t, streamNormal, nil, answerAll, nil)
+			h.rows.by[nsUnmarked.Row.AuthorizationID] = nsUnmarked.Row.toSettleRow(t)
+			streamDigest, _ := hex.DecodeString(streamNormal.Expect.Ask.FullSHA256)
+			h.admitter.settleFn = func(_ context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+				return frontdoor.TerminalAnswer{
+					Status: frontdoor.Won, Kind: record.Settle, Charge: s.Charge, Digest: streamDigest,
+				}, ""
+			}
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"accepted"}`))
+			})
+			h.post(t, streamNormal.Body, nil)
+			h.post(t, nsUnmarked.Body, nil)
+			h.waitInflight()
+			h.edge.WaitSettles(context.Background())
+
+			lines := h.linesWith(settlesTotalPrefix)
+			lastLine := lines[len(lines)-1]
+			wantLine := settlesTotalPrefix + "process=" + h.edge.settles.process + " last=1 at_ms=" +
+				strconv.FormatInt(now*1000, 10) +
+				` totals={"answered":1,"arrived":2,"passed.not_marked":1} held_back={}`
+			if lastLine != wantLine {
+				t.Fatalf("got:  %s\nwant: %s", lastLine, wantLine)
+			}
+		})
+	})
+
+	t.Run("flag_off_compares_marked_not_streaming", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			answerAllFlagOff := func(p *routingsnapshot.EdgePolicy) {
+				pct := int64(100)
+				p.FastpathEdgeSettles.AnswerPercent = &pct
+			}
+			h := newSettleHarness(t, nsNormal, nil, answerAllFlagOff, nil)
+			h.rows.by[nsHeld.Row.AuthorizationID] = nsHeld.Row.toSettleRow(t)
+			digests := map[string][]byte{}
+			wons := map[string]string{}
+			for _, c := range []settleVectorCase{nsNormal, nsHeld} {
+				d, _ := hex.DecodeString(c.Expect.Ask.FullSHA256)
+				digests[c.Expect.Ask.Row.Admission] = d
+				wons[c.Settle.AuthorizationID] = c.Expect.Ask.Won
+			}
+			h.admitter.dispFn = func(_ context.Context, d frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+				return frontdoor.DispositionAnswer{
+					Status: frontdoor.Settled, Outcome: "settled", Cost: 200, CostKnown: true, Digest: digests[d.Row.Admission],
+				}
+			}
+			for _, c := range []settleVectorCase{nsNormal, nsHeld} {
+				h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(wons[c.Settle.AuthorizationID]))
+				})
+				h.post(t, c.Body, nil)
+			}
+			h.waitInflight()
+			if sCalls, _ := h.admitter.counts(); sCalls != 0 {
+				t.Fatalf("flag off called SettleByOwner %d times, want 0", sCalls)
+			}
+			if len(h.pyRequests()) != 2 {
+				t.Fatalf("flag off forwarded %d requests to python, want 2", len(h.pyRequests()))
+			}
+			h.edge.WaitSettles(context.Background())
+
+			lines := h.linesWith(settlesTotalPrefix)
+			lastLine := lines[len(lines)-1]
+			wantLine := settlesTotalPrefix + "process=" + h.edge.settles.process + " last=1 at_ms=" +
+				strconv.FormatInt(now*1000, 10) +
+				` totals={"arrived":2,"same":2} held_back={} not_streaming={"same":2}`
+			if lastLine != wantLine {
+				t.Fatalf("got:  %s\nwant: %s", lastLine, wantLine)
+			}
+		})
+	})
+
+	t.Run("flag_on_answers_marked_and_holds_back_step11_hundredth", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			answerNotStreaming := func(p *routingsnapshot.EdgePolicy) {
+				pct := int64(100)
+				on := true
+				p.FastpathEdgeSettles.AnswerPercent = &pct
+				p.FastpathEdgeSettleNotStreaming = &on
+			}
+			h := newSettleHarness(t, nsNormal, nil, answerNotStreaming, nil)
+			h.rows.by[nsHeld.Row.AuthorizationID] = nsHeld.Row.toSettleRow(t)
+			h.rows.by[nsUnmarked.Row.AuthorizationID] = nsUnmarked.Row.toSettleRow(t)
+			normalDigest, _ := hex.DecodeString(nsNormal.Expect.Ask.FullSHA256)
+			heldDigest, _ := hex.DecodeString(nsHeld.Expect.Ask.FullSHA256)
+			h.admitter.settleFn = func(_ context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+				return frontdoor.TerminalAnswer{
+					Status: frontdoor.Won, Kind: record.Settle, Charge: s.Charge, Digest: normalDigest,
+				}, ""
+			}
+			h.admitter.dispFn = func(_ context.Context, _ frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+				return frontdoor.DispositionAnswer{
+					Status: frontdoor.Settled, Outcome: "settled", Cost: 200, CostKnown: true, Digest: heldDigest,
+				}
+			}
+
+			// 1. Marked non-streaming, normal id: answered by edge.
+			resp, body := h.post(t, nsNormal.Body, nil)
+			if resp.StatusCode != http.StatusOK || string(body) != nsNormal.Expect.Ask.Won {
+				t.Fatalf("answered response: %d %q", resp.StatusCode, body)
+			}
+			if len(h.pyRequests()) != 0 {
+				t.Fatalf("answered non-streaming reached python: %d", len(h.pyRequests()))
+			}
+			if sCalls, _ := h.admitter.counts(); sCalls != 1 {
+				t.Fatalf("SettleByOwner calls = %d, want 1", sCalls)
+			}
+
+			// 2. Marked non-streaming, step 11 held-back id: passed to Python and compared.
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(nsHeld.Expect.Ask.Won))
+			})
+			resp, body = h.post(t, nsHeld.Body, nil)
+			if resp.StatusCode != http.StatusOK || string(body) != nsHeld.Expect.Ask.Won {
+				t.Fatalf("held-back response: %d %q", resp.StatusCode, body)
+			}
+
+			// 3. Unmarked non-streaming, normal id: passed to Python (passed.not_marked),
+			// NOT counted in not_streaming.
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"accepted"}`))
+			})
+			h.post(t, nsUnmarked.Body, nil)
+
+			h.waitInflight()
+			if len(h.pyRequests()) != 2 {
+				t.Fatalf("python forwarded count = %d, want 2 (held-back and unmarked)", len(h.pyRequests()))
+			}
+			h.edge.WaitSettles(context.Background())
+
+			lines := h.linesWith(settlesTotalPrefix)
+			lastLine := lines[len(lines)-1]
+			wantLine := settlesTotalPrefix + "process=" + h.edge.settles.process + " last=1 at_ms=" +
+				strconv.FormatInt(now*1000, 10) +
+				` totals={"answered":1,"arrived":3,"passed.not_marked":1,"same":1} held_back={"same":1} not_streaming={"answered":1,"same":1}`
+			if lastLine != wantLine {
+				t.Fatalf("got:  %s\nwant: %s", lastLine, wantLine)
 			}
 		})
 	})

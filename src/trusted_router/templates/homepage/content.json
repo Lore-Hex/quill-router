@@ -502,7 +502,7 @@
       "Any model or routing alias per request",
       "Privacy minimums fail closed"
     ],
-    "headline_html": "Move over with one <code>base_url</code> change.",
+    "headline_html": "Just change your <code>base_url</code> to move over.",
     "lede": "Keep your existing OpenAI-shaped calls. Add privacy and routing constraints only when you need them.",
     "base_url": "https://api.trustedrouter.com/v1",
     "api_key_env": "TRUSTEDROUTER_API_KEY",

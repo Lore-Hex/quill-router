@@ -145,19 +145,19 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 17,
+    "model_count": 21,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 34,
+    "route_count": 42,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
   "cloudflare-workers-ai": {
     "card_version": 2,
-    "model_count": 22,
+    "model_count": 23,
     "name": "Cloudflare Workers AI",
     "privacy": "Zero retention",
-    "route_count": 22,
+    "route_count": 23,
     "route_mode": "Prepaid",
     "slug": "cloudflare-workers-ai"
   },
@@ -226,19 +226,19 @@
   },
   "decisionmodelsio": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Decision Models (Global)",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "decisionmodelsio"
   },
   "decisionmodelsio-eu": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 6,
     "name": "Decision Models (EU)",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "decisionmodelsio-eu"
   },
@@ -316,10 +316,10 @@
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 56,
+    "model_count": 57,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 109,
+    "route_count": 111,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
@@ -523,10 +523,10 @@
   },
   "liquid": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Liquid AI",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "liquid"
   },
@@ -802,10 +802,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 5,
+    "route_count": 7,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
@@ -820,10 +820,10 @@
   },
   "primalabs": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 9,
     "name": "PrimaLabs",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "primalabs"
   },
@@ -874,10 +874,10 @@
   },
   "river": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 9,
     "name": "River AI",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "river"
   },
@@ -928,10 +928,10 @@
   },
   "scaledown": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 1,
     "name": "ScaleDown",
     "privacy": "Zero retention",
-    "route_count": 3,
+    "route_count": 1,
     "route_mode": "Prepaid",
     "slug": "scaledown"
   },
@@ -1009,10 +1009,10 @@
   },
   "tencent": {
     "card_version": 2,
-    "model_count": 15,
+    "model_count": 21,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 29,
+    "route_count": 35,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },

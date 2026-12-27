@@ -343,6 +343,24 @@ def test_bad_nvidia_hour_holds_live_routes_through_both_mass_prune_guards(
     assert guarded is after_rows
 
 
+def test_nvidia_routes_leave_sale_together_only_at_the_third_bad_refresh(monkeypatch, tmp_path) -> None:
+    from scripts.pricing import refresh
+
+    rows = [{"id": f"vendor/model-{index}", "object": "model"} for index in range(12)]
+    _install_catalog(monkeypatch, rows)
+    manifest = tmp_path / "nvidia-nim.json"
+    _write_manifest(manifest, [{"id": row["id"], "upstream_id": row["id"], "model_type": "chat"} for row in rows])
+    monkeypatch.setenv("NVIDIA_NIM_API_KEY", "nim-test-key")
+    monkeypatch.setattr(nvidia_nim, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(nvidia_nim, "probe_openai_chat", lambda **_kwargs: False)
+
+    on_sale = []
+    for _refresh in range(3):
+        assert refresh._write_provider_manifests({"nvidia_nim": nvidia_nim.fetch()})[1] == []
+        on_sale.append(sum(row.get("routable") is not False for row in json.loads(manifest.read_text())["models"]))
+    assert on_sale == [12, 12, 0]
+
+
 def test_nvidia_mass_prune_evidence_covers_only_routes_that_failed_this_run(
     monkeypatch, tmp_path
 ) -> None:

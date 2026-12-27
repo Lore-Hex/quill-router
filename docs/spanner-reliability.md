@@ -719,7 +719,14 @@ with `budget_strict`, and could not get the key's per-process admission slot
   retry with backoff").
 
 The slot is held for the strict authorize's transaction, so anything that
-slows that transaction makes the key's other authorizes wait longer. Before
+slows that transaction makes the key's other authorizes wait longer. Across
+instances the key's one `tr_key_limit` row does the same: every authorize and
+settle of the key writes it, one after another. On 2026-12-26 a single busy
+key made them wait past their time limits, which also paged "authorize 503 not
+lease headroom" (the 5 s limit ran out in the queue), "settle unavailable
+surge", and two hours later "TR Holds: released at expiry" (holds whose commit
+was made but not answered in time). `SPANNER_SYS.LOCK_STATS_TOP_10MINUTE`
+names the row. Since then the authorize writes that row as its last call. Before
 2026-11-17 each of these 503s paged as an unmarked authorize 503 (one false
 page that day: two overlapping authorizes on one strict key, the second
 answered after its one-second wait).
