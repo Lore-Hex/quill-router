@@ -52,6 +52,18 @@ def test_featherless_models_it_does_not_run_stay_out_of_the_catalog(model: str) 
 
 
 @pytest.mark.live_catalog
+def test_fireworks_listed_but_missing_glm_53_spot_stays_out_of_the_catalog() -> None:
+    model = "z-ai/glm-5.3-spot"
+    assert not [key for key in MODEL_ENDPOINTS if key.startswith(f"{model}@fireworks/")]
+    assert provider_route_reviewed_hold("fireworks", model)
+    assert model not in rotation_candidates().get("fireworks", [])
+    # Only the half-price tier: Fireworks's ordinary GLM 5.3 stays on sale.
+    assert not provider_route_reviewed_hold("fireworks", "z-ai/glm-5.3")
+    ordinary = "z-ai/glm-5.3@fireworks/prepaid"
+    assert ordinary in MODEL_ENDPOINTS or committed_route_taken_down(ordinary)
+
+
+@pytest.mark.live_catalog
 def test_nebius_listed_but_missing_minimax_stays_out_of_the_catalog() -> None:
     for usage in ("prepaid", "byok"):
         assert f"{MINIMAX_M31_FLASH}@nebius/{usage}" not in MODEL_ENDPOINTS
