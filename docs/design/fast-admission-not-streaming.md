@@ -1,6 +1,9 @@
 # Fast admission step 17: requests that do not stream, and requests with an image
 
-Status: design, 2026-12-25. Nothing of it is built. It comes before step 15
+Status, 2026-12-26: the code is written and off, with its readers, and nothing of
+it is turned on. How it is turned on, and back, is in
+`docs/runbooks/fastpath-deploy.md`, "Requests that do not stream". It comes before
+step 15
 (`fast-admission-messages.md`); steps are numbers that the code has, so this one
 takes the next free number and not a place in the row.
 
@@ -124,7 +127,8 @@ each in production before the next, and none before step 11 answers for all:
 
 1. a tenth, a half, all of the percent, the edge comparing every settle that has a
    ticket;
-2. images get tickets. Not before 1 is at all: a settle with a ticket that is not
+2. images get tickets, and the edge answers a marked stream's with one from then on,
+   since step 11 does. Not before 1 is at all: a settle with a ticket that is not
    marked costs Python more commits than one on the older wire, and a marked one
    costs none either way;
 3. the edge answers.
@@ -143,10 +147,15 @@ edge's totals.
   authorization's, and Python counts it as `step=17`.
 - The edge adds to its line of totals `not_streaming={...}`, the ends of those
   settles, which stay in `totals` too, as `held_back` is written.
-- `close_off.py held-back` and `comparison_day.py --of settle --size` take
-  `--not-streaming`, and then hold these counts to the same numbers: 1,000 compared,
-  ten of the hundredth, nothing that differs. What differs anywhere in the totals
-  stops a size as today.
+- `close_off.py held-back` takes `--not-streaming`, and then reads step 17's
+  hundredth, of which ten have to have been compared.
+- `comparison_day.py --of settle --size` takes `--not-streaming`, with a word for
+  what the edge does with these settles. `compared` is for the sizes of the percent,
+  while it leaves them to Python: a thousand of them were compared. `answered` is for
+  the one after the edge's own setting: a thousand of them were answered, and ten
+  compared. What differs anywhere in the totals stops a size as today, streams too. So
+  does an answer to one of these in the first, and a comparison beside the hundredth in
+  the second.
 
 The alerts need nothing new: a difference, a quarantined settle and a hold that is
 overdue page whichever kind of request it was.

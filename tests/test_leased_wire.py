@@ -990,7 +990,7 @@ def test_authorize_response_without_request_skips_leased_wire_count(door: Any) -
 
 def test_step_17_held_back_settle_logs_step_17_and_is_not_counted_as_step_8() -> None:
     """A settle of step 17's hundredth logs under step=17 admitted=... on
-    HELD_BACK, never under step=8, and close_off's step=8 pattern refuses it."""
+    HELD_BACK, never under step=8, and close_off reads it as step 17's alone."""
     from scripts.fastpath import close_off
     from trusted_router.stage_d import NOT_STREAMING_SNAPSHOT_REASON
 
@@ -1006,7 +1006,9 @@ def test_step_17_held_back_settle_logs_step_17_and_is_not_counted_as_step_8() ->
     leased_wire.settled(row, wire=leased_wire.WIRE_ASYNC, settings=cfg, arrived_at=_after(1))
     expected_name = "step=17 admitted=2026-12-12T10"
     assert shape_counts.HELD_BACK.totals() == {expected_name: 1}
-    assert close_off.HELD_BACK_NAME.fullmatch(expected_name) is None
+    name = close_off.HELD_BACK_NAME.fullmatch(expected_name)
+    assert name and name[1] == leased_wire.HELD_BACK_NOT_STREAMING_STEP == close_off.HELD_BACK_NOT_STREAMING_STEP
+    assert leased_wire.HELD_BACK_STEP == close_off.HELD_BACK_STEP
 
     # Closed, marked, non-held-back, or step-17-off settles are not added.
     leased_wire.settled(row, wire=leased_wire.WIRE_ASYNC, settings=cfg, arrived_at=_after(1), closed=True)

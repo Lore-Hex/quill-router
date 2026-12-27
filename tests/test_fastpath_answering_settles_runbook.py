@@ -73,8 +73,8 @@ def _value(words: list[str], flag: str) -> str:
 
 
 def _commands_of(section: str) -> list[list[str]]:
-    """A section's python3 and gcloud commands. A shell runs each of its blocks
-    as an operator's does, under no option that the block does not set, with
+    """A section's python3, gcloud and git commands. A shell runs each of its
+    blocks as an operator's does, under no option that the block does not set, with
     stand-ins that tell what they were given, and has no other program: a line
     that lost its end is an error there. A block in which any one of its commands
     fails, fails. The stand-ins answer nothing, so the look at the routers, which
@@ -86,8 +86,10 @@ def _commands_of(section: str) -> list[list[str]]:
 
         def run(fails: str, block: str = block) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
             stand_ins = """exec 3>&1 >/dev/null
-                python3() { local IFS=' '; printf '%s\\0' "$(($# + 1))" "$FUNCNAME" "$@" >&3; [[ "$FUNCNAME $*" != "$FAILS" ]] || return 3; }
-                gcloud() { local IFS=' '; printf '%s\\0' "$(($# + 1))" "$FUNCNAME" "$@" >&3; [[ "$FUNCNAME $*" != "$FAILS" ]] || return 3; }
+                tell() { local IFS=' '; printf '%s\\0' "$#" "$@" >&3; [[ "$*" != "$FAILS" ]] || return 3; }
+                python3() { tell python3 "$@"; }
+                gcloud() { tell gcloud "$@"; }
+                git() { tell git "$@"; }
                 """
             done = subprocess.run(  # noqa: S603
                 [BASH, "-c", stand_ins + block], capture_output=True, text=True, check=False,
@@ -108,8 +110,8 @@ def _commands_of(section: str) -> list[list[str]]:
 
 
 def _reads_of(section: str, *names: str) -> list[list[str]]:
-    """Its python3 commands that have these words."""
-    return [words for words in _commands_of(section) if words[0] == "python3" and set(names) <= set(_apart(words))]
+    """Its python3 and git commands that have these words."""
+    return [words for words in _commands_of(section) if words[0] != "gcloud" and set(names) <= set(_apart(words))]
 
 
 def _words() -> list[str]:
@@ -493,8 +495,7 @@ def test_the_sizes_are_a_tenth_and_then_all_as_the_design_has_them() -> None:
     assert "`--size-end` with E in place of `--day-end`" in text
     design = " ".join((ROOT / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8").split())
     assert "Go answers settles, 10%, then all (§8: step 11 has no size of one workspace)" in design
-    assert "Steps 8, 11, 12 and 14 each have two sizes, a tenth and then all, with a half between them when" in design
-    assert "The size after it is then a half and not all, and the half needs the numbers of a size" in design
+    assert "Steps 8, 11, 12, 14 and 17" in design
 
 
 def test_the_policies_that_stop_a_size_are_deployed() -> None:
