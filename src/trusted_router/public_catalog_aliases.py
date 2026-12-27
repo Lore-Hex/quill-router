@@ -46,6 +46,9 @@ LEGACY_MODEL_ID_ALIASES: dict[str, str] = {
     "nvidia/nemotron-120b-a12b": "nvidia/nemotron-3-120b-a12b",
     "nvidia/nvidia-nemotron-3-ultra-550b-a55b": "nvidia/nemotron-3-ultra-550b-a55b",
     "xiaomi/mimo-v2-flash": "xiaomimimo/mimo-v2-flash",
+    # The current Featherless listings use these exact upstream checkpoint IDs.
+    "thedrummer/unslopnemo-12b-v4.1": "thedrummer/unslopnemo-12b",
+    "zai-org/glm-4.7-flash": "z-ai/glm-4.7-flash",
     "zai-org/glm-4.5": "z-ai/glm-4.5",
 }
 LEGACY_PROVIDER_PAGE_ALIASES = {

@@ -64,8 +64,16 @@ from trusted_router.decision_model_page import (
     decision_sample_cost,
     dedicated_decision_models,
 )
+from trusted_router.gateway_confidential_routes import listing_provider
 from trusted_router.homepage import public_catalog_claim
-from trusted_router.measured import TASK_OUTPUT_TOKENS, measured_snapshot, route_timing
+from trusted_router.measured import (
+    SPEED_MODEL_LABELS,
+    SPEED_VARIANTS,
+    TASK_OUTPUT_TOKENS,
+    measured_snapshot,
+    route_timing,
+)
+from trusted_router.provider_contracts import PEANUT_ID, WALNUT_ID
 from trusted_router.seo_meta import provider_link_rel
 from trusted_router.storage_models import utcnow
 
@@ -138,6 +146,9 @@ _ROUTE_DESCRIPTIONS = {
 # These are ordinal routing tiers, not independent benchmark scores.
 _PICKER_TIERS = (EFFICIENT_MODEL_ID, PROFESSIONAL_MODEL_ID, ADVANCED_MODEL_ID, FRONTIER_MODEL_ID)
 
+# Assume the lowest level for client tests. Not an index or benchmark result.
+_CLIENT_TEST_MODELS = {PEANUT_ID, WALNUT_ID}
+
 # Index membership comes from NYTE's export_grade_members.py. Use exact IDs,
 # not prefix matches. The picker can also classify workers outside the traded
 # basket; these grades never change routing aliases or Pool eligibility.
@@ -157,12 +168,10 @@ _PICKER_GRADE_VARIANTS = {
     # The original V4.1 Flash checkpoint (deepseek/deepseek-v4.1-flash and its -fast
     # route) is scored separately from 1017 and graded by the index itself.
     "deepseek/deepseek-v4.1-flash-1017": (
-        "deepseek/deepseek-v4.1-flash-1017-fast",
         "deepseek/deepseek-v4.1-flash-p",
         "deepseek/deepseek-v4.1-flash-dst",
         "deepseek/deepseek-v4-1-flash",
         "deepseek/deepseek-v4-1-flash-1017",
-        "deepseek/deepseek-v4-1-flash-1017-ultrafast",
         "deepseek/deepseek-v4-1-flash-uncensored",
         "deepseek/deepseek-v4-1-flash-1017-uncensored",
         "deepseek/deepseek-v4p1-flash",
@@ -213,6 +222,11 @@ def _picker_grades() -> dict[str, int]:
             grades.setdefault(model_id, level)
         for model_id in members[tier.split("/")[1]]:
             grades[model_id] = level
+    for variant, (base, _) in SPEED_VARIANTS.items():
+        if base in grades:
+            grades.setdefault(variant, grades[base])
+    for model_id in _CLIENT_TEST_MODELS:
+        grades.setdefault(model_id, 1)
     for base, variants in _PICKER_GRADE_VARIANTS.items():
         if base in grades:
             for variant in variants:
@@ -453,26 +467,30 @@ def build_choose_catalog_payload(
         catalog_route_count += len(endpoints)
         catalog_provider_slugs.update(endpoint.provider for endpoint in endpoints)
         quality = tiers.get(model.id)
+        # Client test markers have an explicit, assumed position even when
+        # there are no speed samples. They are not members of a routing tier.
+        client_test = model.id in _CLIENT_TEST_MODELS
+        requires_timing = quality is None and not client_test
         # Supplement the active catalog, never revive a model solely from
         # historical traffic or pull in its unmeasured sibling routes.
-        if not endpoints or (quality is None and not any(
-            (model.id, endpoint.provider) in measured_by_route
-            or (model.id, endpoint.provider) in weekly_by_route
-            for endpoint in endpoints
+        # The monitor and public provider pin use Hixtube for the two
+        # gateway-local models, not the internal dispatch name.
+        offers = [(endpoint, (model.id, listing_provider(endpoint))) for endpoint in endpoints]
+        if not offers or (requires_timing and not any(
+            key in measured_by_route or key in weekly_by_route for _, key in offers
         )):
             continue
         endpoint_rows = [
             _endpoint_row(
                 model.id,
                 endpoint,
-                measured_by_route.get((model.id, endpoint.provider)),
-                rates.get((model.id, endpoint.provider)) if endpoint.usage_type == "Credits" else None,
-                weekly=weekly_by_route.get((model.id, endpoint.provider))
-                if endpoint.usage_type == "Credits" else None,
+                measured_by_route.get(key),
+                rates.get(key) if endpoint.usage_type == "Credits" else None,
+                weekly=weekly_by_route.get(key) if endpoint.usage_type == "Credits" else None,
             )
-            for endpoint in endpoints
+            for endpoint, key in offers
         ]
-        if quality is None and not any(
+        if requires_timing and not any(
             perf.get("p50_ttft_ms") or perf.get("estimated_ttlt_ms")
             for row in endpoint_rows if (perf := row["performance"])
         ):
@@ -489,7 +507,8 @@ def build_choose_catalog_payload(
         models.append(
             {
                 "id": model.id,
-                "name": model.name,
+                "name": SPEED_MODEL_LABELS.get(model.id, model.name),
+                **({"client_test_only": True} if client_test else {}),
                 "context_length": model.context_length,
                 "open_weights": model_open_weights(model),
                 "quality": quality,
@@ -547,7 +566,8 @@ def _endpoint_row(
     *,
     weekly: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    provider = PROVIDERS[endpoint.provider]
+    slug = listing_provider(endpoint)
+    provider = PROVIDERS[slug]
     tier = endpoint_privacy_tier(endpoint)
     policy_url = endpoint_provider_policy_url(endpoint)
     performance: dict[str, Any] | None = None
@@ -582,7 +602,7 @@ def _endpoint_row(
                 performance["estimated_ttlt_ms"] = estimate
                 performance["ttlt_source"] = "prepaid_7d"
     return {
-        "provider": endpoint.provider,
+        "provider": slug,
         "provider_name": provider.name,
         "usage_type": endpoint.usage_type,
         "privacy_tier": tier,

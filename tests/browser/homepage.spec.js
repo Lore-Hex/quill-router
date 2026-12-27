@@ -101,6 +101,57 @@ const scenarios = () => {
     expect(events).toContain("home.newest_model_opened");
   });
 
+  test("skyline hero filters, describes and pauses its models", async ({ page, isMobile }, testInfo) => {
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto("/?show=skyline");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Every AI model. Secure by design.");
+    await expect(page.locator("#top .hero .button-primary")).toHaveText("Start building");
+    await expect.poll(() => page.evaluate(() => window.__skyline?.running)).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("skyline.png") });
+
+    // The card names the window under the pointer, at the level its blinds show.
+    const card = page.locator(".sky-card");
+    const target = await page.evaluate(() => {
+      const w = window.__skyline.city.windows.find((each) => each.model.level === 3), box = document.getElementById("top").getBoundingClientRect();
+      return { x: box.left + w.x + w.w / 2, y: box.top + w.y + w.h / 2, name: w.model.name, provider: w.model.rows[0].provider };
+    });
+    await page.evaluate((y) => scrollTo({ top: Math.max(0, y - innerHeight / 2), behavior: "instant" }), target.y);
+    const y = target.y - await page.evaluate(() => scrollY);
+    if (isMobile) await page.touchscreen.tap(target.x, y);
+    else await page.mouse.move(target.x, y);
+    await expect(card).toBeVisible();
+    await expect(card.locator("b")).toHaveText(target.name);
+    await expect(card.locator("div").first()).toContainText(`Trusted, ${target.provider}`);
+    await page.keyboard.press("Escape");
+    await expect(card).toBeHidden();
+
+    // Filter to Trusted by keyboard, then go through what is left with the arrow keys.
+    const trusted = page.locator(".sky-filter button").last();
+    await trusted.focus();
+    await page.keyboard.press("Enter");
+    await expect(trusted).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator("#sky-key")).toHaveText(/^Trusted: Confidential, from operators we reviewed/);
+    await page.keyboard.press("Tab");
+    await expect(page.locator("#skyline")).toBeFocused();
+    for (const key of ["ArrowRight", "ArrowRight", "End"]) {
+      await page.keyboard.press(key);
+      await expect(page.locator(".sky-spoken")).toHaveText(/^.+\. Trusted, .+\$/);
+    }
+
+    await page.locator(".site-footer").scrollIntoViewIfNeeded();
+    await expect.poll(() => page.evaluate(() => window.__skyline.running)).toBe(false);
+    expect(errors).toEqual([]);
+  });
+
+  test("skyline hero stands still when the visitor asks for less motion", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto("/?show=skyline");
+    await expect.poll(() => page.evaluate(() => window.__skyline?.city.windows.length)).toBeGreaterThan(20);
+    expect(await page.evaluate(() => window.__skyline.running)).toBe(false);
+  });
+
   test("responsive navigation and customer disclosure remain usable", async ({ page, isMobile }) => {
     await page.goto("/");
     const customer = page.locator(".customer-details");

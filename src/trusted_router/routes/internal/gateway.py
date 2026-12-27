@@ -2367,11 +2367,12 @@ def _authorize_gateway_sync_impl(
             if (body.peanut_open_ms is not None and admitted is None and stage_d_reason == "ok"
                     and boot_context["boot_verified"] and boot_context["heartbeat_declared"]
                     and boot_auth is not None and boot_context["raw_body"]
-                    and body.model == _provider_contracts.PEANUT_ID and not body.models
+                    and body.model in _provider_contracts.LOCAL_GATEWAY_MODELS and not body.models
                     and body.route_type == "chat.completions" and body.stream is True
                     and body.region in _provider_contracts.EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL[
-                        "trustedrouter", _provider_contracts.PEANUT_ID]
-                    and len(endpoint_candidates) == 1 and endpoint.id == _provider_contracts.PEANUT_ENDPOINT
+                        "trustedrouter", body.model]
+                    and len(endpoint_candidates) == 1
+                    and endpoint.id == _provider_contracts.LOCAL_GATEWAY_MODELS[body.model][1]
                     and settings.heartbeat_grace_seconds + 60 < reservation_ttl_seconds):
                 opening_ms = body.peanut_open_ms
             with gateway_phase("store_ms", after="post_commit_ms"):
@@ -3033,13 +3034,13 @@ def _authorize_gateway_sync_impl(
     if peanut_ack is not None:
         reply["data"]["invocation_nonce"] = authorization.invocation_nonce
         reply["peanut_open_v1"] = peanut_ack
-    if body.model == _provider_contracts.PEANUT_ID and body.peanut_open_ms is not None:
+    if body.model in _provider_contracts.LOCAL_GATEWAY_MODELS and body.peanut_open_ms is not None:
         # Distinguish an accepted opening from a gateway merely offering it.
         # No request, credential, workspace or authorization identifiers.
         path = "combined" if peanut_ack is not None else "separate"
         if authorization.fastpath_envelope is not None:
             path = "leased"
-        logger.info("peanut.opening path=%s", path)
+        logger.info("%s.opening path=%s", body.model.partition("/")[2], path)
     return reply
 
 

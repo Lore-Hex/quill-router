@@ -67,6 +67,10 @@ below it. The level is the request's floor: it is set per request with
   above, Trusted first. The label on the control is "ZDR"; the help line spells it
   out. One line of help text under the control describes the selected option.
 - Trusted can be selected but is never the default.
+- Exception: the homepage's skyline hero (Phil, 2026-12-27, split test). Its filter
+  reads All, ZDR, Confidential, Trusted, weakest first, because "All" is the state
+  the page opens in. There Trusted is lime and Confidential pale blue, the colours
+  of the window blinds.
 - Use the one shared component (RuleChips) wherever the control appears: Pricing,
   Get bids, Run a pilot, Help me choose, the agent listings and the Trust pages.
 

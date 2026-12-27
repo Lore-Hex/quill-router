@@ -196,7 +196,8 @@ def test_signup_grant_amount_is_not_advertised(client: TestClient) -> None:
     ]:
         response = client.get(path)
         assert response.status_code == 200, f"{path} returned {response.status_code}"
-        rendered = response.text.lower()
+        # The homepage's skyline test puts model prices such as $0.10 in the page as data.
+        rendered = re.sub(r'<script id="skyline-data".*?</script>', "", response.text, flags=re.DOTALL).lower()
         # The grant amounts, not a listed model price such as $0.1055/1m.
         assert not re.search(r"\$0\.[13]0(?![0-9])", rendered), path
         assert "ten cents" not in rendered
@@ -465,7 +466,7 @@ def test_choose_app_static_asset_is_served(client: TestClient) -> None:
     assert 'id="providerCount"' in response.text
     assert "/static/fonts/pelikan.css?v=1" in response.text
     assert "/static/choose-app.css?v=9" in response.text
-    assert "/static/choose-app.js?v=19" in response.text
+    assert "/static/choose-app.js?v=21" in response.text
     assert '<h2 id="chartTitle">Intelligence, cost &amp; speed</h2>' in response.text
     assert "https://epoch.ai/eci" in response.text
     assert 'id="routeSearch"' in response.text

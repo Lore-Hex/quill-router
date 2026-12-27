@@ -1,12 +1,30 @@
 {% extends "public/_base.html" %}
 {% block hero %}
 <section class="picker-heading">
-  <span class="eyebrow">Model picker</span>
   <div class="picker-heading-row">
     <h1>Choose the right model for the job.</h1>
-    <a class="card-link" href="/ultra-low-latency-llm-api">Compare low-latency routes</a>
     <a class="card-link" href="/models">Browse all models →</a>
   </div>
+  <nav class="picker-links" aria-label="Model comparisons">
+    <div>
+      <strong>Leaderboards</strong>
+      <a href="/leaderboard">Recent</a>
+      <a href="/leaderboard?window=7d">7 days</a>
+      <a href="/ultra-low-latency-llm-api">First token</a>
+      <a href="/leaderboard/ultrafast">Long answers</a>
+      <a href="/leaderboard/video">Video</a>
+    </div>
+    {% set comparisons = [
+      ("deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214"),
+      ("moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro"),
+      ("z-ai/glm-5.4", "GLM 5.4")
+    ] %}
+    {% for model_id, label in comparisons if model_id in performance_hrefs %}
+      {% if loop.first %}<div><strong>Compare providers</strong>{% endif %}
+      <a href="{{ performance_hrefs[model_id] }}">{{ label }}</a>
+      {% if loop.last %}</div>{% endif %}
+    {% endfor %}
+  </nav>
 </section>
 {% endblock %}
 
@@ -17,7 +35,15 @@
     <span id="picker-copy-status" role="status"></span>
     <button type="button" class="btn" id="picker-copy" hidden>Copy prompt</button>
   </div>
-  <textarea id="picker-prompt" rows="5" spellcheck="false" autocomplete="off">Look at my codebase and audit my use of LLMs. Compare models on trustedrouter.com/choose to see how we can make my codebase smarter and/or faster. I’m willing to spend 50% more to be smarter or faster. Also look at cost savings, in some cases I’m willing to be 30% slower or less precise while saving money by looking at other providers and models on TrustedRouter.  Run my evals on candidate models to verify the performance improvement and estimated cost savings, and if I don’t have evals then make some quick representative evals. Also make some verified confidential and trusted privacy recommendations.</textarea>
+  <textarea id="picker-prompt" rows="7" spellcheck="false" autocomplete="off">Audit the LLM calls in my codebase. For each task, compare our current setup with other models and providers on https://trustedrouter.com/choose. Include DeepSeek V4.1 Flash 1214 and its speed variants where relevant. Check recent and 7-day results on https://trustedrouter.com/leaderboard and long answers on https://trustedrouter.com/leaderboard/ultrafast. Compare first-token latency, time to finish, uptime, cost per successful task and privacy on each exact route.
+
+Run our evals or create representative tests using non-sensitive examples. Consider spending up to 50% more for better or faster answers, or accepting up to 30% slower or less precise results where the savings justify it. Include Confidential and Trusted options.
+
+Make a PDF report I can share with my boss and coworkers. Show what to change first to improve our systems, with before-and-after comparisons, monthly savings, tradeoffs and a pilot plan. Separate measured results from estimates and link to dated sources.</textarea>
+  <div class="picker-sample">
+    <a href="/static/NYTE-TrustedRouter-Model-Review.pdf" type="application/pdf">View sample recommendations (PDF)</a>
+    <span>6 pages · 14 Dec 2026 snapshot</span>
+  </div>
 </section>
 <section aria-label="Interactive model picker" class="choose-embed">
   <iframe id="tr-choose-frame"
@@ -30,6 +56,12 @@
   .picker-heading { margin: 24px 0; }
   .picker-heading-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; }
   .picker-heading h1 { font-size: 32px; line-height: 1.1; font-weight: 500; margin: 8px 0 0; }
+  .picker-links { display: grid; gap: 8px; margin-top: 20px; }
+  .picker-links > div, .picker-sample { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px; font-size: 15px; }
+  .picker-links strong { min-width: 150px; }
+  .picker-links a, .picker-sample a { color: var(--blue); text-decoration: underline; text-underline-offset: 3px; }
+  .picker-sample { margin-top: 10px; gap: 4px 12px; }
+  .picker-sample span { font-size: 14px; }
   .picker-prompt { margin-bottom: 20px; }
   .picker-prompt label { font-size: 17px; font-weight: 600; }
   #picker-copy-status { font-size: 14px; margin-left: auto; }
@@ -42,6 +74,8 @@
     #picker-prompt { field-sizing: content; min-height: 4lh; max-height: 60vh; }
   }
   @media(max-width:600px){
+    .picker-links strong { width: 100%; }
+    .picker-links > div { gap: 6px 12px; font-size: 14px; }
     #picker-prompt:not(:focus) { height: calc(4lh + 14px); }
     #picker-prompt:focus { min-height: min(60vh, calc(9lh + 14px)); }
     #picker-copy-status:not(:empty) { order: 3; flex-basis: 100%; }
@@ -132,6 +166,8 @@ Estimate cost and speed before making billable calls.</code></pre>
     <p>Diamonds mark routes that meet both the time and price limits.
       Each point uses start time, finish time and blended price (25% input, 75% output)
       from one provider for that model.</p>
+    <p>The picker uses the base model's intelligence grade for speed variants such as
+      DeepSeek V4.1 Flash 1214 Ultra. Each variant needs its own timing.</p>
     <p>Squares compare <a href="/docs/decide">decision models</a> against each other
       by price per 1,000 decisions and median client time. The outlined square has
       the highest Full score shown from the
@@ -145,7 +181,7 @@ Estimate cost and speed before making billable calls.</code></pre>
       handbook task. They use total response time and the charge for the entire panel,
       judge and synthesis. Height reflects the highest NYTE grade on the panel,
       not an independent grade for the combined model.</p>
-    <p>For privacy, choose <strong>Verified Confidential</strong> or <strong>Trusted</strong>.
+    <p>For privacy, choose <strong>Confidential</strong> or <strong>Trusted</strong>.
       Both require an attested Trusted Execution Environment (TEE), end-to-end encryption
       and a zero data retention commitment. Trusted also limits providers to operators
       reviewed for physical security and reliability. A retention policy alone cannot

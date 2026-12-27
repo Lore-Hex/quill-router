@@ -12,9 +12,17 @@
   <div class="panel">
     <div class="panel-head"><h2>Which API ID should I use?</h2></div>
     <div class="panel-body">
+      <p>For a first request, choose the provider and release together. The undated ID does not guarantee the newest checkpoint. Save the exact ID with your results.</p>
       <p><strong>Using Maple?</strong> Start with <a href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored">the 1214 uncensored listing</a>. The <a href="#maple-api">Maple request</a> requires confidential compute and disables fallback.</p>
       <p><strong>Reproducing a run?</strong> Match the full ID in your logs, including the publisher. Compare the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored#first-request">dated 1017</a> and <a href="/models/deepseek/deepseek-v4-1-flash-uncensored#first-request">undated Flash</a> listings.</p>
     </div>
+  </div>
+</section>
+<section class="panel" aria-labelledby="flash-check">
+  <div class="panel-head"><h2 id="flash-check">Check your first DeepSeek response</h2></div>
+  <div class="panel-body">
+    <p>Run the <a href="#sdk-examples">SDK example</a> with a short test such as “Extract the date from: Delivery is scheduled for 18 March.” Check the returned model ID and the provider on your receipt before comparing speed or cost. If a request stops, check the model’s availability under your privacy settings.</p>
+    <p>Use <a href="/ultra-low-latency-llm-api">first-token latency</a> to judge chat responsiveness. For long reports, check <a href="/leaderboard/ultrafast?metric=answer">Ultrafast visible answer speed</a> and compare the same output length.</p>
   </div>
 </section>
 {% include "public/_catalog_evidence.html" %}

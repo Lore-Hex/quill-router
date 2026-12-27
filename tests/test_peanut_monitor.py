@@ -10,7 +10,12 @@ import pytest
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.config import Settings
 from trusted_router.probed_routes import rotation_candidates
-from trusted_router.provider_contracts import PEANUT_ENDPOINT, PEANUT_ID, WALNUT_ID
+from trusted_router.provider_contracts import (
+    LOCAL_GATEWAY_MODELS,
+    PEANUT_ENDPOINT,
+    PEANUT_ID,
+    WALNUT_ID,
+)
 from trusted_router.synthetic import cli, peanut, probes, throughput
 
 
@@ -34,20 +39,29 @@ def test_peanut_is_a_public_probe_target_only(monkeypatch: pytest.MonkeyPatch) -
     assert throughput.credits_endpoint_prices(*peanut.ROUTE) is None
 
 
+def test_both_local_routes_in_fixed_sweep() -> None:
+    inventory = throughput.throughput_candidates(limit=None)
+    for route in peanut.ROUTES:
+        assert inventory.count(route) == 1
+        assert inventory.index(route) < throughput._fixed_slots(throughput.THROUGHPUT_SWEEP_LIMIT)
+        assert throughput.credits_endpoint_prices(*route) == (10_000, 10_000)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sustained", [False, True])
 @pytest.mark.parametrize("bad", [
     "", "fallback", "provider", "endpoint", "missing", "truncated", "region", "estimated",
     "incomplete", "bad_tokens", "conflicting", "no_usage", "duplicate_done",
 ])
-async def test_public_pin_and_local_receipt(sustained: bool, bad: str) -> None:
+@pytest.mark.parametrize("model", [PEANUT_ID, WALNUT_ID])
+async def test_public_pin_and_local_receipt(sustained: bool, bad: str, model: str) -> None:
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
         body = json.loads(request.content)
-        assert body["model"] == PEANUT_ID and "temperature" not in body
+        assert body["model"] == model and "temperature" not in body
         assert body["provider"] == {
             "only": ["hixtube"], "min_privacy": "trusted", "allow_fallbacks": False,
             "usage": "credits", "data_collection": "deny",
@@ -59,8 +73,8 @@ async def test_public_pin_and_local_receipt(sustained: bool, bad: str) -> None:
             assert body["max_tokens"] == 1024
         identity = {
             "selected_provider": "other" if bad == "provider" else "trustedrouter",
-            "selected_endpoint": "other" if bad == "endpoint" else PEANUT_ENDPOINT,
-            "selected_model": PEANUT_ID,
+            "selected_endpoint": "other" if bad == "endpoint" else LOCAL_GATEWAY_MODELS[model][1],
+            "selected_model": model,
             "gateway_region": "other" if bad == "region" else "us-central1",
         }
         frames = [
@@ -88,17 +102,17 @@ async def test_public_pin_and_local_receipt(sustained: bool, bad: str) -> None:
         if sustained:
             result = await probes.provider_throughput_probe(
                 client, target, monitor_region="test", api_key="fixture", provider="hixtube",
-                model=PEANUT_ID, clock=clock, max_tokens=2000,
+                model=model, clock=clock, max_tokens=2000,
             )
         else:
             result = await probes.provider_rotation_probe(
                 client, target, monitor_region="test", api_key="fixture", provider="hixtube",
-                model=PEANUT_ID, clock=clock,
+                model=model, clock=clock,
             )
     assert calls == 1
-    assert result.provider == "hixtube" and result.model == PEANUT_ID
+    assert result.provider == "hixtube" and result.model == model
     if bad:
-        assert result.status != "success" and result.error_type == "invalid_peanut_receipt"
+        assert result.status != "success" and result.error_type == f"invalid_{model.split('/')[1]}_receipt"
     else:
         assert result.status == "success"
         assert result.first_token_milliseconds == 100

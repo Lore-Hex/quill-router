@@ -1,7 +1,7 @@
 # The fast path when a region is lost
 
-Status: the nodes, the settle log and the archives are in us-central1 alone, and
-nothing of part two runs. Section 9 lists the steps; the code of its step 5 comes
+Status: the nodes are in us-central1 alone, and nothing of part two runs. An empty
+settle log and empty archives for us-east4 are in `infra/fastpath_second_region.tf`. Section 9 lists the steps; the code of its step 5 comes
 in pieces that change nothing for one region.
 
 This builds on section 4 of
@@ -257,7 +257,9 @@ has it.
   script and one set of money settings, flags and release. What differs by
   region is computed from the zone.
 - us-east4 gets its topics, subscriptions, archives, grants and a NAT gateway,
-  as new resources. The live ones keep their names: an apply refuses to delete.
+  as new resources (`infra/fastpath_second_region.tf`, all but the gateway,
+  which costs money while it stands idle). The live ones keep their names: an
+  apply refuses to delete.
 - The edge of us-east4's nodes has us-east4's Python as its upstream, with the
   snapshot and the policy of `gcp/us-east4`.
 - The billing port's firewall rules name us-central1's range. They get both.
@@ -368,6 +370,9 @@ front door published there may be the one that the other cell's work waits for.
 | 9 | The load run | a week of 8 with nothing paged | stop it |
 | 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both |
 | 11 | The first planned day | a week of 10 | turn it round |
+
+Step 7 may come before 5 and 6 are on every node: nothing reads or writes what it
+makes until a node there starts, and that is step 8.
 
 **Before a node of the second cell is made**, since it finishes the other
 cell's packs from its first minute: every node of the first cell answers with
