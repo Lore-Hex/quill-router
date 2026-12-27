@@ -12,8 +12,9 @@ from pytest import MonkeyPatch
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from tests.lifecycle_clock import catalog_predates
-from trusted_router.catalog import endpoints_for_model
+from trusted_router.catalog import META_MODEL_IDS, MODELS, endpoints_for_model
 from trusted_router.catalog_data import Model
+from trusted_router.config import Settings
 from trusted_router.dashboard import PUBLIC_PAGES
 from trusted_router.homepage import public_catalog_claim
 from trusted_router.pricing import (
@@ -938,6 +939,27 @@ def test_polyphemus_publisher_does_not_invent_an_available_route(monkeypatch: Mo
     evidence = dashboard._model_route_evidence(model, test_mode=True)
     faq = dict(dashboard._model_faq_items(model, route_evidence=evidence))
     assert "no Credits provider route" in faq[f"Which providers serve {model.name}?"]
+
+
+@pytest.mark.parametrize("model_id", sorted(set(META_MODEL_IDS) & set(MODELS)))
+def test_an_alias_page_gives_one_price_everywhere(model_id: str) -> None:
+    """The answers and the search data said $0 and "no public price" beside the right range."""
+    from trusted_router import dashboard
+
+    model = MODELS[model_id]
+    shown = dashboard._model_view(model)
+    faq = dict(dashboard._model_faq_items(model, route_evidence=dashboard._model_route_evidence(model)))
+    cost = next(answer for question, answer in faq.items() if question.startswith("How much"))
+    offer = dashboard._model_service_node(Settings(), model, "https://example.test").get("offers")
+    lowest = str(shown["prompt_price"]).split("/1M")[0]
+    if lowest.startswith("$"):
+        assert f"{shown['prompt_price']}" in cost
+        assert isinstance(offer, dict)
+        assert dashboard._price(round(float(offer["price"]) * 1_000_000)) == f"{lowest}/1M"
+    else:
+        # The panel or the free models of the day decide: a search result must not say $0.
+        assert offer is None
+        assert "$" not in cost
 
 
 def test_public_model_detail_uses_service_structured_data(client: TestClient) -> None:

@@ -168,6 +168,7 @@ from trusted_router.page_headers import (
     page_header_short_title,
     page_header_title_size,
 )
+from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
 from trusted_router.provider_branding import (
     PROVIDER_BRANDS,
     provider_homepage_url,
@@ -8164,12 +8165,12 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
     ):
         # Same members the /v1/models range is computed from, so the page and
         # the API cannot disagree about an orchestration's price.
-        candidates = billed_member_models(model.id)
-        prompt = _price_range(candidates, "prompt_price_microdollars_per_million_tokens")
-        completion = _price_range(candidates, "completion_price_microdollars_per_million_tokens")
-        if model.id == CHEAP_MODEL_ID and route_endpoints:
-            prompt = _endpoint_price_range(route_endpoints, "prompt_price_microdollars_per_million_tokens")
-            completion = _endpoint_price_range(route_endpoints, "completion_price_microdollars_per_million_tokens")
+        prompt = _price_values_range(
+            _alias_price_values(model, "prompt_price_microdollars_per_million_tokens") or [0]
+        )
+        completion = _price_values_range(
+            _alias_price_values(model, "completion_price_microdollars_per_million_tokens") or [0]
+        )
         if model.id in VARIABLE_PRICE_META_MODEL_IDS:
             prompt = completion = "varies by panel"
     elif endpoints:
@@ -9467,7 +9468,10 @@ def _model_faq_items(
     publisher_name = _model_publisher(model).name
     if provider_names and model.id in META_MODEL_IDS and publisher_name is not None:
         provider_names = [publisher_name]
-    if not provider_names:
+    alias_prices = _alias_price_values(model, "prompt_price_microdollars_per_million_tokens")
+    if not provider_names and (alias_prices or model.id in VARIABLE_PRICE_META_MODEL_IDS):
+        provider_answer = "the providers of its current models"
+    elif not provider_names:
         provider_answer = "no Credits provider route"
     elif len(provider_names) == 1:
         provider_answer = str(provider_names[0])
@@ -9501,6 +9505,22 @@ def _model_faq_items(
             f"{route_evidence['lowest_prompt_price']} and the lowest Credits output price is "
             f"{route_evidence['lowest_completion_price']}. Prices are per one million tokens "
             "and come from the current route catalog."
+        )
+    elif model.id in VARIABLE_PRICE_META_MODEL_IDS:
+        price_answer = (
+            f"{name} has no price of its own. Each model call it makes is billed at the price of "
+            "that model, so the cost depends on the panel you choose."
+        )
+    elif alias_prices:
+        input_price = _price_values_range(alias_prices)
+        output_price = _price_values_range(
+            _alias_price_values(model, "completion_price_microdollars_per_million_tokens") or [0]
+        )
+        price_answer = (
+            f"The current Credits price is {input_price} for input and {output_price} for output."
+            if model.prompt_price_microdollars_per_million_tokens else
+            f"{name} has no price of its own. Each model call it makes is billed at the price of "
+            f"that model: currently {input_price} for input and {output_price} for output."
         )
     else:
         price_answer = (
@@ -10341,6 +10361,20 @@ def _model_json_ld(
     )
 
 
+def _alias_price_values(model: Model, attr: str) -> list[int]:
+    """What a request naming this alias can be billed per million tokens.
+
+    Empty for every other model, and when the prices depend on the request.
+    Polyphemus is a model of its own: without its route it is not on sale."""
+    if model.id not in META_MODEL_IDS or model.id in VARIABLE_PRICE_META_MODEL_IDS | {POLYPHEMUS_MODEL_ID}:
+        return []
+    if own := getattr(model, attr):
+        return [own]
+    if model.id == CHEAP_MODEL_ID:
+        return _endpoint_price_values(_credits_endpoints(_model_route_endpoints(model)), attr)
+    return [price for member in billed_member_models(model.id) if (price := getattr(member, attr)) > 0]
+
+
 def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict[str, object]:
     eci = epoch_eci(model.id)
     endpoints = _credits_endpoints(endpoints_for_model(model.id))
@@ -10349,7 +10383,10 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
         for ep in endpoints
         if ep.prompt_price_microdollars_per_million_tokens > 0
     ]
-    if not prompt_prices:
+    alias_prices = _alias_price_values(model, "prompt_price_microdollars_per_million_tokens")
+    if not prompt_prices and alias_prices:
+        cheapest_micro_per_m = min(alias_prices)
+    elif not prompt_prices:
         cheapest_micro_per_m = model.prompt_price_microdollars_per_million_tokens
     else:
         cheapest_micro_per_m = min(prompt_prices)
@@ -10386,7 +10423,8 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
         },
         **({"brand": brand} if publisher.name is not None else {}),
         "areaServed": "Worldwide",
-        "offers": {
+        # An alias that can state no price has no offer: 0 would read as free.
+        **({} if model.id in META_MODEL_IDS and not cheapest_micro_per_m else {"offers": {
             "@type": "Offer",
             "price": f"{cheapest_usd_per_m:.6f}",
             "priceCurrency": "USD",
@@ -10399,7 +10437,7 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
                 "unitCode": "E37",  # UN/CEFACT code for "kilo" — closest
                 "unitText": "per million prompt tokens",
             },
-        },
+        }}),
     }
 
 
@@ -10442,17 +10480,6 @@ def _price_values_range(values: Sequence[int], *, include_zero: bool = False) ->
     if low == high:
         return formatted(low)
     return f"{formatted(low)} to {formatted(high)}"
-
-
-def _price_range(models: list[Model], attr: str) -> str:
-    values = [getattr(model, attr) for model in models if getattr(model, attr) > 0]
-    if not values:
-        return "selected route"
-    low = min(values)
-    high = max(values)
-    if low == high:
-        return _price(low)
-    return f"{_price(low)} to {_price(high)}"
 
 
 def _price(microdollars_per_million: int, *, include_zero: bool = False) -> str:
