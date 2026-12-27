@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import bisect
 import copy
 import dataclasses
 import datetime as dt
@@ -44,12 +45,16 @@ from trusted_router import (
 from trusted_router.authorize_candidates import ADDITIONAL_COST_ROUTE_TYPES
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.client_context import parse_client_context, parse_gateway_request_id
+from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS, IMAGE_MODEL_ID_SET
+from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.request_attribution import validate_request_attribution
 from trusted_router.request_tags import validate_tags
 from trusted_router.routes.internal import gateway
 from trusted_router.routes.internal.gateway import _actual_service_tier_or_error
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.services import settle_outbox_apply, shape_counts
+from trusted_router.speech import SPEECH_MODELS
+from trusted_router.transcription import TRANSCRIPTION_MODELS
 
 _SIG_PARTS_RE = re.compile(
     r"wire=older kind=(?P<kind>settle|refund) again=(?P<again>[01]) "
@@ -496,18 +501,100 @@ def _charge_by_tokens(case: older.OlderCase, input_rate: int, output_rate: int) 
         (reported.input_count, input_rate), (reported.output_count, output_rate))))
 
 
-def test_every_observed_audio_and_video_token_is_charged(
+def test_every_observed_media_token_is_charged(
     corpus: list[older.OlderCase], replay_bundle: older_replay.ReplayBundle,
 ) -> None:
     metered = [(case, obs) for case, obs in _observed_settles(corpus, replay_bundle)
-               if case.authorization_requirement.pricing_fixture in ("speech_tokens", "transcription_tokens", "video_token_guard")
+               if case.authorization_requirement.pricing_fixture in (
+                   "speech_tokens", "transcription_tokens", "video_token_guard", "image_tokens")
                and not case.body.get("additional_cost_microdollars")]
     for case, obs in metered:
         endpoint = MODEL_ENDPOINTS[older_replay.primary_endpoint_id(case.authorization_requirement)]
         assert obs.charge_microdollars == _charge_by_tokens(
             case, endpoint.prompt_price_microdollars_per_million_tokens,
             endpoint.completion_price_microdollars_per_million_tokens), case.tag
-    assert {obs.route_word for _, obs in metered} == {"audio.speech", "audio.transcriptions", "videos"}
+    assert {obs.route_word for _, obs in metered} == {"audio.speech", "audio.transcriptions", "images", "videos"}
+
+
+def _is_quoted(quote: Callable[[int], int], most: int, cost: int) -> bool:
+    """Whether some length up to `most` is quoted at `cost`. A quote only rises."""
+    lengths = range(1, most + 1)
+    at = bisect.bisect_left(lengths, cost, key=quote)
+    return at < len(lengths) and quote(lengths[at]) == cost
+
+
+def test_every_observed_image_and_audio_quote_is_one_that_its_model_has(corpus: list[older.OlderCase]) -> None:
+    seen: set[tuple[str, bool]] = set()
+    for case in corpus:
+        route, cost = case.body.get("route_type"), case.body.get("additional_cost_microdollars") or 0
+        if not case.tag.startswith("observed:") or route not in ("images", "audio.speech", "audio.transcriptions"):
+            continue
+        endpoint = MODEL_ENDPOINTS[older_replay.primary_endpoint_id(case.authorization_requirement)]
+        model, held = endpoint.model_id, case.authorization_requirement.additional_cost_reservation_microdollars or 0
+        assert case.kind == "refund" or held == cost, case.tag
+        if route == "images":
+            assert model in IMAGE_MODEL_ID_SET, case.tag
+            prices = FIXED_IMAGE_PRICES_MICRODOLLARS.get(model, {}).values()
+            assert not cost or cost in map(customer_fixed_price_microdollars, prices), case.tag
+        elif route == "audio.speech":
+            speech = SPEECH_MODELS[model]
+            assert not cost or _is_quoted(speech.quote, speech.max_characters, cost), case.tag
+        else:
+            recording = TRANSCRIPTION_MODELS[model]
+            assert not cost or _is_quoted(
+                lambda seconds, of=recording: of.quote(seconds * 1_000), recording.max_duration_seconds, cost), case.tag
+        # By its tokens, or at its price: never both, and never neither.
+        by_tokens = endpoint.completion_price_microdollars_per_million_tokens > 0
+        assert case.kind == "refund" or by_tokens is (cost == 0), case.tag
+        seen.add((route, cost > 0))
+    assert seen == set(itertools.product(("images", "audio.speech", "audio.transcriptions"), (True, False)))
+
+
+def test_every_observed_video_is_one_that_its_provider_makes(corpus: list[older.OlderCase]) -> None:
+    models = json.loads((Path(video_billing.__file__).parent / "data/video_discovery.json").read_text())["models"]
+    seen: set[tuple[bool, str, bool]] = set()
+    for case in corpus:
+        body = case.body
+        if not case.tag.startswith("observed:") or body.get("route_type") != "videos" or case.kind == "refund":
+            continue
+        endpoint = MODEL_ENDPOINTS[older_replay.primary_endpoint_id(case.authorization_requirement)]
+        model, seconds, sound = models[endpoint.model_id], body["video_duration_seconds"], body["video_generate_audio"]
+        lengths, forms = model["parameters"]["duration"], model["parameters"].get("resolution", {})
+        if "values" in lengths:
+            assert seconds in lengths["values"], case.tag
+        else:
+            assert lengths["min"] <= seconds <= lengths["max"], case.tag
+        assert body["video_resolution"] in forms.get("values", [forms.get("default", "720p")]), case.tag
+        shape = model["parameters"].get("aspect_ratio")
+        assert body["video_aspect_ratio"] in (shape["values"] if shape else ["source"]), case.tag
+        assert model["legacy"]["trustedrouter"]["audio_mode"] in ("configurable", "always" if sound else "none"), case.tag
+        cost = body.get("additional_cost_microdollars") or 0
+        assert (endpoint.completion_price_microdollars_per_million_tokens > 0) is (cost == 0), case.tag
+        if cost:
+            assert cost in {
+                int(round(float(example["cost_usd"]) * 1_000_000 * seconds / example["duration"]))
+                for example in model["examples"][endpoint.provider]
+                if (example["resolution"], example["generate_audio"]) == (body["video_resolution"], sound)
+                and seconds in (example["duration"], *example.get("priced_durations", ()))
+            }, case.tag
+        seen.add((cost > 0, shape_counts.size(seconds), sound))
+    assert len(seen) == 6
+
+
+def test_an_observed_retry_is_answered_with_what_its_first_settle_came_to(
+    corpus: list[older.OlderCase], replay_bundle: older_replay.ReplayBundle,
+) -> None:
+    again = [case for case in corpus if case.tag.startswith("observed:") and case.kind == "settle" and case.again]
+    firsts = older_replay.replay_cases([dataclasses.replace(case, again=False) for case in again]).observations
+    for case, first in zip(again, firsts, strict=True):
+        retry = replay_bundle.by_tag[case.tag]
+        reported = GatewaySettleRequest.model_validate(case.body)
+        assert (first.outcome_kind, retry.outcome_kind) == ("finalized_settle", "already_finalized"), case.tag
+        assert (retry.charge_microdollars, retry.selected_model_id, retry.selected_provider) == (
+            first.charge_microdollars, first.selected_model_id, first.selected_provider), case.tag
+        assert (retry.response_input_tokens, retry.response_output_tokens) == (
+            reported.input_count, reported.output_count), case.tag
+    assert {obs.route_word for obs in firsts} >= {"chat.completions", "messages", "videos"}
 
 
 def test_observed_audio_is_charged_the_prices_of_its_admission(
@@ -1092,14 +1179,17 @@ def _assert_non_regenerable_invariants(
                 assert obs.response_generation_id == f"gen-prior-{expected_id_suffix}", (
                     obs.tag, obs.response_generation_id,
                 )
-                assert obs.charge_microdollars == expected_frozen_cost, (
+                # An observed one's cost and model are what its first settle came to:
+                # test_an_observed_retry_is_answered_with_what_its_first_settle_came_to.
+                observed_kind = obs.tag.startswith("observed:")
+                assert observed_kind or obs.charge_microdollars == expected_frozen_cost, (
                     obs.tag, obs.charge_microdollars, expected_frozen_cost,
                 )
                 assert (
                     _usage_type_value(obs.response_usage_type, require_enum=False, tag=obs.tag)
                     == expected_frozen_usage
                 ), (obs.tag, obs.response_usage_type, expected_frozen_usage)
-                assert obs.selected_model_id == expected_frozen_model, (
+                assert observed_kind or obs.selected_model_id == expected_frozen_model, (
                     obs.tag, obs.selected_model_id, expected_frozen_model,
                 )
                 assert obs.response_region == expected_frozen_region, (
