@@ -19,15 +19,15 @@ async def test_peanut_only_in_hixtube_aggregates_not_raw_export() -> None:
     await client.summary("hixtube")
     assert len(queries) == 4
     for sql in queries:
-        assert "provider = {provider:String} OR (provider = 'trustedrouter' AND model = 'hixtube/peanut'" in sql
+        assert "provider = {provider:String} OR (provider = 'trustedrouter' AND (model = 'hixtube/peanut' OR model = 'hixtube/walnut')" in sql
         assert "usage_type = 'Credits' AND region IN" in sql
     queries.clear()
     await client.summary("trustedrouter")
-    assert all("AND NOT (provider = 'trustedrouter' AND model = 'hixtube/peanut'" in sql for sql in queries)
+    assert all("AND NOT (provider = 'trustedrouter' AND (model = 'hixtube/peanut' OR model = 'hixtube/walnut')" in sql for sql in queries)
     export = await client.open_csv_export("hixtube")
     async for _ in export.chunks():
         pass
-    assert "hixtube/peanut" not in queries[-1] and "WHERE provider = {provider:String}" in queries[-1]
+    assert "hixtube/walnut" not in queries[-1] and "hixtube/peanut" not in queries[-1] and "WHERE provider = {provider:String}" in queries[-1]
 
 
 @pytest.mark.anyio

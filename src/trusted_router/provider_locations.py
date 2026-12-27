@@ -14,7 +14,7 @@ from functools import lru_cache
 
 from trusted_router import refreshed_data
 from trusted_router.catalog_data import PROVIDERS
-from trusted_router.provider_contracts import PEANUT_ID
+from trusted_router.provider_contracts import LOCAL_GATEWAY_MODELS
 from trusted_router.public_catalog_aliases import provider_page_slug
 
 
@@ -35,9 +35,9 @@ _NO_TR_PIN = "Not supported by the current TrustedRouter integration."
 
 PEANUT_LOCATIONS = InferenceLocations(
     locations=("United States", "Netherlands"),
-    scope="Hixtube Peanut only. The retired remote Hixtube service is not used.",
+    scope="Hixtube Peanut and Walnut only. The retired remote Hixtube service is not used.",
     routing="Inference stays in the receiving GCP gateway: us-central1, us-east4, us-west1 or europe-west4.",
-    provider_pinning="Peanut has no remote provider or fallback.",
+    provider_pinning="Local inference has no remote provider or fallback.",
     trustedrouter_pinning="Selecting Hixtube does not select a gateway region.",
     declaration="Gateway deployment locations, not a country-specific residency commitment.",
     evidence="Measured gateway release and regional fleet checks.",
@@ -524,10 +524,10 @@ def inference_location_metadata(provider_slug: str, model_id: str) -> dict[str, 
     snapshot = provider_model_locations(provider_slug)
     regions = snapshot.model_regions.get(model_id, ())
     declaration = provider_inference_locations(provider_slug)
-    if model_id == PEANUT_ID and provider_slug == "trustedrouter":
+    if model_id in LOCAL_GATEWAY_MODELS and provider_slug == "trustedrouter":
         declaration = PEANUT_LOCATIONS
         provider_slug = "hixtube"
-    elif provider_slug == "hixtube" and model_id != PEANUT_ID:
+    elif provider_slug == "hixtube" and model_id not in LOCAL_GATEWAY_MODELS:
         declaration = InferenceLocations()
     return {
         "advertised_regions": list(regions),

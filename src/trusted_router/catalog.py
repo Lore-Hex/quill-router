@@ -228,7 +228,7 @@ from trusted_router.catalog_registry import (  # noqa: F401 - built there, re-ex
     MODELS,
 )
 from trusted_router.catalog_usage_policy import provider_usage_estimation_policy
-from trusted_router.gateway_confidential_routes import listing_provider, local_peanut_endpoint
+from trusted_router.gateway_confidential_routes import listing_provider, local_gateway_endpoint
 from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS, IMAGE_JOB_COUNTS
 from trusted_router.managed_retention import provider_retention_notice
 from trusted_router.media_discovery import media_discovery, video_list_fields
@@ -1103,7 +1103,7 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
     )
 
     tr_block: dict[str, object] = {
-        "provider": "hixtube" if len(endpoints) == 1 and local_peanut_endpoint(endpoints[0]) else model.provider,
+        "provider": "hixtube" if len(endpoints) == 1 and local_gateway_endpoint(endpoints[0]) else model.provider,
         "prepaid_available": prepaid_available,
         "byok_available": byok_available,
         "attested_gateway": provider.attested_gateway,

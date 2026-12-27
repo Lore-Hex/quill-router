@@ -18,27 +18,25 @@ from trusted_router.catalog_data import (
 from trusted_router.provider_contracts import (
     CONFIDENTIAL_AI_MODEL,
     CONFIDENTIAL_AI_NATIVE,
-    PEANUT_ENDPOINT,
-    PEANUT_ID,
-    PEANUT_NATIVE,
+    LOCAL_GATEWAY_MODELS,
     PHALA_QWEN_EMBED,
     PHALA_QWEN_NATIVE,
     TINFOIL_DECISIONS,
 )
 
 
-def local_peanut_endpoint(endpoint: ModelEndpoint) -> bool:
-    """The measured gateway is the only operator. No remote Hixtube API."""
+def local_gateway_endpoint(endpoint: ModelEndpoint) -> bool:
+    """Only the exact reviewed native and Credits identity can run locally."""
     return (
-        endpoint.provider == "trustedrouter" and endpoint.model_id == PEANUT_ID
-        and endpoint.upstream_id == PEANUT_NATIVE and endpoint.id == PEANUT_ENDPOINT
+        endpoint.provider == "trustedrouter"
+        and LOCAL_GATEWAY_MODELS.get(endpoint.model_id) == (endpoint.upstream_id, endpoint.id)
         and endpoint.usage_type == "Credits" and endpoint.input_modalities == ("text",)
     )
 
 
 def listing_provider(endpoint: ModelEndpoint) -> str:
     """Public catalog and pin identity, never the credential or dispatch key."""
-    return "hixtube" if local_peanut_endpoint(endpoint) else endpoint.provider
+    return "hixtube" if local_gateway_endpoint(endpoint) else endpoint.provider
 
 
 def phala_managed_embedding(endpoint: ModelEndpoint) -> bool:
@@ -112,8 +110,8 @@ _GATEWAY_ROUTES: dict[tuple[str, str, str], bool] = {
 
 
 def gateway_supports_floor(endpoint: ModelEndpoint, requirements: Collection[int]) -> bool:
-    if endpoint.model_id == PEANUT_ID:
-        return local_peanut_endpoint(endpoint)
+    if endpoint.model_id in LOCAL_GATEWAY_MODELS:
+        return local_gateway_endpoint(endpoint)
     if PRIVACY_TIER_TRUSTED in requirements and endpoint.provider not in {"tinfoil", "privatemode"}:
         return False
     if PRIVACY_TIER_CONFIDENTIAL not in requirements and PRIVACY_TIER_TRUSTED not in requirements:

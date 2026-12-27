@@ -137,6 +137,8 @@ _GCP_ROUTES = {
     ("subquadratic", "subquadratic/subq-snap-1.3"),
     ("tencent", "tencent/hy-image-v3.5-preview"),
     ("tencent", "tencent/hy-image-v3.5"),
+    ("tencent", "tencent/seedream-image-v5.0-flash"),
+    ("tencent", "tencent/seedream-image-v5.5"),
     ("tencent", "tencent/kinfra-text-embedding-0.6b"),
     ("tencent", "tencent/kinfra-text-embedding-4b"),
     ("tencent", "tencent/kinfra-vl-embedding-2b"),
@@ -149,6 +151,7 @@ _GCP_ROUTES = {
     ("tinfoil", "tinfoil/decision-small"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
     ("trustedrouter", "hixtube/peanut"),
+    ("trustedrouter", "hixtube/walnut"),
     ("upstage", "upstage/solar-decide"),
     ("upstage", "upstage/solar-decide-flash"),
 }

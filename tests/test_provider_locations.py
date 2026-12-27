@@ -48,9 +48,10 @@ def test_hixtube_location_does_not_imply_attestation_or_gateway_residency() -> N
     assert claim.locations == ("United States", "Netherlands")
     assert "not a country-specific residency commitment" in claim.declaration
     assert "does not select a gateway region" in claim.trustedrouter_pinning
-    assert "Hixtube Peanut only" in claim.scope
+    assert "Hixtube Peanut and Walnut only" in claim.scope
     assert not inference_location_metadata("hixtube", "another/model")["provider_declared_locations"]
     assert inference_location_metadata("hixtube", "hixtube/peanut")["region_pinning_enforced"] is False
+    assert inference_location_metadata("hixtube", "hixtube/walnut")["region_pinning_enforced"] is False
     assert not PROVIDERS["hixtube"].provider_confidential_compute
     assert not PROVIDERS["hixtube"].provider_e2ee
 

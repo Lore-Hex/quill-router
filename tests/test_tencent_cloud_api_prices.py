@@ -285,7 +285,43 @@ def test_hy_image_ga_requires_independent_live_quote(
     tencent.fetch()
     assert mid not in tencent.CATALOG.discovered_rows
     ga["ModelChargingInfo"][0]["ChargingItems"].append({**item, "PriceName": "Output"})
-    assert not tencent_cloud_api.qualified_hy_image_ga(ga)
+    assert not tencent_cloud_api.qualified_image_tariff(ga)
+
+
+@pytest.mark.parametrize(("native", "price", "schedule"), [
+    ("seedream-image-v5.0-flash", 18_000, [{"Usage": "11250 tokens/ image"}]),
+    ("seedream-image-v5.5", 20_000, [
+        {"Specification": "92.1w\u2264 Output image resolution \u2264 261w",
+         "Usage": "Input image\uff1a5000 tokens/image\uff1b Output image\uff1a12500 tokens/image"},
+        {"Specification": "261w\uff1cOutput image resolution \u2264 463w",
+         "Usage": "Input image\uff1a5000 tokens/image\uff1b Output image\uff1a21875 tokens/image"},
+    ]),
+])
+def test_seedream_requires_exact_image_meter(
+    native: str, price: int, schedule: list[dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch, api_mode: dict[str, Any],
+) -> None:
+    response = api_mode["Response"]
+    rows = response["ModelSet"]
+    item = {"PriceName": "Token", "Price": "1.6", "PriceUnit": "USD/million tokens"}
+    items = [item, *[{**item, "PriceName": "", **row} for row in schedule]]
+    candidate = {**model("hy4", rows), "ModelId": native, "ModelType": "Vision", "ExtraModelIds": [],
+                 "ModelChargingInfo": [{"ChargeUnit": "TOKEN", "Type": "Uniform", "ChargingItems": items}]}
+    rows.append(candidate)
+    response["TotalCount"] = len(rows)
+    catalog = [{"id": row["ModelId"], "status": "online"} for row in rows]
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": catalog})
+    mid = f"tencent/{native}"
+    assert mid not in tencent.fetch().prices
+    row = tencent.CATALOG.discovered_rows[mid]
+    assert row["endpoints"] == ["images"] and row["fixed_output_price_microdollars"] == {"1k": price}
+    for field, value in (("Price", "2"), ("PeakPrice", "2"), ("Specification", "2K"), ("Usage", "19900")):
+        with monkeypatch.context() as patch:
+            patch.setitem(items[1], field, value)
+            assert not tencent_cloud_api.qualified_image_tariff(candidate)
+    items.pop()
+    tencent.fetch()
+    assert mid not in tencent.CATALOG.discovered_rows
 
 
 def test_signed_embedding_catalog_is_separate_and_canary_gated(
