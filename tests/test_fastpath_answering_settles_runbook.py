@@ -62,7 +62,8 @@ def _look_at_the_routers(
 ) -> subprocess.CompletedProcess[str]:
     """Run the look with a gcloud that answers the ten reads of SERVES, whole, as
     the real one would, and no other: a command, what it is of, and each flag
-    once, wherever it stands, with its value after a `=` or as the next word. Each
+    once, wherever it stands, with its value after a `=` or as the next word. Two
+    words that the shell gives as one are one word here, and no such read. Each
     revision has the settings `env`, or those that `elsewhere` has for its place.
     A read whose words have `fails` in them exits 1 after its answer."""
     answers = {}
@@ -72,7 +73,7 @@ def _look_at_the_routers(
             ("services", service, json.dumps({"status": {"traffic": [{"revisionName": revision, "percent": 100}]}})),
             ("revisions", revision, (elsewhere or {}).get(at, env)),
         ):
-            answers[f"run {of} describe {name} --format=json --project=quill-cloud-proxy --region={region}"] = said
+            answers["run", of, "describe", name, "--format=json", "--project=quill-cloud-proxy", f"--region={region}"] = said
     gcloud = tmp_path / "gcloud"
     gcloud.write_text(f"""#!{sys.executable} -IS
 import sys
@@ -83,12 +84,12 @@ for word in given:
         flags.append(word if "=" in word else f"{{word}}={{next(given, '')}}")
     else:
         words.append(word)
-read = " ".join([*words, *sorted(flags)])
+read = (*words, *sorted(flags))
 answers = {answers!r}
 if read not in answers:
     sys.exit(f"no such read: {{read}}")
 print(answers[read])
-sys.exit({fails!r} != "" and {fails!r} in read)
+sys.exit({fails!r} != "" and {fails!r} in " ".join(read))
 """, encoding="utf-8")
     gcloud.chmod(0o755)
     path = os.pathsep.join([str(tmp_path), str(Path(sys.executable).parent), "/usr/bin", "/bin"])

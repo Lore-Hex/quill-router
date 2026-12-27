@@ -665,7 +665,7 @@ def test_setting_defaults_false_and_rollout_turns_it_on(monkeypatch: pytest.Monk
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
     # One of the variables that every region has, and no comment.
     assert [value for name, value in env_vars_of(rollout) if name == "TR_FASTPATH_FULL_RECORD"] == ["true"]
-    assert code_of(rollout).count("TR_FASTPATH_FULL_RECORD=") == 1
+    assert re.findall("TR_FASTPATH_FULL_RECORD", code_of(rollout), re.I) == ["TR_FASTPATH_FULL_RECORD"]
 
 
 def test_frontdoor_settle_sends_origin_only_when_given() -> None:

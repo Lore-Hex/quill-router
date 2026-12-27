@@ -299,13 +299,19 @@ def test_the_ceiling_setting_is_off_by_default_and_reads_its_environment(monkeyp
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_stream_ceiling is True  # type: ignore[call-arg]
 
 
+def _rollout_has_once(name: str, value: str) -> None:
+    """Among the settings of every region, and nowhere else, however it is written."""
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
+    assert [has for of, has in env_vars_of(rollout) if of == name] == [value]
+    assert re.findall(name, code_of(rollout), re.I) == [name]
+
+
 def test_rollout_renders_the_ceiling_setting_as_a_literal_on() -> None:
     # On since every node runs bd4398c21, which reads the policy member, and
     # PR 3 runs on every owner, front door and auditor
     # (docs/runbooks/fastpath-streams.md, "The ceiling beside the hold"); a
     # literal, so the way back is this line set to false and a deploy.
-    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
-    assert re.findall(r'"TR_FASTPATH_STREAM_CEILING=[^"]*"', rollout) == ['"TR_FASTPATH_STREAM_CEILING=true"']
+    _rollout_has_once("TR_FASTPATH_STREAM_CEILING", "true")
 
 
 def test_the_heartbeat_fields_setting_is_off_by_default_and_a_literal_on_in_rollout(
@@ -315,8 +321,7 @@ def test_the_heartbeat_fields_setting_is_off_by_default_and_a_literal_on_in_roll
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_fields is False  # type: ignore[call-arg]
     monkeypatch.setenv("TR_FASTPATH_HEARTBEAT_FIELDS", "true")
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_fields is True  # type: ignore[call-arg]
-    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
-    assert re.findall(r'"TR_FASTPATH_HEARTBEAT_FIELDS=[^"]*"', rollout) == ['"TR_FASTPATH_HEARTBEAT_FIELDS=true"']
+    _rollout_has_once("TR_FASTPATH_HEARTBEAT_FIELDS", "true")
 
 
 @pytest.mark.parametrize(
@@ -395,11 +400,8 @@ def test_the_heartbeat_rules_setting_is_off_by_default_and_requires_heartbeat_fi
 def test_the_heartbeat_rules_setting_is_a_literal_on_in_rollout_beside_the_fields() -> None:
     # Step 9's switch, on since every node takes Tell and Check. A literal, so no
     # revision inherits it, and once, beside the fields it needs.
-    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
-    script = code_of(rollout)
-    assert re.findall(r"TR_FASTPATH_HEARTBEAT_RULES", script, re.I) == ["TR_FASTPATH_HEARTBEAT_RULES"]
-    assert re.findall(r"TR_FASTPATH_HEARTBEAT_FIELDS=", script, re.I) == ["TR_FASTPATH_HEARTBEAT_FIELDS="]
-    assert {("TR_FASTPATH_HEARTBEAT_RULES", "true"), ("TR_FASTPATH_HEARTBEAT_FIELDS", "true")} <= set(env_vars_of(rollout))
+    _rollout_has_once("TR_FASTPATH_HEARTBEAT_RULES", "true")
+    _rollout_has_once("TR_FASTPATH_HEARTBEAT_FIELDS", "true")
 
 
 def test_the_admission_passes_a_ceiling_only_when_there_is_one(monkeypatch: pytest.MonkeyPatch) -> None:

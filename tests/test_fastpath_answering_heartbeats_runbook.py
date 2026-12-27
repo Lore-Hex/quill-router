@@ -42,8 +42,19 @@ def _block(starts: str) -> str:
     return str(found)
 
 
+def _apart(words: list[str]) -> list[str]:
+    """A command's words, a flag's value by itself: `--of=x` is `--of x`."""
+    return [part for word in words for part in (word.split("=", 1) if word.startswith("--") else [word])]
+
+
+def _value(words: list[str], flag: str) -> str:
+    apart = _apart(words)
+    assert apart.count(flag) == 1, words
+    return apart[apart.index(flag) + 1]
+
+
 def _reads_of(*names: str) -> list[list[str]]:
-    """The words of the section's python3 commands that have these. A shell runs
+    """The section's python3 commands that have these words. A shell runs
     each of its blocks as an operator's does, under no option that the block does
     not set, with stand-ins that tell what they were given, and has no other
     program: a line that lost its end is an error there. A block in which any one
@@ -70,7 +81,7 @@ def _reads_of(*names: str) -> list[list[str]]:
         for words in given:
             assert run(" ".join(words))[0].returncode != 0, (block, words)
         commands += [["python3", *words] for words in given]
-    return [words for words in commands if set(names) <= set(words)]
+    return [words for words in commands if set(names) <= set(_apart(words))]
 
 
 def _read_of(*names: str) -> list[str]:
@@ -198,7 +209,7 @@ def _words() -> list[str]:
 
 def _written_window() -> tuple[int, int]:
     words = _words()
-    start, end = (comparison_day.milliseconds(words[words.index(name) + 1]) for name in ("--start", "--end"))
+    start, end = (comparison_day.milliseconds(_value(words, name)) for name in ("--start", "--end"))
     return start, end
 
 
@@ -297,7 +308,7 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
     words, *parts = _reads_of("heartbeat", "--size", "--no-least")
     for one in (words, *parts):
         assert one[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
-    start, end = (comparison_day.milliseconds(words[words.index(flag) + 1]) for flag in ("--start", "--end"))
+    start, end = (comparison_day.milliseconds(_value(words, flag)) for flag in ("--start", "--end"))
     assert (start, end) == _written_window()
 
     def write_exports(
@@ -353,14 +364,14 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
 
     # Of a window longer than a day, by the parts that the section has for one:
     # they have every hour of it, so a fault in any is in one's answer.
-    times = [[comparison_day.milliseconds(one[one.index(flag) + 1]) for flag in ("--start", "--end")] for one in parts]
+    times = [[comparison_day.milliseconds(_value(one, flag)) for flag in ("--start", "--end")] for one in parts]
     [of_which] = re.findall(r"Of the 25 hours from `([^`]+)` to `([^`]+)`, they are:", TEXT)
     first, late = map(comparison_day.milliseconds, of_which)
     assert first == start and late - first == 25 * 60 * MINUTE
     assert times[0][0] == first and times[-1][1] == late
     assert all(later[0] <= earlier[1] for earlier, later in zip(times, times[1:], strict=False))
     write_exports(end=late)
-    whole = [*words[2:]]
+    whole = _apart(words[2:])
     whole[whole.index("--end") + 1] = _iso(late)
     assert run(whole).returncode == 2
     assert [run(one[2:]).returncode for one in parts] == [0] * len(parts)

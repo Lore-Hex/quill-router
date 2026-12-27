@@ -10177,6 +10177,9 @@ func (c checkedGo) strings(t *testing.T, prefix, ofType string) map[string]strin
 			continue
 		}
 		if one.Val().Kind() != constant.String {
+			if prefix == "" {
+				continue
+			}
 			t.Fatalf("%s is no text", name)
 		}
 		out[name] = constant.StringVal(one.Val())
@@ -10450,6 +10453,82 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		}
 	})
 
+	// An owner's refusal is answered if it is by one of these rules, and by no
+	// other: each text that the edge's code names is tried, and what an owner, a
+	// front door or the edge's own verdict calls something else.
+	ownersRules := map[frontdoor.Status][]string{
+		frontdoor.Accepted: {""},
+		frontdoor.Stale:    {"stale_seq"},
+		frontdoor.Rejected: {"endpoint_mismatch", "usage_regression"},
+	}
+	t.Run("runtime_rules_of_an_owner", func(t *testing.T) {
+		module := goModule{t: t, read: map[string]*types.Package{}}
+		words := map[string]bool{"": true, "new": true}
+		edge := checkGo(t, ".", module)
+		ast.Inspect(edge.files["heartbeat.go"], func(n ast.Node) bool {
+			if expr, ok := n.(ast.Expr); ok {
+				if text, known := edge.text(expr); known {
+					words[text] = true
+				}
+			}
+			return true
+		})
+		for _, dir := range []string{".", "../owner", "../frontdoor", "../edgeheartbeat"} {
+			for _, text := range checkGo(t, filepath.FromSlash(dir), module).strings(t, "", "") {
+				words[text] = true
+			}
+		}
+		for _, rules := range ownersRules {
+			for _, rule := range rules {
+				if !words[rule] {
+					t.Fatalf("%q is named nowhere", rule)
+				}
+				// Nor by one that only begins, or ends, or is written nearly so.
+				for _, near := range []string{rule + "_2", "not_" + rule, strings.ToUpper(rule), " " + rule, rule[:len(rule)/2]} {
+					words[near] = true
+				}
+			}
+		}
+		bubble.Test(t, func(t *testing.T) {
+			var ans frontdoor.HeartbeatAnswer
+			h := newHeartbeatHarness(t, hbOpts{
+				answerWorkspaces: []string{baseRow.WorkspaceID},
+				admitter: &hbFakeAdmitter{fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					if ans.Status == frontdoor.Accepted {
+						ans.Hold.Counts, ans.Hold.Endpoint = hb.Counts.Clone(), hb.Endpoint
+					}
+					return ans
+				}},
+				logDiff: func(string) {},
+			})
+			h.rows.by[baseRow.AuthorizationID] = baseRow
+			for status, rules := range ownersRules {
+				var answered []string
+				for _, rule := range sortedKeys(words) {
+					ans = frontdoor.HeartbeatAnswer{Status: status, Deadline: deadline, Hold: &frontdoor.HeartbeatHold{Before: 1, Rule: rule}}
+					as := "answered.owner_" + rule
+					switch status {
+					case frontdoor.Accepted:
+						as = "answered.accepted"
+					case frontdoor.Stale:
+						ans.Hold.Before = 2
+					}
+					h.sendSigned(seq2Body)
+					switch end := h.waitEnd().end; end {
+					case as:
+						answered = append(answered, rule)
+					case "asked." + string(status):
+					default:
+						t.Fatalf("%s by the rule %q ended as %q", status, rule, end)
+					}
+				}
+				if !slices.Equal(answered, rules) {
+					t.Errorf("%s is answered by the rules %q, want %q alone", status, answered, rules)
+				}
+			}
+		})
+	})
+
 	// 2. Run the real held-back eligibility rule through ServeHTTP so reversing
 	// !marks.HeldBack or any part of eligible fails immediately, while line
 	// wrapping never affects this test.
@@ -10493,6 +10572,10 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 			pyStatus     int
 			pyBody       string
 			pyBy         string // who refused, when it is not Python itself
+			opts         func(*hbOpts)
+			each         func(*hbHarness)         // before each time that it comes
+			python       func(*hbHarness)         // before Python answers it
+			send         func(*hbHarness, string) // where no request leads
 			wantOwner    int
 			wantUpstream int
 			wantHeldBack map[string]int64
@@ -10638,6 +10721,105 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 			})
 		}
 
+		// So has each other end of one that the edge would have answered.
+		again := func(h *hbHarness) { h.edge.heartbeats.cache.forget(heldID) }
+		settledRow := cloneSettledVectorRowWithID(t, settledBaseRow, heldID)
+		// No request gets as far as these two: the path is the heartbeat's own, and
+		// a marked row has its envelope.
+		byHand := func(change func(*heartbeatJob)) func(*hbHarness, string) {
+			return func(h *hbHarness, body string) {
+				hp := h.edge.heldPolicy()
+				job := &heartbeatJob{
+					ctx: context.Background(), body: []byte(body), policy: hp, pol: hp.policy, snapshot: h.edge.heldSnapshot(),
+					edge: h.edge, seenPrechecked: true, preRowLoaded: true, preRawRow: h.rows.by[heldID], preRowFound: true,
+					traceID: "-", req: h.edge.heartbeats.beginRequest(), slot: h.edge.heartbeats.acquireSlot(),
+					answer: make(chan heartbeatAnswer, 1),
+				}
+				job.req.heldBack = true
+				job.preRow, job.preRowStatus = edgeheartbeat.ParseRow(job.preRawRow)
+				job.seen = BootSeen{Verdict: Verified, Kid: h.bootKid, Found: true}
+				change(job)
+				job.deliver(heartbeatAnswer{status: http.StatusOK, body: []byte(pySeq1), complete: true})
+				h.edge.heartbeats.compare(job)
+			}
+		}
+		for end, tc := range map[string]hbCase{
+			"passed.no_snapshot": {opts: func(o *hbOpts) { o.snapshotExpired = true }, wantUpstream: 1},
+			"passed.boot_unread": {
+				each: func(h *hbHarness) { h.boots.err = errors.New("boot table down") }, wantUpstream: 1,
+			},
+			// The rules end between its row and the comparison.
+			"passed.no_rules": {
+				each: func(h *hbHarness) {
+					again(h)
+					var over atomic.Bool
+					ends := time.Unix(h.edge.heldPolicy().claims.NotAfter, 0)
+					h.rows.hook = func(_ context.Context, id string) (store.SettleRow, bool, error) {
+						over.Store(true)
+						return h.rows.by[id], true, nil
+					}
+					h.edge.heartbeats.clock = func() time.Time {
+						if over.Load() {
+							return ends
+						}
+						return h.clock()
+					}
+				},
+				wantUpstream: 1,
+			},
+			"passed.boot_unchecked": {send: byHand(func(job *heartbeatJob) { job.seen = BootSeen{Verdict: Unchecked} })},
+			"passed.usage_overflow": {
+				setup: func(t *testing.T, h *hbHarness) string {
+					return hbRewriteRequestField(t, heldRow(t, h), "usage", pyjson.Object{
+						{Key: "input_tokens", Value: json.Number("9223372036854775808")}, {Key: "output_tokens", Value: int64(1)},
+					})
+				},
+				send: byHand(func(job *heartbeatJob) { job.preRow.FastpathEnvelope = "" }),
+			},
+			// It is settled between the edge's read and Python's.
+			"row_changed": {
+				each: func(h *hbHarness) {
+					again(h)
+					h.rows.by[heldID], _ = makeRow(t, baseRow, heldID, baseRow.WorkspaceID)
+				},
+				python: func(h *hbHarness) {
+					h.rows.mu.Lock()
+					defer h.rows.mu.Unlock()
+					h.rows.by[heldID] = settledRow
+				},
+				pyStatus: http.StatusConflict, pyBody: pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal), wantUpstream: 1,
+			},
+			// A boot that the edge does not find may be registered since: Python looks.
+			"same.would_pass": {
+				each:     func(h *hbHarness) { delete(h.boots.by, h.bootKid) },
+				pyStatus: http.StatusUnauthorized, pyBody: pythonRefusalBody(http.StatusUnauthorized, edgeheartbeat.ReasonBootNotAccepted), wantUpstream: 1,
+			},
+			"failed.panic": {
+				each: func(h *hbHarness) {
+					h.boots.hook = func(context.Context, string) (Boot, bool, error) { panic("boom in boot read") }
+				},
+				wantUpstream: 1,
+			},
+		} {
+			tc.name, tc.authID, tc.wantHeldBack = "held_back_"+end+"_counts_as_such", heldID, map[string]int64{end: 1}
+			if tc.setup == nil {
+				tc.setup = heldRow
+			}
+			if tc.pyStatus == 0 {
+				tc.pyStatus, tc.pyBody = http.StatusOK, pySeq1
+			}
+			cases = append(cases, tc)
+		}
+		counted := map[string]bool{}
+		for _, tc := range cases {
+			for end := range tc.wantHeldBack {
+				counted[end] = true
+			}
+		}
+		if got := sortedKeys(counted); !slices.Equal(got, want.HeldBack) {
+			t.Fatalf("there are cases of the ends %v, want one of each of %v", got, want.HeldBack)
+		}
+
 		// The workspaces that the edge answers are named, or have a share, which is
 		// what production gives: the least share that has this one.
 		ways := []struct {
@@ -10658,9 +10840,26 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 					}
 					opts := way.opts
 					opts.admitter = adm
+					if tc.opts != nil {
+						tc.opts(&opts)
+					}
 					h := newHeartbeatHarness(t, opts)
 					body := tc.setup(t, h)
+					comes := func() {
+						if tc.each != nil {
+							tc.each(h)
+						}
+						if tc.send != nil {
+							tc.send(h, body)
+						} else {
+							h.sendSigned(body)
+						}
+						h.waitEnd()
+					}
 					h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+						if tc.python != nil {
+							tc.python(h)
+						}
 						w.Header().Set("Content-Type", "application/json")
 						if tc.pyStatus != http.StatusOK {
 							w.Header().Set(heartbeatRefusalByHeader, cmp.Or(tc.pyBy, "python"))
@@ -10670,13 +10869,11 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 					})
 					// Its minute, a quiet one, and the last, in which it comes twice more.
 					const inAll = 3
-					h.sendSigned(body)
-					h.waitEnd()
+					comes()
 					h.edge.heartbeats.flush(false)
 					h.edge.heartbeats.flush(false)
 					for range inAll - 1 {
-						h.sendSigned(body)
-						h.waitEnd()
+						comes()
 					}
 					h.edge.WaitHeartbeats(context.Background())
 
@@ -10721,7 +10918,6 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		refused := verdicts.strings(t, "Reason", "")
 		preOwner := verdicts.strings(t, "Pass", "PassCause")
 		delete(preOwner, "PassNone")
-		ownerRules := edge.strings(t, "ownerRule", "")
 
 		// What is known only as the edge runs: whose words come after which text.
 		const (
@@ -10733,11 +10929,38 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		whose := map[word][]string{
 			{fromTheRow, "PassCause"}:            slices.Collect(maps.Values(preOwner)),
 			{fromTheRules, "Verdict.Reason"}:     slices.Collect(maps.Values(refused)),
-			{fromTheOwner, "HeartbeatHold.Rule"}: slices.Collect(maps.Values(ownerRules)),
+			{fromTheOwner, "HeartbeatHold.Rule"}: ownersRules[frontdoor.Rejected],
 			{fromAnAnswer, "Status"}:             nil,
 		}
 		for _, status := range frontdoor.HeartbeatStatuses {
 			whose[word{fromAnAnswer, "Status"}] = append(whose[word{fromAnAnswer, "Status"}], string(status))
+		}
+		// (*heartbeats).answer returns (reply, answered, seenVerdict, end, diffClass),
+		// and its end has a name: a bare return gives what that was made before.
+		answersEnds := func(fn *ast.FuncDecl, record func(ast.Expr)) {
+			var names []*ast.Ident
+			for _, field := range fn.Type.Results.List {
+				names = append(names, field.Names...)
+			}
+			if len(names) != 5 || names[3].Name != "end" {
+				t.Fatalf("answer gives %v, whose fourth is no end", names)
+			}
+			record(names[3])
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.FuncLit:
+					return false // its returns are its own
+				case *ast.ReturnStmt:
+					switch len(x.Results) {
+					case 0:
+					case len(names):
+						record(x.Results[3])
+					default:
+						t.Error("answer returns what another function gives, which is not read here")
+					}
+				}
+				return true
+			})
 		}
 		collectEnds := func(file *ast.File, node ast.Node) (ends map[string]bool, used map[word]bool) {
 			ends, used = map[string]bool{}, map[word]bool{}
@@ -10776,10 +10999,9 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 							recordExpr(x.Args[9])
 						}
 					}
-				case *ast.ReturnStmt:
-					// (*heartbeats).answer returns (reply, answered, seenVerdict, end, diffClass).
-					if len(x.Results) == 5 {
-						recordExpr(x.Results[3])
+				case *ast.FuncDecl:
+					if x.Name.Name == "answer" {
+						answersEnds(x, recordExpr)
 					}
 				}
 				return true
