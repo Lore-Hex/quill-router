@@ -63,7 +63,12 @@ def parse_prices(html: str) -> dict[str, tuple[ModelPrice, int, str]]:
         native = identity.get_text(strip=True)
         if not native or native in result:
             raise RuntimeError("zro: duplicate or invalid price model")
-        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(K|M)", cells[1].get_text(strip=True))
+        # The first size is for paid use. The one in brackets is the Free daily
+        # allowance, which we must not use: Zro may retain those requests.
+        match = re.fullmatch(
+            r"([0-9]+(?:\.[0-9]+)?)(K|M)(?: \([0-9]+(?:\.[0-9]+)?[KM] on Free\))?",
+            cells[1].get_text(" ", strip=True),
+        )
         if not match:
             raise RuntimeError("zro: invalid context length")
         context = int(Decimal(match[1]) * (1_000 if match[2] == "K" else 1_000_000))

@@ -637,7 +637,7 @@ func TestTheRequestRecordsItsAsyncFacts(t *testing.T) {
 		return r.Async
 	}
 	base := parse(bodyOf(`"route_type":"chat.completions"`))
-	if !base.V1 || base.Undeclared || base.InputModalities || base.RouteType == nil ||
+	if !base.V1 || base.Undeclared || base.InputModalities || base.TextAndImages || base.RouteType == nil ||
 		*base.RouteType != "chat.completions" || base.RequestedParameters != nil || base.ServiceTier != nil ||
 		base.Model == "" || base.Models != nil || base.InferenceReceipt || base.AdditionalCost {
 		t.Fatalf("the base body's facts: %+v", base)
@@ -648,8 +648,13 @@ func TestTheRequestRecordsItsAsyncFacts(t *testing.T) {
 	}{
 		{`"x_extra":1`, func(a AsyncRequest) bool { return a.Undeclared }},
 		{`"x_extra":null`, func(a AsyncRequest) bool { return a.Undeclared }},
-		{`"input_modalities":null`, func(a AsyncRequest) bool { return a.InputModalities }},
-		{`"input_modalities":["text"]`, func(a AsyncRequest) bool { return a.InputModalities }},
+		{`"input_modalities":null`, func(a AsyncRequest) bool { return a.InputModalities && !a.TextAndImages }},
+		{`"input_modalities":["text"]`, func(a AsyncRequest) bool { return a.InputModalities && a.TextAndImages }},
+		{`"input_modalities":["text","image"]`, func(a AsyncRequest) bool { return a.InputModalities && a.TextAndImages }},
+		{`"input_modalities":["image","image"]`, func(a AsyncRequest) bool { return a.InputModalities && a.TextAndImages }},
+		{`"input_modalities":["text","image","audio"]`, func(a AsyncRequest) bool { return a.InputModalities && !a.TextAndImages }},
+		{`"input_modalities":["video"]`, func(a AsyncRequest) bool { return a.InputModalities && !a.TextAndImages }},
+		{`"input_modalities":[]`, func(a AsyncRequest) bool { return a.InputModalities && !a.TextAndImages }},
 		{`"requested_parameters":[" tools "]`, func(a AsyncRequest) bool {
 			return slices.Equal(a.RequestedParameters, []string{"tools"})
 		}},
@@ -752,6 +757,12 @@ func TestEachAsyncRefusalHasItsReason(t *testing.T) {
 			in.Async = &a
 		}
 	}
+	images := func(route string, only bool, takes *bool) func(*ComposeInput) {
+		return func(in *ComposeInput) {
+			req(func(r *AsyncRequest) { r.RouteType, r.InputModalities, r.TextAndImages = &route, true, only })(in)
+			pol(func(p *routingsnapshot.AsyncSettle) { p.DecideRoute, p.ImageInput = ptr(true), takes })(in)
+		}
+	}
 	cand := func(f func(*Candidate)) func(*ComposeInput) {
 		return func(in *ComposeInput) {
 			c := cloneCandidate(in.Candidates[0])
@@ -778,6 +789,11 @@ func TestEachAsyncRefusalHasItsReason(t *testing.T) {
 		{"route type absent", req(func(r *AsyncRequest) { r.RouteType = nil }), AsyncFalseOnly, AsyncReasonRouteType},
 		{"route type messages", req(func(r *AsyncRequest) { r.RouteType = ptr("messages") }), AsyncFalseOnly, AsyncReasonRouteType},
 		{"input modalities", req(func(r *AsyncRequest) { r.InputModalities = true }), AsyncFalseOnly, AsyncReasonInputModalities},
+		{"text and images, the member absent", images("chat.completions", true, nil), AsyncFalseOnly, AsyncReasonInputModalities},
+		{"text and images", images("chat.completions", true, ptr(true)), AsyncSnapshot, ""},
+		{"text and images on responses", images("responses", true, ptr(true)), AsyncSnapshot, ""},
+		{"text and images on decide", images("decide", true, ptr(true)), AsyncFalseOnly, AsyncReasonInputModalities},
+		{"more than text and images", images("chat.completions", false, ptr(true)), AsyncFalseOnly, AsyncReasonInputModalities},
 		{"a non-ordinary parameter", req(func(r *AsyncRequest) { r.RequestedParameters = []string{"temperature", "tools", "web_search_options"} }),
 			AsyncFalseOnly, AsyncReasonRequestedParameter},
 		{"untyped records", pol(func(p *routingsnapshot.AsyncSettle) { p.TypedRecords = false }), AsyncFalseOnly, AsyncReasonUntyped},
@@ -1102,7 +1118,7 @@ func FuzzAsyncAdditions(f *testing.F) {
 		}
 		p := c.asyncSettle
 		bits := byte(0)
-		for i, b := range []bool{p.AdmissionEnabled, p.TicketAuthority, p.TypedRecords, p.EdgeDecide} {
+		for i, b := range []bool{p.AdmissionEnabled, p.TicketAuthority, p.TypedRecords, p.EdgeDecide, p.TakesImages()} {
 			if b {
 				bits |= 1 << i
 			}
@@ -1120,6 +1136,7 @@ func FuzzAsyncAdditions(f *testing.F) {
 		}
 		in := &AsyncInput{Request: r.Async, Policy: routingsnapshot.AsyncSettle{
 			AdmissionEnabled: bits&1 != 0, TicketAuthority: bits&2 != 0, TypedRecords: bits&4 != 0, EdgeDecide: bits&8 != 0,
+			ImageInput: ptr(bits&16 != 0),
 		}}
 		var candidates []Candidate
 		for _, b := range cands {
@@ -1217,7 +1234,7 @@ func reasonHolds(reason string, in *AsyncInput, candidates []Candidate, at int64
 	case AsyncReasonRouteType:
 		return r.RouteType == nil || (*r.RouteType != "chat.completions" && *r.RouteType != "responses")
 	case AsyncReasonInputModalities:
-		return r.InputModalities
+		return r.InputModalities && !(r.TextAndImages && in.Policy.TakesImages())
 	case AsyncReasonRequestedParameter:
 		return slices.ContainsFunc(r.RequestedParameters, func(p string) bool { return !ordinaryParameters[p] })
 	case AsyncReasonUntyped:
@@ -1265,7 +1282,7 @@ func checkSnapshot(t *testing.T, got Async, in *AsyncInput, candidates []Candida
 	t.Helper()
 	r := in.Request
 	if !in.Policy.TicketAuthority || !in.Policy.TypedRecords || in.Policy.AdmissionEnabled || r.Undeclared ||
-		r.InputModalities || r.InferenceReceipt || r.AdditionalCost {
+		r.InputModalities && !(r.TextAndImages && in.Policy.TakesImages()) || r.InferenceReceipt || r.AdditionalCost {
 		t.Fatalf("shape B for %+v", in)
 	}
 	if len(got.Members) != 3 || got.Members[0].Value != false {

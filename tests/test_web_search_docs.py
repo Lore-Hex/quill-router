@@ -65,6 +65,36 @@ def test_nimble_search_is_opt_in_and_disclosed(client: TestClient) -> None:
     assert nimble["policy_url"] == "https://www.nimbleway.com/privacy-policy"
 
 
+def test_claude_search_states_its_price_and_limits(client: TestClient) -> None:
+    page = BeautifulSoup(client.get("/docs/web-search").text, "html.parser")
+    section = page.select_one("h2#claude").find_parent("section")
+    assert json.loads(section.select_one("pre code").get_text()) == {
+        "type": "web_search_20250305",
+        "name": "web_search",
+        "max_uses": 3,
+    }
+    text = section.get_text(" ", strip=True)
+    assert "POST https://api.trustedrouter.com/v1/messages , on the Google Cloud gateway" in text
+    assert "1 to 10 and is 5 if you leave it out" in text
+    assert "Each successful search costs $0.01055" in text
+    assert "A failed search has no search fee" in text
+    assert "We hold the cost of that many searches when the request starts" in text
+    assert "usage.server_tool_use.web_search_requests counts them" in text
+    assert "plus model usage. The pages Claude reads count as input tokens" in text
+    assert "Disconnecting does not cancel the charge" in text
+    assert "you pay if the answer finishes. If the answer fails or times out, the charge is refunded" in text
+    assert "not streamed if it is ready within 10 minutes, even if you have disconnected" in text
+    assert "with Claude models that Anthropic or Azure serves" in text
+    assert "Bedrock or Google Vertex AI and requests for zero data retention (ZDR) are refused" in text
+    assert "pause_turn" in text
+    assert "from web_search_20260209 on, return a 400 error" in text
+    whole = page.get_text(" ", strip=True)
+    assert "Claude's own web search takes the settings of Anthropic's tool instead" in whole
+    assert "None of these engines receives the original request body" in whole
+    assert "Anthropic or Azure, receives your conversation and tool settings" in whole
+    assert "Claude's own web search is refused there too" in whole
+
+
 def test_webrouter_is_distinct_from_direct_nimble_search(client: TestClient) -> None:
     page = BeautifulSoup(client.get("/docs/web-search").text, "html.parser")
     section = page.select_one("h2#webrouter").find_parent("section")

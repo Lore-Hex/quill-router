@@ -48,6 +48,11 @@ from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import fastpath_settle, settle_outbox_apply, settle_outbox_drain
+from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
+    canonical_pricing_snapshot,
+    endpoint_pricing_document,
+)
 from trusted_router.storage import InMemoryStore, configure_store
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_gcp_authorize import ReapPassResult
@@ -1779,3 +1784,58 @@ def test_the_reconcile_writes_nothing_for_a_row_with_a_dead_intent(fleet: _Fleet
     assert database.reservations[authorization.credit_reservation_id]["settled"] is False
     assert database.gateway_authorizations[authorization.id]["terminal_at"] is None
     assert database.reservations[authorization.credit_reservation_id]["terminal_at"] is None
+
+
+@pytest.mark.parametrize("mark", [None, "settle"], ids=["unmarked", "marked"])
+@pytest.mark.parametrize(
+    ("disposition", "zero_reap"),
+    [
+        ({"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}, False),
+        (ZERO_REAP, True),
+        ({"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True}, False),
+    ],
+    ids=["by_owner_released", "after_owner_gone_zero_reap", "after_lease_closed_refunded"],
+)
+def test_leased_not_streaming_hold_with_frozen_prices_ends_uncharged(
+    fleet: _Fleet, mark: str | None, disposition: dict[str, Any], zero_reap: bool,
+) -> None:
+    store, database, key = _seed()
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    row = database.gateway_authorizations[authorized["authorization_id"]]
+    ep_obj = SimpleNamespace(
+        id=authorized["endpoint_id"],
+        provider=authorized["provider"],
+        prompt_price_microdollars_per_million_tokens=1_000_000,
+        completion_price_microdollars_per_million_tokens=2_000_000,
+        request_price_microdollars=0,
+    )
+    frozen = canonical_pricing_snapshot(endpoint_pricing_document([ep_obj]))
+    payload = json.loads(row["payload"])
+    payload["stage_d_reason"] = NOT_STREAMING_SNAPSHOT_REASON
+    payload["pricing_snapshot"] = frozen
+    payload["heartbeat_seq"] = 0
+    if mark is not None:
+        payload["lease_mark"] = mark
+    row["lease_id"] = LEASE_ID
+    row["lease_mark"] = mark
+    row["pricing_snapshot"] = frozen
+    row["heartbeat_seq"] = 0
+    row["payload"] = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    authorization = store.get_gateway_authorization(authorized["authorization_id"])
+    assert authorization is not None
+    assert authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+    assert authorization.pricing_snapshot == frozen
+    _expire(database, authorization)
+
+    fleet.answers["/v1/disposition"] = (200, disposition)
+    settle_outbox_drain.reconcile_expired_leases(_pilot())
+
+    finalized = store.get_gateway_authorization(authorization.id)
+    assert finalized is not None and finalized.settled
+    assert finalized.finalization_outcome == "refunded"
+    assert finalized.finalized_cost_microdollars == 0
+    assert finalized.finalized_generation_id is None
+    assert (finalized.zero_reap_at is not None) is zero_reap
+    assert not _generations(database)
+    assert _credit(database)["reserved"] == 0 and _credit(database)["total_usage"] == 0
+    assert "/v1/refund" not in fleet.paths()

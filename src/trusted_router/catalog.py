@@ -239,6 +239,7 @@ from trusted_router.money import (
     microdollars_per_million_tokens_to_token_decimal,
     microdollars_to_decimal,
 )
+from trusted_router.open_weight_checkpoints import API_ONLY_MODELS, PUBLISHED_CHECKPOINTS
 from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
 from trusted_router.polyphemus import SELECTOR_PROMPT_MICRODOLLARS_PER_MILLION
 from trusted_router.pricing import (  # noqa: F401 - re-exported for back-compat
@@ -300,6 +301,7 @@ from trusted_router.routing_candidates import (  # noqa: F401 - re-exported for 
     zdr_candidate_models,
 )
 from trusted_router.speech import SPEECH_MODELS, speech_metadata
+from trusted_router.standard_models import is_standard_model, is_standard_route
 from trusted_router.transcription import TRANSCRIPTION_MODELS, transcription_metadata
 from trusted_router.web_fetch import FETCH_MODEL_ID, fetch_metadata, fetch_pricing
 
@@ -725,6 +727,8 @@ _OPEN_WEIGHT_MODEL_IDS = frozenset({
     "coralbricks/amazon-ergo-1.0-value",
     # M3.1's weights were announced for later release, not published at launch.
     "minimax/minimax-m3",
+    # Rows audited against a public Hugging Face repo; the file records which.
+    *PUBLISHED_CHECKPOINTS,
 })
 
 
@@ -734,6 +738,13 @@ _OPEN_WEIGHT_MODEL_IDS = frozenset({
 # 2026-11-12 (https://huggingface.co/thinkingmachines/Inkling-2-Small,
 # Apache-2.0). Liberty membership is a separate, explicit decision.
 _UNPUBLISHED_WEIGHTS: frozenset[str] = frozenset()
+
+
+def _api_only_tier(model_id: str) -> bool:
+    """A hosted tier of an open-weight family, or a dated or suffixed variant of one."""
+    return any(
+        model_id == base or model_id.startswith(f"{base}-") for base in API_ONLY_MODELS
+    )
 
 
 def model_open_weights(model: Model, *, _seen: frozenset[str] = frozenset()) -> bool:
@@ -746,7 +757,7 @@ def model_open_weights(model: Model, *, _seen: frozenset[str] = frozenset()) -> 
     model_id = model.id.lower()
     if model.hidden_public_metadata:
         return False
-    if model.id in _seen or model_id in _UNPUBLISHED_WEIGHTS:
+    if model.id in _seen or model_id in _UNPUBLISHED_WEIGHTS or _api_only_tier(model_id):
         return False
     if model.id in META_MODEL_IDS:
         candidates = meta_candidate_models(model.id)
@@ -1244,6 +1255,10 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         )
     if documentation is not None:
         tr_block["documentation"] = documentation
+    # The gateway serves GET /v1/standard/models from this flag, endpoints
+    # included, so one non-standard endpoint keeps the whole row off that list.
+    tr_block["standard"] = is_standard_model(model) and all(is_standard_route(model, e) for e in endpoints)
+    tr_block["aligned"] = tr_block["standard"]  # the old name, read by gateways from before 2026-12-27
     if model.id == FETCH_MODEL_ID:
         tr_block["supports_fetch"] = True
         tr_block["fetch"] = fetch_metadata()

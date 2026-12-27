@@ -6,7 +6,6 @@ import json
 import time
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
 from statistics import median
 from typing import Any, Literal, Protocol
 
@@ -19,8 +18,7 @@ CAP = 15_000
 MIN_OUTPUT = 7_000
 MIN_STREAM_TOKENS = 2_048
 MIN_STREAM_MS = 1_000
-# The original published archive stays separate from discovery and new trials.
-ARCHIVE_ROUTES = (
+ROUTES = (
     ("baseten", "deepseek/deepseek-v4.1-flash-1017-fast"),
     ("cerebras", "cerebras/gpt-oss-120b"),
     ("cerebras", "cerebras/qwen-3.8-27b"),
@@ -41,8 +39,6 @@ ARCHIVE_ROUTES = (
     ("primalabs", "nvidia/nemotron-3.5-lightning"),
     ("wafer", "qwen/qwen3.8-27b"),
     ("wandb", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
-)
-ADDITIONAL_ROUTES = (
     ("fireworks", "moonshotai/kimi-k3-fast"),
     ("fireworks", "z-ai/glm-5.3-fast"),
     ("maple", "benthecarman/inkling-2-small-uncensored"),
@@ -50,7 +46,6 @@ ADDITIONAL_ROUTES = (
     ("tinfoil", "deepseek/deepseek-v4.1-flash-1214"),
     ("tinfoil", "openai/gpt-oss-120b"),
 )
-ROUTES = ARCHIVE_ROUTES + ADDITIONAL_ROUTES
 PRIVACY_FLOORS = {"maple": "confidential", "tinfoil": "trusted"}
 
 # Fireworks GLM Flash is thinking-only. Low works; none returns HTTP 400.
@@ -78,25 +73,17 @@ def sustained_speed(sample: dict[str, Any], *, generation: bool = False) -> floa
     return 1000 * tokens / ms
 
 
-def _archive() -> list[dict[str, Any]]:
-    data = Path(__file__).parents[1] / "data"
-    samples = []
-    for snapshot in ("ultrafast-2026-12-21.json", "ultrafast-2026-12-22.json", "ultrafast-2026-12-24.json"):
-        samples.extend(json.loads((data / snapshot).read_text(encoding="utf-8")))
-    return samples
-
-
 def published_results(
-    records: list[dict[str, Any]] | None = None, *, generation: bool = False,
+    records: list[dict[str, Any]], *, generation: bool = False,
 ) -> list[dict[str, Any]]:
-    """One timing protocol per ranking. The archive has no generation clock."""
+    """Only completed observations from the live measurement window."""
     from trusted_router.catalog import MODELS, PROVIDERS, is_publicly_listed
     from trusted_router.public_catalog_aliases import canonical_public_model_id
 
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for record in _archive() if records is None else records:
+    for record in records:
         route = record["provider"], record["model"]
-        if (records is None and route not in ARCHIVE_ROUTES) or record["outcome"] == "pending":
+        if record["outcome"] == "pending":
             continue
         sample = dict(record)
         if sample["outcome"] == "complete":

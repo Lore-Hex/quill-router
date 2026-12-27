@@ -13,6 +13,7 @@ from trusted_router import measured
 from trusted_router.config import Settings
 from trusted_router.dashboard import public_leaderboard_html
 from trusted_router.operational_analytics import OperationalAnalyticsClient
+from trusted_router.provider_contracts import PEANUT_ID
 from trusted_router.routes import public
 from trusted_router.storage_models import ProviderBenchmarkSample
 from trusted_router.synthetic.leaderboard import aggregate_leaderboard
@@ -38,6 +39,29 @@ def sample(**values):
             **values,
         }
     )
+
+
+def test_peanut_cutover_applies_to_both_windows_and_picker_without_changing_raw_history():
+    old = dict(model=PEANUT_ID, provider="hixtube", created_at="2026-12-25T16:33:37.999Z")
+    current = dict(old, created_at="2026-12-25T08:33:38-08:00")
+    rate = dict(source="synthetic_throughput", elapsed_milliseconds=2000, output_tokens=200)
+    rows = [
+        sample(**old, first_token_milliseconds=1), sample(**old, first_token_milliseconds=900),
+        sample(**dict(old, provider="trustedrouter"), status="error"),
+        sample(**old, **rate), sample(**current, **rate),
+        sample(**current, first_token_milliseconds=177),
+        sample(**current, status="error", error_status=503, first_token_milliseconds=None),
+        sample(**dict(old, model="other/chat")),
+    ]
+    snapshots = worker.build_snapshots(rows, generated_at="2026-12-25T16:40:00Z", evidence_samples=rows)
+    for payload in (snapshots["leaderboard"], snapshots["leaderboard_evidence"], public._leaderboard_payload(rows)):
+        assert payload["sample_window_count"] == 4
+        assert len(payload["models"]) == 2
+        peanut = next(row for row in payload["models"] if row["model"] == PEANUT_ID)
+        assert peanut["sample_count"] == 2 and peanut["p50_ttft_ms"] == 177
+        assert peanut["completion_rate"] == 0.5 and not peanut["rank_eligible"]
+        assert peanut["throughput_sample_count"] == 1 and "p50_probe_ttft_ms" not in peanut
+    assert len(rows) == 8
 
 
 def test_config_only_routes_remain_visible_without_fake_availability() -> None:

@@ -88,7 +88,8 @@
       "routable": true,
       "input_token_price_per_m": 210000,
       "output_token_price_per_m": 1100000,
-      "cached_input_token_price_per_m": 2100
+      "cached_input_token_price_per_m": 2100,
+      "missing_since": "2026-12-27"
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
@@ -115,7 +116,7 @@
   ],
   "source": "https://api.confidential.ai/v1/models",
   "pricing_source": "https://confidential.ai/pricing",
-  "generated_at": "2026-12-26T15:46:44Z",
+  "generated_at": "2026-12-27T01:47:08Z",
   "price_scale": "microdollars_per_million",
   "model_count": 5
 }

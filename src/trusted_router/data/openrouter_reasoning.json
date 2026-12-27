@@ -576,6 +576,12 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "deepseek/deepseek-v3.2:tee": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "deepseek/deepseek-v4-flash": {
       "mandatory": false,
       "default_enabled": false,
@@ -1583,17 +1589,6 @@
       ],
       "default_effort": "max"
     },
-    "moonshotai/kimi-k3:tee": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "max",
-        "high",
-        "low",
-        "none"
-      ],
-      "default_effort": "max"
-    },
     "motif-technologies/motif-3": {
       "mandatory": false,
       "default_enabled": false,
@@ -2523,6 +2518,16 @@
       "default_effort": "medium"
     },
     "openai/gpt-oss-120b:batch": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-oss-120b:tee": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
@@ -3638,17 +3643,6 @@
       "default_effort": "medium"
     },
     "~moonshotai/kimi-latest": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "max",
-        "high",
-        "low",
-        "none"
-      ],
-      "default_effort": "max"
-    },
-    "~moonshotai/kimi-latest:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [

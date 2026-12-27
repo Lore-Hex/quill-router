@@ -313,7 +313,7 @@ def test_totals_by_the_hour_keep_their_last_names_and_the_others_keep_all() -> N
     for number in range(200):
         every.add(f"n={number}")
     assert len(every.totals()) == 200 and every.keep is None
-    assert shape_counts.HEARTBEAT_RULES.keep is None and shape_counts.HELD_BACK.keep == 48
+    assert shape_counts.HEARTBEAT_RULES.keep is None and shape_counts.HELD_BACK.keep == 72
 
 
 def test_the_numbers_are_the_ones_the_runbook_states() -> None:
@@ -5193,3 +5193,14 @@ def test_running_totals_held_back_emits_only_when_nonzero_and_fits_line_budget(
     bounded.add("k2")
     bounded.add("k3")
     assert bounded.totals() == {"k2": 1, "k3": 1}
+
+    # Admission-hour eviction orders by hour first so step=17 is not dropped
+    # ahead of older step=8 hours ('1' < '8' lexicographically).
+    mixed = shape_counts.RunningTotals("mixed", keep=2)
+    mixed.add("step=8 admitted=2026-12-20T00")
+    mixed.add("step=8 admitted=2026-12-20T01")
+    mixed.add("step=17 admitted=2026-12-20T01")
+    assert mixed.totals() == {
+        "step=8 admitted=2026-12-20T01": 1,
+        "step=17 admitted=2026-12-20T01": 1,
+    }

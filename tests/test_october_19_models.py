@@ -167,6 +167,35 @@ def test_inception_launch_price_discovery_canary_and_manifest(tmp_path: Path, mo
     assert calls == ["mercury-3"]
 
 
+def test_inception_renews_its_price_while_its_retired_models_leave(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.pricing import refresh
+
+    manifest = tmp_path / "inception.json"
+    manifest.write_text(json.dumps({"models": [
+        {"id": f"inception/{name}", "upstream_id": name, "routable": True, "missing_since": "2026-12-25",
+         "input_token_price_per_m": 200_000, "output_token_price_per_m": 750_000}
+        for name in ("mercury-2", "mercury-2.5")
+    ] + [{"id": "inception/mercury-3", "upstream_id": "mercury-3", "routable": True,
+          "input_token_price_per_m": 1, "output_token_price_per_m": 1}]}))
+    catalog = _direct_openai.DirectOpenAIProvider(inception.CATALOG.spec, manifest_path=manifest)
+    for name in ("MANIFEST_PATH", "write_provider_manifest"):
+        monkeypatch.setattr(inception, name, {"MANIFEST_PATH": manifest}.get(name, catalog.write_provider_manifest))
+    monkeypatch.setenv("INCEPTION_API_KEY", "test")
+    monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", "2026-12-26T00:00:00Z")
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": [_mercury_row()]})
+    monkeypatch.setattr(inception, "fetch_html", lambda url: INCEPTION_DOC)
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kwargs: True)
+    notes, failures = refresh._write_provider_manifests({"inception": catalog.fetch()})
+    assert failures == [] and not any("mass-prune" in note for note in notes)
+    raw = json.loads(manifest.read_text())
+    rows = {row["id"]: row for row in raw["models"]}
+    assert raw["generated_at"]
+    assert rows["inception/mercury-3"]["input_token_price_per_m"] == 100_000
+    assert rows["inception/mercury-3"]["routable"] is True
+    for name in ("inception/mercury-2", "inception/mercury-2.5"):
+        assert rows[name]["routable"] is False and rows[name]["routable_reason"] == "delisted-upstream"
+
+
 def test_inception_unknown_zero_price_is_never_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     catalog = _direct_openai.DirectOpenAIProvider(inception.CATALOG.spec, manifest_path=tmp_path / "inception.json")
     monkeypatch.setenv("INCEPTION_API_KEY", "test")

@@ -21,8 +21,8 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Fast open typed-decision profile for text decisions; noul/choice/score answers with probabilities in milliseconds. An alias for the current Fast version (see model_version in every response and the S1-Model-Version header). s1-fast-1 is retired: requests for it are answered by s1-fast-2, and inputs s1-fast-2 cannot take are refused with HTTP 400.",
-        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "description": "Typed yes/no, choice and score decisions with probabilities: s1-fast by Decision Models, in the Global tier. The provider may move this name to a newer version. Attribution given by the provider: s1-fast-2 is based on Blink v0.3 26B-A4B by PixilabAI (Apache-2.0), itself derived from Gemma 4 26B-A4B by Google DeepMind (Apache-2.0); served in NVFP4 by Decision Models. s1-fast-1 is built on Plumb-4B (Apache-2.0).",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question with at most 26 options. The model's input-token limit also applies. Text only. No streaming.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
         "example_input": "{\"model\": \"decisionmodelsio/s1-fast\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
         "example_output": "{\"model\": \"decisionmodelsio/s1-fast\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
@@ -32,11 +32,7 @@
       "output_token_price_per_m": 0,
       "decision_contract_hold": null,
       "decision_image_input_price_per_m": null,
-      "pricing_valid_until": null,
-      "settlement_prices": {
-        "input_token_price_per_m": 19000,
-        "output_token_price_per_m": 0
-      }
+      "pricing_valid_until": null
     },
     {
       "display_name": "Decision Models s1-pro (GLOBAL)",
@@ -58,8 +54,8 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Larger open typed-decision profile for text decisions; noul/choice/score answers with probabilities. An alias: in the EU tier s1-pro-5 (mammoth-1 27B, MIT, FP8), or s1-pro-3 (vLLM-SR d3 26B, Apache-2.0, FP8) if it cannot answer; in the Peer-to-Peer tier s1-pro-3. See model_version in every response and the S1-Model-Version header. Pin s1-pro-3 through at least 27 January 2027, or s1-pro-5 (EU tier). Text only; up to 3 questions per request, at most 8,192 input tokens per question including the state.",
-        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "description": "Typed yes/no, choice and score decisions with probabilities: s1-pro by Decision Models, in the Global tier. The provider may move this name to a newer version. Attribution given by the provider: s1-pro-5 (the EU-tier target of s1-pro) is mammoth-1 by baselabs (MIT), a fine-tune of Qwen3.5-27B by the Qwen team (Apache-2.0); served by Decision Models. Not affiliated with or endorsed by baselabs or the Qwen team. s1-pro-3 (the fallback, and the Peer-to-Peer-tier target) is based on vLLM-SR d3 26B by the vLLM Semantic Router project (Apache-2.0), itself derived from Qwen3.8-27B by Alibaba Cloud (Apache-2.0); served in FP8 by Decision Models. s1-pro-2 is based on Perplexity Decider v1.1 27B (Apache-2.0), itself derived from Qwen3.8-27B by Alibaba Cloud (Apache-2.0); served in NVFP4 by Decision Models.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question with at most 255 options. The model's input-token limit also applies. Text only. No streaming.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
         "example_input": "{\"model\": \"decisionmodelsio/s1-pro\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
         "example_output": "{\"model\": \"decisionmodelsio/s1-pro\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
@@ -69,11 +65,7 @@
       "output_token_price_per_m": 0,
       "decision_contract_hold": null,
       "decision_image_input_price_per_m": null,
-      "pricing_valid_until": null,
-      "settlement_prices": {
-        "input_token_price_per_m": 38000,
-        "output_token_price_per_m": 0
-      }
+      "pricing_valid_until": null
     },
     {
       "display_name": "Decision Models s1-vision (GLOBAL)",
@@ -96,8 +88,8 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Image + text typed-decision profile: one image plus state, noul/choice/score answers with probabilities. Requests that contain an image are billed at the image_requests rate. An alias for the current Vision version (see model_version in every response and the S1-Model-Version header). s1-vision-1 is retired: requests for it are answered by s1-vision-2, and inputs s1-vision-2 cannot take are refused with HTTP 400.",
-        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-image-pricing-unsupported.",
+        "description": "Typed yes/no, choice and score decisions with probabilities: s1-vision by Decision Models, in the Global tier. The provider may move this name to a newer version. Attribution given by the provider: s1-vision-2 is based on Blink v0.3 26B-A4B by PixilabAI (Apache-2.0), itself derived from Gemma 4 26B-A4B by Google DeepMind (Apache-2.0); served in NVFP4 by Decision Models. s1-vision-1 is built on Surogate Rune 26B-A4B v3 (Apache-2.0), Jev-Omni by akhilaaa3 (Apache-2.0) and Gemma 4 by Google DeepMind. Jev is a trademark of TypeSafe AI; Decision Models is not affiliated with TypeSafe.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question with at most 26 options. The model's input-token limit also applies. Text only. No streaming. This model is not currently routable through TrustedRouter: decision-image-pricing-unsupported.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
       },
       "routable": false,
@@ -198,8 +190,8 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Current Fast version: a 26B-A4B open typed-decision model; noul/choice/score answers with probabilities. Text only, exactly one question per request, at most 16,192 input tokens and 26 options per question. Billed at the s1-fast price. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
-        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "description": "Typed yes/no, choice and score decisions with probabilities: s1-fast-2 by Decision Models, in the Global tier. A pinned version of decisionmodelsio/s1-fast. Attribution given by the provider: s1-fast-2 is based on Blink v0.3 26B-A4B by PixilabAI (Apache-2.0), itself derived from Gemma 4 26B-A4B by Google DeepMind (Apache-2.0); served in NVFP4 by Decision Models.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question with at most 26 options. The model's input-token limit also applies. Text only. No streaming.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
         "example_input": "{\"model\": \"decisionmodelsio/s1-fast-2\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
         "example_output": "{\"model\": \"decisionmodelsio/s1-fast-2\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
@@ -209,11 +201,7 @@
       "pricing_valid_until": null,
       "routable": true,
       "input_token_price_per_m": 19000,
-      "output_token_price_per_m": 0,
-      "settlement_prices": {
-        "input_token_price_per_m": 19000,
-        "output_token_price_per_m": 0
-      }
+      "output_token_price_per_m": 0
     },
     {
       "display_name": "Decision Models s1-pro-2 (GLOBAL)",
@@ -277,8 +265,8 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Current Vision version: one image plus state, noul/choice/score answers with probabilities. Exactly one question per request, at most 16,192 input tokens and 26 options per question. Requests that contain an image are billed at the image_requests rate. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
-        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-image-pricing-unsupported.",
+        "description": "Typed yes/no, choice and score decisions with probabilities: s1-vision-2 by Decision Models, in the Global tier. A pinned version of decisionmodelsio/s1-vision. Attribution given by the provider: s1-vision-2 is based on Blink v0.3 26B-A4B by PixilabAI (Apache-2.0), itself derived from Gemma 4 26B-A4B by Google DeepMind (Apache-2.0); served in NVFP4 by Decision Models.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question with at most 26 options. The model's input-token limit also applies. Text only. No streaming. This model is not currently routable through TrustedRouter: decision-image-pricing-unsupported.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
       },
       "decision_contract_hold": "decision-image-pricing-unsupported",
@@ -305,14 +293,14 @@
       "status": 1,
       "id": "decisionmodelsio/s1-pro-3",
       "upstream_id": "s1-pro-3",
-      "retirement_at": "2026-11-30T23:00:00Z",
+      "retirement_at": "2027-01-27T23:00:00Z",
       "replacement_model_id": "decisionmodelsio/s1-pro",
       "context_length": 16384,
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Previous Pro version, available through at least 27 January 2027: vLLM-SR d3 26B, an open typed-decision model (Apache-2.0, by the vLLM Semantic Router project), served in FP8; noul/choice/score answers with probabilities. Text only; up to 3 questions per request, each answered separately, with at most 16,384 input tokens per question including the state. Billed at the s1-pro price.",
-        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
+        "description": "Typed yes/no, choice and score decisions with probabilities: s1-pro-3 by Decision Models, in the Global tier. A pinned version of decisionmodelsio/s1-pro. Decision Models retires it on 2027-01-28 and names decisionmodelsio/s1-pro as its successor. Attribution given by the provider: s1-pro-3 is based on vLLM-SR d3 26B by the vLLM Semantic Router project (Apache-2.0), itself derived from Qwen3.8-27B by Alibaba Cloud (Apache-2.0); served in FP8 by Decision Models.",
+        "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question with at most 255 options. The model's input-token limit also applies. Text only. No streaming.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
         "example_input": "{\"model\": \"decisionmodelsio/s1-pro-3\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
         "example_output": "{\"model\": \"decisionmodelsio/s1-pro-3\", \"answers\": {\"color\": {\"type\": \"choice\", \"choice\": \"red\", \"probabilities\": {\"red\": 0.99, \"blue\": 0.01}}}}"
@@ -459,7 +447,7 @@
   ],
   "source": "https://api.decisionmodels.io/v1/models",
   "pricing_source": "https://api.decisionmodels.io/v1/models",
-  "generated_at": "2026-12-26T15:46:44Z",
+  "generated_at": "2026-12-27T01:47:08Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }

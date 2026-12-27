@@ -93,10 +93,12 @@ _VISION_MARKERS = (
 # QUILL-ROUTER-GF). Held routes are already re-canaried every refresh, but a
 # route that passed once stayed live until its daily slot came round, so a
 # flaky route kept serving failures. Every refresh therefore also re-canaries
-# live routes: a failure holds the route as provider-canary-failed, and the
-# next passing canary lifts it again. The cap bounds the probes one hourly
-# refresh adds (at most this many, 3 at a time, each within the provider fetch
-# timeout); past it the window rotates so each live route is still rechecked.
+# live routes: three failures in a row (manifest.CANARY_FAILURES_BEFORE_HOLD)
+# hold the route as provider-canary-failed, and the next passing canary lifts
+# it again. The cap bounds the probes one hourly refresh adds (at most this
+# many plus the live routes with a failure on record, 3 at a time, each within
+# the provider fetch timeout); past it the window rotates so each live route is
+# still rechecked.
 MAX_LIVE_RECHECKS_PER_RUN = 24
 _CANARY_FAILED_REASON = "provider-canary-failed"
 

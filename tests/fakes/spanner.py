@@ -1183,6 +1183,19 @@ class _FakeTransaction:
             shard = params["shard"] if "shard" in params else 0
             rec = self._typed_current("tr_credit_balance", (params["ws"], shard))
             return [[_credit_room(rec), _credit_marked(rec)]]
+        if sql.startswith("UPDATE tr_key_limit SET reserved = reserved + @est"):
+            # The strict reserve returns the row as it wrote it.
+            if not sql.endswith(_STRICT_KEY_RETURNING):
+                raise ValueError("DML rows require the registered THEN RETURN columns")
+            self._in_returning = True
+            try:
+                count = self.execute_update(sql, params=params, param_types=param_types)
+            finally:
+                self._in_returning = False
+            if not count:
+                return []
+            rec = self._typed_current("tr_key_limit", (params["kh"], 0))
+            return [[rec.get(column.strip()) for column in _STRICT_KEY_RETURNING.split("RETURN", 1)[1].split(",")]]
         if sql.startswith("UPDATE tr_settle_outbox SET status=@status"):
             if not sql.endswith(" THEN RETURN reservation_id"):
                 raise ValueError("DML rows require THEN RETURN")
@@ -3455,6 +3468,10 @@ class _FakeBatch:
 
 
 _CREDIT_NOT_MARKED = "AND NOT COALESCE(in_debt, FALSE)"
+_STRICT_KEY_RETURNING = (
+    " THEN RETURN include_byok, reserved, day_limit_micro, day_usage, day_start, "
+    "week_limit_micro, week_usage, week_start, month_limit_micro, month_usage, month_start"
+)
 _CREDIT_ROOM_RETURNING = " THEN RETURN total_credits - total_usage - reserved, COALESCE(in_debt, FALSE)"
 
 
