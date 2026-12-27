@@ -456,6 +456,30 @@ def test_every_emitted_case_is_replayed_with_matching_signature_and_distinct_met
         assert obs.case_index != base_obs.case_index
 
 
+def test_every_observed_shape_is_settled_or_refunded(replay_bundle: older_replay.ReplayBundle) -> None:
+    """A shape that production counted runs with an authorization that fits it
+    (older._authorization_that_fits), so that its answer holds what it charges.
+    The one refused reports both tokens and a fixed cost of a video, which no
+    authorization settles."""
+    observed = [obs for obs in replay_bundle.observations if obs.tag.startswith("observed:")]
+    refused = [obs.tag for obs in observed if obs.outcome_kind == "http_refusal"]
+    assert len(observed) > 1_000 and refused == [
+        "observed:wire=older:kind=settle:again=0:endpoint=first:route=videos"
+        ":fields=0l--------pppffp---p-p-p-------p---psppt:extra=0",
+    ]
+    # What it reports beside its tokens is charged, whatever its route.
+    cost = older.FIELD_INDEX["additional_cost_microdollars"]
+    costly = {(obs.route_word, obs.charge_microdollars or 0) for obs in observed
+              if obs.outcome_kind == "finalized_settle" and obs.fields_vector[cost] in "1sml"}
+    assert {"audio.speech", "audio.transcriptions", "images", "messages", "videos"} < {route for route, _ in costly}
+    assert all(charge > 0 for _, charge in costly), costly
+    # And so are the tokens of audio and of a video that is billed by them.
+    by_tokens = {(obs.route_word, obs.charge_microdollars or 0) for obs in observed
+                 if obs.outcome_kind == "finalized_settle" and obs.fields_vector[cost] in "-n0"
+                 and obs.route_word in ("audio.speech", "audio.transcriptions", "videos")}
+    assert {route for route, charge in by_tokens if charge > 0} == {"audio.speech", "audio.transcriptions", "videos"}
+
+
 def test_schema_refused_cases_fail_before_reaching_handler() -> None:
     first = older.generate_refused_cases()
     second = older.generate_refused_cases()
