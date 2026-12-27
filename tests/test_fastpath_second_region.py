@@ -197,13 +197,16 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
                      _name("google_pubsub_subscription.fastpath_second_archive", **{"each.key": "settle-log"}),
                      _name(ARCHIVES, **{"each.value.name": "settle-log-us-east4"})),
     }[region]
-    said = []
-    for read in reads:
-        done = run(names.replace("REGION", region) + read)
-        assert (done.returncode, done.stderr) == (0, ""), read
-        said += [line for line in done.stdout.splitlines() if not line.endswith(":")]
-    # Whoever runs them sees what each was answered.
-    assert said == [f"answer {n}" for n in range(1, 11)]
+    # All in the one shell, as step 1 says. Whoever runs them sees what each was
+    # answered, the reason of a refusal among it, and that each went through.
+    done = run(names.replace("REGION", region) + "".join(f"\n{read}\necho exit $?" for read in reads))
+    assert done.stderr == ""
+    assert done.stdout.splitlines() == [
+        *(line for n in range(1, 6) for line in (f"answer {n}", "exit 0")),
+        "subscription/seek_request_count:", "answer 6", "subscription/config_updates_count:", "answer 7",
+        "topic/config_updates_count:", "answer 8", "exit 0",
+        *(line for n in (9, 10) for line in (f"answer {n}", "exit 0")),
+    ]
     log, of_topic, of_archive = 'logName:"cloudaudit.googleapis.com', f"projects/{PROJECT}/topics/{topic}", f"projects/{PROJECT}/subscriptions/{archive}"
     of = f"--project={PROJECT}"
 
