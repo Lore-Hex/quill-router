@@ -694,6 +694,12 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
     commit_columns: set[tuple[str, str]] = set()
     retired_indexes: set[str] = set()
     views: list[str] = []
+
+    def add_column(table: str, column: str, definition: str, where: str) -> None:
+        definition = " ".join(definition.split())
+        assert additions.setdefault((table, column), definition) == definition, (
+            f"{where}: conflicting additions of {table}.{column}: {additions[table, column]!r} and {definition!r}")
+
     for path in sources:
         assert_ddl_carriers_consumed(path, None, root)
         source, physical_lines = shell_source(path)
@@ -742,11 +748,11 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
                 assert helper, f"unknown ensure_column helper in {path}"
                 definition = helper[1]
             assert_no_shell_variables(definition, location(match))
-            additions[table, column] = " ".join(definition.split())
+            add_column(table, column, definition, location(match))
         for match in re.finditer(r'"ALTER TABLE (\w+) ADD COLUMN (\w+) ([^"]+)"', source):
             table, column, definition = match.groups()
             consume(match)
-            additions[table, column] = definition.replace(r"\$", "$")
+            add_column(table, column, definition.replace(r"\$", "$"), location(match))
         for match in re.finditer(r'"ALTER TABLE (\w+) ALTER COLUMN (\w+) SET DEFAULT ([^"]+)"', source):
             table, column, default_expr = match.groups()
             consume(match)
@@ -812,9 +818,14 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
     result = list(creates.values())
     for (table, column), definition in additions.items():
         assert table in creates, f"missing base table {table}"
-        # Fresh CREATE wins over additive nullable rolling-upgrade definitions.
-        if not re.search(rf"(?:\(|,)\s*{column}\s", creates[table]):
+        fresh = re.search(rf"(?:\(|,)\s*{column}\s+(.*)", creates[table])
+        if not fresh:
             result.append(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        # Fresh CREATE wins over additive nullable rolling-upgrade definitions, but
+        # not over a computed column's, which decides what a reader finds in it.
+        elif any(re.match(r"\w+(?:\(\w+\))?(?: NOT NULL)? AS \(", one, re.I) for one in (definition, fresh[1])):
+            assert fresh[1].startswith(f"{definition},"), (
+                f"{table}.{column} is added as {definition!r}, and the fresh table has it otherwise")
     for (table, column), default_expr in defaults.items():
         assert table in creates, f"missing default table {table}"
         assert (table, column) in additions or re.search(rf"(?:\(|,)\s*{column}\s", creates[table]), (

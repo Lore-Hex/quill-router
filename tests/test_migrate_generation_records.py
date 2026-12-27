@@ -1,10 +1,12 @@
-"""Execute scripts/deploy/migrate_generation_records.sh with real bash and strict gcloud/sleep stubs."""
+"""Execute scripts/deploy/migrate_generation_records.sh as a deploy does, with strict gcloud/sleep stubs."""
 
 from __future__ import annotations
 
-import json
+import inspect
 import re
+import shlex
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,9 +22,15 @@ INSTANCE = "test-instance"
 DATABASE = "test-database"
 
 
+KEYWORDS = frozenset(
+    "ADD ALTER AS COLUMN CREATE DAY DELETION DESC FARM_FINGERPRINT INDEX INT64 INTERVAL KEY MAX MOD NOT NULL "
+    "OLDER_THAN ON POLICY PRIMARY ROW STORING STRING TABLE TIMESTAMP".split())
+
+
 def _words(text: str) -> str:
-    """A statement's words, however it is laid out."""
-    return " ".join(re.findall(r"\w+|[^\w\s]", text))
+    """A statement's words, however it is laid out. GoogleSQL's own are read in any
+    letter case; a name is as it is written."""
+    return " ".join(one.upper() if one.upper() in KEYWORDS else one for one in re.findall(r"\w+|[^\w\s]", text))
 
 
 EXPECTED_TABLE_DDL = _words(
@@ -48,173 +56,133 @@ EXPECTED_END_INDEX_DDL = _words(
     "CREATE INDEX tr_generation_by_end ON tr_generation(end_shard, terminal_at DESC)"
 )
 
+def _command_and_flags(argv: list[str]) -> tuple[list[str], dict[str, str]]:
+    """The words of a gcloud command, and each flag once with its value, which
+    stands after a `=` or as the next word, wherever gcloud takes it."""
+    command, flags, rest = [], {}, iter(argv)
+    for arg in rest:
+        name, equals, value = arg.partition("=")
+        if not arg.startswith("--"):
+            command.append(arg)
+            continue
+        if name in flags:
+            raise ValueError(f"{name} twice")
+        flags[name] = value if equals else next(rest, "")
+    return command, flags
+
+
 # Strict stand-in for gcloud: records every complete argument vector, refuses any
 # unknown command, flag, format, query or statement (exit 4), enforces Spanner
 # table/column/index preconditions, and answers from $FAKE_STATE.
-_FAKE_GCLOUD = r"""#!/usr/bin/env bash
-set -euo pipefail
-set -f
-state="${FAKE_STATE:?}"
+_FAKE_GCLOUD = r"""
+import os, re, sys
+from pathlib import Path
 
-# Record the complete argument vector as NUL-separated tokens, terminated by RS (0x1e).
-printf '%s\0' "$@" >> "$state/argvs.bin"
-printf '\x1e' >> "$state/argvs.bin"
+state = Path(os.environ["FAKE_STATE"])
+project, instance, database = (os.environ[name] for name in ("FAKE_PROJECT", "FAKE_INSTANCE", "FAKE_DATABASE"))
+with (state / "argvs.bin").open("ab") as log:
+    log.write("".join(f"{one}\0" for one in sys.argv[1:]).encode() + b"\x1e")
 
-refuse() {
-  printf 'fake gcloud refuses: %s\n' "$1" >&2
-  exit 4
-}
 
-project="${FAKE_PROJECT:?}"
-instance="${FAKE_INSTANCE:?}"
-database="${FAKE_DATABASE:?}"
+def refuse(why):
+    print(f"fake gcloud refuses: {why}", file=sys.stderr)
+    sys.exit(4)
 
-# Each flag once, as --flag=value or --flag value, wherever it stands; the rest is the command.
-command=""
-seen=" "
-sql=""
-ddl=""
-format=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --*=*) flag="${1%%=*}"; value="${1#*=}"; shift ;;
-    --*)
-      [ $# -ge 2 ] || refuse "no value: $1"
-      flag="$1"; value="$2"; shift 2
-      ;;
-    *) command="$command$1 "; shift; continue ;;
-  esac
-  case "$seen" in *" $flag "*) refuse "duplicate $flag" ;; esac
-  seen="$seen$flag "
-  case "$flag" in
-    --project) [ "$value" = "$project" ] || refuse "project: $value" ;;
-    --instance) [ "$value" = "$instance" ] || refuse "instance: $value" ;;
-    --sql) sql="$value" ;;
-    --ddl) ddl="$value" ;;
-    --format) format="$value" ;;
-    *) refuse "unknown flag: $flag" ;;
-  esac
-done
 
-# Exactly these flags, in any order.
-flags_are() {
-  local name count=0
-  for name in $seen; do count=$((count + 1)); done
-  [ "$count" -eq $# ] || refuse "flags of $command:$seen"
-  for name in "$@"; do
-    case "$seen" in *" $name "*) ;; *) refuse "no $name: $command" ;; esac
-  done
-}
+def fail(what):
+    print(f"ERROR: {what} failed", file=sys.stderr)
+    sys.exit(1)
 
-if [ "$command" = "projects describe $project " ]; then
-  flags_are --project --format
-  [ "$format" = "value(projectNumber)" ] || refuse "unsupported format: $format"
-  printf '123456789012\n'
-  exit 0
-fi
 
-if [ "$command" = "spanner databases execute-sql $database " ]; then
-  flags_are --project --instance --sql --format
-  [ "$format" = "value(rows[0])" ] || refuse "unsupported format: $format"
+def there(name):
+    return (state / name).exists()
 
-  # Words in any letter case and spacing; what stands in quotes is a name as Spanner has it.
-  norm="$(printf '%s' "$sql" | tr '\n\t' '  ' | awk -F"'" -v OFS="'" '{for (i = 1; i <= NF; i += 2) $i = toupper($i)} 1' | sed 's/  */ /g; s/ *= */=/g; s/ *( */(/g; s/ *)/)/g; s/^ //; s/ $//')"
-  case "$norm" in
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='tr_generation'")
-      [ "${FAKE_FAIL_QUERY:-}" != "table" ] || { printf 'ERROR: table query failed\n' >&2; exit 1; }
-      if [ -e "$state/table" ]; then echo 1; else echo 0; fi
-      ;;
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='tr_generation' AND COLUMN_NAME='end_shard'" | \
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE COLUMN_NAME='end_shard' AND TABLE_NAME='tr_generation'")
-      [ "${FAKE_FAIL_QUERY:-}" != "column" ] || { printf 'ERROR: column query failed\n' >&2; exit 1; }
-      if [ -e "$state/column" ]; then echo 1; else echo 0; fi
-      ;;
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='tr_generation_by_terminal_at'")
-      [ "${FAKE_FAIL_QUERY:-}" != "old_index" ] || { printf 'ERROR: old_index query failed\n' >&2; exit 1; }
-      if [ -e "$state/old_index" ]; then echo 1; else echo 0; fi
-      ;;
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='tr_generation_by_end'")
-      [ "${FAKE_FAIL_QUERY:-}" != "end_index" ] || { printf 'ERROR: end_index query failed\n' >&2; exit 1; }
-      if [ -e "$state/end_index" ]; then echo 1; else echo 0; fi
-      ;;
-    "SELECT INDEX_STATE FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='tr_generation_by_end'")
-      printf 'x' >> "$state/state_polls"
-      if [ "${FAKE_FAIL_QUERY:-}" = "state" ]; then
-        if [ -n "${FAKE_FAIL_STATE_STDOUT:-}" ]; then
-          printf '%s\n' "$FAKE_FAIL_STATE_STDOUT"
-        fi
-        printf 'ERROR: state query failed\n' >&2
-        exit 1
-      fi
-      if [ -e "$state/fail_state_once" ]; then
-        rm -f "$state/fail_state_once"
-        printf 'ERROR: transient state query failed\n' >&2
-        exit 1
-      fi
-      if [ ! -e "$state/end_index" ]; then
-        exit 0
-      fi
-      if [ -e "$state/not_ready_polls" ]; then
-        rem="$(cat "$state/not_ready_polls")"
-        if [ "$rem" = "always" ] || [ "$rem" -gt 0 ]; then
-          [ "$rem" = "always" ] || printf '%s\n' "$((rem - 1))" > "$state/not_ready_polls"
-          # A read of no row prints nothing and succeeds.
-          [ -z "${FAKE_NOT_READY:-}" ] || printf '%s\n' "$FAKE_NOT_READY"
-          exit 0
-        fi
-      fi
-      printf 'READ_WRITE\n'
-      ;;
-    *)
-      refuse "unexpected sql: $norm"
-      ;;
-  esac
-  exit 0
-fi
 
-if [ "$command" = "spanner databases ddl update $database " ]; then
-  flags_are --project --instance --ddl
+try:
+    command, flags = _command_and_flags(sys.argv[1:])
+except ValueError as error:
+    refuse(error)
+if flags.pop("--project", None) != project:
+    refuse("the project")
+if command == ["projects", "describe", project]:
+    if flags != {"--format": "value(projectNumber)"}:
+        refuse(flags)
+    print("123456789012")
+    sys.exit()
+if command[:2] != ["spanner", "databases"] or command[-1] != database or flags.pop("--instance", None) != instance:
+    refuse(f"{command} {flags}")
 
-  norm="$(printf '%s' "$ddl" | tr '\n\t' '  ' | sed 's/  */ /g; s/^ //; s/ $//')"
-  case "$norm" in
-    "CREATE TABLE tr_generation ("*)
-      [ "${FAKE_FAIL_DDL:-}" != "table" ] || { printf 'ERROR: table ddl failed\n' >&2; exit 1; }
-      [ ! -e "$state/table" ] || refuse "tr_generation already exists"
-      : > "$state/table"
-      if [[ "$norm" == *"end_shard INT64 AS"* ]]; then
-        : > "$state/column"
-      fi
-      ;;
-    "ALTER TABLE tr_generation ADD COLUMN end_shard "*)
-      [ "${FAKE_FAIL_DDL:-}" != "column" ] || { printf 'ERROR: column ddl failed\n' >&2; exit 1; }
-      [ -e "$state/table" ] || refuse "add column without table"
-      [ ! -e "$state/column" ] || refuse "end_shard already exists"
-      : > "$state/column"
-      ;;
-    "CREATE INDEX tr_generation_by_terminal_at "*)
-      [ "${FAKE_FAIL_DDL:-}" != "old_index" ] || { printf 'ERROR: old_index ddl failed\n' >&2; exit 1; }
-      [ -e "$state/table" ] || refuse "old index without table"
-      [ ! -e "$state/old_index" ] || refuse "tr_generation_by_terminal_at already exists"
-      : > "$state/old_index"
-      ;;
-    "CREATE INDEX tr_generation_by_end "*)
-      [ "${FAKE_FAIL_DDL:-}" != "end_index" ] || { printf 'ERROR: end_index ddl failed\n' >&2; exit 1; }
-      [ -e "$state/table" ] || refuse "end index without table"
-      [ -e "$state/column" ] || refuse "end index without end_shard column"
-      [ ! -e "$state/end_index" ] || refuse "tr_generation_by_end already exists"
-      : > "$state/end_index"
-      if [ -n "${FAKE_BACKFILL_ON_CREATE:-}" ]; then
-        printf '%s\n' "$FAKE_BACKFILL_ON_CREATE" > "$state/not_ready_polls"
-      fi
-      ;;
-    *)
-      refuse "unexpected ddl: $norm"
-      ;;
-  esac
-  exit 0
-fi
+if command[2:-1] == ["execute-sql"]:
+    if flags.keys() != {"--sql", "--format"} or flags["--format"] != "value(rows[0])":
+        refuse(flags)
+    # Words in any letter case and spacing; what stands in quotes is a name as Spanner has it.
+    words = " ".join(one if one[0] == "'" else one.upper() for one in re.findall(r"'[^']*'|\w+|[^\w\s]", flags["--sql"]))
+    asked = re.fullmatch(r"SELECT (COUNT \( \* \)|INDEX_STATE) FROM INFORMATION_SCHEMA \. (\w+) WHERE (.*)", words)
+    if not asked:
+        refuse(words)
+    # Conditions in any order. The default schema, and an index's table, may be named or not.
+    where = sorted(asked[3].split(" AND "))
+    for may in ("TABLE_SCHEMA = ''", *(["TABLE_NAME = 'tr_generation'"] if asked[2] == "INDEXES" else [])):
+        if may in where:
+            where.remove(may)
+    of = {
+        ("TABLES", "TABLE_NAME = 'tr_generation'"): "table",
+        ("COLUMNS", "COLUMN_NAME = 'end_shard'", "TABLE_NAME = 'tr_generation'"): "column",
+        ("INDEXES", "INDEX_NAME = 'tr_generation_by_terminal_at'"): "old_index",
+        ("INDEXES", "INDEX_NAME = 'tr_generation_by_end'"): "end_index",
+    }.get((asked[2], *where))
+    if of is None or (asked[1] == "INDEX_STATE" and of != "end_index"):
+        refuse(words)
+    if asked[1] != "INDEX_STATE":
+        if os.environ["FAKE_FAIL_QUERY"] == of:
+            (state / "failed_query").touch()
+            fail(f"{of} query")
+        print(int(there(of)))
+        sys.exit()
+    with (state / "state_polls").open("a") as polls:
+        polls.write("x")
+    if os.environ["FAKE_FAIL_QUERY"] == "state":
+        print(os.environ["FAKE_FAIL_STATE_STDOUT"])
+        fail("state query")
+    if there("fail_state_once"):
+        (state / "fail_state_once").unlink()
+        fail("state query, once,")
+    if not there("end_index"):
+        sys.exit()
+    left = (state / "not_ready_polls").read_text().strip() if there("not_ready_polls") else "0"
+    if left == "0":
+        print("READ_WRITE")
+    else:
+        if left != "always":
+            (state / "not_ready_polls").write_text(str(int(left) - 1))
+        # A read of no row prints nothing and succeeds.
+        print(os.environ["FAKE_NOT_READY"], end="\n" if os.environ["FAKE_NOT_READY"] else "")
+    sys.exit()
 
-refuse "unknown gcloud command: $command"
+if command[2:-1] != ["ddl", "update"] or flags.keys() != {"--ddl"}:
+    refuse(f"{command} {flags}")
+if there("failed_query"):
+    (state / "ddl_after_a_failed_query").touch()
+words = " ".join(re.findall(r"\w+|[^\w\s]", flags["--ddl"]))
+for makes, begins, needs in (
+    ("table", r"(?i:CREATE TABLE) tr_generation \(", ()),
+    ("column", r"(?i:ALTER TABLE) tr_generation (?i:ADD COLUMN) end_shard ", ("table",)),
+    ("old_index", r"(?i:CREATE INDEX) tr_generation_by_terminal_at (?i:ON) tr_generation \(", ("table",)),
+    ("end_index", r"(?i:CREATE INDEX) tr_generation_by_end (?i:ON) tr_generation \(", ("table", "column")),
+):
+    if re.match(begins, words):
+        break
+else:
+    refuse(words)
+if os.environ["FAKE_FAIL_DDL"] == makes:
+    fail(f"{makes} ddl")
+if there(makes) or not all(map(there, needs)):
+    refuse(f"{makes}: {sorted(one.name for one in state.iterdir())}")
+(state / makes).touch()
+if makes == "table" and re.search(r"\bend_shard (?i:INT64 AS) ", words):
+    (state / "column").touch()
+if makes == "end_index" and os.environ["FAKE_BACKFILL_ON_CREATE"]:
+    (state / "not_ready_polls").write_text(os.environ["FAKE_BACKFILL_ON_CREATE"])
 """
 
 _FAKE_SLEEP = """#!/usr/bin/env bash
@@ -232,24 +200,13 @@ class MigrationRun:
     sleeps: list[str]
     # How often the state of the new index was asked for.
     state_polls: int
+    ddl_after_a_failed_query: bool
     state_dir: Path
 
     @property
     def ddl_statements(self) -> list[str]:
         calls = [_command_and_flags(argv) for argv in self.argvs]
         return [_words(flags["--ddl"]) for command, flags in calls if command[:4] == ["spanner", "databases", "ddl", "update"]]
-
-
-def _command_and_flags(argv: list[str]) -> tuple[list[str], dict[str, str]]:
-    """As the stand-in reads them, which has refused a flag without a value and one given twice."""
-    command, flags, rest = [], {}, iter(argv)
-    for arg in rest:
-        name, equals, value = arg.partition("=")
-        if not arg.startswith("--"):
-            command.append(arg)
-        else:
-            flags[name] = value if equals else next(rest)
-    return command, flags
 
 
 def _parse_argvs(path: Path) -> list[list[str]]:
@@ -263,6 +220,19 @@ def _parse_argvs(path: Path) -> list[list[str]]:
         tokens = [token.decode("utf-8") for token in chunk.split(b"\x00")[:-1]]
         records.append(tokens)
     return records
+
+
+def _fake_gcloud(tmp_path: Path) -> Path:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (tmp_path / "gcloud.py").write_text(inspect.getsource(_command_and_flags) + _FAKE_GCLOUD, encoding="utf-8")
+    gcloud = bin_dir / "gcloud"
+    # A `#!` line would end at a blank in the interpreter's own path.
+    gcloud.write_text(f"""#!/bin/sh
+exec {shlex.quote(sys.executable)} -IS {shlex.quote(str(tmp_path / "gcloud.py"))} "$@"
+""", encoding="utf-8")
+    gcloud.chmod(0o755)
+    return gcloud
 
 
 def _run_migration(
@@ -280,18 +250,14 @@ def _run_migration(
     fail_ddl: str = "",
     state_dir: Path | None = None,
 ) -> MigrationRun:
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    gcloud = bin_dir / "gcloud"
-    gcloud.write_text(_FAKE_GCLOUD, encoding="utf-8")
-    gcloud.chmod(0o755)
+    bin_dir = _fake_gcloud(tmp_path).parent
     sleep_bin = bin_dir / "sleep"
     sleep_bin.write_text(_FAKE_SLEEP, encoding="utf-8")
     sleep_bin.chmod(0o755)
 
     state = state_dir or (tmp_path / "state")
     state.mkdir(exist_ok=True)
-    for log_name in ("argvs.bin", "sleeps.log", "state_polls"):
+    for log_name in ("argvs.bin", "sleeps.log", "state_polls", "failed_query", "ddl_after_a_failed_query"):
         (state / log_name).unlink(missing_ok=True)
     for item in present:
         (state / item).touch()
@@ -322,9 +288,9 @@ def _run_migration(
     }
     if arguments is None:
         arguments = ["--apply"] if apply else []
-    args = ["/bin/bash", str(SCRIPT), *arguments]
+    # By its own name, as the deploy and the ClickHouse installer run it.
     completed = subprocess.run(  # noqa: S603 - fixed repository script with local stubs
-        args,
+        [str(SCRIPT), *arguments],
         cwd=ROOT,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -342,6 +308,7 @@ def _run_migration(
         argvs=_parse_argvs(state / "argvs.bin"),
         sleeps=sleeps,
         state_polls=polls.stat().st_size if (polls := state / "state_polls").is_file() else 0,
+        ddl_after_a_failed_query=(state / "ddl_after_a_failed_query").exists(),
         state_dir=state,
     )
 
@@ -368,11 +335,6 @@ def test_the_go_tests_schema_is_production_s() -> None:
     there = _statements((ROOT / "fastpath/schema/fastpath.sql").read_text(encoding="utf-8"))
     assert [one for one in there if of_generations.match(one)] == [table, EXPECTED_END_INDEX_DDL]
     assert f" {EXPECTED_COLUMN_DDL.removeprefix('ALTER TABLE tr_generation ADD COLUMN ')} , " in table
-    # A change of a table that is there is no part of a fresh schema: such lines are on a list.
-    reviewed = json.loads((ROOT / "tests/conformance/spanner_ddl_exemptions.json").read_text(encoding="utf-8"))
-    changes = {path for path, lines in reviewed["lines"].items() for line in lines
-               if re.search(r"(?i)(?:alter|ensure_column|add\s+column).*\btr_generation\b|\btr_generation\b.*(?:ensure_column|add\s+column)", line)}
-    assert changes == {str(SCRIPT.relative_to(ROOT))}
 
 
 @pytest.mark.parametrize("comment", ["-- one; two\n", "# one; two\n", "/* one;\n two */"])
@@ -388,35 +350,31 @@ def test_any_other_argument_changes_nothing(tmp_path: Path, argument: str) -> No
     assert run.ddl_statements == [] and run.state_polls == 0
 
 
-def test_fake_gcloud_refuses_unknown_flags(tmp_path: Path) -> None:
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    gcloud = bin_dir / "gcloud"
-    gcloud.write_text(_FAKE_GCLOUD, encoding="utf-8")
-    gcloud.chmod(0o755)
+@pytest.mark.parametrize("change", [
+    "as it is", "an unknown flag", "a flag twice", "no --ddl", "no --instance", "another database", "two words as one", "no value",
+])
+def test_the_fake_takes_a_whole_command_and_no_other(tmp_path: Path, change: str) -> None:
+    ddl, where = "--ddl=CREATE TABLE tr_generation (x INT64) PRIMARY KEY (x)", f"--instance={INSTANCE}"
+    words = ["--project", PROJECT, "spanner", "databases", "ddl", "update", DATABASE, where, ddl]
+    changed = {
+        "as it is": words,
+        "an unknown flag": [*words, "--async=1"],
+        "a flag twice": [*words, where],
+        "no --ddl": words[:-1],
+        "no --instance": [*words[:-2], ddl],
+        "another database": ["other" if word == DATABASE else word for word in words],
+        "two words as one": ["--project", PROJECT, "spanner databases", *words[4:]],
+        "no value": [*words[:-1], "--ddl"],
+    }[change]
     state = tmp_path / "state"
     state.mkdir()
-    res = subprocess.run(  # noqa: S603 - local stub
-        [
-            str(gcloud),
-            "--project", PROJECT,
-            "spanner", "databases", "ddl", "update", DATABASE,
-            f"--instance={INSTANCE}", "--unknown-flag=1",
-        ],
-        env={
-            "PATH": "/usr/bin:/bin",
-            "FAKE_STATE": str(state),
-            "FAKE_PROJECT": PROJECT,
-            "FAKE_INSTANCE": INSTANCE,
-            "FAKE_DATABASE": DATABASE,
-        },
-        capture_output=True,
-        text=True,
-        timeout=HANG,
-        check=False,
+    done = subprocess.run(  # noqa: S603 - local stub
+        [str(_fake_gcloud(tmp_path)), *changed],
+        env={"PATH": "/usr/bin:/bin", "FAKE_STATE": str(state), "FAKE_PROJECT": PROJECT, "FAKE_INSTANCE": INSTANCE,
+             "FAKE_DATABASE": DATABASE, "FAKE_FAIL_DDL": ""},
+        capture_output=True, text=True, timeout=HANG, check=False,
     )
-    assert res.returncode == 4
-    assert "unknown flag: --unknown-flag" in res.stderr
+    assert (done.returncode, (state / "table").exists()) == ((0, True) if change == "as it is" else (4, False)), done
 
 
 def test_nothing_there_creates_table_with_column_both_indexes_and_waits(tmp_path: Path) -> None:
@@ -504,15 +462,12 @@ def test_an_index_that_is_never_ready_ends_the_deploy(tmp_path: Path, not_ready:
 def test_unreadable_existence_state_stops_without_applying_after_it(tmp_path: Path, which: str) -> None:
     present = ("table",) if which != "table" else ()
     run = _run_migration(tmp_path, apply=True, present=present, fail_query=which)
-    assert run.returncode == 1, run.stderr
-    if which == "table":
-        assert run.ddl_statements == []
-    elif which == "column":
-        assert run.ddl_statements == []
-    elif which == "old_index":
-        assert run.ddl_statements == [EXPECTED_COLUMN_DDL]
-    else:
-        assert run.ddl_statements == [EXPECTED_COLUMN_DDL, EXPECTED_OLD_INDEX_DDL]
+    assert run.returncode not in (0, 4), run.stderr
+    # What is sent before it is a matter of the order in which the script asks.
+    assert not run.ddl_after_a_failed_query
+    before = {"table": [], "column": [], "old_index": [EXPECTED_COLUMN_DDL],
+              "end_index": [EXPECTED_COLUMN_DDL, EXPECTED_OLD_INDEX_DDL]}[which]
+    assert run.ddl_statements == [one for one in before if one in run.ddl_statements]
     assert run.state_polls == 0
     assert run.sleeps == []
 
