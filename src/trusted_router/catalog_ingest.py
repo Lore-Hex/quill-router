@@ -1761,7 +1761,7 @@ def _supplemental_provider_models_and_endpoints(
                     raw_model.get("input_modalities"),
                     default=("text",),
                 ),
-                output_modalities=("decision",) if decision else _modalities(
+                output_modalities=("decision",) if decision else ("embeddings",) if embedding else _modalities(
                     raw_model.get("output_modalities"),
                     default=("text",),
                 ),
@@ -1979,6 +1979,7 @@ def _embedding_models() -> dict[str, Model]:
             supported_parameters=manifest_supported_parameters(
                 {}, supports_chat=False, supports_embeddings=True
             ),
+            output_modalities=("embeddings",),
             prepaid_available=True,
             byok_available=True,
             prompt_price_microdollars_per_million_tokens=prompt_price,
