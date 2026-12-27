@@ -17,8 +17,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from trusted_router.brand_theme import brand_theme
 from trusted_router.catalog import MODELS, PRIVACY_TIER_LABELS
 from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL
+from trusted_router.homepage_skyline import skyline_models
 from trusted_router.provider_branding import provider_logo_url
 
 if TYPE_CHECKING:
@@ -257,7 +259,9 @@ def _hero_models(public_ids: set[str]) -> list[dict[str, str]]:
     return models
 
 
-def homepage_context(api_base_url: str, *, show_newest_models: bool = True) -> dict[str, Any]:
+def homepage_context(
+    api_base_url: str, *, show_newest_models: bool = True, show_skyline: bool = False,
+) -> dict[str, Any]:
     # Lazy imports avoid the dashboard renderer's import cycle. Reuse its exact
     # Credits-only pricing/provider aggregation instead of duplicating it here.
     from trusted_router.dashboard import (
@@ -327,9 +331,14 @@ def homepage_context(api_base_url: str, *, show_newest_models: bool = True) -> d
     migration["agent_prompt"] = migration["agent_prompt"].replace(
         content["migration"]["base_url"], api_base_url,
     )
+    breadth = public_catalog_claim()
     return {
         "homepage_version": homepage_assets_version(),
-        "homepage_description": content["hero"]["subtitle"].format(breadth=public_catalog_claim()),
+        # Also the page's meta description, so it stays the same in both halves of the skyline test.
+        "homepage_description": content["hero"]["subtitle"].format(breadth=breadth),
+        # The skyline is drawn in the NYTE theme's colours.
+        "skyline_models": skyline_models() if show_skyline and brand_theme() == "nyte" else (),
+        "skyline_description": content["hero"]["skyline_subtitle"].format(breadth=breadth[0].upper() + breadth[1:]),
         "newest_models": _newest_models(public_ids, datetime.now(UTC).date()) if show_newest_models else [],
         # The product's own name for this level, so a rename in the catalog reaches the badge.
         "verified_label": PRIVACY_TIER_LABELS[PRIVACY_TIER_CONFIDENTIAL],

@@ -33,6 +33,7 @@
 </script>
 <link rel="stylesheet" href="/static/content-layout.css?v={{ static_version|default('local') }}">
 <script defer src="/static/content-layout.js?v={{ static_version|default('local') }}"></script>
+{% if skyline_models %}<link rel="stylesheet" href="/static/homepage/skyline.css?v={{ homepage_version }}"><script defer src="/static/homepage/skyline.js?v={{ homepage_version }}"></script>{% endif %}
 {% if brand_theme() == "nyte" %}<script src="/static/nyte-page.js?v={{ static_version|default('local') }}"></script><link rel="stylesheet" href="/static/nyte-theme.css?v={{ static_version|default('local') }}">{% endif %}</head><body><div class="page">{% include "public/_nav.html" %}
 <main id="main">
 {% set home_offer = launch_offer_facts() %}{% if home_offer %}<a class="exchange-banner" data-glm-offer-banner href="{{ home_offer.path }}">
