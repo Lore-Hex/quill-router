@@ -254,6 +254,33 @@ def _kimi_price(info: Mapping[str, Any]) -> ModelPrice | None:
     return ModelPrice(tiers=[tier])
 
 
+def qualified_media_tariff(model: Mapping[str, Any]) -> bool:
+    """The vendor meter, not a per-second or per-image estimate, is authoritative."""
+    from trusted_router import tencent_media
+
+    mid = f"tencent/{model.get('ModelId')}"
+    music = mid == tencent_media.MUREKA
+    if (not music and mid not in tencent_media.METERED) or not _international(model):
+        return False
+    if model.get("Status") != "online" or model.get("ModelType") != ("Speech" if music else "Vision"):
+        return False
+    infos = model.get("ModelChargingInfo")
+    if not isinstance(infos, list) or len(infos) != 1 or not isinstance(infos[0], dict):
+        return False
+    info = infos[0]
+    items = info.get("ChargingItems")
+    if (info.get("ChargeUnit") != "TOKEN" or info.get("Type") != "Uniform" or info.get("Scenario")
+            or not isinstance(items, list) or not items or not all(isinstance(i, dict) for i in items)):
+        return False
+    if items[0].get("PriceName") != "Token" or any(i.get("PriceName") != "" for i in items[1:]):
+        return False
+    if any(_charged(i, "PeakPrice") or _micro(i.get("Price"), unit=i.get("PriceUnit")) != tencent_media.RATE for i in items):
+        return False
+    if music:
+        return [i.get("Usage") for i in items if i.get("Specification") == "bgm generation"] == ["93750 tokens/song"]
+    return True
+
+
 def qualified_image_tariff(model: Mapping[str, Any]) -> bool:
     """Only the exact signed USD schedules for the tested single 1K PNG contracts."""
     native = model.get("ModelId")

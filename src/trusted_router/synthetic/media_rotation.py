@@ -24,6 +24,7 @@ from trusted_router.speech import SPEECH_MODELS
 from trusted_router.storage_models import SyntheticProbeSample
 from trusted_router.synthetic.media_probes import (
     image_route_probe,
+    music_route_probe,
     speech_route_probe,
     transcription_route_probe,
 )
@@ -34,7 +35,7 @@ from trusted_router.synthetic.probes import SyntheticTarget
 # in every hour of the day (UTC) that either of these divides.
 IMAGE_EVERY_HOURS = 6
 AUDIO_EVERY_HOURS = 4
-_TIMEOUT_SECONDS = {"image": 120.0, "speech": 60.0, "transcription": 30.0}
+_TIMEOUT_SECONDS = {"image": 120.0, "speech": 60.0, "music": 210.0, "transcription": 30.0}
 # Long enough to outlast a momentary overload at the provider.
 _RETRY_DELAY_SECONDS = 20.0
 
@@ -62,6 +63,7 @@ async def run_media_rotation(
     probes: dict[str, Callable[..., Awaitable[SyntheticProbeSample]]] = {
         "image": image_route_probe,
         "speech": speech_route_probe,
+        "music": music_route_probe,
         "transcription": transcription_route_probe,
     }
 
@@ -75,7 +77,7 @@ async def run_media_rotation(
             )
 
         samples = [await attempt()]
-        if samples[0].status != "up":
+        if samples[0].status != "up" and kind != "music":
             await asyncio.sleep(retry_delay_seconds)
             samples.append(await attempt())
         return samples
@@ -95,7 +97,8 @@ async def run_media_rotation(
         routes = in_turn(audio_routes(), now, every_hours=AUDIO_EVERY_HOURS)
         if not routes:
             return []
-        kind = "speech" if routes[0].model in SPEECH_MODELS else "transcription"
+        spec = SPEECH_MODELS.get(routes[0].model)
+        kind = "transcription" if spec is None else "music" if spec.music else "speech"
         return [await check(kind, routes[0])]
 
     checked = [tries for part in await asyncio.gather(check_image(), check_audio()) for tries in part]

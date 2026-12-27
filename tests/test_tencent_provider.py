@@ -99,6 +99,7 @@ def test_tencent_capabilities_do_not_mix_media_or_retiring_models() -> None:
 
 @pytest.mark.live_catalog
 def test_tencent_manifest_credits_route_only_priced_canary_successes() -> None:
+    from trusted_router import tencent_media
     from trusted_router.catalog import PROVIDERS
 
     rows = json.loads(tencent.MANIFEST_PATH.read_text())["models"]
@@ -124,6 +125,18 @@ def test_tencent_manifest_credits_route_only_priced_canary_successes() -> None:
     for endpoint in endpoints:
         row = eligible[endpoint.model_id]
         assert endpoint.upstream_id == row["upstream_id"]
+        if endpoint.model_id in tencent_media.METERED:
+            assert row["endpoints"] == (["videos"] if endpoint.model_id in tencent_media.VIDEO else ["images"])
+            assert row["output_token_price_per_m"] == 1_600_000
+            assert endpoint.prompt_price_microdollars_per_million_tokens == 0
+            assert endpoint.completion_price_microdollars_per_million_tokens == 1_688_000
+            continue
+        if endpoint.model_id == tencent_media.MUREKA:
+            assert row["endpoints"] == ["audio/music"]
+            assert row["fixed_request_price_microdollars"] == 150_000
+            assert endpoint.prompt_price_microdollars_per_million_tokens == 0
+            assert endpoint.completion_price_microdollars_per_million_tokens == 0
+            continue
         if endpoint.model_id in image_prices:
             assert row["endpoints"] == ["images"]
             assert row["fixed_output_price_microdollars"] == {"1k": image_prices[endpoint.model_id]}

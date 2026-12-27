@@ -44,7 +44,7 @@ from trusted_router.custom_model_markup_billing import (
     custom_model_markup_payout_event_id,
 )
 from trusted_router.design_billing import MODEL as DESIGN_MODEL
-from trusted_router.provider_contracts import PEANUT_ID
+from trusted_router.provider_contracts import LOCAL_GATEWAY_MODELS
 from trusted_router.spend_windows import (
     KeyWindowLimitDecision,
     KeyWindowLimitExceeded,
@@ -788,10 +788,11 @@ def authorize_atomic(
     speculative = not strict_budget and not skip_key_limit and speculate_key_limit
 
     batch_credit = has_credit_candidate and not strict_budget and (speculative or skip_key_limit)
-    peanut_opening = (
+    local_opening = (
         request_record_write_mode == "typed"
         and authorization is not None
-        and authorization.model_id == PEANUT_ID
+        and authorization.model_id in LOCAL_GATEWAY_MODELS
+        and authorization.endpoint_id == LOCAL_GATEWAY_MODELS[authorization.model_id][1]
         and authorization.heartbeat_seq == 1
         and authorization.fastpath_envelope is None
         and bool(idempotency_fingerprint)
@@ -838,7 +839,7 @@ def authorize_atomic(
             # Duplicates roll back before replay_txn checks the fingerprint.
             # A counter miss clears batch_credit, restoring the lookup before
             # any sequential refusal, even if the first hold emptied the account.
-            if not (batch_credit and peanut_opening):
+            if not (batch_credit and local_opening):
                 existing = read_reservation_by_idempotency(transaction, pt, idempotency_scope)
                 if existing is not None:
                     return _replay(transaction, existing)

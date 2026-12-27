@@ -445,3 +445,15 @@ def test_public_pages_drop_the_million_free_tokens_claim(client: TestClient, pat
     html = client.get(path).text.replace("&nbsp;", " ")
     assert "million free" not in html.lower()
     assert "free tokens" not in html.lower()
+
+
+def test_signup_bar_starts_hidden_and_shows_one_providers_own_prices(client: TestClient) -> None:
+    soup = BeautifulSoup(client.get("/models/deepseek/deepseek-v4.1-flash").text, "html.parser")
+    bar = soup.select_one("[data-md-bar]")
+    assert bar is not None and bar.has_attr("hidden")
+    cheapest = soup.select_one("tr.md-provider-cheapest")
+    assert cheapest is not None
+    for column in ("input", "output"):
+        assert cheapest.select_one(f".md-col-{column}").get_text(strip=True) in bar.get_text()
+    button = bar.select_one("button")
+    assert button["data-signin-mode"] == "signup" and button["data-track-element"] == "model_bar"

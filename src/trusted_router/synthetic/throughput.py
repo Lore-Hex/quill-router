@@ -61,6 +61,8 @@ THROUGHPUT_ANCHOR_ROUTES = (
     ("fireworks", DEEPSEEK_FLASH_1214 + "-ultrafast"),
     ("fireworks", "moonshotai/kimi-k3.1-pro-ultrafast"),
     ("fireworks", "z-ai/glm-5.3-flash-ultrafast"),
+    # One fixed slot per local route, not an additional long-output probe.
+    *sorted(peanut.ROUTES),
 )
 # All callable hosts matter for comparisons of the same weights.
 THROUGHPUT_ALL_HOSTS_MODELS = (

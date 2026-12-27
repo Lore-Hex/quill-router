@@ -18,6 +18,7 @@ from typing import Any, cast
 import pytest
 
 from tests.test_fastpath_answering_settles_runbook import (
+    LOOK,
     MINUTE,
     NODES,
     ROOT,
@@ -156,13 +157,13 @@ def _shown(tmp_path: Path, block: str, env: dict[str, str], **more: Any) -> dict
     *(({name: "0", name.lower(): "7"}, str([["0", "7"] if one == name else [] for one in NAMED])) for name in NAMED),
 ])
 def test_the_look_at_the_routers_shows_what_each_has(tmp_path: Path, env: dict[str, str], shown: str) -> None:
-    assert _shown(tmp_path, _block("TR_READ_ONLY"), env) == dict.fromkeys(SERVES, shown)
+    assert _shown(tmp_path, _block(LOOK), env) == dict.fromkeys(SERVES, shown)
 
 
 def test_the_look_before_the_first_size_is_as_the_text_has_it(tmp_path: Path) -> None:
     """Of the four routers and of the drain, each with its own settings."""
     drain = {"TR_FASTPATH_SETTLE_MARK_PERCENT": "100", PERCENT: "0"}
-    shown = _shown(tmp_path, _block("TR_READ_ONLY"), {**ON, PERCENT: "0", ANSWERS: "false"},
+    shown = _shown(tmp_path, _block(LOOK), {**ON, PERCENT: "0", ANSWERS: "false"},
                    elsewhere={"trusted-router-settle-drain/us-central1": _env_of(**drain)})
     routers, [of_the_drain] = set(list(shown.values())[:4]), list(shown.values())[4:]
     [of_a_router] = routers
@@ -170,7 +171,7 @@ def test_the_look_before_the_first_size_is_as_the_text_has_it(tmp_path: Path) ->
     # Once for the look, and once for the same after the older revisions have gone.
     assert _lines_in(fourth) == [of_a_router, of_the_drain] * 2
     # Images that were turned off again are as good, and the text says so.
-    off = _shown(tmp_path, _block("TR_READ_ONLY"), {**ON, PERCENT: "0", ANSWERS: "false", IMAGES: "false"})
+    off = _shown(tmp_path, _block(LOOK), {**ON, PERCENT: "0", ANSWERS: "false", IMAGES: "false"})
     assert set(off.values()) == {of_a_router.removesuffix("[]]") + "['false']]"}
     assert "`['false']` there, of images that were turned off again, is as good as `[]`" in fourth
 
@@ -186,7 +187,7 @@ def test_a_look_shows_a_setting_that_is_read_from_a_secret(tmp_path: Path, name:
     """Its value stands elsewhere. Shown as none, or as a literal alone that is
     there too, a size or an answer would be on unseen."""
     done = _look_at_the_routers(
-        tmp_path, _env_of(name.lower(), **({name: "0"} if literal else {})), block=_block("TR_READ_ONLY"))
+        tmp_path, _env_of(name.lower(), **({name: "0"} if literal else {})), block=_block(LOOK))
     lines = done.stdout.splitlines()
     assert done.returncode == 0 and len(lines) == len(SERVES), done
     shown = f"[{'0'!r}, " if literal else "["
@@ -197,7 +198,7 @@ def test_a_look_shows_a_setting_that_is_read_from_a_secret(tmp_path: Path, name:
 @pytest.mark.parametrize("at", SERVES)
 def test_the_look_shows_the_one_place_that_is_not_as_the_others(tmp_path: Path, at: str, name: str) -> None:
     """One that is still on while the others have stopped is no stop."""
-    shown = _shown(tmp_path, _block("TR_READ_ONLY"), {name: "off"}, elsewhere={at: _env_of(**{name: "on"})})
+    shown = _shown(tmp_path, _block(LOOK), {name: "off"}, elsewhere={at: _env_of(**{name: "on"})})
     assert shown == {one: str([[said] if of == name else [] for of in NAMED]) for one in SERVES
                      for said in ("on" if one == at else "off",)}
 
@@ -205,7 +206,7 @@ def test_the_look_shows_the_one_place_that_is_not_as_the_others(tmp_path: Path, 
 @pytest.mark.parametrize("at", SERVES)
 def test_the_look_fails_while_two_revisions_serve(tmp_path: Path, at: str) -> None:
     """One of the two may still have what the other has stopped."""
-    done = _look_at_the_routers(tmp_path, _env_of(**ON), split=at, block=_block("TR_READ_ONLY"))
+    done = _look_at_the_routers(tmp_path, _env_of(**ON), split=at, block=_block(LOOK))
     assert done.returncode != 0 and not any(line.startswith(f"{at} ") for line in done.stdout.splitlines())
 
 
@@ -222,7 +223,7 @@ def test_the_settle_drain_has_what_the_look_shows_of_it() -> None:
 
 @pytest.mark.parametrize("fails", ["run services describe", "run revisions describe", "--region=southamerica-east1"])
 def test_the_look_at_the_routers_fails_when_a_read_does(tmp_path: Path, fails: str) -> None:
-    assert _look_at_the_routers(tmp_path, _env_of(**ON), fails=fails, block=_block("TR_READ_ONLY")).returncode != 0
+    assert _look_at_the_routers(tmp_path, _env_of(**ON), fails=fails, block=_block(LOOK)).returncode != 0
 
 
 def test_a_release_that_reads_the_settings_is_told_by_its_source(tmp_path: Path) -> None:
@@ -442,7 +443,7 @@ def test_a_stop_as_it_is_written_is_seen_by_the_looks_and_by_the_edge(
     drain = {"TR_FASTPATH_SETTLE_MARK_PERCENT": "100", PERCENT: settings[PERCENT]}
 
     def lines(env: dict[str, str]) -> list[str]:
-        shown = _shown(tmp_path, _block("TR_READ_ONLY"), env, elsewhere={"trusted-router-settle-drain/us-central1": _env_of(**drain)})
+        shown = _shown(tmp_path, _block(LOOK), env, elsewhere={"trusted-router-settle-drain/us-central1": _env_of(**drain)})
         [of_a_router] = set(list(shown.values())[:4])
         return [of_a_router, *list(shown.values())[4:]]
 

@@ -100,9 +100,14 @@ def test_image_catalog_is_machine_readable_and_matches_general_filter(
             "max": n,
             "default": n,
         }
+        from trusted_router import tencent_media
         assert ("output_format" in model["supported_parameters"]) == (
-            model["id"] in OPENAI_IMAGE_MODEL_IDS or model["id"] in ATLAS_IMAGES or model["id"] in FAL_JPEG_IMAGES
+            model["id"] in OPENAI_IMAGE_MODEL_IDS or model["id"] in ATLAS_IMAGES
+            or model["id"] in FAL_JPEG_IMAGES or model["id"] in tencent_media.IMAGE
         )
+        if model["id"] in tencent_media.IMAGE:
+            fmt = "jpeg" if model["id"] == "tencent/wand-vega-image-2.0-flash" else "png"
+            assert model["supported_parameters"]["output_format"]["values"] == [fmt]
         if model["id"] in FAL_JPEG_IMAGES:
             assert model["supported_parameters"]["output_format"] == {
                 "type": "enum", "values": ["jpeg"], "default": "jpeg",

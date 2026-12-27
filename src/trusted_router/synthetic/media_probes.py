@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import time
 from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
@@ -16,7 +17,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from PIL import Image
 
+from trusted_router import tencent_media
 from trusted_router.image_generation import IMAGE_JOB_COUNTS, image_supported_parameters
 from trusted_router.speech import SPEECH_MODELS
 from trusted_router.storage_models import SyntheticProbeSample
@@ -87,10 +90,23 @@ def valid_image(image: dict[str, Any]) -> bool:
     return whole and data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= _MIN_WEBP_BYTES
 
 
+@cache
+def source_frame() -> str:
+    """Synthetic reference: a blue square on a white 16:9 frame."""
+    frame = Image.new("RGB", (960, 540), "white")
+    frame.paste("blue", (320, 110, 640, 430))
+    data = io.BytesIO()
+    frame.save(data, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(data.getvalue()).decode("ascii")
+
+
 def image_request(model: str) -> dict[str, Any]:
     """The cheapest text-to-image request the model accepts."""
     parameters = image_supported_parameters(model)
     body: dict[str, Any] = {"prompt": _IMAGE_PROMPT, "metadata": _SYNTHETIC_METADATA}
+    if model == tencent_media.HIDREAM_EDIT:
+        body["prompt"] = "Turn the blue square green."
+        body["input_references"] = [{"type": "image_url", "image_url": {"url": source_frame()}}]
     if model in IMAGE_JOB_COUNTS:
         body["n"] = IMAGE_JOB_COUNTS[model]
     if "low" in parameters.get("quality", {}).get("values", ()):  # type: ignore[operator]
@@ -100,6 +116,23 @@ def image_request(model: str) -> dict[str, Any]:
     elif "1024x1024" in parameters.get("size", {}).get("values", ()):  # type: ignore[operator]
         body["size"] = "1024x1024"
     return body
+
+
+async def music_route_probe(
+    client: httpx.AsyncClient, target: SyntheticTarget, route: MediaRoute, **context: Any
+) -> SyntheticProbeSample:
+    def judge(response: httpx.Response) -> Verdict:
+        cost = response.headers.get("x-usage-cost")
+        return (response.headers.get("content-type", "").split(";")[0] == "audio/mpeg"
+                and valid_speech(response.content, "mp3")
+                and _microdollars(cost) == SPEECH_MODELS[route.model].customer_request_price), cost
+
+    return await _probe(
+        client, target, route, kind="music", path="/audio/music",
+        body={"input": "Original ambient piece, irregular soft glass percussion and slow fading synth. No vocals.",
+              "response_format": "mp3", "metadata": _SYNTHETIC_METADATA},
+        judge=judge, **context,
+    )
 
 
 async def speech_route_probe(

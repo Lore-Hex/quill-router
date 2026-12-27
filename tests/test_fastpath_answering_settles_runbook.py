@@ -5,6 +5,7 @@ the nodes and the routers have."""
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -32,6 +33,8 @@ _spec.loader.exec_module(comparison_day)
 
 BASH = shutil.which("bash") or "/bin/bash"
 NODES = ("tr-fastpath-19", "tr-fastpath-20")
+# What the look at the routers has, and no other block of a section, whichever settings it shows.
+LOOK = "resolve_active_revision"
 
 
 def _block(starts: str) -> str:
@@ -44,26 +47,49 @@ def _apart(words: list[str]) -> list[str]:
     return [part for word in words for part in (word.split("=", 1) if word.startswith("--") else [word])]
 
 
+def _flags_apart(words: list[str]) -> tuple[list[str], list[str]]:
+    """What a gcloud command is of, in its order, and its flags with their values.
+    gcloud takes a flag once it has the word that the flag belongs to: its own
+    anywhere, a region from the group on, any other after the command itself."""
+    of: list[str] = []
+    flags: list[str] = []
+    given = iter(words)
+    for word in given:
+        if not word.startswith("--"):
+            of.append(word)
+            continue
+        name = word.partition("=")[0]
+        belongs_to = {"--project": (), "--format": (), "--region": ("services", "revisions")}.get(name, ("describe", "update-traffic"))
+        if belongs_to and not set(belongs_to) & set(of):
+            raise ValueError(f"gcloud does not know {name} there")
+        flags.append(word if "=" in word else f"{word}={next(given, '')}")
+    return of, sorted(flags)
+
+
 def _value(words: list[str], flag: str) -> str:
     apart = _apart(words)
     assert apart.count(flag) == 1, words
     return apart[apart.index(flag) + 1]
 
 
-def _reads_of(section: str, *names: str) -> list[list[str]]:
-    """A section's python3 and git commands that have these words. A shell runs each of
-    its blocks as an operator's does, under no option that the block does not
-    set, with stand-ins that tell what they were given, and has no other program:
-    a line that lost its end is an error there. A block in which any one of its
-    commands fails, fails."""
+def _commands_of(section: str) -> list[list[str]]:
+    """A section's python3, gcloud and git commands. A shell runs each of its
+    blocks as an operator's does, under no option that the block does not set, with
+    stand-ins that tell what they were given, and has no other program: a line
+    that lost its end is an error there. A block in which any one of its commands
+    fails, fails. The stand-ins answer nothing, so the look at the routers, which
+    reads answers, is run by _look_at_the_routers alone."""
     commands = []
     for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, flags=re.M | re.S):
+        if LOOK in block:
+            continue
+
         def run(fails: str, block: str = block) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
             stand_ins = """exec 3>&1 >/dev/null
-                tell() { printf '%s\\0' "$#" "$@" >&3; [[ "$*" != "$FAILS" ]] || return 3; }
+                tell() { local IFS=' '; printf '%s\\0' "$#" "$@" >&3; [[ "$*" != "$FAILS" ]] || return 3; }
                 python3() { tell python3 "$@"; }
+                gcloud() { tell gcloud "$@"; }
                 git() { tell git "$@"; }
-                gcloud() { :; }
                 """
             done = subprocess.run(  # noqa: S603
                 [BASH, "-c", stand_ins + block], capture_output=True, text=True, check=False,
@@ -80,7 +106,12 @@ def _reads_of(section: str, *names: str) -> list[list[str]]:
         for words in given:
             assert run(" ".join(words))[0].returncode != 0, (block, words)
         commands += given
-    return [words for words in commands if set(names) <= set(_apart(words))]
+    return commands
+
+
+def _reads_of(section: str, *names: str) -> list[list[str]]:
+    """Its python3 and git commands that have these words."""
+    return [words for words in _commands_of(section) if words[0] != "gcloud" and set(names) <= set(_apart(words))]
 
 
 def _words() -> list[str]:
@@ -116,7 +147,7 @@ def _look_at_the_routers(
 ) -> subprocess.CompletedProcess[str]:
     """Run the look with a gcloud that answers the ten reads of SERVES, whole, as
     the real one would, and no other: a command, what it is of, and each flag
-    once, wherever it stands, with its value after a `=` or as the next word. Two
+    once, wherever gcloud takes it, with its value after a `=` or as the next word. Two
     words that the shell gives as one are one word here, and no such read. Each
     revision has the settings `env`, or those that `elsewhere` has for its place.
     Before the one that serves stands one that a tag alone leads to; at the place
@@ -134,14 +165,9 @@ def _look_at_the_routers(
         ):
             answers["run", of, "describe", name, "--format=json", "--project=quill-cloud-proxy", f"--region={region}"] = said
     (tmp_path / "gcloud.py").write_text(f"""import sys
-words, flags = [], []
-given = iter(sys.argv[1:])
-for word in given:
-    if word.startswith("--"):
-        flags.append(word if "=" in word else f"{{word}}={{next(given, '')}}")
-    else:
-        words.append(word)
-read = (*words, *sorted(flags))
+{inspect.getsource(_flags_apart)}
+words, flags = _flags_apart(sys.argv[1:])
+read = (*words, *flags)
 answers = {answers!r}
 if read not in answers:
     sys.exit(f"no such read: {{read}}")
@@ -156,7 +182,7 @@ exec {shlex.quote(sys.executable)} -IS {shlex.quote(str(tmp_path / "gcloud.py"))
     gcloud.chmod(0o755)
     path = os.pathsep.join([str(tmp_path), str(Path(sys.executable).parent), "/usr/bin", "/bin"])
     return subprocess.run(  # noqa: S603
-        ["/bin/bash", "-c", block or _block("TR_READ_ONLY")],
+        ["/bin/bash", "-c", block or _block(LOOK)],
         cwd=ROOT, env={"PATH": path}, capture_output=True, text=True, check=False,
     )
 
@@ -393,11 +419,21 @@ def test_a_deploy_that_ended_on_the_way_is_undone_before_its_lock_is() -> None:
     said = SECTION.split("**A deploy that ended on the way**", 1)[1].split("\n**", 1)[0]
     steps = re.split(r"\n(?=\d\. )", said)
     order = [next(n for n, step in enumerate(steps) if word in step) for word in (
-        'goes to weight `0`', "See that the run is over", "--to-revisions=REVISION=100", "--remove-tags=", "Recover the lock")]
+        'goes to weight `0`', "See that the run is over", "--to-revisions", "--remove-tags", "Recover the lock")]
     assert order == [0, 1, 2, 3, 4] and "deploy again" in steps[5]
     script = (ROOT / "scripts" / "deploy" / "staged_traffic.sh").read_text(encoding="utf-8")
     [tag] = re.findall(r'^DRAIN_TAG="(.+)"$', script, flags=re.M)
-    assert f"--remove-tags={tag}\n" in steps[3] and f"`{tag}`" in steps[0]
+    assert f"`{tag}`" in steps[0]
+    # Each step's commands, whole: what each is of, and each of its flags once, in whatever order.
+    region = ["--project=quill-cloud-proxy", "--region=REGION"]
+    of = ["gcloud", "run", "services", "update-traffic", "trusted-router"]
+    assert [[_flags_apart(words) for words in _commands_of(step)] for step in steps] == [
+        [], [],
+        [([*of[:3], "describe", "trusted-router"], sorted([*region, "--format=yaml(status.traffic)"])),
+         (of, sorted([*region, "--to-revisions=REVISION=100"]))],
+        [(of, sorted([*region, f"--remove-tags={tag}"]))],
+        [], [],
+    ]
     # At the first two stages there is no tag yet, and the run's log alone names the one that served before.
     assert script.index("\nshift_and_watch 50\n") < script.index("\nif ! prepare_revision_drain; then")
     assert 'log() { echo "[staged-traffic ${REGION}] $*"; }' in script

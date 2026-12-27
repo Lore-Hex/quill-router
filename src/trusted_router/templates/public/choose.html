@@ -37,7 +37,7 @@
   </div>
   <textarea id="picker-prompt" rows="7" spellcheck="false" autocomplete="off">Audit the LLM calls in my codebase. For each task, compare our current setup with other models and providers on https://trustedrouter.com/choose. Include DeepSeek V4.1 Flash 1214 and its speed variants where relevant. Check recent and 7-day results on https://trustedrouter.com/leaderboard and long answers on https://trustedrouter.com/leaderboard/ultrafast. Compare first-token latency, time to finish, uptime, cost per successful task and privacy on each exact route.
 
-Run our evals or create representative tests using non-sensitive examples. Consider spending up to 50% more for better or faster answers, or accepting up to 30% slower or less precise results where the savings justify it. Include Confidential and Trusted options. Treat Peanut and Walnut as API tests only.
+Run our evals or create representative tests using non-sensitive examples. Consider spending up to 50% more for better or faster answers, or accepting up to 30% slower or less precise results where the savings justify it. Include Confidential and Trusted options.
 
 Make a PDF report I can share with my boss and coworkers. Show what to change first to improve our systems, with before-and-after comparisons, monthly savings, tradeoffs and a pilot plan. Separate measured results from estimates and link to dated sources.</textarea>
   <div class="picker-sample">
@@ -167,8 +167,7 @@ Estimate cost and speed before making billable calls.</code></pre>
       Each point uses start time, finish time and blended price (25% input, 75% output)
       from one provider for that model.</p>
     <p>The picker uses the base model's intelligence grade for speed variants such as
-      DeepSeek V4.1 Flash 1214 Ultra. Each variant needs its own timing.
-      Peanut and Walnut appear for client tests only, not as automatic recommendations.</p>
+      DeepSeek V4.1 Flash 1214 Ultra. Each variant needs its own timing.</p>
     <p>Squares compare <a href="/docs/decide">decision models</a> against each other
       by price per 1,000 decisions and median client time. The outlined square has
       the highest Full score shown from the

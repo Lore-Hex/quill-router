@@ -247,6 +247,16 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
 
 
 def request_billed_speech_price_is_valid(row: dict[str, Any]) -> bool:
+    if row.get("model_type") == "music":
+        from trusted_router import tencent_media
+
+        return (
+            row.get("id") == tencent_media.MUREKA and row.get("upstream_id") == "mureka-music-v9.5"
+            and row.get("endpoints") == ["audio/music"] and row.get("billing_unit") == "request"
+            and type(row.get("fixed_request_price_microdollars")) is int
+            and row["fixed_request_price_microdollars"] == tencent_media.INSTRUMENTAL_MICROS
+            and not {"input_token_price_per_m", "output_token_price_per_m", "cached_input_token_price_per_m", "price_tiers"}.intersection(row)
+        )
     return (
         row.get("model_type") == "tts"
         and row.get("endpoints") == ["audio/speech"]
@@ -303,11 +313,21 @@ def _provider_manifest_row_price_is_valid(row: dict[str, Any], *, provider_slug:
             )
         if model_type == "decision":
             return decision_manifest_price_is_valid(row)
-        if model_type == "tts":
+        if model_type in {"tts", "music"}:
             return request_billed_speech_price_is_valid(row)
         if model_type == "audio":
             return request_billed_transcription_price_is_valid(row)
         if model_type == "image":
+            if row.get("billing_unit") == "output_tokens":
+                from trusted_router import tencent_media
+
+                return (
+                    row.get("id") in tencent_media.IMAGE and row.get("endpoints") == ["images"]
+                    and row["id"] == f"tencent/{row.get('upstream_id')}"
+                    and type(row.get("input_token_price_per_m")) is int and row["input_token_price_per_m"] == 0
+                    and type(row.get("output_token_price_per_m")) is int and row["output_token_price_per_m"] == tencent_media.RATE
+                    and "price_tiers" not in row and "fixed_output_price_microdollars" not in row
+                )
             fixed = row.get("fixed_output_price_microdollars")
             return (
                 isinstance(fixed, dict)

@@ -3832,6 +3832,7 @@ def dashboard_html(
     brand_name: str = "TrustedRouter",
     site_url: str | None = None,
     show_newest_models: bool = True,
+    show_skyline: bool = False,
 ) -> str:
     domain = settings.trusted_domain
     resolved_api_base_url = api_base_url or settings.api_base_url
@@ -3854,7 +3855,9 @@ def dashboard_html(
         _env()
         .get_template("homepage/index.html")
         .render(
-            **homepage_context(resolved_api_base_url, show_newest_models=show_newest_models),
+            **homepage_context(
+                resolved_api_base_url, show_newest_models=show_newest_models, show_skyline=show_skyline,
+            ),
             # Local previews (tunnels) stay out of search; test renders like production.
             homepage_noindex=environment == "local",
             organization_json_ld=_json_ld_graph(settings),

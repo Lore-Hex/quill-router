@@ -38,7 +38,7 @@ MONITOR_CONFIGURATION_ERROR_TYPES = frozenset(
 # One paid request to one provider's image, speech or transcription route, taken
 # in turn (media_rotation.py). They have their own per-route alerts: samples in
 # a row come from different routes, so a streak of failures means nothing.
-MEDIA_ROUTE_PROBE_TYPES = frozenset({"image_route", "speech_route", "transcription_route"})
+MEDIA_ROUTE_PROBE_TYPES = frozenset({"image_route", "speech_route", "transcription_route", "music_route"})
 # Liveness/ops and internal-soak probe types. They ride the synthetic-sample
 # pipeline for storage and streak alerts but are NOT evidence for a published
 # service component, so they must stay out of every component, every SLO, and

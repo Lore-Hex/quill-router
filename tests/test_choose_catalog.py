@@ -66,7 +66,10 @@ def test_choose_catalog_is_compact_endpoint_scoped_and_cached(client: TestClient
     assert payload["catalog_route_count"] > payload["catalog_model_count"]
     for model in payload["models"]:
         quality = model["quality"]
-        if quality is None:
+        if model.get("client_test_only"):
+            assert model["id"] in {"hixtube/peanut", "hixtube/walnut"}
+            assert quality is None
+        elif quality is None:
             assert any(
                 data.get("p50_ttft_ms") or data.get("estimated_ttlt_ms")
                 for e in model["endpoints"] if (data := e["performance"])
@@ -241,6 +244,12 @@ def test_picker_speed_variants_do_not_borrow_measurements(monkeypatch: pytest.Mo
 def test_picker_client_tests_use_exact_public_monitor_identity() -> None:
     from trusted_router.provider_contracts import PEANUT_ID, WALNUT_ID
 
+    untimed = build_choose_catalog_payload(
+        catalog_models=[MODELS[PEANUT_ID], MODELS[WALNUT_ID]], measured={"models": []},
+    )
+    assert {m["id"] for m in untimed["models"]} == {PEANUT_ID, WALNUT_ID}
+    for model in untimed["models"]:
+        assert model["client_test_only"] and model["endpoints"][0]["performance"] is None
     sample = {"provider": "hixtube", "ttft_sample_count": 3}
     payload = build_choose_catalog_payload(
         catalog_models=[MODELS[PEANUT_ID], MODELS[WALNUT_ID]],
@@ -273,6 +282,7 @@ def test_picker_links_current_comparisons_and_sample_report(
         assert f'href="{path}"' in page
     prompt = page.split('<textarea id="picker-prompt"', 1)[1].split("</textarea>", 1)[0]
     assert "DeepSeek V4.1 Flash 1214" in prompt
+    assert "peanut" not in prompt.lower() and "walnut" not in prompt.lower()
     assert "Make a PDF report I can share with my boss and coworkers" in prompt.split("\n\n")[-1]
     sample = "/static/NYTE-TrustedRouter-Model-Review.pdf"
     assert f'href="{sample}"' in page

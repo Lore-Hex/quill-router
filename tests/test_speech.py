@@ -87,6 +87,8 @@ def test_speech_catalog_voice_lists(client: TestClient, path: str) -> None:
         "microsoft/mai-voice-2.1-flash": ["en-US-Harper", "en-US-Grant"],
     }
     expected = {mid: voices for mid, voices in expected.items() if mid in LIVE_SPEECH_MODELS}
+    if path == "/v1/models" and "tencent/mureka-music-v9.5" in LIVE_SPEECH_MODELS:
+        expected["tencent/mureka-music-v9.5"] = ["instrumental"]
     response = client.get(path)
     assert response.status_code == 200
     rows = {
@@ -168,16 +170,24 @@ def test_speech_catalog(client: TestClient) -> None:
     response = client.get("/v1/models?output_modalities=speech")
     assert response.status_code == 200
     rows = {row["id"]: row for row in response.json()["data"]}
-    assert set(rows) == set(LIVE_SPEECH_MODELS)
+    music_id = "tencent/mureka-music-v9.5"
+    assert set(rows) == set(LIVE_SPEECH_MODELS) - {music_id}
+    if music_id in LIVE_SPEECH_MODELS:
+        audio = client.get("/v1/models?output_modalities=audio")
+        assert audio.status_code == 200
+        track = next(row for row in audio.json()["data"] if row["id"] == music_id)
+        assert track["trustedrouter"]["media"]["endpoint"] == "/v1/audio/music"
+        assert track["pricing"] == {"request": "0.15825"}
+        rows[music_id] = track
     for mid in SPEECH_MODELS.keys() - LIVE_SPEECH_MODELS.keys():
         # A retired speech model is gone, not listed with a dead endpoint.
         assert mid not in MODELS
         assert endpoints_for_model(mid) == []
     for mid, spec in LIVE_SPEECH_MODELS.items():
         assert not MODELS[mid].supports_chat
-        assert rows[mid]["architecture"]["modality"] == "text->speech"
+        assert rows[mid]["architecture"]["modality"] == ("text->audio" if mid == music_id else "text->speech")
         assert rows[mid]["trustedrouter"]["speech"]["billing_unit"] == (
-            "tokens" if spec.token_billed else "request" if spec.provider == "tinfoil"
+            "tokens" if spec.token_billed else "request" if spec.provider == "tinfoil" or mid == music_id
             else "input_bytes" if spec.provider == "fish-audio" else "input_characters"
         )
         assert ("prompt" in rows[mid]["pricing"]) == spec.token_billed

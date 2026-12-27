@@ -1,0 +1,71 @@
+"""Policy-only grant vs paid reservation on the same typed account."""
+
+import hashlib
+
+import pytest
+from fastapi import HTTPException
+
+from tests.test_peanut_open import balance_state, fixture
+from trusted_router.provider_contracts import PEANUT_ENDPOINT, WALNUT_ID
+
+
+@pytest.mark.parametrize("balance", [0, 1_000_000])
+def test_delivery_before_reserve_never_charges_without_a_real_hold(balance):
+    _, db, body, call = fixture(balance, capped=False, gateway_key=True)
+    offer = dict(body, peanut_delivery_v1=True)
+    reply, raw = call("authorize", offer)
+    grant = reply["peanut_delivery_v1"]
+    assert grant["request_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert grant["invocation_nonce"] == body["invocation_nonce"]
+    assert grant["endpoint_id"] == PEANUT_ENDPOINT and grant["usage_type"] == "Credits"
+    assert "authorization_id" not in reply["data"] and "peanut_open_v1" not in reply
+    assert not db.gateway_authorizations and balance_state(db) == (0, 0)
+    if not balance:
+        with pytest.raises(HTTPException) as error:
+            call("authorize", body)
+        assert error.value.status_code == 402
+        assert not db.gateway_authorizations and balance_state(db) == (0, 0)
+        return
+    paid, _ = call("authorize", body)
+    assert paid["peanut_open_v1"]["cap_micro"] == grant["estimate_micro"]
+    terminal = dict(authorization_id=paid["data"]["authorization_id"], selected_endpoint=PEANUT_ENDPOINT,
+                    streamed=True, actual_input_tokens=13, actual_output_tokens=16, finish_reason="stop")
+    call("settle", terminal)
+    call("settle", terminal)
+    assert len(db.gateway_authorizations) == 1 and balance_state(db) == (0, 1)
+
+
+@pytest.mark.parametrize("changes", [
+    {"stream": False}, {"idempotency_key_source": "client"}, {"idempotency_key": "caller"},
+    {"peanut_open_ms": 1}, {"invocation_nonce": None},
+])
+def test_delivery_offer_does_not_change_ordinary_admission(changes):
+    _, db, body, call = fixture(capped=False, gateway_key=True)
+    reply, _ = call("authorize", {**body, "peanut_delivery_v1": True, **changes})
+    assert "peanut_delivery_v1" not in reply
+    assert reply["data"]["authorization_id"] in db.gateway_authorizations
+
+
+@pytest.mark.parametrize("capped", [False, True])
+def test_delivery_requires_valid_signature_and_uncapped_key(capped):
+    _, db, body, call = fixture(0, capped=capped, gateway_key=True)
+    with pytest.raises(HTTPException) as error:
+        call("authorize", dict(body, peanut_delivery_v1=True), mismatched=not capped)
+    assert error.value.status_code == 402 and not db.gateway_authorizations
+
+
+@pytest.mark.parametrize("changes", [
+    {"api_key_lookup_hash": "0" * 64}, {"provider": {"only": ["openai"], "allow_fallbacks": False}},
+])
+def test_delivery_rejects_wrong_key_or_route(changes):
+    _, db, body, call = fixture(capped=False, gateway_key=True)
+    with pytest.raises(HTTPException) as error:
+        call("authorize", {**body, "peanut_delivery_v1": True, **changes})
+    assert error.value.status_code in {400, 401, 403} and not db.gateway_authorizations
+
+
+def test_walnut_is_payment_first_even_with_a_signed_offer():
+    _, db, body, call = fixture(0, capped=False, gateway_key=True, model=WALNUT_ID)
+    with pytest.raises(HTTPException) as error:
+        call("authorize", dict(body, peanut_delivery_v1=True))
+    assert error.value.status_code == 402 and not db.gateway_authorizations

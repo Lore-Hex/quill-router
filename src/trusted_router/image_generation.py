@@ -11,6 +11,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Final
 
+from trusted_router import tencent_media
 from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.provider_contracts import (
     ATLAS_IMAGES,
@@ -58,6 +59,7 @@ IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
     *ALIBABA_IMAGES,
     *GOOGLE_SQUARE_IMAGES,
     *TENCENT_IMAGES,
+    *tencent_media.IMAGE,
     XAI_IMAGINE_2,
     "openai/gpt-image-2.5-flare",
     "openai/gpt-image-2.5-sunburst",
@@ -243,7 +245,17 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
     parameters: dict[str, dict[str, object]] = {
         "n": {"type": "range", "min": n, "max": n, "default": n},
     }
-    if model_id in OPENAI_IMAGE_26:
+    if product := tencent_media.IMAGE.get(model_id):
+        refs = int(product.source_image)
+        fmt = "jpeg" if model_id == "tencent/wand-vega-image-2.0-flash" else "png"
+        parameters.update({
+            "resolution": {"type": "enum", "values": [product.resolution], "default": product.resolution},
+            "output_format": {"type": "enum", "values": [fmt], "default": fmt},
+            "input_references": {"type": "range", "min": refs, "max": refs},
+        })
+        if model_id != tencent_media.KLING_LONG:
+            parameters["aspect_ratio"] = {"type": "enum", "values": ["1:1"], "default": "1:1"}
+    elif model_id in OPENAI_IMAGE_26:
         parameters.update({
             "size": {"type": "enum", "values": ["1024x1024"], "default": "1024x1024"},
             "aspect_ratio": {"type": "enum", "values": ["1:1"], "default": "1:1"},
@@ -344,7 +356,7 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
 
 
 def image_input_modalities(model_id: str) -> list[str]:
-    if model_id == "decart/lucy-image-2" or model_id in GEMINI_IMAGE_MODEL_IDS:
+    if model_id in {"decart/lucy-image-2", tencent_media.HIDREAM_EDIT} or model_id in GEMINI_IMAGE_MODEL_IDS:
         return ["text", "image"]
     return ["text"]
 
@@ -357,6 +369,9 @@ def image_pricing_by_resolution(
 ) -> list[dict[str, object]]:
     """Return input-token and exact resolution-tier output prices."""
 
+    if model_id in tencent_media.IMAGE:
+        return [{"billable": "output_image", "unit": "token",
+                 "cost_usd": completion_price_microdollars_per_million_tokens / 1_000_000_000_000}]
     if model_id in OPENAI_IMAGE_MODEL_IDS:
         rates = [
             ("input_text", prompt_price_microdollars_per_million_tokens),

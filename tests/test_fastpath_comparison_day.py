@@ -194,8 +194,9 @@ def _no_least_forgives_nothing_but_the_numbers(monkeypatch: pytest.MonkeyPatch) 
                 real(lines, of, start, end, served, explained, size=True, no_least=no) for no in (False, True))
             assert (none["no_least"], none["served_least"], none["held_back_least"]) == (True, 0, 0)
             assert none["counts"] is (none["whole"] and not none["wrong"])
-            told = {name: said for name, said in none.items() if name not in ("no_least", "served_least", "held_back_least", "counts")}
-            assert told == {name: least[name] for name in told} and told.keys() | {"no_least"} <= least.keys() and too == whose
+            needed, asked = ({name: said for name, said in one.items() if name not in ("no_least", "served_least", "held_back_least", "counts")}
+                             for one in (least, none))
+            assert asked == needed and none.keys() == least.keys() and too == whose
         return found
 
     monkeypatch.setattr(comparison_day, "day", day)
@@ -1199,7 +1200,8 @@ def test_every_end_that_the_edge_gives_a_heartbeat_is_one_that_was_judged() -> N
     unknown to the reader. The edge's own test holds what it writes to the shared
     file (TestEdgeHeartbeatVocabularyAndHeldBack)."""
     words = SCRIPT.parents[2] / "fastpath" / "testdata" / "edge_heartbeat_words_v1.json"
-    totals = set(json.loads(words.read_text(encoding="utf-8"))["totals"])
+    shared = json.loads(words.read_text(encoding="utf-8"))
+    totals, unlisted = set(shared["totals"]), shared["unlisted"]
     right = {
         "same", "owner_refused", "owner_retry", "retry", "row_changed", "unanswered",
         "passed.body", "passed.boot_missing", "passed.boot_unchecked", "passed.boot_unread", "passed.cached_refusal",
@@ -1217,6 +1219,16 @@ def test_every_end_that_the_edge_gives_a_heartbeat_is_one_that_was_judged() -> N
     for word in totals - {"arrived", "same"}:
         lines = [line.replace('"the_end"', f'"{word}"') for line in _served(of="edge_heartbeat", the_end=1)]
         assert _day(lines, "edge_heartbeat")["wrong"] == ({word: 1} if word in wrong else {}), word
+    # An end that the edge's code gave no word fails a day, however many heartbeats are the same, and a size.
+    assert unlisted not in totals
+    lines = [line.replace('"the_end"', f'"{unlisted}"') for line in _served(of="edge_heartbeat", the_end=1)]
+    found = _day(lines, "edge_heartbeat")
+    assert found["whole"] and found["ends"] == {"same": 1200, unlisted: 1}
+    assert found["wrong"] == {unlisted: 1} and not found["counts"]
+    assert _read_settle_size(_settle_size(of="edge_heartbeat"), of="edge_heartbeat")["counts"]
+    size = _read_settle_size(_settle_size(of="edge_heartbeat", **{unlisted: 1}), of="edge_heartbeat")
+    assert not size["whole"] and not size["counts"], size
+    assert any(repr(unlisted) in fault for fault in size["first_of_them"]), size
 
 
 def test_earlier_days_raise_the_least(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

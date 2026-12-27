@@ -35,6 +35,9 @@ func TestPeanutOpeningIsNotRequestIdentity(t *testing.T) {
 	if p.Passed() {
 		t.Fatal(p)
 	}
+	if _, p := parse(`"peanut_delivery_v1":true`); p.Reason != ReasonPricedExtra {
+		t.Fatalf("delivery must go to the control plane, got %v", p)
+	}
 	for _, value := range []string{"null", "1", "1797017328000", "9223372036854775807"} {
 		r, p := parse(`"peanut_open_ms":` + value)
 		if p.Passed() || r.Async.Undeclared || !reflect.DeepEqual(plain.Dump, r.Dump) {
