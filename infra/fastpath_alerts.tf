@@ -632,12 +632,13 @@ resource "google_monitoring_alert_policy" "fastpath_settle_differs" {
 # comparison and step 14's reference hundredth must have none. A heartbeat's
 # line waits in a queue that a node drops when it is full or its shutdown runs
 # out of time, and the counts keep the difference: so a minute with "differs"
-# among its ends is matched too.
+# among its ends, or with any entry in its diffs (including an owner verdict
+# that is not as the rules have it), is matched too.
 locals {
   fastpath_heartbeat_differs_filter = join(" AND ", [
     "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
     "labels.unit=\"fastpath.service\"",
-    "((severity>=ERROR AND jsonPayload.MESSAGE=~\"^fastpath[.]heartbeat_differs \") OR jsonPayload.MESSAGE=~\"^([0-9/]+ [0-9:.]+ )?fastpath edge heartbeats: .* ends=[{][^}]*\\\"differs\\\":[1-9]\")",
+    "((severity>=ERROR AND jsonPayload.MESSAGE=~\"^fastpath[.]heartbeat_differs \") OR jsonPayload.MESSAGE=~\"^([0-9/]+ [0-9:.]+ )?fastpath edge heartbeats: .*( ends=[{][^}]*\\\"differs\\\":[1-9]| diffs=[{][^}]*:[1-9])\")",
   ])
 }
 

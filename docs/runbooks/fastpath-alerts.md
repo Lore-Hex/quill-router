@@ -581,7 +581,7 @@ then add the cause to the synthetic match corpus before restarting the hold.
 
 **TR Fast path: heartbeat_differs** matches every `fastpath.heartbeat_differs`
 line written by `fastpath.service` at `ERROR` or above, and every minute line
-with `differs` among its `ends`. Each difference line names the authorization,
+with `differs` among its `ends` or any entry in its `diffs`. Each difference line names the authorization,
 what differed and the edge's answer beside Python's, or beside the front door's.
 The line's fields, the counts beside it and the command
 that finds them are in the section on the edge's heartbeat lines below
@@ -975,11 +975,12 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
 `heartbeat_compare.go`), each node also logs three lines to
 `fastpath_journal` under `labels."unit"="fastpath.service"`:
 
-- `fastpath edge heartbeats: arrived=<n> ends={...} diffs={...} reasons={...}`:
+- `fastpath edge heartbeats: arrived=<n> answered=<n> ends={...} diffs={...} reasons={...}`:
   per-minute counts of heartbeats entering the edge comparison, their end
   head-words, difference classes (`accept_vs_refuse`, `refuse_vs_accept`,
   `refusal_status`, `refusal_reason`, `seq`, `cap_micro`, `running_micro`,
-  `clamped_running`, `answer_body`), and sub-reasons.
+  `clamped_running`, `answer_body`, `owner_accepted`, `owner_stale`,
+  `owner_rejected`, `owner_invalid`), and sub-reasons.
 - `fastpath edge heartbeats total: metric=edge_heartbeats process=<hex> last=<0|1> at_ms=<epoch> totals={...} held_back={...}`:
   cumulative per-process totals written whole once a minute (also when quiet,
   `totals={}`), with those of step 14's hundredth among them in `held_back`, and
@@ -987,7 +988,14 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go` and
   `scripts/fastpath/comparison_day.py --of edge_heartbeat`.
 - `fastpath.heartbeat_differs authorization_id=<id> seq=<n> what=<class> edge_status=<n> edge_reason=<word> python_status=<n> python_reason=<word> trace=<id>[ reread=failed]`:
   one ERROR line per heartbeat where the edge's pre-owner verdict differed
-  from Python's after row-change reconciliation. No per-heartbeat apart lines
+  from Python's after row-change reconciliation. With `what=owner_answer` it is
+  of step 14 instead: what the node's front door answered is not what the edge's
+  rules expect, Python was asked and is not compared (`python_status=0
+  python_reason=owner.<status>`), and the line ends with
+  `owner_before=<number|unsaid> owner_rule=<rule|->`, the number that the lease's
+  owner had before this one and the rule that it named. With `unsaid` no owner may
+  have been asked: the front door itself gives `owner.invalid` for an envelope that
+  it cannot open. No per-heartbeat apart lines
   are written: owner refusals (`owner_refused`, by
   `X-TR-Heartbeat-Refusal-By: owner`), retries (`owner_retry`, `retry`),
   reconciled row races (`row_changed`), and `unanswered` are counted on the

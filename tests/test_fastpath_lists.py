@@ -5,13 +5,16 @@ never writes a list of its own."""
 
 from __future__ import annotations
 
+import functools
 import inspect
+import json
 import os
 import re
 import runpy
 import subprocess
+import types
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -133,13 +136,144 @@ def test_each_list_is_one_the_settings_accept() -> None:
 SHADOWED = "TR_ASYNC_SETTLE_SHADOW_WORKSPACES"
 
 
+@functools.cache
+def code_of(script: str) -> str:
+    """A deploy script as Bash itself reads it back: none of its remarks, wherever
+    they stand, and each array on a line of its own. Nothing of it runs."""
+    return subprocess.run(  # noqa: S603
+        ["bash", "-c", f"read_back() {{\n{script}\n}}\ndeclare -f read_back"],  # noqa: S607
+        check=True, capture_output=True, text=True, encoding="utf-8").stdout
+
+
+ARRAY = re.compile(r"^ *(?:(?:declare|readonly|typeset)(?: -\w+)* )?ENV_VARS=(?=\()", re.M)
+
+
+def _array_in(code: str) -> slice:
+    """Where the one array of settings is in what code_of read: to the first line
+    that ends it by Bash's own parser, for a value in quotes may be of many."""
+    [head] = ARRAY.finditer(code)
+    for end in re.finditer(r"\)(?=;?$)", code[head.end():], re.M):
+        array = slice(head.end(), head.end() + end.end())
+        if subprocess.run(["bash", "-nc", f"given={code[array]}"], capture_output=True, check=False).returncode == 0:  # noqa: S603, S607
+            return array
+    raise AssertionError("no end of ENV_VARS")
+
+
+# A variable and nothing else; what Bash runs, or makes of more than a variable's
+# value, with what may be its end; and what it fills in by itself.
+PLAIN = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+MADE = {"$(": ")", "${": "}", "<(": ")", ">(": ")", "`": "`"}
+GIVEN = re.compile(r"\$[0-9@*#?$!-]")
+LITERAL = re.compile(r"'[^']*'|\$'(?:\\.|[^'\\])*'", re.S)
+
+
+def _made_at(text: str, start: int) -> str:
+    """What Bash makes something of at start, as it is written: to the first end
+    of it by which Bash's own parser has it whole. Nothing of it runs."""
+    end = MADE["`" if text[start] == "`" else text[start:start + 2]]
+    at = start
+    while (at := text.find(end, at + 1)) > 0:
+        whole = text[start:at + 1]
+        if subprocess.run(["bash", "-nc", f": {whole}"], capture_output=True, check=False).returncode == 0:  # noqa: S603, S607
+            return whole
+    raise AssertionError(f"no end of {text[start:start + 40]!r}")
+
+
+@functools.cache
+def env_vars_of(rollout: str) -> tuple[tuple[str, str], ...]:
+    """The settings of rollout.sh's ENV_VARS, each name with its value, as Bash
+    itself reads them, however the script lays them out, quotes them or remarks
+    on them. Where Bash puts a variable in there is `${NAME}`, and where it leaves
+    a dollar sign or a backquote as it is, one after a backslash. What would run,
+    or does more to a variable than put it in, is as it is written, and does not."""
+    code = code_of(rollout)
+    array = code[_array_in(code)]
+    names, made, read = set(), [], []
+    at, quoted = 0, False
+    while at < len(array):
+        if not quoted and (literal := LITERAL.match(array, at)):
+            one = literal[0]
+        elif array[at] == "\\":
+            one = array[at:at + 2]
+        elif plain := PLAIN.match(array, at):
+            one = plain[0]
+            names.add(plain[1] or plain[2])
+        elif array[at] == "`" or array[at:at + 2] in (("$(", "${") if quoted else MADE) or GIVEN.match(array, at):
+            given = GIVEN.match(array, at)
+            made.append(given[0] if given else _made_at(array, at))
+            read.append(f"\ue000{len(made) - 1}\ue001")
+            at += len(made[-1])
+            continue
+        else:
+            one = array[at]
+            quoted ^= one == '"'
+        read.append(one)
+        at += len(one)
+    # Each variable has its own name for a value, which nothing else says so.
+    values = "".join(f"{name}='\ue002{name}\ue003'; " for name in sorted(names))
+    said = subprocess.run(  # noqa: S603
+        ["bash", "-fc", f"{values}given={''.join(read)}; printf '%s\\0' \"${{given[@]}}\""],  # noqa: S607
+        check=True, capture_output=True, text=True, encoding="utf-8").stdout
+    said = re.sub(r"[$`]", r"\\\g<0>", said).replace("\ue002", "${").replace("\ue003", "}")
+    said = re.sub("\ue000([0-9]+)\ue001", lambda one: made[int(one[1])], said)
+    settings = [setting.partition("=") for setting in said.split("\0")[:-1]]
+    assert settings and all(name and equals for name, equals, _ in settings), settings
+    return tuple((name, value) for name, _, value in settings)
+
+
+@pytest.mark.parametrize("written", [
+    'ENV_VARS=(\n  "A=1"\n  "B=${B}"\n  "C=https://c.test/#d"\n  \'D={"e": [1, 2]}\'\n)\n',
+    'ENV_VARS=(  # NO=1 comes with a later step\n  "A=1"  # not NO=2\n  # "NO=3"\n  "B=${B}"\n'
+    '  "C=https://c.test/#d" "D={\\"e\\": [1, 2]}"\n)  # "NO=4"\n',
+    """declare -a ENV_VARS=(A=1 B=$B C=https://c.test/#d D='{"e": [1, 2]}')\n""",
+    """ENV_VARS=("A"=1 \\\n  B="${B}" "C=https:"//c.test/#d D=\\{\\"e\\":\\ [1,\\ 2]})\n""",
+    'ENV_VARS=({A=1,B="${B}"} C=https://c.test/#d \'D={"e": [1, 2]}\')\n',
+])
+def test_the_settings_are_read_as_bash_reads_them(written: str) -> None:
+    around = "#!/usr/bin/env bash\n# ENV_VARS=(NO=5)\nset -euo pipefail\n" + written + 'deploy "${ENV_VARS[@]}"  # NO=6\n'
+    assert env_vars_of(around) == (("A", "1"), ("B", "${B}"), ("C", "https://c.test/#d"), ("D", '{"e": [1, 2]}'))
+    assert "NO=" not in code_of(around)
+    again = _in_other_words(around, "(  # NO=7\n", '  "{name}"="{value}"  # NO=8\n')
+    assert '  "B"="${B}"  # NO=8\n' in again and "NO=" not in code_of(again)
+
+
+@pytest.mark.parametrize(("written", "value"), [
+    ('"A=${B}"', "${B}"), ('A="$B"', "${B}"), ("A=x${B}y$C", "x${B}y${C}"),
+    # Which no router gets the value of.
+    ("'A=${B}'", r"\${B}"), (r'"A=\${B}"', r"\${B}"), ("A='$B'", r"\$B"), ("A=${B}'${B}'", r"${B}\${B}"),
+    # And what is more than a variable stays for the reader to refuse, or to know.
+    ('"A=${B:-300}"', "${B:-300}"), ('"A=$(date)"', "$(date)"), ('"A=`date`"', "`date`"), ('"A=${#B}$1"', "${#B}$1"),
+    # In quotes or not, to its own end and no further.
+    ("A=$(date +%s)", "$(date +%s)"), ("A=`date +%s`", "`date +%s`"), ("A=x$(date +%s)y${B}", "x$(date +%s)y${B}"),
+    ("A=${B:-a b}", "${B:-a b}"), ("A=${B:-{c,d}}", "${B:-{c,d}}"), ("A=$((1 + (2 * 3)))", "$((1 + (2 * 3)))"),
+    ('"A=$(echo "x)" | tr -d "(")z"', '$(echo "x)" | tr -d "(")z'), ("A=$(echo ')' $(date))$B", "$(echo ')' $(date))${B}"),
+    ("A=<(date)", "<(date)"), ('"A=<(date)"', "<(date)"), ("A=$?$$", "$?$$"),
+    # Over lines of its own, one of which ends as an array does.
+    ("A='[\n  1\n]'", "[\n  1\n]"), ("A='(\n${B})\n)'", "(\n\\${B})\n)"), ('"A=(\n$B);\n)"', "(\n${B});\n)"),
+    ("'A=$(date)`'", r"\$(date)\`"), (r'"A=\$(date)\`"', r"\$(date)\`"), ("""A="it's $B"'$('""", r"it's ${B}\$("), (r"A=$'\'$B'$B", r"'\$B${B}"),
+])
+def test_a_variable_is_put_in_only_where_bash_does_so(written: str, value: str) -> None:
+    """And nothing of it runs, whatever else is beside it."""
+    script = f"set -euo pipefail\nENV_VARS=(BEFORE=1 {written} AFTER=2)\n"
+    assert env_vars_of(script) == (("BEFORE", "1"), ("A", value), ("AFTER", "2"))
+    again = _in_other_words(script, "(  # in other words\n", ' "{name}={value}"\n')
+    assert env_vars_of(again) == (("BEFORE", "1"), ("A", value), ("AFTER", "2"))
+
+
+def test_nothing_of_a_deploy_script_runs_when_it_is_read(tmp_path: Path) -> None:
+    ran = tmp_path / "ran"
+    for written in (f"A=$(touch {ran})", f'"A=$(touch {ran})"', f"A=`touch {ran}`", f'"A=`touch {ran}`"', f"A=<(touch {ran})",
+                    f"A=>(touch {ran})", f"A=${{B:-$(touch {ran})}}", f'"A=${{B:=$(touch {ran})}}"', f"A=$(($(touch {ran}; echo 1)))"):
+        assert env_vars_of(f"touch {ran}\nENV_VARS=({written})\n") == (("A", written.strip('"').removeprefix("A=")),)
+        assert not ran.exists(), written
+
+
 def _every_region() -> dict[str, str]:
     """What rollout.sh gives every region's router for the fast path, with the
     lists in it, and whom async settle shadows: the lines of their own alone, and
     each name once."""
-    rollout = ROLLOUT.read_text(encoding="utf-8")
-    [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", rollout, re.M | re.S)
-    lines = re.findall(rf'^ *"(TR_FASTPATH_[A-Z0-9_]+|{SHADOWED})=(.*)"$', array, re.M)
+    lines = [(name, value) for name, value in env_vars_of(ROLLOUT.read_text(encoding="utf-8"))
+             if re.fullmatch(rf"TR_FASTPATH_[A-Z0-9_]+|{SHADOWED}", name)]
     values = dict(lines)
     assert len(values) == len(lines)
     lists = _assignments()
@@ -147,6 +281,66 @@ def _every_region() -> dict[str, str]:
     # A literal, or a list of fastpath_lists.sh, whole: nothing that a shell makes.
     assert not [name for name, value in deployed.items() if "$" in value or "`" in value]
     return deployed
+
+
+def _in_quotes(value: str) -> str:
+    """A value of env_vars_of as double quotes have it: what Bash makes something of stays as it is."""
+    out, at = "", 0
+    while at < len(value):
+        if value[at:at + 2] in ("\\$", "\\`"):
+            one = value[at:at + 2]
+        elif value[at] == "`" or value[at:at + 2] in ("$(", "${"):
+            one = _made_at(value, at)
+        else:
+            one = value[at]
+            out += "\\" * (one in '"\\')
+        out += one
+        at += len(one)
+    return out
+
+
+def _in_other_words(rollout: str, start: str, one: str) -> str:
+    """The script with the same settings in an array that begins so and has each
+    of them so, however the script itself has them."""
+    array = start + "".join(one.format(name=name, value=_in_quotes(value)) for name, value in env_vars_of(rollout)) + ")"
+    code = code_of(rollout)
+    at = _array_in(code)
+    respelled = code[:at.start] + array + code[at.stop:]
+    assert env_vars_of(respelled) == env_vars_of(rollout)
+    return respelled
+
+
+def _json_over_lines(rollout: str) -> str:
+    """The script with each setting that is JSON over lines of its own, which to a
+    router is the same, and with two of its own that no router reads."""
+    code = code_of(rollout)
+    at = _array_in(code)
+    laid_out = [("TR_OF_THIS_TEST_ALONE", "[\n  (1),\n  {}\n)")]
+    for name, value in (("TR_OF_THIS_TEST_IN_JSON", '{"us": "us-east4,us-central1", "eu": ["[a]", "{b,\\n}"]}'), *env_vars_of(rollout)):
+        try:
+            of = json.loads(value)
+        except json.JSONDecodeError:
+            of = None
+        laid_out.append((name, json.dumps(of, indent=1) if isinstance(of, (list, dict)) else value))
+    more = code[:at.start] + "(" + "".join(f' "{name}={_in_quotes(value)}"' for name, value in laid_out) + ")" + code[at.stop:]
+    assert env_vars_of(more) == tuple(laid_out)
+    return more
+
+
+@pytest.fixture(params=["", "each name in quotes of its own, among remarks", "the array on a line of its own", "JSON over lines of its own"])
+def rollout(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """rollout.sh, and as Bash would read it no other way: what these tests hold
+    is what a router gets, not how the script spells it."""
+    text = ROLLOUT.read_text(encoding="utf-8")
+    if request.param:
+        text = _json_over_lines(text) if request.param.startswith("JSON") else _in_other_words(text, *{
+            "each name in quotes of its own, among remarks":
+                ("(  # what a router gets\n", '  "{name}"="{value}"  # and not "{name}=0"\n'),
+            "the array on a line of its own": ("\\\n(", ' "{name}={value}"'),
+        }[request.param])
+        (tmp_path / "rollout.sh").write_text(text, encoding="utf-8")
+        monkeypatch.setitem(globals(), "ROLLOUT", tmp_path / "rollout.sh")
+    return text
 
 
 def _every_region_with_the_plan_on() -> dict[str, str]:
@@ -158,7 +352,7 @@ def _every_region_with_the_plan_on() -> dict[str, str]:
     )} | {f"TR_FASTPATH_EDGE_{of}_PERCENT": "100" for of in ("SETTLE", "HEARTBEAT")}
 
 
-def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest.MonkeyPatch, rollout: str) -> None:
     """The switches that a mark needs are on in every region, literals, whoever is
     marked, and together with the lists they are settings that a router starts with:
     each workspace marked is one that the pilot covers and async settle does not
@@ -193,39 +387,27 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
     assert "TR_FASTPATH_EDGE_SETTLE_WORKSPACES" not in deployed
     # Nor anywhere else in the script, in any quoting or case.
-    uncommented = "\n".join(
-        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
-    assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_WORKSPACES", uncommented, re.I)
+    script = code_of(rollout)
+    assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_WORKSPACES", script, re.I)
     # Step 13: the same of second-marked heartbeats, whose answers wait for step 14.
     assert deployed["TR_FASTPATH_EDGE_HEARTBEATS"] == "true"
-    assert not re.findall(r"TR_FASTPATH_EDGE_HEARTBEAT_(?:WORKSPACES|PERCENT)", uncommented, re.I)
-    # Each is set nowhere else in the script, in any case, for a region of its
-    # own or by a line added to the list later: what is read here is what a
-    # router gets. And no line of the script makes a setting of these kinds
-    # from anything but its own name.
-    script = "\n".join(
-        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
+    assert not re.findall(r"TR_FASTPATH_EDGE_HEARTBEAT_(?:WORKSPACES|PERCENT)", script, re.I)
+    # Each is named nowhere else in the script, in any case, but by its own
+    # element of the array, which names it twice if it gives a list: what is read
+    # here is what a router gets. Whatever sets it for a region of its own, adds
+    # to its variable (`NAME+=`), exports it, or reads it into another, would
+    # name it once more.
     for name in deployed:
-        assert len(re.findall(rf"(?<![A-Za-z0-9_]){name}=", script, re.I)) == 1, name
-    # And each is named by one line alone, its own element of the array: a line
-    # that adds to its variable (`NAME+=`), exports it, or reads it into
-    # another, would change what a router gets with no `NAME=` to count.
-    lines = [line.strip() for line in script.splitlines()]
-    for name, value in deployed.items():
-        named = [line for line in lines if re.search(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", line, re.I)]
-        written = f"${{{name}}}" if name in lists else value
-        assert named == [f'"{name}={written}"'], (name, named)
+        named = re.findall(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", script, re.I)
+        assert len(named) == (2 if name in lists else 1), (name, named)
     assert not re.findall(r"^\s*ENV_VARS\+=.*(?:TR_FASTPATH_|TR_ASYNC_SETTLE_)", script, re.I | re.M)
-    added = re.findall(r"^\s*ENV_VARS\+=\(\n(.*?)^\s*\)$", script, re.M | re.S)
-    assert not [block for block in added if re.search(r"TR_FASTPATH_|TR_ASYNC_SETTLE_", block, re.I)]
     for name, value in deployed.items():
         monkeypatch.setenv(name, value)
     # The edge's settles need async settle admitted, as every region has it.
-    [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", ROLLOUT.read_text(encoding="utf-8"), re.M | re.S)
+    given = env_vars_of(rollout)
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
-        [value] = re.findall(rf'^ *"{name}=(.*)"$', array, re.M)
-        assert value == "true", name
-        monkeypatch.setenv(name, value)
+        assert [value for one, value in given if one == name] == ["true"], name
+        monkeypatch.setenv(name, "true")
     settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
     assert settings.fastpath_marked_settles and settings.fastpath_settle_followups
     assert settings.fastpath_heartbeat_rules and settings.fastpath_marked_heartbeats
@@ -265,40 +447,120 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert ns_answering.fastpath_edge_settle_not_streaming
 
 
-@pytest.mark.parametrize("percent", [10, 50, 100])
-def test_a_size_of_step_14_is_published_with_the_settings_that_a_deploy_gives(
-    monkeypatch: pytest.MonkeyPatch, percent: int,
-) -> None:
-    """The publisher withholds the heartbeats' answers under some settings. Each
-    that it looks at is taken as rollout.sh gives it to every region, or else is
-    the default, and none of them is one that withholds: a size would then answer
-    nothing, with nothing to show for it."""
+# Settings that rollout.sh sets for production/secret-backed services and that
+# have nothing to do with edge_heartbeats: overridden only so Settings loads
+# under environment="test" without live Secret Manager secrets.
+_STEP14_TEST_OVERRIDES = {
+    "TR_ENVIRONMENT": "test",
+    "TR_STORAGE_BACKEND": "spanner-clickhouse",
+    "TR_TURNSTILE_MODE": "off",
+    "TR_GIFT_CARD_SALES_ENABLED": "false",
+    "TR_VERIFF_ENABLED": "false",
+}
+_STEP14_TEST_DELETED = frozenset({"TR_RATE_LIMIT_CLIENT_IP_MODE"})
+
+
+class _Read:
+    """Settings that keep the name of each variable whose field is read, also by
+    a property or a method of theirs and by a function that is handed them."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.__dict__.update(of=settings, names=set())
+
+    def __getattr__(self, name: str) -> Any:
+        # A list of workspaces is kept, once it is read, beside the field that has its text.
+        field = name.removeprefix("_").replace("_workspace_ids", "_workspaces") if name.startswith("_") else name
+        if field in Settings.model_fields:
+            self.names.add(f"TR_{field.upper()}")
+        else:
+            one = getattr(Settings, name, None)
+            if isinstance(one, property) and one.fget is not None:
+                return one.fget(self)
+            if inspect.isfunction(one):
+                return types.MethodType(one, self)
+        return getattr(self.of, name)
+
+
+def settings_of_the_heartbeats_answers() -> set[str]:
+    """What the publisher reads to say whose heartbeats the edge answers, where
+    nothing withholds them: each setting that could, and whose they are."""
+    read = _Read(Settings.model_construct(fastpath_edge_heartbeats=True, fastpath_edge_heartbeat_percent=100))
+    assert edge_policy_publisher.edge_heartbeats(cast(Settings, read)) == {"fastpath_edge_heartbeats": {"answer_percent": 100}}
+    return read.names - {"TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", "TR_FASTPATH_EDGE_HEARTBEATS"}
+
+
+def _edge_heartbeats_for_rollout(
+    rollout_text: str, monkeypatch: pytest.MonkeyPatch, percent: int,
+) -> dict[str, Any]:
+    """Load the real Settings from rollout_text's ENV_VARS (preserving every
+    variable's exact letter case), with step 14 enabled at `percent`, and
+    return edge_policy_publisher.edge_heartbeats(settings)."""
     for name in list(os.environ):
         if name.upper().startswith("TR_"):
             monkeypatch.delenv(name)
-    looked_at = {f"TR_{field.upper()}" for field in re.findall(
-        r"settings\.(\w+)", inspect.getsource(edge_policy_publisher.edge_heartbeats))}
+    looked_at = settings_of_the_heartbeats_answers()
     assert {"TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS"} < looked_at
-    script = "\n".join(
-        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
-    given = re.findall(r'"(TR_[A-Z0-9_]+)=([^"$`]*)"', script)
+    assert looked_at.isdisjoint(set(_STEP14_TEST_OVERRIDES) | _STEP14_TEST_DELETED)
+
+    script = code_of(rollout_text)
+    entries = env_vars_of(rollout_text)
+    # No duplicate keys in ENV_VARS even across different letter cases.
+    assert len({key.upper() for key, _ in entries}) == len(entries)
+    literal = [(key, value) for key, value in entries if "$" not in value and "`" not in value]
     for name in looked_at:
-        # A literal, given once, or the default.
-        assert len(re.findall(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", script)) == len(
-            [value for key, value in given if key == name]) <= 1, name
+        # Case-insensitive: any reference anywhere in rollout.sh must be at most
+        # one literal entry in ENV_VARS (catching ENV_VARS+=, secrets, or ${VAR}).
+        mentions = re.findall(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", script, re.I)
+        in_env = [value for key, value in literal if key.upper() == name]
+        assert len(mentions) == len(in_env) <= 1, (name, mentions, in_env)
+
+    # Give the real Settings loader every literal ENV_VARS entry in its exact letter case.
+    for key, value in literal:
+        if key.upper() in _STEP14_TEST_DELETED:
+            continue
+        monkeypatch.setenv(key, value)
+    for key, value in _STEP14_TEST_OVERRIDES.items():
+        monkeypatch.setenv(key, value)
     for name, value in _every_region_with_the_plan_on().items():
         monkeypatch.setenv(name, value)
-    for name, value in given:
-        if name in looked_at:
-            monkeypatch.setenv(name, value)
-    for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
-        monkeypatch.setenv(name, "true")
     for of in ("SETTLE", "HEARTBEAT"):
         monkeypatch.setenv(f"TR_FASTPATH_{of}_MARK_PERCENT", "100")
     monkeypatch.setenv("TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", str(percent))
-    settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
-    assert edge_policy_publisher.edge_heartbeats(settings) == {
-        "fastpath_edge_heartbeats": {"answer_percent": percent}}
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    return edge_policy_publisher.edge_heartbeats(settings)
+
+
+@pytest.mark.parametrize("percent", [10, 50, 100])
+def test_a_size_of_step_14_is_published_with_the_settings_that_a_deploy_gives(
+    monkeypatch: pytest.MonkeyPatch, rollout: str, percent: int,
+) -> None:
+    """The publisher withholds the heartbeats' answers under some settings.
+    Handing rollout.sh's ENV_VARS to the real Settings loader confirms none of
+    them withholds a step 14 size."""
+    assert _edge_heartbeats_for_rollout(rollout, monkeypatch, percent) == {
+        "fastpath_edge_heartbeats": {"answer_percent": percent},
+    }
+
+
+@pytest.mark.parametrize("line", [
+    '  "tr_read_only=true"',
+    "  'Tr_Read_Only=true'",
+    '  "tr_max_request_body_bytes=1024"',
+    '  "tr_request_body_read_timeout_seconds=10"',
+])
+def test_a_withholding_setting_in_any_case_in_rollout_withholds_step_14(
+    monkeypatch: pytest.MonkeyPatch, rollout: str, line: str,
+) -> None:
+    """A withholding setting written in lowercase or mixed case in rollout.sh is
+    recognized by the real Settings loader and caught by the deploy test."""
+    base = code_of(rollout)
+    more, arrays = re.subn(r"\bENV_VARS=\(", lambda head: f"{head[0]}{line} ", base)
+    assert arrays == 1 and len(env_vars_of(more)) == len(env_vars_of(rollout)) + 1
+    assert _edge_heartbeats_for_rollout(more, monkeypatch, 10) == {"fastpath_edge_heartbeats": {}}
+    # Adding it outside ENV_VARS (via ENV_VARS+=) is also refused.
+    appended = base + '\nENV_VARS+=("tr_read_only=true")\n'
+    with pytest.raises(AssertionError, match="TR_READ_ONLY"):
+        _edge_heartbeats_for_rollout(appended, monkeypatch, 10)
 
 
 @pytest.mark.parametrize(
@@ -428,6 +690,11 @@ def test_every_script_sources_the_lists_and_renders_each_from_its_variable(scrip
             # A list the script does not read: neither rendered nor assigned.
             assert f'"{name}=' not in text and not re.search(rf"^\s*{name}=", text, flags=re.MULTILINE), name
             continue
+        if script == ROLLOUT:
+            # The same, in whichever way Bash may be given it.
+            assert [value for of, value in env_vars_of(text) if of == name] == [f"${{{name}}}"], name
+            assert len(re.findall(rf"\b{name}[\"']?=", code_of(text))) == 1, name
+            continue
         # Rendered exactly once, from the variable: never a literal list.
         rendered = re.findall(rf'"{name}=([^"]*)"', text)
         assert rendered == [f"${{{name}}}"], (script.name, name, rendered)
@@ -435,7 +702,8 @@ def test_every_script_sources_the_lists_and_renders_each_from_its_variable(scrip
         assert not re.search(rf"^\s*{name}=", text, flags=re.MULTILINE), (script.name, name)
     # Sourced before the environment array that renders it.
     array = "ENV_VARS=(" if script == ROLLOUT else "env_vars=("
-    assert text.index('source "${SCRIPT_DIR}/fastpath_lists.sh"') < text.index(array)
+    code = code_of(text)
+    assert code.index('source "${SCRIPT_DIR}/fastpath_lists.sh"') < code.index(array)
 
 
 def test_rollout_renders_all_mode_as_a_literal_true() -> None:

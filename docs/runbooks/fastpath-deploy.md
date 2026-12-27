@@ -4840,7 +4840,8 @@ these is so:
    `asked.stale`, `asked.rejected`, `asked.invalid`); the edge answered a thousand
    or more by their owner's verdict (`served`), which leaves out what it refused
    by itself; and ten or more of the hundredth were compared
-   (`held_back_compared`). A process whose totals stop without `last=1` is
+   (`held_back_compared`). With `--tenth` a hundred answered are enough, and of
+   the hundredth none has to be compared. A process whose totals stop without `last=1` is
    explained as in step 13.
 3. In what it printed, the `asked.<reason>` ends and `unwritten` together are no
    more than one in a hundred of the `answered.<reason>` ends. More is no wrong
@@ -4848,8 +4849,33 @@ these is so:
    edge is not doing what the step is for: find out why before the next size.
 4. All of the list "While any stream is second-marked" held in the window, with
    its latencies read by step 4 of "Closing off a heartbeat gate day, or a size"
-   for this S and E. Its `comparison_day.py --of heartbeat --size` is of step 12's
-   sizes, and is not read again.
+   for this S and E, and Python's heartbeat counts (`hb_rules_size.txt` and
+   `hb_served_size.txt`, taken by step 1 of that section for this S and E) read
+   without step 12's traffic minimums:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of heartbeat --size --no-least \
+     --start 2026-12-30T14:00:00Z --end 2026-12-30T18:00:00Z \
+     --served hb_served_size.txt hb_rules_size.txt
+   ```
+
+   with S and E in place of the times. It exits 0 only when every router process
+   reported whole and nothing failed or differed, even when most routers saw no
+   heartbeat in the window. It reads a day at most. With an E later than that
+   (a tenth with too few), run it over parts of the window, with the same two
+   files: the first begins at S, each other where the one before it ended or
+   earlier, the last ends at E, and each is from four hours to a day long. Each
+   has to exit 0. Of the 25 hours from `2026-12-30T14:00:00Z` to
+   `2026-12-31T15:00:00Z`, they are:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of heartbeat --size --no-least \
+     --start 2026-12-30T14:00:00Z --end 2026-12-31T14:00:00Z \
+     --served hb_served_size.txt hb_rules_size.txt &&
+   python3 scripts/fastpath/comparison_day.py --of heartbeat --size --no-least \
+     --start 2026-12-31T11:00:00Z --end 2026-12-31T15:00:00Z \
+     --served hb_served_size.txt hb_rules_size.txt
+   ```
 
 **A deploy that ended on the way** is undone as in "Answering settles", with the
 heartbeat route in the place of the settle route.
