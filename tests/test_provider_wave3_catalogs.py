@@ -846,11 +846,17 @@ def test_sail_offers_keep_their_own_limits_and_kinds(sail: _Sail) -> None:
         "z-ai/glm-97.1": (129_000, 9_000, ["text", "image", "video"], ["text", "audio"], ("text", "image")),
         "z-ai/glm-97.2": (33_000, 3_000, ["text"], ["text"], ("text",)),
     }
-    sail.manifest.write_text('{"models": []}', encoding="utf-8")
-    # Of a limit that it has by several names, one name's, as of any provider's list.
-    assert published({"context_window": 8_192, "max_context_length": 16_384, "context_length": 65_536,
-                      "max_completion_tokens": 1_024, "max_output_length": 2_048, "max_output_tokens": 4_096}) == {
-        "z-ai/glm-97.0": (65_536, 4_096, ["text"], ["text"], ("text",))}
+    # Of a limit that it has by several names, one name's, as of any provider's list:
+    # by which one, and not by which is more, or is there first.
+    names = (("context_length", "max_context_length", "context_window"), ("max_output_tokens", "max_output_length", "max_completion_tokens"))
+    for places in ((0, 1, 2), (0, 1), (0, 2), (1, 2)):
+        for sizes in (1, 2, 3), (3, 2, 1):
+            for order in (1, -1):
+                said = [{name[place]: size * unit for place, size in list(zip(places, sizes, strict=False))[::order]}
+                        for name, unit in zip(names, (8_192, 1_024), strict=True)]
+                sail.manifest.write_text('{"models": []}', encoding="utf-8")
+                assert published({**said[0], **said[1]}) == {
+                    "z-ai/glm-97.0": (sizes[0] * 8_192, sizes[0] * 1_024, ["text"], ["text"], ("text",))}
 
 
 @pytest.mark.parametrize("native_id", sorted(_SAIL_NAMES))
@@ -994,12 +1000,16 @@ _SAIL_AXES = {
 }
 
 
-@pytest.mark.parametrize("others", [{}, _SAIL_OTHERS])
-@pytest.mark.parametrize("without", [
+# A row that has no price of the default tier.
+_SAIL_WITHOUT: list[dict[str, object]] = [
     {}, {"pricing_usd_per_million_tokens": None}, {"pricing_usd_per_million_tokens": {}},
     {"pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX}}, {"pricing_usd_per_million_tokens": dict.fromkeys(("asap", "balanced", "flex"))},
     {"pricing_usd_per_million_tokens": {"asap": None, "balanced": None, "flex": _SAIL_FLEX}},
-])
+]
+
+
+@pytest.mark.parametrize("others", [{}, _SAIL_OTHERS])
+@pytest.mark.parametrize("without", _SAIL_WITHOUT)
 @pytest.mark.parametrize("last", [True, False])
 def test_sail_offer_without_the_default_tier_is_not_sold(
     sail: _Sail, without: dict[str, object], others: dict[str, object], last: bool,
@@ -1332,12 +1342,26 @@ def test_sail_renamed_offer_that_failed_is_not_sold_once_a_temporary_hold_ends(s
     assert sail.models()["z-ai/glm-5.2"]["routable"] is True
 
 
-@pytest.mark.parametrize("prices", [{}, {"pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX}}])
-def test_sail_list_without_prices_holds_what_was_published(sail: _Sail, prices: dict[str, object]) -> None:
-    """Each of them by its own row, one alone, and none."""
+@pytest.mark.parametrize("others", [
+    # And none of what else says a price, by which nothing is sold though no row of the list has another.
+    {}, _SAIL_OTHERS, *({name: {"asap": _SAIL_RATES, **_SAIL_RATES}} for name in (
+        "pricing_usd_per_million", "Pricing_USD_per_million_tokens", "prices", "price", "rates")),
+])
+@pytest.mark.parametrize(("why", "without"), [
+    *(("no asap price", without) for without in _SAIL_WITHOUT),
+    *(("malformed prices of entry 1", {"pricing_usd_per_million_tokens": {tier: _SAIL_RATES}}) for tier in ("standard", "balanced", "default", "ASAP")),
+])
+def test_sail_list_without_prices_holds_what_was_published(
+    sail: _Sail, why: str, without: dict[str, object], others: dict[str, object],
+) -> None:
+    """Each of them by its own row, and one alone."""
     names = ["zai-org/GLM-5.3", "zai-org/GLM-96.1", "zai-org/GLM-96.2"]
-    for there in (names, names[:1], []):
-        sail.refuses_list("no asap price", [{"id": name, **prices} for name in there], ("z-ai/glm-5.3", "zai-org/GLM-5.3"))
+    for there in (names, names[:1]):
+        sail.refuses_list(why, [{"id": name, **others, **without} for name in there], ("z-ai/glm-5.3", "zai-org/GLM-5.3"))
+
+
+def test_sail_list_of_nothing_holds_what_was_published(sail: _Sail) -> None:
+    sail.refuses_list("no asap price", [], ("z-ai/glm-5.3", "zai-org/GLM-5.3"))
 
 
 def test_mancer_parser_uses_live_token_credits_and_least_discounted_pack() -> None:
