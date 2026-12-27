@@ -44,11 +44,13 @@ def test_polyphemus_catalog_is_responses_only_standard_privacy() -> None:
 
 
 def test_polyphemus_standard_price_preview_includes_selector_fee() -> None:
-    from trusted_router.catalog import _meta_price_range
+    from trusted_router.catalog import meta_price_offers, meta_price_range
     from trusted_router.money import microdollars_per_million_tokens_to_token_decimal
 
     shape = model_to_openrouter_shape(MODELS[MODEL_ID])
-    low, high = _meta_price_range(MODEL_ID, "prompt_price_microdollars_per_million_tokens")
+    low, high = meta_price_range(
+        meta_price_offers(MODEL_ID), "prompt_price_microdollars_per_million_tokens"
+    )
     assert shape["pricing"]["prompt"] == microdollars_per_million_tokens_to_token_decimal(low + 50_000)
     assert shape["pricing"]["prompt_max"] == microdollars_per_million_tokens_to_token_decimal(high + 50_000)
 

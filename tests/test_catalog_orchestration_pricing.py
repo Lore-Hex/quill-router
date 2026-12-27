@@ -5,20 +5,24 @@ own price. trustedrouter/synth, synth-code, fusion, fusion-code and
 openpatcher-a1 once published ``{"prompt": "0", "completion": "0"}``, which
 OpenRouter-compatible clients read as free. These tests pin the rule:
 
-* a meta model with known billed members publishes the cheapest and dearest
+* a composition with known billed members publishes the cheapest and dearest
   member rate (``prompt``/``completion`` and ``*_max``), the router convention;
+* a routing pool publishes the same range over the hosts its filters admit;
 * a primitive whose members the caller picks publishes OpenRouter's ``"-1"``;
 * only the free pool publishes 0.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from decimal import Decimal
 
 import pytest
 
 from trusted_router.catalog import (
+    ADVISOR_MODEL_ID,
     AUTO_MODEL_ID,
+    E2E_MODEL_ID,
     FREE_MODEL_ID,
     FUSION_BILLED_MODEL_ORDER,
     FUSION_CODE_BILLED_MODEL_ORDER,
@@ -28,17 +32,27 @@ from trusted_router.catalog import (
     MODELS,
     OPEN_PATCHER_A1_MODEL_ID,
     OPEN_PATCHER_S1_MODEL_ID,
+    PRIVACY_TIER_CONFIDENTIAL,
+    PRIVACY_TIER_TRUSTED,
     PROMETHEUS_1_0_MODEL_ID,
+    PROVIDERS,
+    SELECTOR_MODEL_ID,
+    SUBAGENT_MODEL_ID,
     SYNTH_CODE_MODEL_ID,
     SYNTH_MODEL_ID,
+    TRUSTED_MODEL_ID,
     VARIABLE_PRICE_META_MODEL_IDS,
     VARIABLE_PRICE_MICRODOLLARS,
     Model,
+    ModelEndpoint,
     billed_member_models,
+    endpoint_meets_privacy_requirement,
+    endpoints_for_model,
     meta_candidate_models,
     model_to_openrouter_shape,
 )
-from trusted_router.dashboard import _model_view
+from trusted_router.catalog_energy import GREEN_MODEL_ID, provider_has_renewable_inference
+from trusted_router.dashboard import _model_view, _price
 from trusted_router.money import microdollars_per_million_tokens_to_token_decimal
 
 PROMPT = "prompt_price_microdollars_per_million_tokens"
@@ -65,13 +79,13 @@ REPORTED_ZERO_PRICE_MODELS = (
 )
 
 
-def _bounds(models: list[Model], attr: str) -> tuple[int, int]:
+def _bounds(models: Sequence[Model | ModelEndpoint], attr: str) -> tuple[int, int]:
     values = [getattr(model, attr) for model in models if getattr(model, attr) > 0]
     assert values, f"no priced members for {attr}"
     return min(values), max(values)
 
 
-def _assert_range_matches(model_id: str, members: list[Model]) -> None:
+def _assert_range_matches(model_id: str, members: Sequence[Model | ModelEndpoint]) -> None:
     shape = model_to_openrouter_shape(MODELS[model_id])
     pricing = shape["pricing"]
     tr = shape["trustedrouter"]
@@ -136,7 +150,10 @@ def test_advisor_built_from_panels_prices_the_panels_members() -> None:
 
 
 def test_caller_composed_synth_publishes_variable_price_sentinel() -> None:
-    assert VARIABLE_PRICE_META_MODEL_IDS == {SYNTH_MODEL_ID, SYNTH_CODE_MODEL_ID}
+    # Each of these refuses a request that does not choose the models itself.
+    assert VARIABLE_PRICE_META_MODEL_IDS == {
+        SYNTH_MODEL_ID, SYNTH_CODE_MODEL_ID, SELECTOR_MODEL_ID, ADVISOR_MODEL_ID, SUBAGENT_MODEL_ID,
+    }
     for model_id in VARIABLE_PRICE_META_MODEL_IDS:
         shape = model_to_openrouter_shape(MODELS[model_id])
         assert shape["pricing"] == {"prompt": "-1", "completion": "-1"}
@@ -184,8 +201,35 @@ def test_routing_pools_keep_the_router_convention() -> None:
         assert [m.id for m in billed_member_models(model_id)] == [
             m.id for m in meta_candidate_models(model_id)
         ], model_id
-    candidates = meta_candidate_models(AUTO_MODEL_ID)
-    _assert_range_matches(AUTO_MODEL_ID, candidates)
+    _assert_range_matches(AUTO_MODEL_ID, _credits_routes(AUTO_MODEL_ID))
+
+
+def _credits_routes(model_id: str) -> list[ModelEndpoint]:
+    return [
+        endpoint
+        for member in meta_candidate_models(model_id)
+        for endpoint in endpoints_for_model(member.id)
+        if endpoint.usage_type == "Credits"
+    ]
+
+
+@pytest.mark.catalog_as_built
+def test_a_host_the_pool_refuses_does_not_set_its_price() -> None:
+    """The confidential pools published the price of hosts they never use."""
+    admits: dict[str, Callable[[ModelEndpoint], bool]] = {
+        GREEN_MODEL_ID: lambda route: provider_has_renewable_inference(PROVIDERS[route.provider]),
+        TRUSTED_MODEL_ID: lambda route: endpoint_meets_privacy_requirement(route, PRIVACY_TIER_TRUSTED),
+        E2E_MODEL_ID: lambda route: endpoint_meets_privacy_requirement(route, PRIVACY_TIER_CONFIDENTIAL),
+    }
+    cheaper_elsewhere = 0
+    for model_id, admitted in admits.items():
+        every = _credits_routes(model_id)
+        eligible = [route for route in every if admitted(route)]
+        _assert_range_matches(model_id, eligible)
+        lowest = _bounds(eligible, PROMPT)[0]
+        assert str(_model_view(MODELS[model_id])["prompt_price"]).startswith(_price(lowest))
+        cheaper_elsewhere += _bounds(every, PROMPT)[0] < lowest
+    assert cheaper_elsewhere, "no refused host is cheaper: this test proves nothing"
 
 
 @pytest.mark.live_catalog
@@ -200,4 +244,4 @@ def test_models_page_agrees_with_the_api() -> None:
             assert " to " in str(view["prompt_price"])
     for model_id in VARIABLE_PRICE_META_MODEL_IDS:
         view = _model_view(MODELS[model_id], test_mode=True)
-        assert view["prompt_price"] == view["completion_price"] == "varies by panel"
+        assert view["prompt_price"] == view["completion_price"] == "depends on your models"

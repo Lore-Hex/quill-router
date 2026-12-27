@@ -57,7 +57,6 @@ from trusted_router.catalog import (
     Model,
     ModelEndpoint,
     Provider,
-    billed_member_models,
     canonical_orchestration_model_id,
     decide_url,
     endpoint_confidential_compute,
@@ -71,6 +70,8 @@ from trusted_router.catalog import (
     endpoints_for_model,
     is_publicly_listed,
     meta_candidate_models,
+    meta_price_offers,
+    meta_price_range,
     model_eu_focused_provider_available,
     model_open_weights,
     model_us_provider_available,
@@ -92,7 +93,6 @@ from trusted_router.catalog_aliases import (
 from trusted_router.catalog_data import (
     ADVANCED_MODEL_ID,
     AUTHORS_NAMING_NO_MAKER,
-    CHEAP_MODEL_ID,
     PROFESSIONAL_MODEL_ID,
     maker_provider_slug,
     model_origin_for_model_id,
@@ -8165,14 +8165,9 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
     ):
         # Same members the /v1/models range is computed from, so the page and
         # the API cannot disagree about an orchestration's price.
-        prompt = _price_values_range(
-            _alias_price_values(model, "prompt_price_microdollars_per_million_tokens") or [0]
-        )
-        completion = _price_values_range(
-            _alias_price_values(model, "completion_price_microdollars_per_million_tokens") or [0]
-        )
+        prompt, completion = _alias_price_texts(_alias_offers(model))
         if model.id in VARIABLE_PRICE_META_MODEL_IDS:
-            prompt = completion = "varies by panel"
+            prompt = completion = "depends on your models"
     elif endpoints:
         prompt = _endpoint_price_range(endpoints, "prompt_price_microdollars_per_million_tokens")
         completion = _endpoint_price_range(
@@ -9468,8 +9463,8 @@ def _model_faq_items(
     publisher_name = _model_publisher(model).name
     if provider_names and model.id in META_MODEL_IDS and publisher_name is not None:
         provider_names = [publisher_name]
-    alias_prices = _alias_price_values(model, "prompt_price_microdollars_per_million_tokens")
-    if not provider_names and (alias_prices or model.id in VARIABLE_PRICE_META_MODEL_IDS):
+    alias_offers = _alias_offers(model)
+    if not provider_names and (alias_offers or model.id in VARIABLE_PRICE_META_MODEL_IDS):
         provider_answer = "the providers of its current models"
     elif not provider_names:
         provider_answer = "no Credits provider route"
@@ -9478,7 +9473,12 @@ def _model_faq_items(
     else:
         provider_answer = ", ".join(str(name) for name in provider_names[:-1])
         provider_answer = f"{provider_answer}, and {provider_names[-1]}"
-    if route_evidence["route_count"]:
+    if route_evidence["route_count"] and model.id == POLYPHEMUS_MODEL_ID:
+        price_answer = (
+            f"Choosing the model costs {route_evidence['lowest_prompt_price']} of prompt tokens. The model "
+            "it chooses is billed separately, at the price of that model."
+        )
+    elif route_evidence["route_count"]:
         speech = SPEECH_MODELS.get(model.id)
         transcription = TRANSCRIPTION_MODELS.get(model.id)
         non_token_audio = (transcription is not None and not transcription.token_billed) or (speech is not None and not speech.token_billed)
@@ -9509,13 +9509,10 @@ def _model_faq_items(
     elif model.id in VARIABLE_PRICE_META_MODEL_IDS:
         price_answer = (
             f"{name} has no price of its own. Each model call it makes is billed at the price of "
-            "that model, so the cost depends on the panel you choose."
+            "that model, so the cost depends on the models you choose."
         )
-    elif alias_prices:
-        input_price = _price_values_range(alias_prices)
-        output_price = _price_values_range(
-            _alias_price_values(model, "completion_price_microdollars_per_million_tokens") or [0]
-        )
+    elif alias_offers:
+        input_price, output_price = _alias_price_texts(alias_offers)
         price_answer = (
             f"The current Credits price is {input_price} for input and {output_price} for output."
             if model.prompt_price_microdollars_per_million_tokens else
@@ -10361,18 +10358,29 @@ def _model_json_ld(
     )
 
 
-def _alias_price_values(model: Model, attr: str) -> list[int]:
-    """What a request naming this alias can be billed per million tokens.
+def _alias_offers(model: Model) -> list[Model | ModelEndpoint]:
+    """What a request naming this alias can be billed at.
 
     Empty for every other model, and when the prices depend on the request.
     Polyphemus is a model of its own: without its route it is not on sale."""
     if model.id not in META_MODEL_IDS or model.id in VARIABLE_PRICE_META_MODEL_IDS | {POLYPHEMUS_MODEL_ID}:
         return []
-    if own := getattr(model, attr):
-        return [own]
-    if model.id == CHEAP_MODEL_ID:
-        return _endpoint_price_values(_credits_endpoints(_model_route_endpoints(model)), attr)
-    return [price for member in billed_member_models(model.id) if (price := getattr(member, attr)) > 0]
+    if model.prompt_price_microdollars_per_million_tokens:
+        return [model]
+    offers = meta_price_offers(model.id)
+    # A free pool has routes, but nothing to bill.
+    return offers if any(offer.prompt_price_microdollars_per_million_tokens for offer in offers) else []
+
+
+def _alias_price_texts(offers: Sequence[Model | ModelEndpoint]) -> tuple[str, str]:
+    prompt, completion = (
+        _price_values_range(meta_price_range(offers, attr))
+        for attr in (
+            "prompt_price_microdollars_per_million_tokens",
+            "completion_price_microdollars_per_million_tokens",
+        )
+    )
+    return prompt, completion
 
 
 def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict[str, object]:
@@ -10383,9 +10391,10 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
         for ep in endpoints
         if ep.prompt_price_microdollars_per_million_tokens > 0
     ]
-    alias_prices = _alias_price_values(model, "prompt_price_microdollars_per_million_tokens")
-    if not prompt_prices and alias_prices:
-        cheapest_micro_per_m = min(alias_prices)
+    if not prompt_prices and model.id in META_MODEL_IDS:
+        cheapest_micro_per_m, _highest = meta_price_range(
+            _alias_offers(model), "prompt_price_microdollars_per_million_tokens"
+        )
     elif not prompt_prices:
         cheapest_micro_per_m = model.prompt_price_microdollars_per_million_tokens
     else:
@@ -10404,6 +10413,9 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
             f"{model.name} via TrustedRouter. Prepaid reranking through POST /v1/rerank; "
             "pricing shown is USD per million input tokens."
             if model.supports_rerank else
+            f"{model.name} via TrustedRouter. Pricing shown is USD per million prompt tokens for choosing "
+            "the model; the chosen model is billed separately."
+            if model.id == POLYPHEMUS_MODEL_ID else
             f"{model.name} via TrustedRouter. Pay-per-token API; pricing "
             f"shown is USD per million prompt tokens (cheapest provider). "
             + (
