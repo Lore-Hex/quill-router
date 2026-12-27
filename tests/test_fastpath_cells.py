@@ -119,9 +119,11 @@ def test_the_front_doors_clients_ask_the_settings_cells(
         client.close()
 
 
-@pytest.mark.parametrize(("region", "copies"), [("us-central1", 1), ("us-east4", 0)])
+@pytest.mark.parametrize(("cells", "region", "copies"), [
+    (HERE, "us-central1", 1), (HERE, "us-east4", 0), (f"{HERE},{THERE}", "us-east4", 1),
+])
 def test_the_switch_is_copied_only_where_a_request_may_be_admitted(
-    monkeypatch: pytest.MonkeyPatch, region: str, copies: int,
+    monkeypatch: pytest.MonkeyPatch, cells: str, region: str, copies: int,
 ) -> None:
     started: list[object] = []
 
@@ -135,10 +137,8 @@ def test_the_switch_is_copied_only_where_a_request_may_be_admitted(
     monkeypatch.setattr(gateway, "STORE", SimpleNamespace(_database=object()))
     monkeypatch.setattr(gateway, "_fastpath_switch", None)
     monkeypatch.setattr(fd, "EnabledWorkspaceCopy", Copy)
-    # The all mode's own rules (Settings.validate_fastpath_pilot_all) are not this test's.
-    settings = SimpleNamespace(
-        fastpath_pilot_enabled=True, fastpath_pilot_all=True, effective_serving_region=region,
-        fastpath_admission_region_ids=_settings(
-            fastpath_cells=HERE, fastpath_pilot_regions="us-central1,us-east4").fastpath_admission_region_ids)
-    assert (gateway._fastpath_switch_copy(settings) is not None) == bool(copies)  # type: ignore[arg-type]
+    settings = _settings(
+        storage_backend="spanner-clickhouse", fastpath_pilot_enabled=True, fastpath_pilot_all=True,
+        fastpath_cells=cells, serving_region=region, fastpath_pilot_regions="us-central1,us-east4")
+    assert (gateway._fastpath_switch_copy(settings) is not None) == bool(copies)
     assert len(started) == copies

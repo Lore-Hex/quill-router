@@ -20,6 +20,7 @@ from tests.fakes import spanner as spanner_fake
 from tests.patience import HANG
 from tests.test_async_settle_ticket import runtime as async_runtime
 from tests.test_edge_policy_publish import VECTORS
+from tests.test_fastpath_cells import HERE, THERE
 from tests.test_fastpath_frontdoor import _Door, _transport
 from tests.test_fastpath_pilot_route import (
     ADMIT,
@@ -565,6 +566,26 @@ def test_all_mode_in_a_pilot_region_reads_the_copy_once_and_keeps_it(door: _Door
         assert store.get_gateway_authorization(data["authorization_id"]).fastpath_envelope == "sealed-pilot"
     assert copy_reads == [fd.FAST_PATH_ENABLED_WORKSPACES]
     assert isinstance(gateway._fastpath_switch, fd.EnabledWorkspaceCopy)
+
+
+@pytest.mark.parametrize(("cells", "region", "leased"), [
+    (HERE, "us-central1", True), (HERE, "us-east4", False),
+    (f"{HERE},{THERE}", "us-east4", True), (f"{HERE},{THERE}", "us-central1", True),
+])
+def test_all_mode_leases_nothing_in_a_region_whose_cell_is_on_trial(
+    door: _Door, copy_reads: list[str], cells: str, region: str, leased: bool,
+) -> None:
+    """A pilot region that has no cell in the list reserves as today, asks no front
+    door to admit, and does not read who is enabled."""
+    store, database, key = _seed()
+    settings = _all_pilot(serving_region=region, fastpath_pilot_regions="us-central1,us-east4", fastpath_cells=cells)
+    data = gateway._authorize_gateway_sync(_request(), _body(key.hash), settings)["data"]
+    authorization = store.get_gateway_authorization(data["authorization_id"])
+    assert authorization.fastpath_envelope == ("sealed-pilot" if leased else None)
+    assert [path for path, _sent in door.seen] == ["/v1/authorize"] * leased
+    assert copy_reads == [fd.FAST_PATH_ENABLED_WORKSPACES] * leased
+    assert _credit(database)["reserved"] == (0 if leased else authorization.estimated_microdollars)
+    assert authorization.estimated_microdollars > 0
 
 
 # -- async admission ------------------------------------------------------------

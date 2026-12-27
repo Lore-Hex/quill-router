@@ -22,6 +22,7 @@ from tests.loop_clock import HANG_GUARD_SECONDS
 from tests.patience import HOLD
 from trusted_router.config import Settings
 from trusted_router.services import fastpath_frontdoor as fd
+from trusted_router.services.fastpath_marked import Budget
 from trusted_router.storage_models import ApiKey
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -734,8 +735,6 @@ def test_a_failures_telling_is_its_callers_time(monkeypatch: pytest.MonkeyPatch)
 
 def test_a_settle_that_its_caller_waits_for_no_more_is_its_callers_time_again(monkeypatch: pytest.MonkeyPatch) -> None:
     """The worker is still at the front door, and what it does there moves nothing."""
-    from trusted_router.services.fastpath_marked import Budget
-
     entered, gate, now = threading.Event(), threading.Event(), [10.0]
 
     def held(_request: httpx.Request) -> httpx.Response:
@@ -787,21 +786,24 @@ UNPUBLISHED = {"Status": "failed", "Kind": "", "Charge": 0, "Outcome": "", "Cost
 SETTLE_WON = {"Status": "won", "Kind": "settle", "Charge": 55, "Digest": base64.b64encode(bytes(range(32))).decode()}
 
 
-def _settle(client: fd.FrontDoorClient) -> fd.Terminal:
-    return client.settle(envelope="sealed", charge=55, full=b"{}", money={})
+def _settle(client: fd.FrontDoorClient, budget: fd.CallersBudget | None = None) -> fd.Terminal:
+    return client.settle(envelope="sealed", charge=55, full=b"{}", money={}, budget=budget)
 
 
 @pytest.mark.parametrize("answer", [
     SETTLE_WON, {"Status": "recorded"}, {"Status": "failed"}, {"Status": "invalid"}, {"Status": "endpoint_mismatch"},
     {"Status": "settled", "Outcome": "refunded"},
 ], ids=lambda answer: str(answer["Status"]))
-def test_a_settle_that_one_front_door_could_not_publish_goes_to_the_next(answer: dict[str, Any]) -> None:
+@pytest.mark.parametrize("budgeted", [False, True])
+def test_a_settle_that_one_front_door_could_not_publish_goes_to_the_next(answer: dict[str, Any], budgeted: bool) -> None:
     """The same settle, and the failure is the first one's: past the threshold it
     is not asked. What the next one answers is the answer, whatever it is."""
     lost, good = _Door({"/v1/settle": UNPUBLISHED}), _Door({"/v1/settle": answer})
     client = _client({"10.0.0.1:8080": lost, "10.0.0.2:8080": good})
     client._breakers["10.0.0.2:8080"] = fd._Breaker(failures=fd.BREAKER_THRESHOLD - 1)
-    first = _settle(client)
+    # A marked settle's caller has a budget of its own, and an older wire's has not.
+    budget = Budget(12.0, lambda: 10.0) if budgeted else None
+    first = _settle(client, budget)
     # Whole, as it is with that front door alone.
     assert first == _settle(_client({"10.0.0.2:8080": _Door({"/v1/settle": answer})}))
     assert (first.status, first.kind, first.charge, first.outcome) == tuple(
@@ -810,7 +812,7 @@ def test_a_settle_that_one_front_door_could_not_publish_goes_to_the_next(answer:
     assert lost.seen == good.seen != []
     assert client._breakers["10.0.0.1:8080"].failures == 1 and client._breakers["10.0.0.2:8080"].failures == 0
     for _ in range(4 * fd.BREAKER_THRESHOLD):
-        assert _settle(client).status == answer["Status"]
+        assert _settle(client, budget).status == answer["Status"]
     assert len(lost.seen) == fd.BREAKER_THRESHOLD
 
 
