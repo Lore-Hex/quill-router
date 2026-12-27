@@ -522,15 +522,17 @@ def test_observed_audio_is_charged_the_prices_of_its_admission(
     for case, _ in metered:
         name = older_replay.primary_endpoint_id(case.authorization_requirement)
         monkeypatch.setitem(MODEL_ENDPOINTS, name, dataclasses.replace(
-            MODEL_ENDPOINTS[name], prompt_price_microdollars_per_million_tokens=90_000_000,
-            completion_price_microdollars_per_million_tokens=90_000_000))
+            MODEL_ENDPOINTS[name], prompt_price_microdollars_per_million_tokens=90_002_000,
+            completion_price_microdollars_per_million_tokens=91_002_000))
     cases = [case for case, _ in metered]
     later = older_replay.replay_cases(cases, fixture_builder=lambda case, _index: built[case.tag])
     assert [obs.charge_microdollars for obs in later.observations] == [obs.charge_microdollars for _, obs in metered]
-    # A hold made at the new prices is charged those.
-    anew = older_replay.replay_cases(cases)
-    assert [obs.charge_microdollars for obs in anew.observations] == [
-        _charge_by_tokens(case, 90_000_000, 90_000_000) for case in cases]
+    # A hold made at the new prices is charged those: each kind of token at its
+    # own, rounded by itself. Together, or exchanged, they come to 45,342.
+    uneven = [dataclasses.replace(case, body={
+        **case.body, "actual_input_tokens": 250, "actual_output_tokens": 251}) for case in cases]
+    anew = [obs.charge_microdollars for obs in older_replay.replay_cases(uneven).observations]
+    assert anew == [_charge_by_tokens(case, 90_002_000, 91_002_000) for case in uneven] == [22_501 + 22_842] * len(metered)
 
 
 @pytest.mark.parametrize(("route", "body", "fixture"), [
