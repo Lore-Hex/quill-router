@@ -461,13 +461,11 @@ def test_differs_line_formats_match_edge_and_router() -> None:
     router_source = (SCRIPT.parents[2] / "src" / "trusted_router" / "services" / "fastpath_heartbeat.py").read_text(encoding="utf-8")
     assert comparison_day.DIFF_LINE["settle"] + " authorization_id=" in edge_source
     assert comparison_day.DIFF_LINE["heartbeat"] + " authorization_id=" in router_source
-    heartbeats = SCRIPT.parents[2] / "fastpath" / "internal" / "edge"
-    assert comparison_day.DIFF_LINE["edge_heartbeat"] + " authorization_id=" in (
-        heartbeats / "heartbeat_compare.go"
-    ).read_text(encoding="utf-8")
-    assert f"metric={comparison_day.METRIC['edge_heartbeat']} " in (
-        heartbeats / "heartbeat.go"
-    ).read_text(encoding="utf-8")
+    lines = json.loads((SCRIPT.parents[2] / "fastpath" / "testdata" / "edge_lines_v1.json").read_text(encoding="utf-8"))
+    assert len(lines["heartbeat_differs"]) == 2
+    for form in lines["heartbeat_differs"]:
+        assert form.startswith(comparison_day.DIFF_LINE["edge_heartbeat"] + " authorization_id=")
+    assert f" metric={comparison_day.METRIC['edge_heartbeat']} process=" in lines["heartbeats_total"]
 
 
 def test_served_option_is_required_and_validated(tmp_path: Path) -> None:

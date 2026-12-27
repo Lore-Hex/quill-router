@@ -74,9 +74,7 @@ def _look_at_the_routers(
             ("revisions", revision, (elsewhere or {}).get(at, env)),
         ):
             answers["run", of, "describe", name, "--format=json", "--project=quill-cloud-proxy", f"--region={region}"] = said
-    gcloud = tmp_path / "gcloud"
-    gcloud.write_text(f"""#!{sys.executable} -IS
-import sys
+    (tmp_path / "gcloud.py").write_text(f"""import sys
 words, flags = [], []
 given = iter(sys.argv[1:])
 for word in given:
@@ -90,6 +88,11 @@ if read not in answers:
     sys.exit(f"no such read: {{read}}")
 print(answers[read])
 sys.exit({fails!r} != "" and {fails!r} in " ".join(read))
+""", encoding="utf-8")
+    gcloud = tmp_path / "gcloud"
+    # A `#!` line would end at a blank in the interpreter's own path.
+    gcloud.write_text(f"""#!/bin/sh
+exec {shlex.quote(sys.executable)} -IS {shlex.quote(str(tmp_path / "gcloud.py"))} "$@"
 """, encoding="utf-8")
     gcloud.chmod(0o755)
     path = os.pathsep.join([str(tmp_path), str(Path(sys.executable).parent), "/usr/bin", "/bin"])

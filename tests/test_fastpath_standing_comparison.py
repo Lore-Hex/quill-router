@@ -24,6 +24,8 @@ def _joined(block: str, name: str) -> list[str]:
     return [part.replace("${local.gcp_project_id}", "quill-cloud-proxy") for part in parts]
 
 
+# The edge's own test writes each of these lines (fastpath/internal/edge/lines_test.go).
+LINES = json.loads(_read("fastpath", "testdata", "edge_lines_v1.json"))
 # How many arrived and how many the edge answered by itself, in a minute.
 COUNTS = ((0, 0), (7, 7), (12, 0), (0, 3), (1234, 56))
 
@@ -34,12 +36,12 @@ def _minute(
     counts: tuple[int, int] = (7, 7),
     diffs: dict[str, int] | None = None,
 ) -> str:
-    """A node's minute line, by the format that the Go code has for it. The Go
-    logger puts the date and the time before it. For heartbeats, diffs defaults
+    """A node's minute line, by the form that the edge's own test holds it to. The
+    Go logger puts the date and the time before it. For heartbeats, diffs defaults
     to empty so only real differences populate it, while reasons still holds
     differs and same when requests arrived."""
-    go = _read("fastpath", "internal", "edge", {"settles": "settle.go", "heartbeats": "heartbeat.go"}[what])
-    (form,) = re.findall(rf'"(fastpath edge {what}: [^"]*)"', go)
+    form = LINES[f"{what}_minute"]
+    assert form.startswith(f"fastpath edge {what}: ")
     assert form.count("ends=%s") == 1
     arrived, answered = counts
     if answered:
@@ -54,9 +56,8 @@ def _minute(
 
 
 def test_each_heartbeat_difference_pages() -> None:
-    compare = _read("fastpath", "internal", "edge", "heartbeat_compare.go")
-    forms = re.findall(r'"(fastpath\.heartbeat_differs [^"]*)"', compare)
-    assert len(forms) == compare.count("fastpath.heartbeat_differs") == 2
+    forms, kinds = LINES["heartbeat_differs"], LINES["heartbeat_diff_kinds"]
+    assert len(forms) == 2 and all(form.startswith("fastpath.heartbeat_differs ") for form in forms)
     service = _read("fastpath", "internal", "service", "service.go")
     config = re.search(r"&edge\.HeartbeatConfig\{\n(.*?)\n\t\t\}", service, re.S)
     assert config and "LogDiff: func(line string) { writeError(alertOutput, line) }," in config[1]
@@ -65,7 +66,6 @@ def test_each_heartbeat_difference_pages() -> None:
     parts = _joined(tf, "fastpath_heartbeat_differs_filter")
     assert parts[:2] == [LOG, UNIT] and len(parts) == 3
     query = " AND ".join(parts)
-    kinds = re.findall(r'^\s+hbDiff\w+\s*=\s*"(\w+)"$', compare, re.M)
     assert "owner_answer" in kinds and "answer_body" in kinds and "seq" in kinds
     for form in forms:
         for what in kinds:

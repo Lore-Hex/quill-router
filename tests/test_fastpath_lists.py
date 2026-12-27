@@ -156,7 +156,7 @@ def env_vars_of(rollout: str) -> tuple[tuple[str, str], ...]:
     for mark, stand_in in kept.items():
         array = array.replace(mark, stand_in)
     given = subprocess.run(  # noqa: S603
-        ["bash", "+B", "-fc", f"given={array}; printf '%s\\0' \"${{given[@]}}\""],  # noqa: S607
+        ["bash", "-fc", f"given={array}; printf '%s\\0' \"${{given[@]}}\""],  # noqa: S607
         check=True, capture_output=True, text=True, encoding="utf-8").stdout
     for mark, stand_in in kept.items():
         given = given.replace(stand_in, mark)
@@ -170,7 +170,8 @@ def env_vars_of(rollout: str) -> tuple[tuple[str, str], ...]:
     'ENV_VARS=(  # NO=1 comes with a later step\n  "A=1"  # not NO=2\n  # "NO=3"\n  "B=${B}"\n'
     '  "C=https://c.test/#d" "D={\\"e\\": [1, 2]}"\n)  # "NO=4"\n',
     """declare -a ENV_VARS=(A=1 'B=${B}' C=https://c.test/#d D='{"e": [1, 2]}')\n""",
-    """ENV_VARS=("A"=1 \\\n  B="${B}" "C=https:"//c.test/#d D={\\"e\\":\\ [1,\\ 2]})\n""",
+    """ENV_VARS=("A"=1 \\\n  B="${B}" "C=https:"//c.test/#d D=\\{\\"e\\":\\ [1,\\ 2]})\n""",
+    'ENV_VARS=({A=1,B=\'${B}\'} C=https://c.test/#d \'D={"e": [1, 2]}\')\n',
 ])
 def test_the_settings_are_read_as_bash_reads_them(written: str) -> None:
     around = "#!/usr/bin/env bash\n# ENV_VARS=(NO=5)\nset -euo pipefail\n" + written + 'deploy "${ENV_VARS[@]}"  # NO=6\n'
@@ -545,6 +546,11 @@ def test_every_script_sources_the_lists_and_renders_each_from_its_variable(scrip
         if name not in SOURCING[script]:
             # A list the script does not read: neither rendered nor assigned.
             assert f'"{name}=' not in text and not re.search(rf"^\s*{name}=", text, flags=re.MULTILINE), name
+            continue
+        if script == ROLLOUT:
+            # The same, in whichever way Bash may be given it.
+            assert [value for of, value in env_vars_of(text) if of == name] == [f"${{{name}}}"], name
+            assert len(re.findall(rf"\b{name}[\"']?=", code_of(text))) == 1, name
             continue
         # Rendered exactly once, from the variable: never a literal list.
         rendered = re.findall(rf'"{name}=([^"]*)"', text)
