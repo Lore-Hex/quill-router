@@ -2,6 +2,7 @@ import copy
 import datetime as dt
 import gzip
 import json
+import re
 import runpy
 import sys
 
@@ -1026,26 +1027,45 @@ def test_late_expected_reference_clears_gap_fields_and_completes_trial(
 
 
 def _times_of(cron: str) -> list[set[int]]:
-    """The minutes, hours, days, months and weekdays at which a cron line without names starts."""
-    fields = cron.split()
-    assert len(fields) == 5, cron
+    """The minutes, hours, days, months and weekdays at which a cron line starts, or a ValueError for one that is none."""
+    fields = cron.upper().split()
+    months, days = ({name: at for at, name in enumerate(names.split(), start)} for start, names in (
+        (1, 'JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC'), (0, 'SUN MON TUE WED THU FRI SAT')))
     times = []
-    for field, (first, last) in zip(fields, ((0, 59), (0, 23), (1, 31), (1, 12), (0, 6)), strict=True):
+    for field, (first, last, names) in zip(
+            fields, ((0, 59, {}), (0, 23, {}), (1, 31, {}), (1, 12, months), (0, 6, days)), strict=True):
         found: set[int] = set()
         for part in field.split(','):
-            span, _, step = part.partition('/')
-            low, dash, high = span.partition('-')
-            start = first if span == '*' else int(low)
+            read = re.fullmatch(r'(?:\*|([0-9]+|[A-Z]{3})(?:-([0-9]+|[A-Z]{3}))?)(?:/([0-9]+))?', part, re.ASCII)
+            if read is None:
+                raise ValueError(f'no cron line: {cron}')
+            low, high, step = read.groups()
+            start = first if low is None else int(names.get(low, low))
             # With a step, a single number goes on to the end of its field.
-            end = last if span == '*' or (step and not dash) else int(high or low)
+            end = int(names.get(high, high)) if high else last if low is None or step else start
+            if not first <= start <= end <= last or step and not int(step):
+                raise ValueError(f'no cron line: {cron}')
             found |= set(range(start, end + 1, int(step or 1)))
         times.append(found)
     return times
 
 
-@pytest.mark.parametrize('line', ['4-59/5 * * * *', '4/5 */1 1-31 * 0-6', '4,9,14,19,24,29,34-59/5 * * 1-12 *'])
+# Each slot that writer_soak.writer_audit asks a run of: :04 and every five minutes, all day.
+TRIAL_SLOTS = [set(range(4, 60, 5)), set(range(24)), set(range(1, 32)), set(range(1, 13)), set(range(7))]
+
+
+@pytest.mark.parametrize('line', [
+    '4-59/5 * * * *', '4/5 */1 1-31 * 0-6', '4,9,14,19,24,29,34-59/5 * * 1-12 *', '4-59/5 0-23 * jan-dec SUN-SAT'])
 def test_the_ways_to_write_the_trials_slots_are_read_alike(line):
-    assert _times_of(line) == [set(range(4, 60, 5)), set(range(24)), set(range(1, 32)), set(range(1, 13)), set(range(7))]
+    assert _times_of(line) == TRIAL_SLOTS
+
+
+@pytest.mark.parametrize('line', [
+    '4-60/5 * * * *', '4-59/0 * * * *', '59-4/5 * * * *', '4-59/5 24 * * *', '4-59/5 * 0 * *', '4-59/5 * * 13 *',
+    '4-59/5 * * * SUM', '4-59/ * * * *', '4-/5 * * * *', '-4 * * * *', '4,,9 * * * *', '4-59/5 * * *', '4-59/5 * * * * *'])
+def test_a_line_that_is_no_schedule_is_refused(line):
+    with pytest.raises(ValueError):
+        _times_of(line)
 
 
 def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch):
@@ -1250,10 +1270,7 @@ def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch
     [schedule] = trial.of('google_cloud_scheduler_job.trial').values()
     # A seed alone starts nothing: the first run is made by hand.
     assert 'paused' in schedule.body.given and schedule.get('paused') is True
-    # It starts in each slot that writer_soak.writer_audit asks a run of: :04 and every five minutes, all day.
-    minutes, *rest = _times_of(schedule.get('schedule'))
-    assert minutes == set(range(4, 60, 5))
-    assert rest == [set(range(24)), set(range(1, 32)), set(range(1, 13)), set(range(7))]
+    assert _times_of(schedule.get('schedule')) == TRIAL_SLOTS
     [target] = schedule.blocks('http_target')
     [caller] = target.blocks('oauth_token')
     assert caller.get('service_account_email') == 'google_service_account.trigger.email'
@@ -1266,6 +1283,7 @@ def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch
                 'trial_seed_generation': g_new, 'trial_schedule': on, 'enable_schedule': readers,
             }).of('google_cloud_scheduler_job.trial').values()
             assert ('paused' in schedule.body.given and schedule.get('paused')) is (not on)
+            assert _times_of(schedule.get('schedule')) == TRIAL_SLOTS
     [worker] = inner.blocks('containers')
     env = []
     for one in worker.blocks('env'):
