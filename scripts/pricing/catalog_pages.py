@@ -70,7 +70,7 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
         for name in ("next", "next_page_url", "next_url", "NextPageLink"):
             link = obj.get(name)
             if isinstance(link, dict):
-                link = link.get("href")
+                link = link.get("href", link.get("url", link or None))
             if link is not None and link != "":
                 if not isinstance(link, str):
                     raise ValueError("unsupported catalog next link")
@@ -91,7 +91,8 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
         if total is not None:
             if type(n) is not int or type(total) is not int or n != page or not n <= total <= _MAX_PAGES:
                 raise ValueError("inconsistent catalog page metadata")
-            return _replace_param(url, "page", str(n + 1)) if n < total else None
+            if n < total:
+                return _replace_param(url, "page", str(n + 1))
         numbered = obj.get("next_page")
         if numbered is not None:
             if type(numbered) is not int or numbered != page + 1:
@@ -107,7 +108,8 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
 
 def _http_next(response: object) -> str | None:
     links = getattr(response, "links", None)
-    for link in links.values() if isinstance(links, dict) else ():
+    for given in links.values() if isinstance(links, dict) else ():
+        link = {name.lower(): value for name, value in given.items()}
         if "next" in link.get("rel", "").lower().split():  # RFC 8288: in any case, and one of several.
             return link.get("url")
     return None

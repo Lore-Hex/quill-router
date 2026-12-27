@@ -12,6 +12,7 @@ from scripts.pricing.base import (
     fetch_catalog_json,
 )
 from scripts.pricing.manifest import refresh_refused
+from scripts.pricing.model_ids import canonicalize_native_model_id
 from scripts.pricing.openai_catalog import _supports_text_output
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from trusted_router import refreshed_data
@@ -31,7 +32,8 @@ EXPLICIT_MODEL_MAP = {
     "google/gemma-4-31B-it": "google/gemma-4-31b-it",
     "nvidia/Gemma-4-31B-IT-NVFP4": "google/gemma-4-31b-it-nvfp4",
 }
-_MODELS = {native_id.casefold(): model_id for native_id, model_id in EXPLICIT_MODEL_MAP.items()}
+# The same by any spelling of the publisher's name that we know.
+_MODELS = {canonicalize_native_model_id(native_id): model_id for native_id, model_id in EXPLICIT_MODEL_MAP.items()}
 # Sail's default service tier, and the slowest one, which some models have alone.
 # In the others a request can wait for minutes or an hour before it starts, so an
 # ordinary one is never billed at their discount.
@@ -39,15 +41,21 @@ TIER = "asap"
 SLOWEST_TIER = "flex"
 _NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?([eE]-[0-9]+)?")
 _KIND = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+# Of any other name our rule for names would leave something out, which may be
+# what tells the model from another one.
+_WORDS = "[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*"
+_NAME = re.compile(f"(?:{_WORDS}/)?{_WORDS}")
 
 
 def _model_list(api_key: str) -> list[dict[str, Any]]:
     """Each of its models by a name, on every page, and the kinds that it says it
-    takes and gives as names too. Another entry could be any model that we sell."""
+    takes and gives as names too. Another entry could be any model that we sell,
+    and of two that differ by one name nobody can say which is right."""
     payload = fetch_catalog_json(URL, extra_headers={"Authorization": f"Bearer {api_key}"}, strict=True)
     rows = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
         raise RuntimeError("sail-research: malformed model list")
+    named: dict[str, dict[str, Any]] = {}
     for row in rows:
         native_id = row.get("id") if isinstance(row, dict) else None
         if not isinstance(native_id, str) or not native_id.strip():
@@ -56,6 +64,8 @@ def _model_list(api_key: str) -> list[dict[str, Any]]:
             if kinds is not None and not (isinstance(kinds, list) and kinds and all(
                     isinstance(kind, str) and _KIND.fullmatch(kind) for kind in kinds)):
                 raise RuntimeError(f"sail-research: malformed model list (the kinds of {native_id!r})")
+        if named.setdefault(native_id, row) != row:
+            raise RuntimeError(f"sail-research: malformed model list (two entries for {native_id!r})")
     return rows
 
 
@@ -94,7 +104,8 @@ class SailCatalog(DirectOpenAIProvider):
         """One name of Sail's is one model of ours, in whatever case it is written,
         and so are two that were reviewed to be of one model, or that a customer's
         request may have for one."""
-        model_id = _MODELS.get(native_id.strip().casefold()) or super().model_id(native_id)
+        model_id = super().model_id(native_id) if _NAME.fullmatch(native_id) else None
+        model_id = _MODELS.get(model_id, model_id)
         return canonical_router_model_id(MODEL_LISTING_ALIASES.get(model_id, model_id)) if model_id else None
 
     def _price_rows(
@@ -104,7 +115,7 @@ class SailCatalog(DirectOpenAIProvider):
         route has the price, the name, the limits and the canary of one offer
         of text: the published one, else the list's first. A row that cannot be
         read, or whose model cannot, holds the whole list at what was published."""
-        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8")) if self.manifest_path.exists() else {"models": []}
         published = {row["id"]: row.get("upstream_id") for row in manifest["models"]}
         offers: dict[str, tuple[ModelPrice, dict[str, Any]]] = {}
         without = set()
