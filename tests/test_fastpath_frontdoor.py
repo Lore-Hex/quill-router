@@ -889,6 +889,53 @@ def test_the_other_front_door_has_what_is_left_of_the_settles_budget(
     assert [client._breakers[address].failures for address in asked] == [1, failures]
 
 
+def test_a_first_answer_that_comes_too_late_is_none_though_it_says_unpublished() -> None:
+    """The caller has gone, and nobody was asked again: not the failure that the
+    deploy's gate excuses."""
+    clock, asked = [0.0], []
+
+    def answered(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.netloc.decode())
+        clock[0] = HANG_GUARD_SECONDS
+        return httpx.Response(200, json=UNPUBLISHED)
+
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=HANG_GUARD_SECONDS,
+        clock=lambda: clock[0], transport=httpx.MockTransport(answered))
+    client._breakers["10.0.0.1:8080"] = fd._Breaker(failures=3)
+    with pytest.raises(fd.FrontDoorUnavailable):
+        _settle(client)
+    _every_permit_comes_back(client)
+    assert asked == ["10.0.0.1:8080"] and client._breakers["10.0.0.1:8080"].failures == 3
+
+
+@pytest.mark.parametrize(("lost", "asked", "status"), [
+    # The other of its own cell, whichever has the turn, and then the next cell's.
+    ({"10.1.0.1:8080"}, ["10.1.0.1:8080", "10.1.0.2:8080", "10.1.0.2:8080"], "won"),
+    ({"10.1.0.2:8080"}, ["10.1.0.1:8080", "10.1.0.2:8080", "10.1.0.1:8080"], "won"),
+    ({"10.1.0.1:8080", "10.1.0.2:8080"}, ["10.1.0.1:8080", "10.1.0.2:8080", "10.1.0.2:8080", "10.1.0.1:8080"], "failed"),
+])
+def test_a_settle_not_published_goes_to_the_other_front_door_of_the_same_cell(
+    lost: set[str], asked: list[str], status: str,
+) -> None:
+    doors, seen = ["10.2.0.1:8080", "10.1.0.1:8080", "10.1.0.2:8080"], []
+
+    def answered(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.netloc.decode())
+        return httpx.Response(200, json=UNPUBLISHED if seen[-1] in lost else SETTLE_WON)
+
+    client = fd.FrontDoorClient(
+        lambda _b: tuple(doors), timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: 0.0,
+        transport=httpx.MockTransport(answered), cells=[ipaddress.IPv4Network(cell) for cell in (HERE, THERE)])
+    assert [_settle(client).status for _ in range(2)] == [status] * 2
+    assert seen == asked
+    # With one of them not to be asked, the next cell has the second try.
+    seen.clear()
+    client._breakers["10.1.0.1:8080"] = fd._Breaker(failures=fd.BREAKER_THRESHOLD)
+    assert _settle(client).status == "won"
+    assert seen == (["10.1.0.2:8080", "10.2.0.1:8080"] if "10.1.0.2:8080" in lost else ["10.1.0.2:8080"])
+
+
 def test_what_goes_wrong_with_the_other_front_door_leaves_the_first_ones_answer(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:

@@ -124,7 +124,9 @@ def _settle_body(authorized: dict[str, Any], *, success: bool = True) -> Gateway
 @pytest.mark.parametrize("cells", [
     {}, {"fastpath_cells": "us-central1=10.128.0.0/20"},
     {"fastpath_cells": "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20", "fastpath_pilot_regions": "us-central1,us-east4"},
-], ids=["no list", "its own", "of two"])
+    {"fastpath_cells": "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20", "fastpath_pilot_regions": "us-central1,us-east4",
+     "serving_region": "us-east4", "primary_region": "us-central1"},
+], ids=["no list", "its own", "of two", "of two, not the primary one"])
 def test_a_request_in_the_cohort_is_held_under_a_lease_and_reserves_nothing(door: _Door, cells: dict[str, str]) -> None:
     store, database, key = _seed()
     data = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot(**cells))["data"]
