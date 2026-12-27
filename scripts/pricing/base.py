@@ -708,6 +708,11 @@ def normalize_parser_input(source: str, *, include_raw_html: bool = True) -> str
     return f"{str(soup)}\n\n<!-- trustedrouter-normalized -->\n{projection}"
 
 
+# The words of a header's name that speaks of pages or of a part: Link,
+# Content-Range, X-Next-Page, X-Total-Count. Last-Modified does not.
+_OF_A_PART = frozenset({"continuation", "cursor", "link", "more", "next", "offset", "page", "pages", "pagination", "range", "total"})
+
+
 def _each_field_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(fields := dict(pairs)) != len(pairs):
         raise ValueError("reply names a field twice")
@@ -728,14 +733,14 @@ def fetch_json(
     JSON pricing API; this helper lives here so its network IO is also
     accounted for in the human-only tier. ``extra_headers`` supports
     provider-specific authentication. ``single_page`` refuses a partial reply
-    or one whose Link header names a next page. ``whole`` refuses any reply but
-    HTTP 200 without a Link header, and one in which an object names a field
-    twice, of which json takes the last."""
+    or one whose Link header names a next page. ``whole`` takes the address's own
+    HTTP 200 alone, with no header that speaks of pages or of a part, and refuses
+    a reply in which an object names a field twice, of which json takes the last."""
     headers = {"User-Agent": PROVIDER_FETCH_UA, "Accept": "application/json"}
     if extra_headers:
         headers.update(extra_headers)
     sensitive_request = _request_may_contain_credentials(url, extra_headers)
-    allow_redirects = follow_redirects is not False
+    allow_redirects = follow_redirects is not False and not whole
     with _provider_client(follow_redirects=False) as client:
         response = _get_with_safe_redirects(
             client,
@@ -751,7 +756,7 @@ def fetch_json(
         ):
             raise ValueError(f"{url}: reply is only part of the list")
         if whole:
-            if response.status_code != 200 or "link" in response.headers:
+            if response.status_code != 200 or any(_OF_A_PART & set(name.casefold().split("-")) for name in response.headers):
                 raise ValueError(f"{url}: reply may be only part of the list")
             return json.loads(response.content, object_pairs_hook=_each_field_once)
         if _catalog:

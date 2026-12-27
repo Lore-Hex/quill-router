@@ -53,25 +53,28 @@ def _model_list(api_key: str) -> list[dict[str, Any]]:
     differ by one name nobody can say which is right.
 
     Sail's list has no pages, and by its API's own description no field but these
-    two. One that says anything may speak of a further page: a person looks first."""
+    two. Another may speak of a further page, so a person looks first, unless it
+    says nothing, or that there is no more. What is wrong is said by an entry's
+    place, as the refresh's log is public and a name may be ours alone."""
     payload = fetch_json(URL, extra_headers={"Authorization": f"Bearer {api_key}"}, whole=True)
     rows = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(rows, list) or payload.get("object") != "list":
         raise RuntimeError("sail-research: malformed model list")
-    if more := sorted(name for name, said in payload.items() if said and name not in ("object", "data")):
-        raise RuntimeError(f"sail-research: malformed model list (it also says {more})")
+    more = {name: said for name, said in payload.items() if name not in ("object", "data") and said not in (None, "", [], {})}
+    if more and more != {"has_more": False}:
+        raise RuntimeError("sail-research: malformed model list (it has another field)")
     named: dict[str, str] = {}
-    for row in rows:
+    for place, row in enumerate(rows, 1):
         native_id = row.get("id") if isinstance(row, dict) else None
         if not isinstance(native_id, str) or not native_id.strip():
-            raise RuntimeError("sail-research: malformed model list (an entry without a name)")
+            raise RuntimeError(f"sail-research: malformed model list (entry {place} has no name)")
         for kinds in (row.get("input_modalities"), row.get("output_modalities")):
             if kinds is not None and not (isinstance(kinds, list) and kinds and all(
                     isinstance(kind, str) and _KIND.fullmatch(kind) for kind in kinds)):
-                raise RuntimeError(f"sail-research: malformed model list (the kinds of {native_id!r})")
+                raise RuntimeError(f"sail-research: malformed model list (the kinds of entry {place})")
         said = json.dumps(row, sort_keys=True)  # In which true is not 1.
         if named.setdefault(native_id, said) != said:
-            raise RuntimeError(f"sail-research: malformed model list (two entries for {native_id!r})")
+            raise RuntimeError(f"sail-research: malformed model list (entry {place} is another's by its name)")
     return rows
 
 
@@ -125,7 +128,7 @@ class SailCatalog(DirectOpenAIProvider):
         published = {row["id"]: row.get("upstream_id") for row in manifest["models"]}
         offers: dict[str, tuple[ModelPrice, dict[str, Any]]] = {}
         without = set()
-        for row in rows:
+        for place, row in enumerate(rows, 1):
             native_id, tiers = row["id"], row.get("pricing_usd_per_million_tokens")
             model_id = self.model_id(native_id)
             if not _supports_text_output(row):
@@ -136,14 +139,14 @@ class SailCatalog(DirectOpenAIProvider):
             try:
                 price = _default_price(tiers)
             except ValueError as exc:
-                raise RuntimeError(f"sail-research: malformed prices for {native_id!r} ({exc})") from exc
+                raise RuntimeError(f"sail-research: malformed prices of entry {place} ({exc})") from exc
             if price is None:
                 without.add(model_id)
                 continue
             if model_id is None:
-                raise RuntimeError(f"sail-research: prices for no model that we can name ({native_id!r})")
+                raise RuntimeError(f"sail-research: prices for no model that we can name (entry {place})")
             if model_id in offers and offers[model_id][0] != price:
-                raise RuntimeError(f"sail-research: conflicting prices for {model_id}")
+                raise RuntimeError(f"sail-research: conflicting prices for one model (entry {place})")
             if model_id not in offers or native_id == published.get(model_id):
                 offers[model_id] = price, row
         if not offers:
