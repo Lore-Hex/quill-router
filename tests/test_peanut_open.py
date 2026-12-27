@@ -180,8 +180,8 @@ def balance_state(db):
 
 
 @pytest.mark.parametrize("combined", [False, True])
-def test_peanut_fresh_hold_round_trips(combined):
-    _, db, body, call = fixture()
+def test_peanut_fresh_hold_round_trips(model, combined):
+    _, db, body, call = fixture(model=model)
     if not combined:
         del body["peanut_open_ms"]
     reads, batches = db.transaction_execute_sql_calls, db.transaction_batch_update_calls
@@ -193,8 +193,8 @@ def test_peanut_fresh_hold_round_trips(combined):
 
 @pytest.mark.parametrize("combined", [False, True])
 @pytest.mark.parametrize("exhausted", [None, "workspace", "key"])
-def test_peanut_replay_precedes_counter_refusals(combined, exhausted):
-    _, db, body, call = fixture()
+def test_peanut_replay_precedes_counter_refusals(model, combined, exhausted):
+    _, db, body, call = fixture(model=model)
     if not combined:
         del body["peanut_open_ms"]
     first, _ = call("authorize", body)
