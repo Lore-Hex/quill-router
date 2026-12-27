@@ -88,7 +88,8 @@ def _wrong(rollout: str, lists: str, policy: str) -> list[str]:
         "image_input": given == ["true"],
     }
     return ["some workspace is not marked"] * (published["image_input"] and percent != ["100"]) + [
-        f"the nodes refuse a policy with {member}" for member, on in published.items() if on and f'json:"{member}' not in policy]
+        f"the nodes refuse a policy with {member}" for member, on in published.items()
+        if on and not re.search(rf'json:"{member}[,"]', policy)]
 
 
 def test_a_deploy_has_images_only_once_it_may() -> None:
@@ -106,8 +107,8 @@ def test_a_deploy_has_images_only_once_it_may() -> None:
     assert bare.count(beside) == 1
     members = ("fastpath_not_streaming_percent", "fastpath_edge_settle_not_streaming", "image_input")
 
-    def wrong(added: str, percent: str = f'{PERCENT}="100"\n', without: str = "") -> list[str]:
-        policy = "".join(f'`json:"{member},omitempty"`\n' for member in members if member != without)
+    def wrong(added: str, percent: str = f'{PERCENT}="100"\n', without: str = "", instead: str = "") -> list[str]:
+        policy = "".join(f'`json:"{instead if member == without else member},omitempty"`\n' for member in members)
         return _wrong(bare.replace(beside, beside + added), percent, policy)
 
     none, half = f'{PERCENT}="0"\n', f'{PERCENT}="50"\n'
@@ -115,13 +116,15 @@ def test_a_deploy_has_images_only_once_it_may() -> None:
     assert wrong(on) == wrong(off, none) == wrong("", none) == wrong(on + answers) == wrong("", half) == []
     # A remark may name it, on its line or on one of its own.
     assert wrong(f"  # {on}{off.rstrip()}  # not {IMAGES}=true\n", none) == []
-    assert wrong(on, half) == ["some workspace is not marked"] == wrong(on, "")
+    assert wrong(on, half) == ["some workspace is not marked"] == wrong(on, "") == wrong(on, none)
     for two in (on + off, on.replace("true", "yes"), on.replace("TR_", "tr_"), on + on):
         assert wrong(two) == ["it is not one element of ENV_VARS, true or false"], two
     # Each member that is published is one that the pinned release reads: a release from
     # before them is no way back for the nodes while its setting is on, and is one after.
     for member, added, percent in ((members[0], "", half), (members[0], on, f'{PERCENT}="100"\n'),
                                    (members[1], answers, none), (members[2], on, f'{PERCENT}="100"\n')):
-        assert wrong(added, percent, member) == [f"the nodes refuse a policy with {member}"]
+        # One of a longer name, or of one that ends in it, is another member.
+        for instead in ("", f"{member}s", f"{member}_percent", f"a_{member}"):
+            assert wrong(added, percent, member, instead) == [f"the nodes refuse a policy with {member}"], instead
     for member in members:
         assert wrong(off + answers.replace("true", "false"), none, member) == []

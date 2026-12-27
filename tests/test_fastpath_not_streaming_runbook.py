@@ -17,6 +17,7 @@ from typing import Any, cast
 
 import pytest
 
+from tests.test_edge_policy_new_members import _wrong
 from tests.test_fastpath_answering_settles_runbook import (
     LOOK,
     MINUTE,
@@ -173,12 +174,24 @@ def test_the_look_before_the_first_size_is_as_the_text_has_it(tmp_path: Path) ->
     # Images that were turned off again are as good, and the text says so.
     off = _shown(tmp_path, _block(LOOK), {**ON, PERCENT: "0", ANSWERS: "false", IMAGES: "false"})
     assert set(off.values()) == {of_a_router.removesuffix("[]]") + "['false']]"}
-    assert "`['false']` there, of images that were turned off again, is as good as `[]`" in fourth
+    assert {"['false']", "[]"} <= set(_places_in(fourth))
 
 
 def _lines_in(text: str) -> list[str]:
     """The whole lines of the look that a text says it prints."""
     return re.findall(r"`(\[\[[^`]*\]\])`", text)
+
+
+def _places_in(text: str) -> list[str]:
+    """What a text says that one place of such a line may have."""
+    return re.findall(r"`(\[(?:'\w+')?\])`", text)
+
+
+def _sentence_of(text: str, *has: str) -> str:
+    """The one sentence of a text with these words. Two that a colon or a
+    semicolon joins are one, and so is one that a file's name has a dot in."""
+    [found] = [one for one in re.split(r"(?<=[.)])\s+(?=[A-Z`])", " ".join(text.split())) if all(word in one for word in has)]
+    return found
 
 
 @pytest.mark.parametrize("name", NAMED)
@@ -243,8 +256,11 @@ def test_a_release_that_reads_the_settings_is_told_by_its_source(tmp_path: Path)
     git("init", "-q")
     (tmp_path / where).parent.mkdir(parents=True)
     commits = {}
-    for without in (None, "fastpath_not_streaming_percent", "fastpath_edge_settle_not_streaming", "image_input", "json:"):
-        text = "".join(line for line in whole.splitlines(keepends=True) if without is None or without not in line)
+    members = ("fastpath_not_streaming_percent", "fastpath_edge_settle_not_streaming", "image_input")
+    texts = {None: whole} | {
+        without: "".join(line for line in whole.splitlines(keepends=True) if without not in line) for without in (*members, "json:")
+    } | {f"{member}s": whole.replace(f'json:"{member}', f'json:"{member}s') for member in members}
+    for without, text in texts.items():
         assert without is None or text != whole
         (tmp_path / where).write_text(text, encoding="utf-8")
         # Another file that has all of them is no reader, wherever it is.
@@ -402,8 +418,6 @@ def test_each_setting_is_told_with_its_file_in_the_order_of_the_design(monkeypat
     assert f"`{beside}`" in images and deployed.count(beside) == 1
     added = dict(env_vars_of(deployed.replace(beside, f"{beside}\n{line}")))
     assert added == {**dict(env_vars_of(deployed)), IMAGES: "true"}
-    # Where images were on before there is a line already, and CI takes no two.
-    assert "in place of the one that it has" in images
     marked = {PERCENT: "100", IMAGES: added[IMAGES]}
     assert _published(_start_settings(monkeypatch, **marked)) == {"fastpath_not_streaming_percent": 100, "image_input": True}
 
@@ -423,45 +437,92 @@ def _stops() -> dict[str, str]:
     return {**said, "Images": _part("**Then images**").split("To turn images back off", 1)[1]}
 
 
-@pytest.mark.parametrize(("which", "values", "left"), [
-    ("Images", {IMAGES: "false"}, {"fastpath_not_streaming_percent": 100, "fastpath_edge_settle_not_streaming": True}),
-    ("Answers-only", {PERCENT: "100", ANSWERS: "false"}, {"fastpath_not_streaming_percent": 100, "image_input": True}),
-    ("Full", {PERCENT: "0", IMAGES: "false", ANSWERS: "false"}, {}),
+STOPS = {
+    "Images": {IMAGES: "false"},
+    "Answers-only": {PERCENT: "100", ANSWERS: "false"},
+    "Full": {PERCENT: "0", IMAGES: "false", ANSWERS: "false"},
+}
+
+
+def _lines_of(tmp_path: Path, settings: dict[str, str]) -> list[str]:
+    """What the look prints of a router and of the settle drain that have these."""
+    drain = _env_of(**{name: settings[name] for name in ("TR_FASTPATH_SETTLE_MARK_PERCENT", PERCENT)})
+    shown = _shown(tmp_path, _block(LOOK), settings, elsewhere={"trusted-router-settle-drain/us-central1": drain})
+    [of_a_router] = set(list(shown.values())[:4])
+    return [of_a_router, *list(shown.values())[4:]]
+
+
+def _ci_refuses(settings: dict[str, str]) -> list[str]:
+    """What CI says of a deploy with these, of whose nodes each reads every member."""
+    rollout = "".join(f'  "{name}={settings[name]}"\n' for name in (ANSWERS, IMAGES) if name in settings)
+    return _wrong(f"ENV_VARS=(\n{rollout})\n", f'{PERCENT}="{settings[PERCENT]}"\n',
+                  (ROOT / "fastpath/internal/routingsnapshot/edgepolicy.go").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(("which", "left"), [
+    ("Images", {"fastpath_not_streaming_percent": 100, "fastpath_edge_settle_not_streaming": True}),
+    ("Answers-only", {"fastpath_not_streaming_percent": 100, "image_input": True}),
+    ("Full", {}),
 ])
 def test_a_stop_as_it_is_written_is_seen_by_the_looks_and_by_the_edge(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str, values: dict[str, str], left: dict[str, Any],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str, left: dict[str, Any],
 ) -> None:
     """Its settings are taken from its text, put on routers that have all three
     on, and read back by the looks, whose words the text has."""
-    text = _stops()[which]
+    text, values = _stops()[which], STOPS[which]
     told = {name: _told(text, name) for name in ALL_ON}
     assert {name: said[0] for name, said in told.items() if said} == values
     assert all(len(set(said)) <= 1 for said in told.values()), told
     settings = {**LIVE, **ALL_ON, **values}
-    assert _published(_start_settings(monkeypatch, **settings)) == left
+    assert _published(_start_settings(monkeypatch, **settings)) == left and not _ci_refuses(settings)
 
-    drain = {"TR_FASTPATH_SETTLE_MARK_PERCENT": "100", PERCENT: settings[PERCENT]}
-
-    def lines(env: dict[str, str]) -> list[str]:
-        shown = _shown(tmp_path, _block(LOOK), env, elsewhere={"trusted-router-settle-drain/us-central1": _env_of(**drain)})
-        [of_a_router] = set(list(shown.values())[:4])
-        return [of_a_router, *list(shown.values())[4:]]
-
+    # Its line may be taken out as well, which is the same to a router.
     without = {name: value for name, value in settings.items() if name != IMAGES}
     if which == "Images":
         # Of the sixth place alone, for the answers may be on or off by then.
-        assert re.search(r"prints `\['false'\]` \(or `\[\]`\) in the sixth place of each of the four routers", text)
+        assert set(_places_in(_sentence_of(text, "sixth"))) == {"['false']", "[]"}
         assert not _lines_in(text)
     else:
-        assert _lines_in(text) == lines(settings)
+        assert _lines_in(text) == _lines_of(tmp_path, settings)
         assert "`scripts/deploy/rollout.sh`" in text and "`tests/test_fastpath_lists.py`" in text
     if IMAGES in values:
-        # Its line may be taken out as well, which is the same to a router.
-        assert _published(_start_settings(monkeypatch, **without)) == left
-        assert lines(without)[0] == lines(settings)[0].removesuffix("['false']]") + "[]]"
-        assert "`[]`" in text and "sixth" in text
+        assert _published(_start_settings(monkeypatch, **without)) == left and not _ci_refuses(without)
+        assert _lines_of(tmp_path, without)[0] == _lines_of(tmp_path, settings)[0].removesuffix("['false']]") + "[]]"
+        assert "[]" in _places_in(_sentence_of(text, "sixth"))
+    if which == "Answers-only":
+        # Images are as they were, which may be off, by a line or by none.
+        assert set(_places_in(_sentence_of(text, "sixth"))) == {"['false']", "[]"}
+        for off in ({**settings, IMAGES: "false"}, without):
+            assert _lines_of(tmp_path, off)[0].endswith(f"['false'], {'[]' if off is without else str(['false'])}]")
+            assert _published(_start_settings(monkeypatch, **off)) == {"fastpath_not_streaming_percent": 100}
     if which == "Full":
         assert "`scripts/deploy/fastpath_lists.sh`" in text
+
+
+def test_the_full_stop_is_one_deploy_from_whatever_was_stopped_before(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """All three settings are in one change, so that no deploy has images on
+    with the marks off, which CI refuses; and it ends the same after each other
+    stop, step 11's among them, whose own setting it leaves off."""
+    text = _stops()["Full"]
+    change, after = text.split("Deploy every region.", 1)
+    assert "one change" in change and all(name in change and name not in after for name in ALL_ON)
+    assert not re.search(r"\bdeploy (?:every|each|all)", change)
+    assert _ci_refuses({**ALL_ON, PERCENT: "0", ANSWERS: "false"}) == ["some workspace is not marked"]
+
+    step_11 = {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: "false"}
+    whole = _lines_in(text)[0]
+    [third] = _places_in(_sentence_of(text, "third"))
+    for before in ({}, STOPS["Images"], STOPS["Answers-only"], step_11, {**step_11, **STOPS["Images"]}):
+        settings = {**LIVE, **ALL_ON, **before}
+        _start_settings(monkeypatch, **settings)
+        assert not _ci_refuses(settings), before
+        settings |= STOPS["Full"]
+        assert _published(_start_settings(monkeypatch, **settings)) == {} and not _ci_refuses(settings), before
+        shown = whole
+        if "TR_FASTPATH_EDGE_SETTLE_PERCENT" in before:
+            head, marks, _, rest = whole.split(", ", 3)
+            shown = ", ".join([head, marks, third, rest])
+        assert _lines_of(tmp_path, settings) == [shown, _lines_in(text)[1]], before
 
 
 def test_the_older_steps_stops_name_what_a_router_would_not_start_with(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -479,8 +540,9 @@ def test_the_older_steps_stops_name_what_a_router_would_not_start_with(monkeypat
     assert _published(_start_settings(monkeypatch, **{
         **ALL_ON, "TR_FASTPATH_SETTLE_MARK_PERCENT": "0", **{name: said for name, [said] in stopped.items()}})) == {}
     assert _told(settles, "TR_FASTPATH_EDGE_SETTLE_PERCENT") == ["0"]
-    [answers] = re.findall(rf"If `{ANSWERS}` is `true` there .*?, it goes to `(\w+)` in the same change", settles)
-    assert answers == "false"
+    there = _sentence_of(settles, f"`{ANSWERS}`")
+    on, answers = re.findall(r"`(true|false)`", there)
+    assert (on, answers) == ("true", "false") and "same change" in there
     assert _published(_start_settings(monkeypatch, **{**ALL_ON, "TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: answers})) == {
         "fastpath_not_streaming_percent": 100, "image_input": True}
 
@@ -526,7 +588,10 @@ def test_what_the_section_points_to_is_there() -> None:
     assert "issued_at=%d" in written
 
 
-OLDER = r"no router, node or drain goes back below"
+def _floor_of(text: str) -> tuple[str | None, set[str]]:
+    """The percent above which a text's floor holds, and what it is a floor of."""
+    above = re.search(rf"`{PERCENT}` has been above `(\d+)`", text)
+    return above and above[1], {part for part in ("router", "node", "drain") if re.search(rf"\b{part}s?\b", text)}
 
 
 def test_the_older_ways_back_have_this_steps_release_floors() -> None:
@@ -538,9 +603,10 @@ def test_the_older_ways_back_have_this_steps_release_floors() -> None:
     settles = RUNBOOK.split("\n## Answering settles\n", 1)[1].split("\n## ", 1)[0].split("**To stop**", 1)[1]
     [sixth] = re.findall(r"^6\. (.*?)(?=^\d+\. |\Z)", heartbeats, flags=re.M | re.S)
     for text in (sixth, route, settles):
-        text = " ".join(text.split())
-        assert re.search(rf"`{PERCENT}` has been above `0`, {OLDER} the release floors of "
-                         '"The releases do not go back" in "Requests that do not stream", whose second asks for a stop', text), text
+        there = _sentence_of(text, '"The releases do not go back" in "Requests that do not stream"')
+        assert _floor_of(there) == ("0", {"router", "node", "drain"}), there
+        # The second floor has a stop of its own, which a reader of these has not made.
+        assert "second" in there and "stop of its own first" in there, there
     # And before the release is pinned, for whoever reads no further.
     route = " ".join(route.split())
     assert route.index("The releases do not go back") < route.index('("Pinning a release")')
@@ -551,8 +617,16 @@ def test_a_release_goes_back_only_by_what_its_source_reads(tmp_path: Path) -> No
     reads this step's rows in both languages, and no other. The second is the
     command of the first size, for whatever a stop leaves the edge told of."""
     first, second = _items("**The releases do not go back.**")
-    assert "Of every router, node and drain, for good" in first and "Of every node, while any of this step's three settings is on" in second
-    assert "by the command of 3 of \"Before the first size\"" in second and "the full stop above comes first" in second
+    # What each is of, and when, stands before its colon. The first has no end.
+    of, _ = first.split(":", 1)
+    assert _floor_of(of) == ("0", {"router", "node", "drain"})
+    assert not re.search(r"\b(?:until|while|hours?|days?|weeks?|months?)\b", of), of
+    of, asks = second.split(":", 1)
+    assert _floor_of(of) == (None, {"node"}) and re.search(r"\b(?:any|one)\b[^,]* three settings\b", of), of
+    assert '3 of "Before the first size"' in asks
+    # An older release is pinned after the stop, and after every node has the policy of it.
+    places = [asks.index(one) for one in ("full stop", "`outcome=installed`", '"Pinning a release"')]
+    assert places == sorted(places) and [asks.count(one) for one in ("full stop", "`outcome=installed`", '"Pinning a release"')] == [1, 1, 1]
     assert _items("**Before the first size**")[2].count("git grep") == 1
     command = _block("leased_not_streaming")
     files = ("src/trusted_router/stage_d.py", "fastpath/internal/gwauth/stage_d.go")
@@ -573,10 +647,12 @@ def test_a_release_goes_back_only_by_what_its_source_reads(tmp_path: Path) -> No
 
     git("init", "-q")
     commits = {}
-    for older in ((), *((name,) for name in files), files):
+    for older in ((), *((name,) for name in files), files, *(("longer", name) for name in files)):
+        # One of a longer name is another reason.
+        other = "leased_not_streaming_yet" if "longer" in older else "x"
         for name, text in whole.items():
             (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
-            (tmp_path / name).write_text(text.replace("leased_not_streaming", "x") if name in older else text, encoding="utf-8")
+            (tmp_path / name).write_text(text.replace("leased_not_streaming", other) if name in older else text, encoding="utf-8")
         (tmp_path / "notes.md").write_text(f"leased_not_streaming {older}", encoding="utf-8")
         git("add", "-A")
         git("-c", "user.name=one", "-c", "user.email=one@example.com", "commit", "-q", "-m", "one")

@@ -752,11 +752,13 @@ def test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch: pytest
     # What stands before each file is what is set in it.
     text, file, others, other_file, *_ = re.split(r"`scripts/deploy/([\w.]+)`", paragraph)
     assert (file, other_file) == (LISTS.name, ROLLOUT.name)
-    assert set(re.findall(r"`(TR_\w+)`", others)) == {"TR_ASYNC_SETTLE_IMAGE_INPUT", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"}
+    switches = dict(re.findall(r"`(TR_\w+)`\s+goes\s+to\s+`(\w+)`", others))
+    assert switches == {"TR_ASYNC_SETTLE_IMAGE_INPUT": "false", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "false"}
     stopped = {name: value for names, value in re.findall(r'(.*?)\sto\s`"(\d*)"`', text, re.S)
                for name in re.findall(r"`(TR_\w+)`", names)}
     assert stopped == {f"TR_FASTPATH_{of}_MARK_{what}": value for of in ("SETTLE", "HEARTBEAT")
                        for what, value in (("WORKSPACES", ""), ("PERCENT", "0"))} | {"TR_FASTPATH_NOT_STREAMING_PERCENT": "0"}
+    stopped |= switches
     for name in list(os.environ):
         if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
             monkeypatch.delenv(name)
@@ -766,15 +768,19 @@ def test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch: pytest
         monkeypatch.setenv(name, "true")
     marked = {"TR_FASTPATH_SETTLE_MARK_WORKSPACES": "", "TR_FASTPATH_SETTLE_MARK_PERCENT": "100",
               "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "", "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100",
-              "TR_FASTPATH_NOT_STREAMING_PERCENT": "100"}
+              "TR_FASTPATH_NOT_STREAMING_PERCENT": "100", **dict.fromkeys(switches, "true")}
+    assert set(marked) == set(stopped)
 
-    def start(values: dict[str, str]) -> None:
+    def start(values: dict[str, str]) -> Settings:
         for name, value in values.items():
             monkeypatch.setenv(name, value)
-        Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+        return Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
 
-    start(marked)
-    start(stopped)
+    def switched(settings: Settings) -> tuple[bool, bool]:
+        return settings.async_settle_image_input, settings.fastpath_edge_settle_not_streaming
+
+    assert switched(start(marked)) == (True, True)
+    assert switched(start(stopped)) == (False, False)
     for one in ("TR_FASTPATH_HEARTBEAT_MARK_PERCENT", "TR_FASTPATH_NOT_STREAMING_PERCENT"):
         with pytest.raises(ValueError, match="requires fastpath_settle_mark_percent of 100"):
             start({**stopped, one: "100"})

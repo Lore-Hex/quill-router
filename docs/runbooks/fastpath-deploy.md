@@ -3161,8 +3161,8 @@ To stop, set `TR_FASTPATH_SETTLE_MARK_WORKSPACES` and
 too), whichever of the two is `true` there. Then deploy every region: a router does
 not start with a heartbeat's mark, or with step 17's ("Requests that do not
 stream"), where settles have none, but it does start with step 17's answers and image
-tickets on. The answers are for marked requests alone. The tickets are not: any
-request with an image would go on getting one, and without a mark its settle costs
+tickets on. The answers are for marked requests alone. The tickets are not: a
+request with an image could go on getting one, and without a mark its settle costs
 Python more commits than it does without a ticket. New requests are
 Python's again two minutes after the last of them. Nothing else moves: what is
 marked stays marked, and its auditor writes it. This is enough for a fault in the
@@ -4994,9 +4994,12 @@ design):
 2. `TR_ASYNC_SETTLE_IMAGE_INPUT`, added to `ENV_VARS` in
    `scripts/deploy/rollout.sh` once every workspace is marked so (it is absent
    there today and defaults to `false`): a chat or responses request with an image
-   gets a ticket, marked or not. A marked one's settle is then compared as any other.
-   One without a mark (its workspace has no lease, say) is Python's as before, and
-   its settle costs more commits than on the older wire.
+   can get a ticket, marked or not, as one without an image can. Whatever keeps a
+   ticket from that one keeps it from this one too: a replay, say, or a lease in a
+   workspace that is not on the overlap list. A marked one's settle, with a ticket, is
+   then compared as any other. One without a mark (its workspace has no lease, say) is
+   Python's as before, and with a ticket its settle costs more commits than on the
+   older wire.
 3. `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING`, in `scripts/deploy/rollout.sh`: the
    edge answers them.
 
@@ -5013,7 +5016,7 @@ design):
    one. With the pin in place of `HEAD`, this names `edgepolicy.go` and exits 0:
 
    ```bash
-   git grep -l --all-match -e 'json:"fastpath_not_streaming_percent' -e 'json:"fastpath_edge_settle_not_streaming' -e 'json:"image_input' HEAD -- fastpath/internal/routingsnapshot/edgepolicy.go
+   git grep -l --all-match -e 'json:"fastpath_not_streaming_percent[,"]' -e 'json:"fastpath_edge_settle_not_streaming[,"]' -e 'json:"image_input[,"]' HEAD -- fastpath/internal/routingsnapshot/edgepolicy.go
    ```
 
    A node of an older release refuses a policy with a member that it does not know,
@@ -5183,19 +5186,20 @@ the images way back above):
   every region, leaving `TR_FASTPATH_NOT_STREAMING_PERCENT` at `"100"` and
   `TR_ASYNC_SETTLE_IMAGE_INPUT` as it is. The five-service look above then prints
   `[[], ['100'], ['100'], ['100'], ['false'], ['true']]` of each of the four routers,
-  whose sixth is as it was, and `[[], ['100'], [], ['100'], [], []]` of the settle
-  drain.
-- **Full stop** (stopping marks as well): turn `TR_ASYNC_SETTLE_IMAGE_INPUT` off
-  (`"TR_ASYNC_SETTLE_IMAGE_INPUT=false"` or remove the line from `ENV_VARS` in
-  `scripts/deploy/rollout.sh`) before or in the same change as setting
-  `TR_FASTPATH_NOT_STREAMING_PERCENT` to `"0"` in `scripts/deploy/fastpath_lists.sh`
-  (never leave image tickets on once marks are off: section 5 of the design),
-  together with `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` set to `false` in
-  `scripts/deploy/rollout.sh` and where `tests/test_fastpath_lists.py` has it, and
-  deploy every region. The five-service look above then prints
+  whose sixth is as it was (`['false']` or `[]` with images off), and
+  `[[], ['100'], [], ['100'], [], []]` of the settle drain.
+- **Full stop** (stopping marks as well): all three go off in one change, and so in
+  one deploy. `TR_ASYNC_SETTLE_IMAGE_INPUT` goes to `false`, or its line out of
+  `ENV_VARS`, in `scripts/deploy/rollout.sh`;
+  `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` goes to `false`, there and where
+  `tests/test_fastpath_lists.py` has it; and `TR_FASTPATH_NOT_STREAMING_PERCENT` goes
+  to `"0"`, in `scripts/deploy/fastpath_lists.sh`. One that is off already stays so.
+  Images are never on with the marks off (section 5 of the design), and CI refuses it.
+  Deploy every region. The five-service look above then prints
   `[[], ['100'], ['100'], ['0'], ['false'], ['false']]` of each of the four routers,
-  whose sixth is `[]` where the line was taken out, and
-  `[[], ['100'], [], ['0'], [], []]` of the settle drain.
+  and `[[], ['100'], [], ['0'], [], []]` of the settle drain. Of a router the third is
+  `['0']` where step 11 was stopped before ("To stop" in "Answering settles"), and
+  stays so. The sixth is `[]` where the line was taken out.
 
 A deploy whose billing gate rolls it back, since the edge itself answers with a 5xx,
 is no stop: then the settle route goes to weight `0` first ("The way back" of
@@ -5214,25 +5218,27 @@ settles" stops those as well.
 older release in place of `HEAD`, for a node before that is pinned ("Pinning a
 release").
 
-1. Of every router, node and drain, for good, once a percent has been above `0`: the
-   release reads this step's rows, whose prices have the reason
-   `leased_not_streaming`. One that does not cannot settle such a row. Most rows go some
+1. Of every router, node and drain, for good, once
+   `TR_FASTPATH_NOT_STREAMING_PERCENT` has been above `0`: the release reads this
+   step's rows, whose prices have the reason `leased_not_streaming`. One that does not
+   cannot settle such a row. Most rows go some
    thirty days after they ended, but one that waits for a dead intent or a quarantined
    settle has no such end (section 7 of the design), so no day comes by itself on
    which a release from before them could. This exits 0 for a release that reads them:
 
    ```bash
-   git grep -q leased_not_streaming HEAD -- src/trusted_router/stage_d.py \
-     && git grep -q leased_not_streaming HEAD -- fastpath/internal/gwauth/stage_d.go
+   git grep -qw leased_not_streaming HEAD -- src/trusted_router/stage_d.py \
+     && git grep -qw leased_not_streaming HEAD -- fastpath/internal/gwauth/stage_d.go
    ```
 
 2. Of every node, while any of this step's three settings is on, whatever else has
    been stopped: the release reads the members of the policy that they publish, by the
-   command of 3 of "Before the first size". The first change of the design's section 5 reads the rows and not
-   yet the members, so a node of it refuses the whole policy, and answers nobody. A
-   stop of the settles' answers, or of the heartbeats', leaves this step's percent on.
-   So the full stop above comes first, with its look, and then every node has
-   installed a policy from after it.
+   command of 3 of "Before the first size". The first change of the design's section 5
+   reads the rows and not yet the members, so a node of it refuses the whole policy,
+   and answers nobody. A stop of the settles' answers, or of the heartbeats', leaves
+   this step's percent on. So an older release takes three things, in this order: the
+   full stop above, with its look; `outcome=installed` in every node's log, of a policy
+   from after that stop's last deploy, as for S; and then its pin ("Pinning a release").
 
 A fault in what reads the rows is mended by a newer release.
 
