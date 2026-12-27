@@ -3489,14 +3489,36 @@ def test_synthetic_deploy_targets_public_api_and_private_internal_ingest() -> No
     assert '"TR_SYNTHETIC_IMAGE_PROVIDER=google-ai-studio"' in body
     assert '"17 */6 * * *"' in body
     assert '--args="-m,trusted_router.synthetic.image_generation"' in body
+    # That job also takes the media rotations, whose slow run needs the time.
+    image_job = body.split('gc run jobs deploy "$image_job_name"', 1)[1]
+    assert "--task-timeout 1800s" in image_job.split("upsert_scheduler", 1)[0]
+
+
+def _stub_media_rotation(monkeypatch: pytest.MonkeyPatch, *, stored: bool = True) -> list[Any]:
+    """Leave the rotations out of the fixed image model's tests; they have
+    their own in test_media_rotation.py."""
+    from trusted_router.synthetic import image_generation as image_job
+
+    calls: list[Any] = []
+
+    async def rotation(client: Any, target: Any, **kwargs: Any) -> bool:
+        calls.append(kwargs)
+        return stored
+
+    monkeypatch.setattr(image_job, "run_media_rotation", rotation)
+    return calls
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rotation_stored", [True, False])
 async def test_image_generation_job_runs_one_probe_and_ingests_metadata(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    rotation_stored: bool,
 ) -> None:
     from trusted_router.synthetic import image_generation as image_job
+
+    rotation = _stub_media_rotation(monkeypatch, stored=rotation_stored)
 
     image = b"\xff\xd8\xff" + (b"\x00" * 2048) + b"\xff\xd9"
     data_url = f"data:image/jpeg;base64,{base64.b64encode(image).decode()}"
@@ -3549,7 +3571,10 @@ async def test_image_generation_job_runs_one_probe_and_ingests_metadata(
 
     result = await image_job.run()
 
-    assert result == 0
+    # The run fails when the rotation's results were not stored, but the fixed
+    # model's own result is recorded either way.
+    assert result == (0 if rotation_stored else 1)
+    assert [call["fixed_image_model"] for call in rotation] == [IMAGE_GENERATION_MODEL]
     assert seen_paths == ["/v1/chat/completions", "/v1/internal/synthetic/samples"]
     assert len(ingested) == 1
     sample = ingested[0]["samples"][0]
@@ -3567,6 +3592,8 @@ async def test_image_generation_job_confirms_a_text_only_response(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from trusted_router.synthetic import image_generation as image_job
+
+    _stub_media_rotation(monkeypatch)
 
     image = b"\xff\xd8\xff" + (b"\x00" * 2048) + b"\xff\xd9"
     data_url = f"data:image/jpeg;base64,{base64.b64encode(image).decode()}"

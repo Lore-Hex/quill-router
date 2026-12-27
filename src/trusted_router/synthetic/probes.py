@@ -1432,6 +1432,8 @@ async def video_generation_probe(
     duration_seconds: int = VIDEO_GENERATION_DURATION_SECONDS,
     resolution: str = VIDEO_GENERATION_RESOLUTION,
     generate_audio: bool = False,
+    aspect_ratio: str | None = "16:9",
+    input_video: bytes | None = None,
     poll_interval_seconds: float = 5.0,
     total_timeout_seconds: float = 300.0,
 ) -> SyntheticProbeSample:
@@ -1441,15 +1443,19 @@ async def video_generation_probe(
         **_auth_headers(api_key),
         "idempotency-key": idempotency_key,
     }
-    body = {
+    body: dict[str, Any] = {
         "model": model,
         "prompt": "A white dot moves once across a plain black background.",
         "duration": duration_seconds,
         "resolution": resolution,
-        "aspect_ratio": "16:9",
         "generate_audio": generate_audio,
         "provider": {"only": [provider], "allow_fallbacks": False},
     }
+    if aspect_ratio is not None:
+        body["aspect_ratio"] = aspect_ratio
+    if input_video is not None:
+        encoded = base64.b64encode(input_video).decode()
+        body["input_references"] = [{"type": "video", "url": f"data:video/mp4;base64,{encoded}"}]
     started = time.perf_counter()
     try:
         async with asyncio.timeout(total_timeout_seconds):

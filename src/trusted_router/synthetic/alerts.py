@@ -21,6 +21,7 @@ from contextvars import ContextVar
 from typing import Any
 
 from trusted_router.safe_logging import safe_log
+from trusted_router.synthetic.components import MEDIA_ROUTE_PROBE_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,8 @@ def alert_on_failure_streak(
     Called after the sample is recorded, so the store query includes it.
     """
     if getattr(sample, "status", None) == "up":
+        return False
+    if sample.probe_type in MEDIA_ROUTE_PROBE_TYPES:
         return False
     try:
         recent = store.synthetic_probe_samples(

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
 from trusted_router import provider_lifecycle
+from trusted_router.catalog import endpoints_for_model
 from trusted_router.catalog_registry import MODEL_ENDPOINTS
-from trusted_router.synthetic import video_generation
+from trusted_router.synthetic import media_routes, video_generation
 
 # Alibaba Cloud Model Studio's notice on the decommissioning of selected legacy
 # models (received 2026-12-03) ends sale on 2026-12-30 and terminates inference
@@ -123,17 +124,15 @@ def test_replacements_stay_routable(replacement: str) -> None:
 
 
 def test_daily_video_canary_skips_wan_once_the_catalog_drops_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Wan 2.7 is a daily video canary route; after the cutover the canary must
-    # rotate past it instead of probing a retired route and reporting an outage.
-    monkeypatch.setattr(video_generation, "PREPAID_PROVIDER_HOLD_REASONS", {})
-    monkeypatch.setattr(video_generation, "provider_model_operator_held", lambda *_args: False)
-    monkeypatch.setattr(video_generation, "endpoint_for_id", lambda _endpoint_id: object())
-    alibaba_day = date(2026, 8, 5)
-    assert video_generation.daily_video_profile(alibaba_day).provider == _PROVIDER
-    wan_endpoint = f"alibaba/wan-2.7@{_PROVIDER}/prepaid"
+    # Wan 2.7 is in the daily video rotation; after the cutover the rotation
+    # must go on without it instead of reporting a retired route as an outage.
+    wan = "alibaba/wan-2.7"
+    before = {profile.model for profile in video_generation.daily_video_profiles()}
+    assert wan in before
     monkeypatch.setattr(
-        video_generation,
-        "endpoint_for_id",
-        lambda endpoint_id: None if endpoint_id == wan_endpoint else object(),
+        media_routes,
+        "endpoints_for_model",
+        lambda model_id: [] if model_id == wan else endpoints_for_model(model_id),
     )
-    assert video_generation.daily_video_profile(alibaba_day).provider == "kling"
+    after = {profile.model for profile in video_generation.daily_video_profiles()}
+    assert after == before - {wan}

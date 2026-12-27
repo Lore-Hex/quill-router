@@ -97,6 +97,13 @@ for entry in "${jobs[@]}"; do
     env_removals="${env_removals},TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS"
   fi
 
+  # The image job also tries every audio model on every second run; one slow
+  # provider after another can take it past the old five minutes.
+  timeout_args=()
+  if [ "$job_name" = "trusted-router-image-generation-us-central1" ]; then
+    timeout_args=(--task-timeout 1800s)
+  fi
+
   plain_operator_identities="$(jq -r '
     [.spec.template.spec.template.spec.containers[0].env[]?
       | select(.name == "TR_OPERATOR_IDENTITIES" and .valueFrom == null)]
@@ -133,6 +140,7 @@ for entry in "${jobs[@]}"; do
     --update-env-vars "$env_updates" \
     --remove-env-vars "$env_removals" \
     ${secret_update_args[@]+"${secret_update_args[@]}"} \
+    ${timeout_args[@]+"${timeout_args[@]}"} \
     --quiet >/dev/null
 
   describe_status=0
