@@ -19,10 +19,12 @@ from trusted_router.catalog_data import (
 from trusted_router.config import Settings
 from trusted_router.homepage import newest_models_shown
 from trusted_router.homepage_skyline import SKYLINE_MODELS, skyline_hero_shown, skyline_model_ids
+from trusted_router.routes.catalog import _current_catalog_payload
 
 STREET = [
     {"name": "One </script>", "lab": "DeepSeek", "level": 3, "rows": [{"level": 3, "provider": "Host", "price": "$1.00"}]},
 ]
+ALTERED = re.compile(r"ablit|uncensor|unrestrict|obliter|heretic")
 HEADLINE = "Every AI model. Secure by design."
 
 
@@ -70,33 +72,49 @@ def test_a_model_shows_its_strongest_route_across_every_id_it_is_listed_under(
 
 def test_live_levels_match_the_models_page() -> None:
     """The hero must never disagree with /models about how private a model can be."""
+    public_ids = {shape["id"] for shape in _current_catalog_payload().shapes}
     ranks = ["open", "zdr", "confidential", "trusted"]
     levels = {model["name"]: model["level"] for model in homepage_skyline.skyline_models()}
     assert levels
-    for _, model_id in skyline_model_ids():
+    best: dict[str, int] = {}
+    for model_id in public_ids - {key for key in public_ids if ALTERED.search(key)}:
         model = homepage_skyline.MODELS.get(model_id)
-        if model is None or homepage_skyline._display_name(model.name) not in levels:
-            continue
-        view = dashboard._model_view(model, test_mode=True)
-        # Another ID of the same model may offer a stronger route, never a weaker one.
-        assert levels[homepage_skyline._display_name(model.name)] >= ranks.index(str(dashboard._catalog_row_facts(view)["privacy_level"])), model_id
+        view = dashboard._model_view(model, test_mode=True) if model else {}
+        if view.get("prepaid") and not view["is_meta"]:
+            key = homepage_skyline._same_name_key(model.name)
+            best[key] = max(best.get(key, 0), ranks.index(str(dashboard._catalog_row_facts(view)["privacy_level"])))
+    assert levels == {name: best[homepage_skyline._same_name_key(name)] for name in levels}
+
+
+def test_an_uncensored_copy_never_counts_as_the_original(routes: dict[str, list[SimpleNamespace]]) -> None:
+    homepage_skyline.MODELS["host/a-abliterated"] = SimpleNamespace(name="Lab: Model A")
+    routes["lab/a"] = [_route("Cheap", 0, 100_000)]
+    routes["host/a-abliterated"] = [_route("Other", 3, 100_000)]
+    model = homepage_skyline._build(routes)[0]
+    assert (model["level"], model["rows"]) == (0, [{"level": 0, "providers": 1, "price": "$0.10"}])
 
 
 def test_picks_are_unique_and_leave_out_uncensored_models() -> None:
     ids = [model_id for _, model_id in skyline_model_ids()]
     assert len(ids) == len(set(ids))
-    assert not [model_id for model_id in ids if re.search(r"ablit|uncensor|unrestrict|obliter|heretic", model_id)]
+    assert not [model_id for model_id in ids if ALTERED.search(model_id)]
 
 
 def test_every_lab_has_a_place_on_the_street() -> None:
     script = (homepage._ROOT / "static/homepage/skyline.js").read_text()
-    for lab in SKYLINE_MODELS:
-        if lab != homepage_skyline.OTHER_LABS:
-            # KEEP, and both street orders. A lab missing from any of them would silently have no building.
-            assert script.count(f'"{lab}"') >= 3, lab
+    # A lab missing from any of these lists would silently have no building.
+    named = {homepage_skyline.OTHER_LABS}
+    for start in ("const KEEP = [", "  left: [", "  center: ["):
+        listed = script.split(start, 1)[1].split("]", 1)[0].replace("OTHER_LABS", f'"{homepage_skyline.OTHER_LABS}"')
+        assert set(re.findall(r'"([^"]+)"', listed)) | named == set(SKYLINE_MODELS), start
 
 
 def test_a_catalog_too_thin_for_a_skyline_keeps_the_current_hero(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(_revision: object) -> None:
+        raise RuntimeError("catalog")
+
+    monkeypatch.setattr(homepage_skyline, "_cached", broken)
+    assert homepage_skyline.skyline_models() == ()
     monkeypatch.setattr(homepage_skyline, "_cached", lambda _revision: tuple(STREET))
     assert homepage_skyline.skyline_models() == ()
     page = dashboard.dashboard_html(Settings(environment="test", storage_backend="memory"), show_skyline=True)

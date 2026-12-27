@@ -6,6 +6,7 @@ unlisted models drop out. ``static/homepage/skyline.js`` draws the result.
 """
 from __future__ import annotations
 
+import logging
 import re
 from collections import defaultdict
 from collections.abc import Iterable
@@ -24,6 +25,8 @@ from trusted_router.catalog_data import (
     PRIVACY_TIER_ZERO_RETENTION,
 )
 from trusted_router.gateway_confidential_routes import listing_provider
+
+logger = logging.getLogger(__name__)
 
 OTHER_LABS = "More labs"
 
@@ -92,6 +95,8 @@ SKYLINE_MODELS: dict[str, tuple[str, str]] = {
 SKYLINE_MIN_MODELS = 60
 
 _LEVELS = ((3, PRIVACY_TIER_TRUSTED), (2, PRIVACY_TIER_CONFIDENTIAL), (1, PRIVACY_TIER_ZERO_RETENTION))
+# Variants that reuse the original's display name but answer differently.
+_ALTERED_MODEL = re.compile(r"ablit|uncensor|unrestrict|obliter|heretic|jailbr")
 _INPUT_PRICE = "prompt_price_microdollars_per_million_tokens"
 
 
@@ -150,7 +155,7 @@ def _build(public_ids: Iterable[str]) -> list[dict[str, Any]]:
     # a window from showing a weaker level than the model really offers.
     same_name = defaultdict(list)
     for model_id in public_ids:
-        if model_id in MODELS:
+        if model_id in MODELS and not _ALTERED_MODEL.search(model_id):
             same_name[_same_name_key(MODELS[model_id].name)].append(model_id)
 
     def price(value: int | None) -> str:
@@ -188,8 +193,19 @@ def _cached(_revision: tuple[int, str]) -> tuple[dict[str, Any], ...]:
 
 
 def skyline_models() -> tuple[dict[str, Any], ...]:
-    """What the hero draws, or nothing when the catalog cannot fill a skyline."""
+    """What the hero draws, or nothing when the catalog cannot fill a skyline.
+
+    With nothing, the page keeps the current hero, although analysis still counts the
+    visitor in the skyline's half. So both ways of getting there are logged.
+    """
     from trusted_router.provider_lifecycle import provider_catalog_revision
 
-    models = _cached(provider_catalog_revision())
-    return models if len(models) >= SKYLINE_MIN_MODELS else ()
+    try:
+        models = _cached(provider_catalog_revision())
+    except Exception:  # noqa: BLE001 - a drawing is not worth a 500 on the homepage
+        logger.exception("homepage skyline unavailable")
+        return ()
+    if len(models) < SKYLINE_MIN_MODELS:
+        logger.error("homepage skyline has only %d models", len(models))
+        return ()
+    return models

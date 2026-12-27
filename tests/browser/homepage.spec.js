@@ -137,7 +137,7 @@ const scenarios = () => {
     await expect(page.locator("#skyline")).toBeFocused();
     for (const key of ["ArrowRight", "ArrowRight", "End"]) {
       await page.keyboard.press(key);
-      await expect(page.locator(".sky-spoken")).toHaveText(/, by .+\. Trusted, /);
+      await expect(page.locator(".sky-spoken")).toHaveText(/^.+\. Trusted, .+\$/);
     }
 
     await page.locator(".site-footer").scrollIntoViewIfNeeded();

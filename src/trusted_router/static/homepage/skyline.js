@@ -56,7 +56,7 @@ let W, H, D, C; // hero size, device pixel ratio (2 at most), and the box around
 let phone = false, side = "left", signSize = 13;
 let floor = 0; // lowest privacy level shown
 let pointer = null, keyWindow = null; // where the mouse is; the window reached by arrow keys
-let frameId = 0, lastFrame = 0, inView = true, clock = 0;
+let frameId = 0, lastFrame = 0, inView = true, clock = 0, opened = false;
 
 const boxOf = (el) => {
   const r = el.getBoundingClientRect(), t = top.getBoundingClientRect();
@@ -198,7 +198,7 @@ const city = {
     this.copyLeft = left ? -99 : Math.min(C.x, k.x, f.x) - 16;
     this.copyRight = left ? Math.max(C.r, f.r, k.r) + 20 : W - this.copyLeft;
     this.gap = phone ? 5 : 9;
-    let best = null, size = 0;
+    let best = null, size = 0, smallest = null;
     for (const [labs, perLab, others] of STEPS) {
       const count = {}, keep = KEEP.slice(0, labs);
       const models = MODELS.filter((m) => {
@@ -208,11 +208,13 @@ const city = {
       let low = 8, high = phone ? 26 : 34;
       for (let i = 0; i < 18; i++) {
         const middle = (low + high) / 2, plan = this.plan(models, middle);
-        if (plan.width <= W - 12 || !best) { low = middle; best = plan; size = middle; } else high = middle;
+        if (plan.width <= W - 12) { low = middle; best = plan; size = middle; } else high = middle;
       }
+      smallest = this.plan(models, 8);
       if (size >= (phone ? 19 : H < 700 ? 24 : 27)) break;
     }
-    const spread = (W - 12 - best.width) / Math.max(1, best.out.length - 1), base = H - 13, random = randomFrom(31);
+    if (!best) { best = smallest; size = 8; }
+    const spread = Math.max(0, W - 12 - best.width) / Math.max(1, best.out.length - 1), base = H - 13, random = randomFrom(31);
     this.size = size; this.hot = null; this.flagged = null; this.idle = 1.2; this.windows = []; keyWindow = null;
     this.buildings = best.out;
     best.out.forEach((b, i) => {
@@ -221,8 +223,9 @@ const city = {
         const column = j % b.columns, row = Math.floor(j / b.columns), x = b.x + size * .3 + column * size;
         this.windows.push({
           model, x, y: b.y + size * .34 + row * size * 1.12, w: size * .7, h: size * .8,
-          blind: still.matches ? 1 : 0, light: 1, highlight: 0, room: Math.floor(random() * 6),
-          delay: .5 + (b.x + column * size) / W * 1.1 + random() * .35, // blinds close in a wave when the page opens
+          // Blinds close in a wave when the page opens. A later resize keeps them as they were.
+          blind: (still.matches || opened) && model.level && model.level >= floor ? 1 : 0, light: opened && model.level < floor ? 0 : 1, highlight: 0, room: Math.floor(random() * 6),
+          delay: opened ? 0 : .5 + (b.x + column * size) / W * 1.1 + random() * .35,
         });
       });
     });
@@ -504,7 +507,8 @@ const city = {
 const paint = (dt) => { ctx.setTransform(D, 0, 0, D, 0, 0); city.draw(dt); };
 const frame = (now) => {
   frameId = 0;
-  if (now - lastFrame >= 14) { const dt = Math.min(.05, (now - lastFrame) / 1000); lastFrame = now; clock += dt; paint(dt); }
+  // Thirty frames a second is plenty for drifting clouds; the cursor gets more.
+  if (now - lastFrame >= (pointer ? 14 : 30)) { const dt = Math.min(.05, (now - lastFrame) / 1000); lastFrame = now; clock += dt; opened = opened || clock > 1; paint(dt); }
   wake();
 };
 const wake = () => {
@@ -513,7 +517,7 @@ const wake = () => {
 };
 
 // ---- Pointer, touch and keyboard
-let touchTimer = 0;
+let touchTimer = 0, pressedWith = ""; // some browsers leave pointerType off click events
 const local = (event) => { const t = top.getBoundingClientRect(); return { x: event.clientX - t.left, y: event.clientY - t.top }; };
 const release = () => { pointer = null; keyWindow = null; city.look(null); city.idle = 1; wake(); };
 const onControl = (event) => event.target.closest("a,button");
@@ -525,13 +529,13 @@ top.addEventListener("pointermove", (event) => {
 });
 top.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch") release(); });
 top.addEventListener("click", (event) => {
-  if (event.pointerType !== "touch" || onControl(event)) return;
+  if (pressedWith !== "touch" || onControl(event)) return;
   pointer = local(event); city.pointAt(pointer.x, pointer.y); wake();
   clearTimeout(touchTimer); touchTimer = setTimeout(release, 5000);
 });
-document.addEventListener("pointerdown", (event) => { if (!top.contains(event.target)) hideCard(); });
+document.addEventListener("pointerdown", (event) => { pressedWith = event.pointerType; if (!top.contains(event.target)) hideCard(); });
 
-const speak = (w) => { spoken.textContent = `${w.model.name}, by ${w.model.lab}. ${w.model.rows.map((row) => `${rowText(row)}${row.price ? ` ${row.price}` : ""}`).join(". ")}.`; };
+const speak = (w) => { spoken.textContent = `${w.model.name}${w.model.lab === OTHER_LABS ? "" : `, by ${w.model.lab}`}. ${w.model.rows.map((row) => `${rowText(row)}${row.price ? ` ${row.price}` : ""}`).join(". ")}.`; };
 const step = (to) => {
   const list = city.windows.filter((w) => w.model.level >= floor);
   if (!list.length) return;
@@ -562,7 +566,12 @@ const layout = () => {
 new IntersectionObserver(([entry]) => { inView = entry.isIntersecting; if (inView) wake(); }).observe(top);
 document.addEventListener("visibilitychange", wake);
 still.addEventListener("change", layout);
-new ResizeObserver(() => { const t = top.getBoundingClientRect(); if (Math.abs(t.width - W) > 1 || Math.abs(t.height - H) > 1) layout(); }).observe(top);
+const relayout = () => {
+  const t = top.getBoundingClientRect();
+  if (Math.abs(t.width - W) > 1 || Math.abs(t.height - H) > 1 || D !== Math.min(2, devicePixelRatio || 1)) layout();
+};
+new ResizeObserver(relayout).observe(top);
+addEventListener("resize", relayout, { passive: true }); // a move to a sharper screen changes no sizes
 layout();
 document.fonts.ready.then(layout);
 window.__skyline = { city, paint, get running() { return !!frameId; } }; // for the browser tests
