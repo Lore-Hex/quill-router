@@ -32,12 +32,15 @@ func TestACellSeesItsOwnMembersAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	var want []string
+	var outsider string
 	for _, m := range cases.Members {
 		if _, _, err := f.Join(ctx, m.Address, []string{OwnerRole, AuditorRole}); err != nil {
 			t.Fatal(err)
 		}
 		if m.Within {
 			want = append(want, m.Address)
+		} else {
+			outsider = m.Address
 		}
 	}
 	if len(want) == 0 || len(want) == len(cases.Members) {
@@ -79,14 +82,14 @@ func TestACellSeesItsOwnMembersAlone(t *testing.T) {
 			ranks = append(ranks, view.Rank(AuditorRole, address, ShardKey("w", shard)))
 		}
 		slices.Sort(ranks)
-		outside := view.Rank(AuditorRole, "10.142.0.2:8080", ShardKey("w", shard))
+		outside := view.Rank(AuditorRole, outsider, ShardKey("w", shard))
 		if !slices.Equal(ranks, places) || outside != len(want) {
 			t.Fatalf("shard %d's auditors have the ranks %v among %v, and one outside %d", shard, ranks, addresses, outside)
 		}
 	}
 	// Its writes are the table's, and a read that fails is said to have.
-	if ok, _, err := cell.Heartbeat(ctx, "10.128.0.2:8080", 1, "serving"); err != nil || !ok || f.beatCount("10.128.0.2:8080") != 1 {
-		t.Fatalf("a heartbeat through the cell: %v %v, %d at the table", ok, err, f.beatCount("10.128.0.2:8080"))
+	if ok, _, err := cell.Heartbeat(ctx, want[0], 1, "serving"); err != nil || !ok || f.beatCount(want[0]) != 1 {
+		t.Fatalf("a heartbeat through the cell: %v %v, %d at the table", ok, err, f.beatCount(want[0]))
 	}
 	failed := errors.New("unavailable")
 	f.setFail(failed)

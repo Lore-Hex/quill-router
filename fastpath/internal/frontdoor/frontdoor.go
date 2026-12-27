@@ -691,8 +691,9 @@ type TerminalAnswer struct {
 	// omitted unless known and Config.AnswerDigest is on.
 	Digest []byte `json:",omitempty"`
 	// Unpublished is of a settle that Failed since its full record was not
-	// acknowledged: nothing was decided or written, and another front door may
-	// still publish it, so its caller asks the next.
+	// acknowledged in time: this front door asked no owner and no drain. The
+	// record can still land, and its readers take it once. Another front door
+	// may publish it, so its caller asks the next.
 	Unpublished bool `json:",omitempty"`
 }
 

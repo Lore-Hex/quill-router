@@ -784,7 +784,7 @@ def test_a_settle_carries_the_charge_and_the_full_record_and_reads_the_owners_de
 
 
 UNPUBLISHED = {"Status": "failed", "Kind": "", "Charge": 0, "Outcome": "", "Cost": 0, "CostKnown": False, "Unpublished": True}
-SETTLE_WON = {"Status": "won", "Kind": "settle", "Charge": 55}
+SETTLE_WON = {"Status": "won", "Kind": "settle", "Charge": 55, "Digest": base64.b64encode(bytes(range(32))).decode()}
 
 
 def _settle(client: fd.FrontDoorClient) -> fd.Terminal:
@@ -792,7 +792,7 @@ def _settle(client: fd.FrontDoorClient) -> fd.Terminal:
 
 
 @pytest.mark.parametrize("answer", [
-    SETTLE_WON, {"Status": "recorded"}, {"Status": "failed"},
+    SETTLE_WON, {"Status": "recorded"}, {"Status": "failed"}, {"Status": "invalid"}, {"Status": "endpoint_mismatch"},
     {"Status": "settled", "Outcome": "refunded"},
 ], ids=lambda answer: str(answer["Status"]))
 def test_a_settle_that_one_front_door_could_not_publish_goes_to_the_next(answer: dict[str, Any]) -> None:
@@ -800,8 +800,13 @@ def test_a_settle_that_one_front_door_could_not_publish_goes_to_the_next(answer:
     is not asked. What the next one answers is the answer, whatever it is."""
     lost, good = _Door({"/v1/settle": UNPUBLISHED}), _Door({"/v1/settle": answer})
     client = _client({"10.0.0.1:8080": lost, "10.0.0.2:8080": good})
+    client._breakers["10.0.0.2:8080"] = fd._Breaker(failures=fd.BREAKER_THRESHOLD - 1)
     first = _settle(client)
-    assert (first.status, first.charge, first.outcome) == (answer["Status"], answer.get("Charge", 0), answer.get("Outcome", ""))
+    # Whole, as it is with that front door alone.
+    assert first == _settle(_client({"10.0.0.2:8080": _Door({"/v1/settle": answer})}))
+    assert (first.status, first.kind, first.charge, first.outcome) == tuple(
+        answer.get(key, nothing) for key, nothing in (("Status", ""), ("Kind", ""), ("Charge", 0), ("Outcome", "")))
+    assert first.digest == (bytes(range(32)) if "Digest" in answer else None)
     assert lost.seen == good.seen != []
     assert client._breakers["10.0.0.1:8080"].failures == 1 and client._breakers["10.0.0.2:8080"].failures == 0
     for _ in range(4 * fd.BREAKER_THRESHOLD):
@@ -905,6 +910,8 @@ def test_what_goes_wrong_with_the_other_front_door_leaves_the_first_ones_answer(
 def test_a_settle_that_failed_for_another_reason_is_not_sent_to_another_front_door(said: dict[str, Any]) -> None:
     failed, other = _Door({"/v1/settle": {"Status": "failed", **said}}), _Door({"/v1/settle": SETTLE_WON})
     client = _client({"10.0.0.1:8080": failed, "10.0.0.2:8080": other})
+    # It is reached, and that is what a breaker counts.
+    client._breakers["10.0.0.1:8080"] = fd._Breaker(failures=fd.BREAKER_THRESHOLD - 1)
     assert _settle(client).status == fd.FAILED
     assert other.seen == [] and client._breakers["10.0.0.1:8080"].failures == 0
 

@@ -221,10 +221,12 @@ def test_turning_the_pilot_off_keeps_replay_protection_for_leased_keys(door: _Do
         (_pilot(fastpath_pilot_regions="europe-west4"), {}, True),
         # Its edge admits, and its own cell is on trial.
         (_pilot(fastpath_pilot_regions="us-central1,us-east4", fastpath_cells="us-east4=10.150.0.0/20"), {}, True),
+        # No region has both.
+        (_pilot(fastpath_pilot_regions="us-central1", fastpath_cells="us-east4=10.150.0.0/20"), {}, True),
         (_pilot(), {"stream": True}, True),
         (_pilot(), {}, False),
     ],
-    ids=["disabled", "workspace", "region", "no_cell", "stream", "no_boot"],
+    ids=["disabled", "workspace", "region", "no_cell", "no_region", "stream", "no_boot"],
 )
 def test_a_request_outside_the_cohort_reserves_as_today(
     door: _Door, settings: Settings, body_overrides: dict[str, Any], request_boot: bool,

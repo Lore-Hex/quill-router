@@ -3,9 +3,13 @@ section 5 rule 7), and that it is another setting than which regions admit."""
 
 from __future__ import annotations
 
+import contextlib
+import functools
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from trusted_router.config import Settings
@@ -44,6 +48,9 @@ def test_a_cell_of_a_region_outside_the_pilot_admits_nothing() -> None:
     settings = _settings(fastpath_cells=f"{HERE},{THERE}", serving_region="us-east4", fastpath_pilot_regions="us-central1")
     assert [str(cell) for cell in settings.fastpath_cells_to_ask] == ["10.150.0.0/20", "10.128.0.0/20"]
     assert settings.fastpath_admission_region_ids == {"us-central1"}
+    # And with no region that has both, none admits.
+    settings = _settings(fastpath_cells=THERE, serving_region="us-central1", fastpath_pilot_regions="us-central1")
+    assert settings.fastpath_admission_region_ids == set()
 
 
 @pytest.mark.parametrize("cells", [
@@ -68,12 +75,34 @@ def test_a_pilot_in_two_regions_needs_the_list() -> None:
         _settings(**both, fastpath_pilot_enabled=True)
 
 
-def test_the_front_doors_client_asks_the_settings_cells(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("region", ["us-central1", "us-east4", "europe-west4"])
+@pytest.mark.parametrize(("client_of", "ask"), [
+    (gateway._fastpath_front_door, lambda client: client.settle(envelope="sealed", charge=1, full=b"{}", money={})),
+    (gateway._fastpath_checks, lambda client: client.check_heartbeat(envelope="sealed", seq=1, digest=bytes(32), usage=0)),
+], ids=["the calls", "the checks"])
+def test_the_front_doors_clients_ask_the_settings_cells(
+    monkeypatch: pytest.MonkeyPatch, client_of: Callable[[Settings], fd.FrontDoorClient | None],
+    ask: Callable[[fd.FrontDoorClient], object], region: str,
+) -> None:
+    """Both of a process's clients, also where the process's own region has no
+    cell in the list. The cell on trial is the first among the members."""
+    asked: list[str] = []
+
+    def refuses(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.host)
+        return httpx.Response(500)
+
     monkeypatch.setattr(gateway, "STORE", SimpleNamespace(_database=object()))
-    client = gateway._new_front_door(_settings(fastpath_cells=f"{HERE},{THERE}", serving_region="us-east4"))
+    monkeypatch.setattr(gateway, "_fastpath_client", None)
+    monkeypatch.setattr(gateway, "_fastpath_check_client", None)
+    monkeypatch.setattr(fd, "SpannerFrontDoors", lambda _database: lambda _budget: ("10.150.0.2:8080", "10.128.0.2:8080"))
+    monkeypatch.setattr(fd, "FrontDoorClient", functools.partial(fd.FrontDoorClient, transport=httpx.MockTransport(refuses)))
+    client = client_of(_settings(fastpath_cells=HERE, serving_region=region))
     assert client is not None
     try:
-        assert [str(cell) for cell in client._cells] == ["10.150.0.0/20", "10.128.0.0/20"]
+        with contextlib.suppress(fd.FrontDoorUnavailable):
+            ask(client)
+        assert set(asked) == {"10.128.0.2"}
     finally:
         client.close()
 
