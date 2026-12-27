@@ -438,12 +438,14 @@ def test_each_setting_is_told_with_its_file_in_the_order_of_the_design(tmp_path:
 
 ALL_ON = {PERCENT: "100", IMAGES: "true", ANSWERS: "true"}
 # What each stop sets, of a setting whose place in the look its table gives. Images may have no line as well.
+STREAMS_PERCENT = "TR_FASTPATH_EDGE_SETTLE_PERCENT"
+STEP_11_STOPPED = {STREAMS_PERCENT: "0", ANSWERS: "false"}
 STOPS: dict[str, dict[str, str]] = {
     "images": {IMAGES: "false"},
     "answers": {ANSWERS: "false"},
     "full": {PERCENT: "0", ANSWERS: "false", IMAGES: "false"},
+    "step 11's": STEP_11_STOPPED,
 }
-STEP_11_STOPPED = {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: "false"}
 
 
 def _lines_of(tmp_path: Path, settings: dict[str, str]) -> list[str]:
@@ -464,27 +466,28 @@ def _ci_refuses(settings: dict[str, str]) -> list[str]:
                   (ROOT / "fastpath/internal/routingsnapshot/edgepolicy.go").read_text(encoding="utf-8"))
 
 
-def test_the_table_of_the_stops_is_what_each_sets(tmp_path: Path) -> None:
+def test_the_table_of_the_stops_is_what_each_sets() -> None:
+    """Cell by cell, for each is a rule. The text around the table is free, and
+    has no whole line, and no place of one but the images' without theirs."""
     table = _table("**To stop**")
-    shown = {IMAGES: "`['false']` or `[]`", ANSWERS: "`['false']`", PERCENT: "`['0']`"}
-    assert {stop: {name: row[f"`{name}`"] for name in ALL_ON} for stop, row in table.items()} == {
-        stop: {name: shown[name] if name in values else "as it was" for name in ALL_ON} for stop, values in STOPS.items()}
-    assert {stop: row["For a fault in"] for stop, row in table.items()} == {
-        "images": "the tickets of requests with an image",
-        "answers": "the edge's answers to requests that do not stream",
-        "full": "the marks, or what reads them",
+    assert {stop: (row["For a fault in"], row["Made by"]) for stop, row in table.items()} == {
+        "images": ("the tickets of requests with an image", "this section"),
+        "answers": ("the edge's answers to requests that do not stream", "this section"),
+        "full": ("the marks, or what reads them", "this section"),
+        "step 11's": ("the edge's answers to streams, with an image or without", '"To stop" in "Answering settles"'),
     }
-    # The text around it has no whole line, and as a place the one that step 11's stop leaves.
+    shown = {IMAGES: "`['false']` or `[]`", ANSWERS: "`['false']`", PERCENT: "`['0']`", STREAMS_PERCENT: "`['0']`"}
+    assert {stop: {name: row[f"`{name}`"] for name in shown} for stop, row in table.items()} == {
+        stop: {name: shown[name] if name in values else "as it was" for name in shown} for stop, values in STOPS.items()}
     prose = SECTION.split("**To stop**", 1)[1].split("**The releases do not go back.**", 1)[0]
     prose = "\n".join(line for line in prose.splitlines() if not line.startswith("|"))
-    third = ast.literal_eval(_lines_of(tmp_path, {**LIVE, **ALL_ON, **STEP_11_STOPPED})[0])[2]
-    [said] = re.findall(r"\bthird\b[^.:;,]*?`(\[[^`]*\])`", " ".join(prose.split()))
-    assert said == str(third) and not _lines_in(prose) and set(_places_in(prose)) <= {said, "[]"}
+    assert not _lines_in(prose) and set(_places_in(prose)) <= {"[]"}
 
 
 @pytest.mark.parametrize("before", [
     {}, STOPS["images"], STOPS["answers"], {**STOPS["images"], **STOPS["answers"]}, STEP_11_STOPPED, {**STEP_11_STOPPED, **STOPS["images"]},
-], ids=["all-on", "images-off", "answers-off", "both-off", "step-11-stopped", "step-11-stopped-and-images-off"])
+    STOPS["full"],
+], ids=["all-on", "images-off", "answers-off", "both-off", "step-11-stopped", "step-11-stopped-and-images-off", "full"])
 @pytest.mark.parametrize("stop", STOPS)
 @pytest.mark.parametrize("line_out", [False, True], ids=["images-false", "images-no-line"])
 def test_a_stop_ends_as_its_table_has_it_whatever_was_stopped_before(
@@ -502,8 +505,7 @@ def test_a_stop_ends_as_its_table_has_it_whatever_was_stopped_before(
     published = _published(_start_settings(monkeypatch, **now))
     assert not _ci_refuses(was) and not _ci_refuses(now)
     assert published == {member: value for member, value, on in (
-        # Step 11's own, which a stop here leaves as it is.
-        ("answer_percent", 100, was["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "100"),
+        ("answer_percent", 100, now[STREAMS_PERCENT] == "100"),
         ("fastpath_not_streaming_percent", 100, now[PERCENT] == "100"),
         ("image_input", True, now.get(IMAGES) == "true"),
         ("fastpath_edge_settle_not_streaming", True, now[ANSWERS] == "true"),
@@ -548,7 +550,7 @@ def test_the_older_steps_stops_name_what_a_router_would_not_start_with(monkeypat
         **ALL_ON, "TR_FASTPATH_SETTLE_MARK_PERCENT": "0", **{name: said for name, [said] in stopped.items()}})) == STREAMS
     # Step 11's is one change of both, as rollout.sh has them, whatever this step has on.
     [both] = re.findall(r"^```text\n(.*?)^```$", settles, flags=re.M | re.S)
-    assert dict(env_vars_of(f"ENV_VARS=(\n{both})\n")) == STEP_11_STOPPED
+    assert sorted(env_vars_of(f"ENV_VARS=(\n{both})\n")) == sorted(STEP_11_STOPPED.items())
     deployed = dict(env_vars_of((ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8")))
     assert STEP_11_STOPPED.keys() <= deployed.keys()
     assert _published(_start_settings(monkeypatch, **{**ALL_ON, **STEP_11_STOPPED})) == {
