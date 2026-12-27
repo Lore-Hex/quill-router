@@ -71,8 +71,8 @@ const measure = () => {
   const range = document.createRange(); range.selectNodeContents(copy.querySelector(".sub"));
   const text = boxOf(range);
   C = {
-    x: Math.min(heading.x, text.x, actions[0].x), y: heading.y,
-    r: Math.max(heading.r, text.r, actions[actions.length - 1].r),
+    x: Math.min(heading.x, text.x, ...actions.map((a) => a.x)), y: heading.y,
+    r: Math.max(heading.r, text.r, ...actions.map((a) => a.r)),
     b: Math.max(...actions.map((a) => a.b)) + (phone ? 8 : 14),
   };
 };
@@ -110,7 +110,7 @@ const fillCard = (model) => {
       price.textContent = row.price; line.append(rowText(row), price); card.append(line);
     }
     const note = document.createElement("small");
-    note.textContent = (model.level ? "" : "Open means the provider’s own policy applies. ") + "Price per 1M input tokens.";
+    note.textContent = (model.rows.every((row) => row.level) ? "" : "Open means the provider’s own policy applies. ") + "Price per 1M input tokens.";
     card.append(note);
   }
   card.classList.add("on");
@@ -394,7 +394,7 @@ const city = {
     ctx.fillStyle = STREET_LINE; ctx.fillRect(0, base, W, 1);
     this.drawTaxi(dt, base);
     if (busy) return;
-    if (instant) { if (!this.flagged) this.flagNext(); }
+    if (instant) { if (!this.flagged) { this.flagNext(); if (this.flagged) this.flagged.highlight = 1; } }
     else if ((this.idle -= dt) < 0) { this.idle = 3.4; this.flagNext(); }
     if (this.flagged && this.flagged.model.level >= floor) this.drawFlag(this.flagged);
   },

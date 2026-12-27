@@ -24,7 +24,7 @@ from trusted_router.routes.catalog import _current_catalog_payload
 STREET = [
     {"name": "One </script>", "lab": "DeepSeek", "level": 3, "rows": [{"level": 3, "provider": "Host", "price": "$1.00"}]},
 ]
-ALTERED = re.compile(r"ablit|uncensor|unrestrict|obliter|heretic")
+ALTERED = homepage_skyline._ALTERED_MODEL
 HEADLINE = "Every AI model. Secure by design."
 
 
