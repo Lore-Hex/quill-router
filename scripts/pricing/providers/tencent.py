@@ -20,10 +20,9 @@ from scripts.pricing.providers import tencent_cloud_api
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from trusted_router import refreshed_data
 from trusted_router.image_generation import (
-    HY_IMAGE_GA_NATIVE,
     HY_IMAGE_NATIVE,
-    HY_IMAGE_PRICES,
-    HY_IMAGES,
+    TENCENT_IMAGE_PRICES,
+    TENCENT_IMAGES,
 )
 from trusted_router.provider_contracts import (
     TENCENT_KIMI_CACHE_MODELS,
@@ -343,9 +342,10 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
     # model's reviewed features and modalities; new models start text-only.
     committed = _committed_rows()
     documented: dict[str, dict[str, Any]] = {}
-    ga = [item for item in models if item.get("ModelId") == HY_IMAGE_GA_NATIVE]
-    if len(ga) == 1 and tencent_cloud_api.qualified_hy_image_ga(ga[0]):
-        documented[HY_IMAGE_GA_NATIVE] = {"model_type": "image"}
+    for native in TENCENT_IMAGES.values():
+        matches = [item for item in models if item.get("ModelId") == native]
+        if len(matches) == 1 and tencent_cloud_api.qualified_image_tariff(matches[0]):
+            documented[native] = {"model_type": "image"}
     for native_id, spec in specs.items():
         if spec["model_type"] == "Embedding":
             if native_id in TENCENT_KINFRA_DIMENSIONS and spec["context_length"] == 32768 and native_id in prices:
@@ -372,17 +372,22 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
 
 def _image_row(source: dict[str, Any]) -> dict[str, Any]:
     # Reviewed separately from DescribeModelList's chat tariffs. The enclave
-    # requires exactly one square 1K PNG and 15,000 metered tokens.
-    native = source.get("id")
-    if native not in HY_IMAGES.values() or source.get("status") != "online":
-        raise ValueError("tencent: HY Image is not available")
+    # requires one square 1K PNG and the exact meter for the chosen checkpoint.
+    native = str(source.get("id", ""))
+    if native not in TENCENT_IMAGES.values() or source.get("status") != "online":
+        raise ValueError("tencent: image model is not available")
     return {
         "id": f"tencent/{native}", "upstream_id": native, "title": native,
-        "display_name": "Hy-Image-3.5-preview" if native == HY_IMAGE_NATIVE else "Hy-Image-3.5",
+        "display_name": {
+            "seedream-image-v5.0-flash": "Seedream 5.0 Flash",
+            "seedream-image-v5.5": "Seedream 5.5",
+            "hy-image-v3.5-preview": "Hy-Image-3.5-preview",
+            "hy-image-v3.5": "Hy-Image-3.5",
+        }[native],
         "model_type": "image",
         "endpoints": ["images"], "input_modalities": ["text"], "output_modalities": ["image"],
         "supported_features": ["image-generation"], "status": 1, "routable": True,
-        "fixed_output_price_microdollars": dict(HY_IMAGE_PRICES),
+        "fixed_output_price_microdollars": dict(TENCENT_IMAGE_PRICES[f"tencent/{native}"]),
         "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
         **({"created": 1790035200} if native == HY_IMAGE_NATIVE else {}),
     }
@@ -410,7 +415,7 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     raise ValueError("tencent: duplicate text embedding")
                 _METADATA[embedding["id"]] = embedding
             continue
-        if native_id in HY_IMAGES.values():
+        if native_id in TENCENT_IMAGES.values():
             if source.get("status") == "online" and (
                 native_id == HY_IMAGE_NATIVE or documented.get(native_id, {}).get("model_type") == "image"
             ):
@@ -507,11 +512,11 @@ def fetch() -> ProviderPricingResult:
         CATALOG.discovered_rows.update(embeddings)
     for model_id, row in CATALOG.discovered_rows.items():
         row.update(_METADATA.get(model_id, {}))
-    for mid, native in HY_IMAGES.items():
+    for mid, native in TENCENT_IMAGES.items():
         if mid not in _METADATA:
             continue
         if mid in result.prices or mid in CATALOG.discovered_rows:
-            raise ValueError("tencent: conflicting HY Image chat route or tariff")
+            raise ValueError("tencent: conflicting image chat route or tariff")
         CATALOG.discovered_rows[mid] = _METADATA[mid]
         UPSTREAM_ID_MAP[mid] = native
     return result
@@ -520,5 +525,5 @@ def fetch() -> ProviderPricingResult:
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     return CATALOG.write_provider_manifest(
         result, pricing_source_url=result.fetched_url,
-        qualified_fixed_image_prices=dict.fromkeys(HY_IMAGES, HY_IMAGE_PRICES),
+        qualified_fixed_image_prices=TENCENT_IMAGE_PRICES,
     )

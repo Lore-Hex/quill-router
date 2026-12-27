@@ -122,6 +122,16 @@ before router fees). Two independent GA calls returned matching counters
 and the same upstream version. The gateway rejects partial or multiple
 outputs and checks the exact artifact host without forwarding credentials.
 
+[Seedream](https://www.tencentcloud.com/document/product/1300/83710) on Tencent
+has a different contract than the BytePlus 2K JPEG route. The
+[gateway adapter](https://github.com/Lore-Hex/quill-cloud-proxy/pull/1403)
+requires a single inline 1024x1024 PNG, text only (600 characters maximum)
+and managed credits. `tencent/seedream-image-v5.0-flash` uses 11,250 TokenHub
+tokens ($0.018) and `tencent/seedream-image-v5.5` uses 12,500 ($0.020)
+before fees. The signed Singapore tariff, upstream checkpoint, meter and
+actual dimensions must match. Roll the measured adapter out before catalog
+publication. Do not infer support for image edits or larger resolutions.
+
 Other visual and music jobs have model-specific request,
 result and charging contracts; do not send them through the chat, speech
 or HY Image preview adapter. Activation alone must never publish those routes.
