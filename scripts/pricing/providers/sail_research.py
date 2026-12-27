@@ -9,7 +9,7 @@ from scripts.pricing.base import (
     MAX_PRICE_MICRO_PER_M,
     ModelPrice,
     ProviderPricingResult,
-    fetch_catalog_json,
+    fetch_json,
 )
 from scripts.pricing.manifest import refresh_refused
 from scripts.pricing.model_ids import canonicalize_native_model_id
@@ -48,13 +48,18 @@ _NAME = re.compile(f"(?:{_WORDS}/)?{_WORDS}")
 
 
 def _model_list(api_key: str) -> list[dict[str, Any]]:
-    """Each of its models by a name, on every page, and the kinds that it says it
-    takes and gives as names too. Another entry could be any model that we sell,
-    and of two that differ by one name nobody can say which is right."""
-    payload = fetch_catalog_json(URL, extra_headers={"Authorization": f"Bearer {api_key}"}, strict=True)
+    """Each of its models by a name, and the kinds that it says it takes and gives
+    as names too. Another entry could be any model that we sell, and of two that
+    differ by one name nobody can say which is right.
+
+    Sail's list has no pages, and by its API's own description no field but these
+    two. One that says anything may speak of a further page: a person looks first."""
+    payload = fetch_json(URL, extra_headers={"Authorization": f"Bearer {api_key}"}, whole=True)
     rows = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
+    if not isinstance(rows, list) or payload.get("object") != "list":
         raise RuntimeError("sail-research: malformed model list")
+    if more := sorted(name for name, said in payload.items() if said and name not in ("object", "data")):
+        raise RuntimeError(f"sail-research: malformed model list (it also says {more})")
     named: dict[str, str] = {}
     for row in rows:
         native_id = row.get("id") if isinstance(row, dict) else None

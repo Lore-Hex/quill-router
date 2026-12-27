@@ -708,21 +708,29 @@ def normalize_parser_input(source: str, *, include_raw_html: bool = True) -> str
     return f"{str(soup)}\n\n<!-- trustedrouter-normalized -->\n{projection}"
 
 
+def _each_field_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len(fields := dict(pairs)) != len(pairs):
+        raise ValueError("reply names a field twice")
+    return fields
+
+
 def fetch_json(
     url: str,
     *,
     extra_headers: dict[str, str] | None = None,
     follow_redirects: bool | None = None,
     single_page: bool = False,
+    whole: bool = False,
     _catalog: bool = False,
-    _strict: bool = False,
 ) -> Any:
     """Fetch a provider JSON API (e.g., Together's /v1/models). The
     only providers that bypass the parser tier are those with a real
     JSON pricing API; this helper lives here so its network IO is also
     accounted for in the human-only tier. ``extra_headers`` supports
     provider-specific authentication. ``single_page`` refuses a partial reply
-    or one whose Link header names a next page."""
+    or one whose Link header names a next page. ``whole`` refuses any reply but
+    HTTP 200 without a Link header, and one in which an object names a field
+    twice, of which json takes the last."""
     headers = {"User-Agent": PROVIDER_FETCH_UA, "Accept": "application/json"}
     if extra_headers:
         headers.update(extra_headers)
@@ -742,24 +750,25 @@ def fetch_json(
             or re.search(r"""\brel\s*=\s*["']?[^"',;]*\bnext\b""", response.headers.get("link", ""), re.I)
         ):
             raise ValueError(f"{url}: reply is only part of the list")
+        if whole:
+            if response.status_code != 200 or "link" in response.headers:
+                raise ValueError(f"{url}: reply may be only part of the list")
+            return json.loads(response.content, object_pairs_hook=_each_field_once)
         if _catalog:
             def next_response(target: str) -> httpx.Response:
                 return _get_with_safe_redirects(
                     client, target, headers, sensitive_request=sensitive_request, allow_redirects=False,
                 )
 
-            return collect_catalog(url, response, next_response, strict=_strict)[0]
+            return collect_catalog(url, response, next_response)[0]
         return response.json()
 
 
 def fetch_catalog_json(
     url: str, *, extra_headers: dict[str, str] | None = None, follow_redirects: bool | None = None,
-    strict: bool = False,
 ) -> Any:
-    """Read the full model inventory; signed documents and other JSON use fetch_json instead.
-
-    ``strict`` as in catalog_pages.collect_catalog."""
-    return fetch_json(url, extra_headers=extra_headers, follow_redirects=follow_redirects, _catalog=True, _strict=strict)
+    """Read the full model inventory; signed documents and other JSON use fetch_json instead."""
+    return fetch_json(url, extra_headers=extra_headers, follow_redirects=follow_redirects, _catalog=True)
 
 
 # ----------------------------------------------------------------------

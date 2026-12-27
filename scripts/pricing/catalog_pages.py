@@ -57,14 +57,6 @@ def _link(url: str, href: str, *, numbered_document: bool = False) -> str:
     return dest.geturl()
 
 
-def _one(block: dict[str, Any], *names: str) -> Any:
-    """What the block says by these names of one thing. One that is empty says nothing."""
-    said = [block[name] for name in names if block.get(name) is not None and block[name] != ""]
-    if any(other != said[0] for other in said):
-        raise ValueError("catalog contradicts itself about its pages")
-    return said[0] if said else None
-
-
 def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | None:
     if http_next:
         return _link(url, http_next)
@@ -75,26 +67,22 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
                 links.get("pages") if isinstance(links, dict) else None):
         if not isinstance(obj, dict):
             continue
-        targets = set()
         for name in ("next", "next_page_url", "next_url", "NextPageLink"):
             link = obj.get(name)
-            if isinstance(link, dict) and (link.keys() & {"href", "url"} or not link):
-                link = _one(link, "href", "url")
+            if isinstance(link, dict):
+                link = link.get("href")
             if link is not None and link != "":
                 if not isinstance(link, str):
                     raise ValueError("unsupported catalog next link")
-                targets.add(_link(url, link))
-        if len(targets) > 1:
-            raise ValueError("catalog contradicts itself about its pages")
-        if targets:
-            return targets.pop()
-        token = _one(obj, *_CURSORS)
-        if token is not None:
-            if not isinstance(token, str):
-                raise ValueError("invalid catalog cursor")
-            return _replace_param(url, next(param for name, param in _CURSORS.items() if obj.get(name) == token), token)
-        n = _one(obj, "current_page", "page")
-        total = _one(obj, "total_pages", "last_page")
+                return _link(url, link)
+        for name, param in _CURSORS.items():
+            token = obj.get(name)
+            if token is not None and token != "":
+                if not isinstance(token, str):
+                    raise ValueError("invalid catalog cursor")
+                return _replace_param(url, param, token)
+        n = obj.get("current_page", obj.get("page"))
+        total = obj.get("total_pages", obj.get("last_page"))
         if total is None and "total_count" in obj and n is not None:
             count, size = obj["total_count"], obj.get("per_page")
             if type(count) is not int or type(size) is not int or size < 1 or count < 0:
@@ -103,14 +91,13 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
         if total is not None:
             if type(n) is not int or type(total) is not int or n != page or not n <= total <= _MAX_PAGES:
                 raise ValueError("inconsistent catalog page metadata")
-            if n < total:
-                return _replace_param(url, "page", str(n + 1))
+            return _replace_param(url, "page", str(n + 1)) if n < total else None
         numbered = obj.get("next_page")
         if numbered is not None:
             if type(numbered) is not int or numbered != page + 1:
                 raise ValueError("invalid next catalog page")
             return _replace_param(url, "page", str(numbered))
-        more = _one(obj, "has_more", "hasMore")
+        more = obj.get("has_more", obj.get("hasMore"))
         if more is True and isinstance(obj.get("last_id"), str) and obj["last_id"]:
             return _replace_param(url, "after_id", obj["last_id"])
         if more is not None and more is not False:
@@ -118,30 +105,12 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
     return None
 
 
-# RFC 8288: <target>; name=token; name="quoted, with any of ;,= in it"
-_LINK_PARAM = r"""\s*;\s*([^\s=;,"]*)(?:\s*=\s*("(?:[^"\\]|\\.)*"|[^\s;,"]*))?"""
-_LINK_VALUE = re.compile(rf"[\s,]*<([^<>]*)>((?:{_LINK_PARAM})*)\s*(?=,|$)")
-
-
 def _http_next(response: object) -> str | None:
-    """The target of the Link header's rel=next. httpx's own reading of the
-    header loses a rel that stands behind another parameter with a "=" in it."""
-    headers = getattr(response, "headers", None)
-    header = (headers.get("link") or "") if headers is not None else ""
-    targets, at = set(), 0
-    while header[at:].strip(" \t,"):
-        link = _LINK_VALUE.match(header, at)
-        if link is None:
-            if "next" in header[at:].lower():
-                raise ValueError("catalog Link header cannot be read")
-            break
-        for name, value in re.findall(_LINK_PARAM, link[2]):
-            if name.lower() == "rel" and "next" in value.strip('"').lower().split():  # One of several, in any case.
-                targets.add(link[1])
-        at = link.end()
-    if len(targets) > 1:
-        raise ValueError("catalog Link header has two next pages")
-    return next(iter(targets), None)
+    links = getattr(response, "links", None)
+    for link in links.values() if isinstance(links, dict) else ():
+        if "next" in link.get("rel", "").lower().split():  # RFC 8288: in any case, and one of several.
+            return link.get("url")
+    return None
 
 
 class TextResponse(Protocol):
@@ -201,7 +170,7 @@ def _page_contract(payload: Any) -> tuple[str, Any, Any] | None:
             block = payload.get(key) if key else payload
             if isinstance(block, dict) and ("page" in block or "current_page" in block):
                 for total in ("total_pages", "last_page", "total_count"):
-                    if block.get(total) is not None:
+                    if total in block:
                         return key, block[total], block.get("per_page")
     return None
 
@@ -246,20 +215,10 @@ def _say_price_fields(host: str | None, names: tuple[str, ...]) -> None:
     log.info("pricing.list host=%s price_fields=%s", host, ",".join(names) or "none")
 
 
-def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    if len(out := dict(pairs)) != len(pairs):
-        raise ValueError("catalog reply names a field twice")
-    return out
-
-
 def collect_catalog(
-    url: str, first: httpx.Response, get_next: Callable[[str], httpx.Response], *, strict: bool = False,
+    url: str, first: httpx.Response, get_next: Callable[[str], httpx.Response],
 ) -> tuple[Any, bool]:
-    """Return a complete list or raise. A partial read must never feed the manifest writer.
-
-    ``strict`` also raises for a field that an object has twice, of which a plain
-    reader silently takes the last, and for a declared row count that is no whole number.
-    """
+    """Return a complete list or raise. A partial read must never feed the manifest writer."""
     response = first
     seen_urls = {url}
     seen_pages: set[bytes] = set()
@@ -272,7 +231,7 @@ def collect_catalog(
         response.raise_for_status()
         if getattr(response, "status_code", 200) == 206:
             raise ValueError("catalog reply is only part of the list")
-        payload = json.loads(response.content, object_pairs_hook=_unique) if strict else response.json()
+        payload = response.json()
         if page == 1:
             # So that a person can see which lists carry prices that we still read from a page.
             _say_price_fields(urlsplit(url).hostname, tuple(price_fields(payload)))
@@ -287,10 +246,7 @@ def collect_catalog(
             counts = []
             for block in (payload, payload.get("result_info"), payload.get("pagination"), payload.get("meta")):
                 if isinstance(block, dict):
-                    declared = [block[k] for k in ("total_count", "total_items", "total") if block.get(k) is not None]
-                    counts.extend(count for count in declared if type(count) is int)
-                    if strict and any(type(count) is not int for count in declared):
-                        raise ValueError("catalog row count cannot be read")
+                    counts.extend(block[k] for k in ("total_count", "total_items", "total") if type(block.get(k)) is int)
             if counts:
                 if len(set(counts)) != 1 or counts[0] < 0 or (expected_count is not None and expected_count != counts[0]):
                     raise ValueError("catalog row count changed during pagination")
