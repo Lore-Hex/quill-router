@@ -3,10 +3,16 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
-from trusted_router.auth import InferencePrincipal, ManagementPrincipal, Principal
+from trusted_router.auth import (
+    AuthenticatedPrincipal,
+    InferencePrincipal,
+    ManagementPrincipal,
+    Principal,
+)
 from trusted_router.errors import api_error, assert_workspace_billing_active
 from trusted_router.money import dollars_to_microdollars
 from trusted_router.request_tags import InvalidTags, validate_tags
@@ -102,6 +108,37 @@ def register_key_routes(router: APIRouter) -> None:
     def key(principal: InferencePrincipal) -> dict[str, Any]:
         assert principal.api_key is not None
         return {"data": self_key_shape(principal.api_key)}
+
+    @router.post(
+        "/keys/self/disable",
+        responses={
+            400: {"description": "Send one Authorization header, no query parameters and no body."},
+            401: {"description": "Missing, invalid, expired or already disabled key."},
+            403: {"description": "A session cannot disable a key here."},
+        },
+    )
+    async def disable_current_key(
+        request: Request, principal: AuthenticatedPrincipal,
+    ) -> dict[str, dict[str, bool]]:
+        """Disable only the API key sent as the bearer token.
+
+        No management permission or key hash is needed. This preserves usage
+        history and does not cancel requests already authorized.
+        """
+        key = principal.api_key
+        if key is None:
+            raise api_error(403, "An API key is required", ErrorType.FORBIDDEN)
+        if len(request.headers.getlist("authorization")) != 1 or request.query_params:
+            raise api_error(400, "Send only one bearer key and no parameters", ErrorType.BAD_REQUEST)
+        async for chunk in request.stream():
+            if chunk:
+                raise api_error(400, "Send no request body", ErrorType.BAD_REQUEST)
+
+        # Even a scoped key can surrender itself. Never take a target or patch from the caller.
+        updated = await run_in_threadpool(STORE.update_key, key.hash, {"disabled": True})
+        if updated is None:
+            raise api_error(401, "Invalid API key", "unauthorized")
+        return {"data": {"disabled": True}}
 
     # These storage-heavy management operations run in FastAPI's worker pool,
     # so a batch or a slow database round trip cannot block the ASGI event loop.

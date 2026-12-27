@@ -1025,8 +1025,14 @@ def test_third_party_inkling_2_mini_routes_serve_alongside_tinker_and_join_no_co
 ) -> None:
     # DeepInfra and io.net list Inkling 2 Mini publicly with prices; their
     # routes publish alongside Tinker's 256K route. Nothing puts it in a combo:
-    # no TrustedRouter meta model has it as a candidate.
-    from trusted_router.catalog import META_MODEL_IDS, endpoints_for_model, meta_candidate_models
+    # only the pools that follow prices may have it as a candidate.
+    from trusted_router.catalog import (
+        CHEAP_MODEL_ID,
+        META_MODEL_IDS,
+        MONITOR_MODEL_ID,
+        endpoints_for_model,
+        meta_candidate_models,
+    )
 
     model_id = "thinkingmachines/inkling-2-mini"
     for endpoint_id, endpoint in list(MODEL_ENDPOINTS.items()):
@@ -1046,8 +1052,9 @@ def test_third_party_inkling_2_mini_routes_serve_alongside_tinker_and_join_no_co
     assert ("deepinfra", "thinkingmachines/Inkling-2-Mini", 1_048_576) in routes
     assert ("io-net", "thinkingmachines/inkling-2-mini", 262_144) in routes
     assert ("thinkingmachines", "thinkingmachines/Inkling-2-Mini:peft:262144", 262_144) in routes
-    assert META_MODEL_IDS
-    for meta_id in META_MODEL_IDS:
+    combos = META_MODEL_IDS - {CHEAP_MODEL_ID, MONITOR_MODEL_ID}
+    assert combos
+    for meta_id in combos:
         assert model_id not in {candidate.id for candidate in meta_candidate_models(meta_id)}
 
 

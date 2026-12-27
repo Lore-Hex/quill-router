@@ -610,10 +610,6 @@ def test_leased_not_streaming_marked_status_and_recovery_reads(env: Any, door: D
     assert _status(held) == _view(held, "pending", None)
     assert _recovered(held) == "intent_durable"
 
-    door.decided = {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}
-    assert _status(held) == _view(held, "refunded", 0)
-    assert _recovered(held) == "already_finalized"
-
     assert held.older(streamed=False, elapsed_seconds=12.0)["disposition"] == "finalized"
     (sent,) = door.settles()
     record = json.loads(base64.b64decode(sent["Full"]))
@@ -627,3 +623,10 @@ def test_leased_not_streaming_marked_status_and_recovery_reads(env: Any, door: D
     assert _status(held) == _view(held, "settled", sent["Charge"], record["finished_at"])
     assert _recovered(held) == "already_finalized"
     assert len(door.seen) == asked
+
+
+def test_a_released_not_streaming_hold_reads_as_refunded(env: Any, door: Door) -> None:
+    held = Held(env, streamed=False, stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+    door.decided = {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}
+    assert _status(held) == _view(held, "refunded", 0)
+    assert _recovered(held) == "already_finalized"

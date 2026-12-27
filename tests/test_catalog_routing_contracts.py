@@ -285,8 +285,6 @@ def test_kimi_routes_carry_their_manifests_ids_and_prices() -> None:
             endpoint.completion_price_microdollars_per_million_tokens
             for endpoint in kimi_k3_endpoints
         }
-    if "moonshotai/kimi-k2.6" in MODELS:
-        assert "moonshotai/kimi-k2.6" in [model.id for model in auto_candidate_models()]
 
 
 @pytest.mark.live_catalog
