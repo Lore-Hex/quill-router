@@ -26,7 +26,9 @@ _INFERENCE_FIELDS = frozenset({"model", "input", "cached_input", "output"})
 _UNIT_KEYS = frozenset({"unit", "units", "currency", "price_unit", "scale"})
 
 # Per-model limits and modalities from River AI inference-models and models docs.
-# GLM-5.3 is text-only (images return 400); the other nine accept text and images.
+# GLM-5.3 is text-only (images return 400); the other ten accept text and images
+# (for GLM-5.4 the docs do not say; its API named the colour of test pictures on
+# 2026-12-27).
 _MODEL_SPECS: dict[str, dict[str, Any]] = {
     "GLM-5.3": {
         "display_name": "GLM-5.3",
@@ -38,6 +40,13 @@ _MODEL_SPECS: dict[str, dict[str, Any]] = {
     "zai-org/GLM-5.3-Flash": {
         "display_name": "GLM-5.3-Flash",
         "context_length": 1_048_576,
+        "max_output_tokens": 131_072,
+        "input_modalities": ["text", "image"],
+        "has_effort": True,
+    },
+    "zai-org/GLM-5.4": {
+        "display_name": "GLM-5.4",
+        "context_length": 262_144,
         "max_output_tokens": 131_072,
         "input_modalities": ["text", "image"],
         "has_effort": True,

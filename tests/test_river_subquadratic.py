@@ -128,6 +128,7 @@ def _river_pricing_payload() -> dict:
         "inference": [
             {"model": "GLM-5.3", "input": 1.12, "cached_input": 0.13, "output": 3.52},
             {"model": "zai-org/GLM-5.3-Flash", "input": 0.12, "cached_input": 0.024, "output": 0.4},
+            {"model": "zai-org/GLM-5.4", "input": 1.12, "cached_input": 0.208, "output": 3.52},
             {"model": "Qwen/Qwen3.8-27B-FP8", "input": 0.1, "cached_input": 0.02, "output": 2.0},
             {"model": "Qwen/Qwen4-35B-A3B-FP8", "input": 0.06, "cached_input": 0.003, "output": 0.36},
             {"model": "deepseek-ai/DeepSeek-V4.1-Flash", "input": 0.12, "cached_input": 0.0024, "output": 0.48},
@@ -171,7 +172,7 @@ def _subq_inventory_rows() -> list[dict]:
 
 def test_river_and_subquadratic_managed_inventories_and_contracts() -> None:
     river_manifest = json.loads(river.MANIFEST_PATH.read_text())
-    assert river_manifest["model_count"] == len(river_manifest["models"]) == 12
+    assert river_manifest["model_count"] == len(river_manifest["models"]) == 13
     river_routable = [r for r in river_manifest["models"] if r.get("routable") is True]
     river_held = [r for r in river_manifest["models"] if r.get("routable") is False]
     assert {r["upstream_id"]: r["id"] for r in river_routable} == RIVER_MODELS
@@ -227,6 +228,7 @@ def test_river_capabilities_limits_quantization_and_privacy() -> None:
     expected_efforts = {
         "z-ai/glm-5.3": ["minimal", "low", "medium", "high", "xhigh", "max"],
         "z-ai/glm-5.3-flash": ["minimal", "low", "medium", "high", "xhigh", "max"],
+        "z-ai/glm-5.4": ["minimal", "low", "medium", "high", "xhigh", "max"],
         "qwen/qwen3.8-27b": ["none", "low", "medium", "xhigh"],
         "qwen/qwen4-35b-a3b": None,
         "deepseek/deepseek-v4.1-flash": ["none", "low", "high", "max"],
@@ -259,6 +261,9 @@ def test_river_capabilities_limits_quantization_and_privacy() -> None:
     assert MODEL_ENDPOINTS["z-ai/glm-5.3@river/prepaid"].max_completion_tokens == 131_072
     assert MODEL_ENDPOINTS["z-ai/glm-5.3@river/prepaid"].input_modalities == ("text",)
     assert MODEL_ENDPOINTS["z-ai/glm-5.3-flash@river/prepaid"].input_modalities == ("text", "image")
+    # River serves GLM 5.4 with a quarter of the context it gives the other GLM models.
+    assert MODEL_ENDPOINTS["z-ai/glm-5.4@river/prepaid"].context_length == 262_144
+    assert MODEL_ENDPOINTS["z-ai/glm-5.4@river/prepaid"].max_completion_tokens == 131_072
 
 
 def test_river_pricing_validation_fails_closed() -> None:
@@ -356,7 +361,7 @@ def test_river_refresh_holds_unpriced_priced_unreviewed_unknown_and_failed_canar
     assert written["z-ai/glm-5.3"]["routable"] is False
     assert written["z-ai/glm-5.3"]["routable_reason"] == "provider-canary-failed"
     deferred = [r for r in written.values() if r.get("routable_reason") == "awaiting-canary"]
-    assert len(deferred) == 2
+    assert len(deferred) == len(RIVER_MODELS) - 8  # one refresh tests eight
 
     # Missing inference price for a reviewed model in /models fails before any canary runs.
     before_count = len(probed)

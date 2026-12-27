@@ -1134,6 +1134,25 @@
     },
     {
       "providers": [
+        "river"
+      ],
+      "models": [
+        "z-ai/glm-5.4"
+      ],
+      "reasoning_effort": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "River AI inference-controls and inference-models docs, and direct checks of every effort level, tools and images; checked 2026-12-27",
+      "tools": true,
+      "vision": true
+    },
+    {
+      "providers": [
         "subquadratic"
       ],
       "models": [
