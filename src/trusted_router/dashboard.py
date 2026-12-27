@@ -1031,10 +1031,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "abliterated-deepseek": PublicPage(
         template="public/seo_abliterated_deepseek.html",
-        title="Abliterated DeepSeek | Uncensored V4.1 Flash API & Prices",
+        title="DeepSeek Abliterated: V4.1 Flash API, Versions & Prices",
         description=(
-            "Compare abliterated DeepSeek V4.1 Flash model IDs, providers and token prices. "
-            "Choose the 1017 or undated release and copy a Python or JavaScript API request."
+            "Compare uncensored DeepSeek V4.1 Flash 1214, 1017 and undated model IDs. "
+            "Check live token prices and copy a Python or JavaScript request for Maple."
         ),
         faq_items=(
             ("Are abliterated DeepSeek and uncensored DeepSeek the same model?",
@@ -6224,7 +6224,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             api_base_url=settings.api_base_url,
             site_url=f"https://{settings.trusted_domain}/providers/{provider_page_slug(provider.slug)}",
             title=(
-                "BytePlus ModelArk Pricing | API Rates by Model and Unit"
+                "BytePlus ModelArk API Pricing: Token, Image & Video Rates"
                 if provider_slug == "byteplus" else f"{provider.name} Models, Pricing & Privacy | TrustedRouter"
             ),
             heading=provider.name,
@@ -9875,6 +9875,12 @@ def _join_phrases(phrases: Sequence[str]) -> str:
     return ", ".join(phrases[:-1]) + " and " + phrases[-1]
 
 
+def _summary_batch_price(endpoint: ModelEndpoint) -> str:
+    """1,000 summaries with 2,000 uncached input and 500 output tokens each."""
+    total = 2 * endpoint.prompt_price_microdollars_per_million_tokens
+    return _compare_dollars(total + round(Decimal(endpoint.completion_price_microdollars_per_million_tokens) / 2))
+
+
 def _comparison_board(
     left: Model,
     right: Model,
@@ -9942,6 +9948,12 @@ def _comparison_board(
                 )
                 for route in routes
             ),
+        )
+    if (left.id, right.id) == ("deepseek/deepseek-v4.1-flash-1214", "z-ai/glm-5.4") and both_routed:
+        add(
+            "summaries",
+            "1,000 summaries",
+            tuple(cell(_summary_batch_price(cast(ModelEndpoint, route))) for route in routes),
         )
     cached = tuple(_compare_cached_price(view) for view in views)
     if any(cached):
@@ -10313,6 +10325,11 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
                     "prompt_price_microdollars_per_million_tokens",
                 ),
                 "cached_prompt_price": "Not applicable" if media or speech or transcription or model.id == FETCH_MODEL_ID else _cached_prompt_price_range(endpoints),
+                "summary_batch_price": (
+                    _summary_batch_price(endpoints[0])
+                    if provider_slug == "byteplus" and len(endpoints) == 1 and model.supports_chat and not media
+                    else None
+                ),
                 # Token-priced chat rows only: the provider hero's "from" price.
                 "min_prompt_microdollars": (
                     None

@@ -80,6 +80,7 @@
   </section>
   {% endif %}
   {% if rows %}
+  <p>Testing your own hardware? <a href="/notes/local-llm-gpu-offload">Measure GPU offloading in llama.cpp</a>. For hosted APIs, <a href="/openrouter-alternative">compare gateway fees and fallback rules</a> before choosing a route.</p>
   <h2 id="method">How speed is measured</h2>
   <p>We time {% if generation %}streamed reasoning and answer text{% else %}visible answer text{% endif %} from the first chunk through the last. We exclude the first chunk from the token count and use o200k_base for every provider. A sample needs a verified route receipt, at least {{ "{:,}".format(min_tokens) }} tokens and at least {{ "%g"|format(min_seconds) }} second of streaming. A rank requires two samples.</p>
   <p>Each request asked for 100 short handbook entries in a different order, with about 4,000 input tokens, a 15,000-token output limit and a 210-second timeout. We pinned each request to one provider on Credits with no fallback or retries.</p>

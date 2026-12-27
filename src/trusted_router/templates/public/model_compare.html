@@ -15,6 +15,9 @@
     <h1>{{ heading }}</h1>
   </div>
   <p class="compare-lead">{% if board.verdict %}<strong>Practical read:</strong> {# Phones show the short form (compare.css); both come from the same live data. #}<span class="compare-verdict-full">{{ board.verdict }}</span><span class="compare-verdict-short">{{ board.verdict_short }}</span>{% else %}{{ hero_pitch }}{% endif %}</p>
+  {% if left.id == "inclusionai/ling-3.2-flash" and right.id in ("moonshotai/kimi-k3", "moonshotai/kimi-k3.1-pro") %}
+  <p>Looking for Kimi 3.2 Flash? The Flash model in this table is inclusionAI’s Ling. For Moonshot’s model, open <a href="/models/moonshotai/kimi-k3-2-flash">Kimi K3.2 Flash pricing and API details</a>.</p>
+  {% endif %}
   {% if left.id == 'qwen/qwen3.6-35b-a3b' and right.id == 'qwen/qwen4-max' %}
   <p>Looking for Qwen4 35B A3B? See <a href="/models/qwen/qwen4-35b-a3b">Qwen4 35B A3B pricing, providers and API details</a>.</p>
   {% endif %}
@@ -92,6 +95,16 @@
       </tbody>
     </table>
   </div>
+  {% if left.id == "deepseek/deepseek-v4.1-flash-1214" and right.id == "z-ai/glm-5.4" %}
+  <h2>GLM 5.4 vs DeepSeek V4.1 Flash 1214 for support and coding</h2>
+  {% if board.rows | selectattr("key", "equalto", "summaries") | list %}
+  <p class="compare-note">The 1,000 summaries estimate uses 2,000 uncached input tokens and 500 output tokens per ticket at the routes shown above, before fees. Double the input rate and add half the output rate to reproduce it.</p>
+  {% endif %}
+  <p class="compare-note">For live support, check the wait for the first token and whether the summary preserves names, dates and next steps. For coding, give both models the same failing test. Include retries in the cost per working patch and time the complete response.</p>
+  {% endif %}
+  {% if left.supports_chat and right.supports_chat %}
+  <p class="compare-note">Compare <a href="/ultra-low-latency-llm-api">time to first token</a> for chat, <a href="/leaderboard/ultrafast">Ultrafast long-output rankings</a> for sustained generation and <a href="/leaderboard">provider uptime</a> for reliability. Check sample counts for the routes you plan to use.</p>
+  {% endif %}
   <p class="compare-note">Price adds one million input and one million output tokens on the cheapest route. Prices and speed change: see the <a href="/benchmarks/reports">monthly reports</a> and run a small <a href="/docs/evals">eval</a> before you choose a default.</p>
 </section>
 

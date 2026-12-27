@@ -2201,7 +2201,14 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return public_blog_index_html(settings)
 
     @public_html_route("/blog/{slug}")
-    def blog_post(slug: str) -> Any:
+    def blog_post(slug: str, request: Request) -> Any:
+        # Only former blog URLs with a published, same-topic Notes successor.
+        if slug in {
+            "local-llm-embeddings", "local-llm-model-license", "local-llm-offline",
+            "local-llm-ollama-or-llama-cpp", "local-llm-quantization", "local-llm-tool-use",
+        }:
+            suffix = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse(f"/notes/{slug}{suffix}", status_code=301)
         if slug == "trustedrouter-mcp-llm-advisor-ai-iq":
             return RedirectResponse(url="/blog/trustedrouter-mcp-llm-advisor", status_code=301)
         if slug == "models-we-have-not-verified":
@@ -2809,7 +2816,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return HTMLResponse(body)
 
     @public_html_route("/providers/{provider_slug}")
-    def provider_detail(provider_slug: str) -> Response:
+    def provider_detail(provider_slug: str, request: Request) -> Response:
+        if provider_slug == "vercel-ai-gateway" and provider_slug not in PROVIDERS:
+            query = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse("/compare/vercel-ai-gateway" + query, status_code=301)
         requested = provider_slug.strip()
         canonical = _canonical_public_provider_slug(requested)
         if redirect := provider_redirect(requested, canonical):
@@ -2842,6 +2852,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
 
     @public_html_route("/compare/models/{left_author}/{left_slug}/vs/{right_author}/{right_slug}")
     def model_compare(
+        request: Request,
         left_author: str,
         left_slug: str,
         right_author: str,
@@ -2851,18 +2862,33 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         requested_right_id = f"{right_author.strip()}/{right_slug.strip()}"
         left_id = _canonical_public_model_id(requested_left_id)
         right_id = _canonical_public_model_id(requested_right_id)
+        query = f"?{request.url.query}" if request.url.query else ""
+        if left_id == right_id and requested_left_id != requested_right_id:
+            single = MODELS.get(left_id)
+            if single is not None and is_publicly_listed(single):
+                return RedirectResponse(f"/models/{single.id}{query}", status_code=301)
+        # Match the temporary handoff on the preview's detail page. Never
+        # substitute a different release or change inference routing.
+        preview_id = "stepfun-ai/step-5-preview"
+        if preview_id in (left_id, right_id) and preview_id not in MODELS:
+            preview = MODELS.get("stepfun/step-5-preview")
+            peer = MODELS.get(right_id if left_id == preview_id else left_id)
+            if preview and peer and is_publicly_listed(preview) and is_publicly_listed(peer):
+                target = canonical_model_comparison_path(preview.id, peer.id)
+                if target:
+                    return RedirectResponse(target + query, status_code=302, headers={"Cache-Control": "no-store"})
         canonical_path = canonical_model_comparison_path(left_id, right_id)
         if canonical_path is not None:
             requested_path = f"/compare/models/{requested_left_id}/vs/{requested_right_id}"
             if requested_path != canonical_path:
-                return RedirectResponse(url=canonical_path, status_code=301)
+                return RedirectResponse(url=canonical_path + query, status_code=301)
         if canonical_path is None:
             ordered = tuple(sorted((left_id, right_id), key=str.casefold))
             archive = public_model_history_html(settings, ordered)
             if archive:
                 path = "/compare/models/" + "/vs/".join(ordered)
                 if path != f"/compare/models/{requested_left_id}/vs/{requested_right_id}":
-                    return RedirectResponse(url=path, status_code=301)
+                    return RedirectResponse(url=path + query, status_code=301)
                 return HTMLResponse(archive)
         body = public_model_compare_html(settings, left_id, right_id)
         if body is None:
@@ -2931,7 +2957,8 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             return RedirectResponse(url=section_redirect, status_code=301)
         if model_history(canonical_model_id):
             if cleaned != canonical_model_id:
-                return RedirectResponse(url=f"/models/{canonical_model_id}", status_code=301)
+                query = f"?{request.url.query}" if request.url.query else ""
+                return RedirectResponse(url=f"/models/{canonical_model_id}{query}", status_code=301)
             archive = public_model_history_html(settings, (canonical_model_id,))
             if archive:
                 return HTMLResponse(archive)
@@ -2940,11 +2967,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 f"/{maybe_section}" if separator and maybe_section in MODEL_SEO_SECTIONS else ""
             )
             return RedirectResponse(
-                url=f"/models/{canonical_model_id}{section_suffix}",
+                url=f"/models/{canonical_model_id}{section_suffix}" + (
+                    f"?{request.url.query}" if request.url.query else ""
+                ),
                 status_code=301,
             )
         if separator and maybe_section in MODEL_SEO_SECTIONS:
             body = public_model_section_html(settings, maybe_base_model_id, maybe_section)
+            if body is None and cleaned == "trustedrouter/polyphemus-1.0/performance":
+                model = MODELS.get(maybe_base_model_id)
+                if model and is_publicly_listed(model):
+                    query = f"?{request.url.query}" if request.url.query else ""
+                    return RedirectResponse(f"/models/{model.id}{query}", status_code=302)
             if body is None:
                 return HTMLResponse(
                     public_model_not_found_html(settings, cleaned),
