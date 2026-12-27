@@ -6,7 +6,6 @@ are parsed from its own text."""
 from __future__ import annotations
 
 import ast
-import importlib.util
 import itertools
 import json
 import os
@@ -37,6 +36,7 @@ from tests.test_fastpath_answering_settles_runbook import (
     comparison_day,
 )
 from tests.test_fastpath_lists import env_vars_of
+from tests.test_settle_drain_deploy import router_revision, worker_plan
 from trusted_router.config import Settings
 from trusted_router.services import edge_policy_publisher
 from trusted_router.services.async_settle import Runtime
@@ -130,14 +130,21 @@ def _start_settings(monkeypatch: pytest.MonkeyPatch, **values: str) -> Settings:
 
 
 def _published(settings: Settings) -> dict[str, Any]:
-    """What the edge is told of step 17 by a router with these settings that can give tickets."""
+    """What the edge is told of step 17, and whose settles of step 11's it answers, by a
+    router with these settings that can give tickets."""
     key = SimpleNamespace(aud="aud", iss="iss", kid="kid", public_key_b64url="key")
     runtime = Runtime(cast(Any, SimpleNamespace(trusted=key)), None, "us-central1", 1, journal_region="us-central1")
     assert edge_policy_publisher.ticket_authority(runtime)
     facts = edge_policy_publisher.settings_facts(
         settings, accepted=frozenset(), durable=True, internal=frozenset(), ticket_authority=True, typed_records=True, runtime=runtime)
     of_the_images = {name: said for name, said in facts["async_settle"].items() if name == "image_input"}
-    return {name: facts[name] for name in ("fastpath_not_streaming_percent", "fastpath_edge_settle_not_streaming") if name in facts} | of_the_images
+    of_step_11 = {name: said for name, said in facts["fastpath_edge_settles"].items() if name.startswith("answer_")}
+    of_step_17 = {name: facts[name] for name in ("fastpath_not_streaming_percent", "fastpath_edge_settle_not_streaming") if name in facts}
+    return of_step_11 | of_step_17 | of_the_images
+
+
+# What the edge is told while step 11's answers are on for all.
+STREAMS = {"answer_percent": 100}
 
 
 def _shown(tmp_path: Path, block: str, env: dict[str, str], **more: Any) -> dict[str, str]:
@@ -165,14 +172,10 @@ def test_the_look_at_the_routers_shows_what_each_has(tmp_path: Path, env: dict[s
 
 def test_the_look_before_the_first_size_is_as_the_text_has_it(tmp_path: Path) -> None:
     """Of the four routers and of the drain, each with its own settings."""
-    drain = {"TR_FASTPATH_SETTLE_MARK_PERCENT": "100", PERCENT: "0"}
-    shown = _shown(tmp_path, _block(LOOK), {**ON, PERCENT: "0", ANSWERS: "false"},
-                   elsewhere={"trusted-router-settle-drain/us-central1": _env_of(**drain)})
-    routers, [of_the_drain] = set(list(shown.values())[:4]), list(shown.values())[4:]
-    [of_a_router] = routers
+    of_a_router, of_the_drain = _lines_of(tmp_path, LIVE)
     # Images that were turned off again are as good.
-    [images_off] = set(_shown(tmp_path, _block(LOOK), {**ON, PERCENT: "0", ANSWERS: "false", IMAGES: "false"}).values())
-    assert images_off == of_a_router.removesuffix("[]]") + "['false']]"
+    images_off, same = _lines_of(tmp_path, {**LIVE, IMAGES: "false"})
+    assert same == of_the_drain and images_off == of_a_router.removesuffix("[]]") + "['false']]"
     # The text has these lines and no other, nor a place of one by itself.
     fourth = _items("**Before the first size**")[3]
     assert _lines_in(fourth) == [of_a_router, images_off, of_the_drain] and not _places_in(fourth)
@@ -193,7 +196,7 @@ def _table(heading: str) -> dict[str, dict[str, str]]:
     part = SECTION.split(heading, 1)[1].split("\n**", 1)[0]
     head, under, *rows = [[cell.strip() for cell in line.strip().strip("|").split("|")]
                           for line in part.splitlines() if line.startswith("|")]
-    assert all(set(cell) == {"-"} for cell in under) and all(len(row) == len(head) for row in rows)
+    assert all(re.fullmatch(":?-+:?", cell) for cell in under) and all(len(row) == len(head) for row in (under, *rows))
     found = {row[0]: dict(zip(head[1:], row[1:], strict=True)) for row in rows}
     assert len(found) == len(rows)
     return found
@@ -228,15 +231,13 @@ def test_the_look_fails_while_two_revisions_serve(tmp_path: Path, at: str) -> No
     assert done.returncode != 0 and not any(line.startswith(f"{at} ") for line in done.stdout.splitlines())
 
 
-def test_the_settle_drain_has_what_the_look_shows_of_it() -> None:
-    """So a line of its own without the percent is of a release from before it,
-    and images stay router-only."""
-    spec = importlib.util.spec_from_file_location("settle_drain_config", ROOT / "scripts/deploy/settle_drain_config.py")
-    assert spec and spec.loader
-    drain = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(drain)
-    of_it = {*drain.PINS, *drain.COPIED, *drain.OPTIONAL_COPIED_BOOLS, *drain.OPTIONAL_COPIED_MARKS}
-    assert [name in of_it for name in NAMED] == [False, True, False, True, False, False]
+def test_the_settle_drain_has_what_the_look_shows_of_it(tmp_path: Path) -> None:
+    """The two marks' percents, each with a value where the router has none: so a
+    line of its own without the percent is of a release from before it. Images
+    and the edge's answers stay the routers'."""
+    assert _lines_of(tmp_path, {})[1] == "[[], ['0'], [], ['0'], [], []]"
+    every = dict.fromkeys(NAMED[1:4], "7") | {"TR_READ_ONLY": "true", ANSWERS: "true", IMAGES: "true"}
+    assert _lines_of(tmp_path, every)[1] == "[[], ['7'], [], ['7'], [], []]"
 
 
 @pytest.mark.parametrize("fails", ["run services describe", "run revisions describe", "--region=southamerica-east1"])
@@ -407,11 +408,11 @@ def test_each_setting_is_told_with_its_file_in_the_order_of_the_design(tmp_path:
     assert re.search(rf'^{PERCENT}="\d+"', lists.read_text(encoding="utf-8"), re.M)
 
     # Before the first size nothing of it is published; then each percent is, and no more.
-    assert _published(_start_settings(monkeypatch)) == {}
+    assert _published(_start_settings(monkeypatch)) == STREAMS
     sizes = re.findall(r"\(`(\d+)`\)", _part("**Then the sizes**").split(f"`{PERCENT}`", 1)[0])
     assert sizes == ["10", "100", "50"]
     for size in sizes:
-        assert _published(_start_settings(monkeypatch, **{PERCENT: size})) == {"fastpath_not_streaming_percent": int(size)}
+        assert _published(_start_settings(monkeypatch, **{PERCENT: size})) == {**STREAMS, "fastpath_not_streaming_percent": int(size)}
 
     # Images, with every workspace marked. The reader of rollout.sh finds the line that the
     # text adds, which goes where the text says; it is there already once this was done.
@@ -426,13 +427,13 @@ def test_each_setting_is_told_with_its_file_in_the_order_of_the_design(tmp_path:
     added = dict(env_vars_of(deployed.replace(beside, f"{beside}\n{line}")))
     assert added == {**dict(env_vars_of(deployed)), IMAGES: "true"}
     marked = {PERCENT: "100", IMAGES: added[IMAGES]}
-    assert _published(_start_settings(monkeypatch, **marked)) == {"fastpath_not_streaming_percent": 100, "image_input": True}
+    assert _published(_start_settings(monkeypatch, **marked)) == {**STREAMS, "fastpath_not_streaming_percent": 100, "image_input": True}
 
     # And the answers, on top of both.
     answers = _part("**Then the answers**")
     assert _told(answers, ANSWERS) == ["true"] and "`scripts/deploy/rollout.sh`" in answers and "`tests/test_fastpath_lists.py`" in answers
     assert _published(_start_settings(monkeypatch, **marked, **{ANSWERS: "true"})) == {
-        "fastpath_not_streaming_percent": 100, "image_input": True, "fastpath_edge_settle_not_streaming": True}
+        **STREAMS, "fastpath_not_streaming_percent": 100, "image_input": True, "fastpath_edge_settle_not_streaming": True}
 
 
 ALL_ON = {PERCENT: "100", IMAGES: "true", ANSWERS: "true"}
@@ -446,8 +447,11 @@ STEP_11_STOPPED = {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: "false"}
 
 
 def _lines_of(tmp_path: Path, settings: dict[str, str]) -> list[str]:
-    """What the look prints of a router and of the settle drain that have these."""
-    drain = _env_of(**{name: settings[name] for name in ("TR_FASTPATH_SETTLE_MARK_PERCENT", PERCENT)})
+    """What the look prints of a router that has these, and of the settle drain
+    that is deployed from it."""
+    router = router_revision()
+    router["spec"]["containers"][0]["env"] += [{"name": name, "value": value} for name, value in settings.items()]
+    drain = _env_of(**worker_plan(router)["env"])
     shown = _shown(tmp_path, _block(LOOK), settings, elsewhere={"trusted-router-settle-drain/us-central1": drain})
     [of_a_router] = set(list(shown.values())[:4])
     return [of_a_router, *list(shown.values())[4:]]
@@ -460,15 +464,22 @@ def _ci_refuses(settings: dict[str, str]) -> list[str]:
                   (ROOT / "fastpath/internal/routingsnapshot/edgepolicy.go").read_text(encoding="utf-8"))
 
 
-def test_the_table_of_the_stops_is_what_each_sets() -> None:
+def test_the_table_of_the_stops_is_what_each_sets(tmp_path: Path) -> None:
     table = _table("**To stop**")
     shown = {IMAGES: "`['false']` or `[]`", ANSWERS: "`['false']`", PERCENT: "`['0']`"}
     assert {stop: {name: row[f"`{name}`"] for name in ALL_ON} for stop, row in table.items()} == {
         stop: {name: shown[name] if name in values else "as it was" for name in ALL_ON} for stop, values in STOPS.items()}
-    # The one place that has whole lines, or a place of one, is the table.
+    assert {stop: row["For a fault in"] for stop, row in table.items()} == {
+        "images": "the tickets of requests with an image",
+        "answers": "the edge's answers to requests that do not stream",
+        "full": "the marks, or what reads them",
+    }
+    # The text around it has no whole line, and as a place the one that step 11's stop leaves.
     prose = SECTION.split("**To stop**", 1)[1].split("**The releases do not go back.**", 1)[0]
     prose = "\n".join(line for line in prose.splitlines() if not line.startswith("|"))
-    assert not _lines_in(prose) and set(_places_in(prose)) <= {"['0']", "[]"}
+    third = ast.literal_eval(_lines_of(tmp_path, {**LIVE, **ALL_ON, **STEP_11_STOPPED})[0])[2]
+    [said] = re.findall(r"\bthird\b[^.:;,]*?`(\[[^`]*\])`", " ".join(prose.split()))
+    assert said == str(third) and not _lines_in(prose) and set(_places_in(prose)) <= {said, "[]"}
 
 
 @pytest.mark.parametrize("before", [
@@ -491,6 +502,8 @@ def test_a_stop_ends_as_its_table_has_it_whatever_was_stopped_before(
     published = _published(_start_settings(monkeypatch, **now))
     assert not _ci_refuses(was) and not _ci_refuses(now)
     assert published == {member: value for member, value, on in (
+        # Step 11's own, which a stop here leaves as it is.
+        ("answer_percent", 100, was["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "100"),
         ("fastpath_not_streaming_percent", 100, now[PERCENT] == "100"),
         ("image_input", True, now.get(IMAGES) == "true"),
         ("fastpath_edge_settle_not_streaming", True, now[ANSWERS] == "true"),
@@ -525,18 +538,19 @@ def test_the_older_steps_stops_name_what_a_router_would_not_start_with(monkeypat
     with pytest.raises(ValueError, match="fastpath_edge_settle_percent of 100"):
         _start_settings(monkeypatch, **{PERCENT: "100", ANSWERS: "true", "TR_FASTPATH_EDGE_SETTLE_PERCENT": "0"})
     marks = " ".join(RUNBOOK.split("\n### Stopping, and going back\n", 1)[1].split("\n1. ", 1)[0].split())
-    settles = " ".join(RUNBOOK.split("\n## Answering settles\n", 1)[1].split("\n## ", 1)[0].split("**To stop**", 1)[1].split())
+    settles = RUNBOOK.split("\n## Answering settles\n", 1)[1].split("\n## ", 1)[0].split("**To stop**", 1)[1]
     # With all three on, each says what goes off with it, a router starts with that,
-    # and the edge is told of nothing that needs what was stopped.
+    # and the edge is told of nothing that needs what was stopped. The settles of
+    # streams that are marked by then it goes on answering.
     stopped = {name: _told(marks, name) for name in ALL_ON}
     assert stopped == {PERCENT: ["0"], IMAGES: ["false"], ANSWERS: ["false"]}
     assert _published(_start_settings(monkeypatch, **{
-        **ALL_ON, "TR_FASTPATH_SETTLE_MARK_PERCENT": "0", **{name: said for name, [said] in stopped.items()}})) == {}
-    assert _told(settles, "TR_FASTPATH_EDGE_SETTLE_PERCENT") == ["0"]
-    # Where it is on, it goes off.
-    on, answers = re.findall(r"`(true|false)`", settles.split(f"`{ANSWERS}`", 1)[1])[:2]
-    assert (on, answers) == ("true", "false")
-    assert {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: answers} == STEP_11_STOPPED
+        **ALL_ON, "TR_FASTPATH_SETTLE_MARK_PERCENT": "0", **{name: said for name, [said] in stopped.items()}})) == STREAMS
+    # Step 11's is one change of both, as rollout.sh has them, whatever this step has on.
+    [both] = re.findall(r"^```text\n(.*?)^```$", settles, flags=re.M | re.S)
+    assert dict(env_vars_of(f"ENV_VARS=(\n{both})\n")) == STEP_11_STOPPED
+    deployed = dict(env_vars_of((ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8")))
+    assert STEP_11_STOPPED.keys() <= deployed.keys()
     assert _published(_start_settings(monkeypatch, **{**ALL_ON, **STEP_11_STOPPED})) == {
         "fastpath_not_streaming_percent": 100, "image_input": True}
 
@@ -598,22 +612,26 @@ def test_the_older_ways_back_point_to_this_steps_release_floors() -> None:
     assert route.index("The releases do not go back") < route.index('("Pinning a release")')
 
 
+RUN = "Before an older release is deployed or pinned, this exits 0 with that release in place of `HEAD`"
+
+
 def test_the_table_of_the_floors_is_what_each_asks() -> None:
-    """Cell by cell, for each is a rule: of what, from when, to when, and by
-    which command, which the tests here run. The words around it are free."""
+    """Cell by cell, for each is a rule: of what, from when, to when, and which
+    command is run, of what and before what. The tests here run the commands so.
+    The words around the table are free."""
     assert _table("**The releases do not go back.**") == {
         "1. The rows": {
             "Of": "every router, every node and the settle drain",
             "From": f"the first deploy with `{PERCENT}` above `0`",
             "To": "no end",
-            "An older release passes": "the command of 1 below",
+            RUN: "the command of 1 below",
         },
         "2. The policy": {
             "Of": "every node",
             "From": "the first deploy with any one of this step's three settings on",
             "To": "the full stop with its look, and then in the log of every node `outcome=installed` with an `issued_at` "
                   "later than the end of that stop's last deploy",
-            "An older release passes": 'the command of 3 of "Before the first size"',
+            RUN: 'the command of 3 of "Before the first size"',
         },
     }
 

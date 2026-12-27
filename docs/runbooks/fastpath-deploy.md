@@ -3554,12 +3554,18 @@ weight"). Then, with the deploy lock still held by the run that ended:
    was for is over ("Holding regional traffic during an incident" of
    `docs/runbook.md`), and deploy again, this size or the stop.
 
-**To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0`, in
-`scripts/deploy/rollout.sh` and where `tests/test_fastpath_lists.py` has the size,
-both in one change, since CI refuses the one without the other. If
-`TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` is `true` there ("Requests that do not
-stream"), it goes to `false` in the same change: a router does not start with it on
-and the percent below `100`. Deploy every region, until the look at the routers
+**To stop**, one change gives `ENV_VARS` in `scripts/deploy/rollout.sh` these two
+values, and `tests/test_fastpath_lists.py` the same, since CI refuses the one without
+the other:
+
+```text
+  "TR_FASTPATH_EDGE_SETTLE_PERCENT=0"
+  "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=false"
+```
+
+The second has that value already unless step 17's answers are on ("Requests that do
+not stream"). A router does not start with it on and the percent below `100`, so the
+two are never two deploys. Deploy every region, until the look at the routers
 above prints `[[], ['true'], [], ['0']]` of each: a list of workspaces, the third,
 would go on being answered. A deploy
 whose billing gate rolls it back, since the edge itself answers with a 5xx, is no
@@ -5136,10 +5142,12 @@ does not admit requests and does not copy it,
 `[[], ['100'], [], ['100'], [], []]`. Then verify that every
 node has logged `fastpath edge policy: poll status=200 outcome=installed` with an
 `issued_at` later than the end of the last region's deploy, so the edge carries
-`async_settle.image_input` too. From then on the edge answers the settles of marked
-streams with an image, but for their hundredth: they have a ticket now, and step 11's
-answers are on. It compares those of marked requests that do not stream, as any other.
-An unmarked one's is Python's to write, in more commits than before. Watch the alerts of
+`async_settle.image_input` too. From then on a request with an image goes the way of
+one without, as 2 at the top of this section has it. For one that got a ticket, the
+settle of a marked stream is answered by the edge, but for the hundredth, since step
+11's answers are on; that of a marked request that does not stream is compared; and that
+of an unmarked one is Python's to write, in more commits than before. For one that got
+none nothing is new. Watch the alerts of
 "Answering settles" and "While any row is marked" before moving on to the answers.
 
 To turn images back off on their own, make the images stop ("To stop", below). Tickets
@@ -5172,12 +5180,16 @@ table has:
 
 | Stop | For a fault in | `TR_FASTPATH_NOT_STREAMING_PERCENT` | `TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING` | `TR_ASYNC_SETTLE_IMAGE_INPUT` |
 |---|---|---|---|---|
-| images | the images' tickets | as it was | as it was | `['false']` or `[]` |
-| answers | the edge's answers | as it was | `['false']` | as it was |
+| images | the tickets of requests with an image | as it was | as it was | `['false']` or `[]` |
+| answers | the edge's answers to requests that do not stream | as it was | `['false']` | as it was |
 | full | the marks, or what reads them | `['0']` | `['false']` | `['false']` or `[]` |
 
+None of the three stops the edge's answers to streams, with an image or without. A fault
+in those is step 11's, and so is its stop: "To stop" in "Answering settles", whose one
+change turns off the answers here too.
+
 The other places of a line are as they were before the stop too, whatever was stopped
-earlier: the third is still `['0']` after "To stop" in "Answering settles", say. The
+earlier: the third is still `['0']` after step 11's stop, say. The
 settle drain's line has the routers' percent, and is otherwise as it was.
 
 Each setting goes to its value in the file that 1 to 3 at the top of this section name
@@ -5196,19 +5208,17 @@ when the policy that it holds has expired. After the images stop no new request 
 image gets a ticket. After the answers stop and the full one, Python answers every settle
 of a request that does not stream, and after the full one no new one of these is marked
 either. Nothing else moves: a row keeps the mark and the prices that it was admitted
-with, and its auditor writes it. Step 11's answers, those of streams, are on if they
-were on before: "To stop" in "Answering settles" stops them.
+with, and its auditor writes it.
 
 **The releases do not go back.** There are two floors:
 
-| Floor | Of | From | To | An older release passes |
+| Floor | Of | From | To | Before an older release is deployed or pinned, this exits 0 with that release in place of `HEAD` |
 |---|---|---|---|---|
 | 1. The rows | every router, every node and the settle drain | the first deploy with `TR_FASTPATH_NOT_STREAMING_PERCENT` above `0` | no end | the command of 1 below |
 | 2. The policy | every node | the first deploy with any one of this step's three settings on | the full stop with its look, and then in the log of every node `outcome=installed` with an `issued_at` later than the end of that stop's last deploy | the command of 3 of "Before the first size" |
 
-Each command has the older release in place of `HEAD`, and is run before that release is
-deployed, or pinned for a node ("Pinning a release"). One that does not pass is neither
-deployed nor pinned between a floor's From and its To.
+A release for which it does not is neither deployed, nor pinned for a node ("Pinning a
+release"), between a floor's From and its To.
 
 1. The release reads this step's rows, whose prices have the reason
    `leased_not_streaming`. One that does not cannot settle such a row. Most rows go some
