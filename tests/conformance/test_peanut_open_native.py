@@ -25,6 +25,9 @@ def test_peanut_single_hold_native(backend, native_emulator_resources, model, un
         aid = opening["authorization_id"]
         stored = store.get_gateway_authorization(aid)
         assert stored.heartbeat_seq == 1 and stored.started_at is None
+        replay, _ = call("authorize", body)
+        assert replay["data"]["idempotent_replay"] and replay["data"]["authorization_id"] == aid
+        assert "peanut_open_v1" not in replay
         second, _ = call("heartbeat", dict(
             authorization_id=aid, selected_endpoint_id=endpoint,
             started_at_ms=body["peanut_open_ms"], seq=2, stream=True, elapsed_ms=25,
