@@ -274,9 +274,9 @@ Pub/Sub stores only messages published to the settle log topic, checked by settl
 action = "Ack"
 text = '''/\ ~(deadlinePassed /\ IssuedBeforeCutoff(acked + 1))'''
 file = "fastpath/internal/settlelog/settlelog.go"
-old = '''	if !l.clock().Before(deadline) {
-		return nil, ErrDeadline
-	}'''
+old = '''	case !now.Before(deadline):
+		return ErrDeadline
+'''
 new = ''''''
 test = "fastpath/internal/settlelog TestTheDeadlineRunsFromHandOver"
 

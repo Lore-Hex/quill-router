@@ -2258,9 +2258,12 @@ def _authorize_gateway_sync_impl(
             and pricing_snapshot is None
             and standard_endpoint_pricing
             and endpoint_candidates
+            # One with an estimated count of tokens beside others leaves the
+            # list to Python, as the edge does (EstimatedUsageModels in decide.go).
             and all(
                 UsageType.for_endpoint(candidate_endpoint) == UsageType.CREDITS
-                for _candidate_model, candidate_endpoint in endpoint_candidates
+                and candidate_model.id not in ESTIMATED_USAGE_SNAPSHOT_MODELS
+                for candidate_model, candidate_endpoint in endpoint_candidates
             )
             and receipt_fee_basis_points == 0
             and app_markup_basis_points == 0
@@ -7533,7 +7536,8 @@ def _held_settlement_endpoint(
     the endpoint that served it, since the primary route the authorization
     implies may not be the one. A heartbeat must have recorded that endpoint,
     unless it is the only one authorized: the first heartbeat can commit after
-    this read, and the endpoint it records never changes. A settlement also
+    this read, and the endpoint it records never changes. A request that does not
+    stream has no heartbeat to wait for. A settlement also
     needs prices frozen at authorization: the refresh can reprice a held row,
     so its own tariff is not evidence of what was authorized. Priority is priced from
     the catalog even with a snapshot. Without frozen prices the settlement
@@ -7548,7 +7552,11 @@ def _held_settlement_endpoint(
     endpoint, recorded = held[1], authorization.selected_endpoint_id
     if success and (
         body.selected_endpoint_id != endpoint.id
-        or (recorded is None and _authorized_endpoint_ids(authorization) != {endpoint.id})
+        or (
+            recorded is None
+            and authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
+            and _authorized_endpoint_ids(authorization) != {endpoint.id}
+        )
         or recorded not in {None, endpoint.id}
         or billing_pricing_snapshot(authorization) is None
         or openai_priority_applies(

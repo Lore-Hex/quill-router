@@ -591,9 +591,12 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request, pass *passTr
 		// settles only when fastpath_edge_settle_not_streaming is also on
 		// (docs/design/fast-admission-not-streaming.md). Without the flag,
 		// non-streaming settles pass to Python and are compared where marked.
-		if parsed != nil && pol.AnswersSettles(parsed.WorkspaceID) &&
-			(parsed.Streamed || pol.AnswersNotStreamingSettles()) {
-			if !marks.HeldBack(parsed.AuthorizationID, marks.StepAnswers) {
+		// The hundredth is held back by its id alone, before its row is read, so
+		// it has unmarked settles too, which end passed.not_marked.
+		if parsed != nil && pol.AnswersSettles(parsed.WorkspaceID) {
+			held := marks.HeldBack(parsed.AuthorizationID, marks.StepAnswers)
+			req.heldBack = held
+			if !held && (parsed.Streamed || pol.AnswersNotStreamingSettles()) {
 				won, end, marked := s.answer(r.Context(), parsed, pol, snap, admitter)
 				if !parsed.Streamed && marked {
 					req.notStreaming = true
@@ -609,7 +612,6 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request, pass *passTr
 				e.forwardSettle(w, r, body, nil, pass)
 				return true
 			}
-			req.heldBack = true
 		}
 		job := &settleJob{
 			at:         at,
@@ -756,7 +758,7 @@ func (s *settles) answer(ctx context.Context, parsed *asyncsettle.Settle, pol *r
 	snap *routingsnapshot.Snapshot, admitter Admitter) (won []byte, end string, marked bool) {
 	defer func() {
 		if recover() != nil {
-			won, end, marked = nil, "failed.panic", false
+			won, end = nil, "failed.panic" // marked, if its row was read to say so
 		}
 	}()
 	ask, reason, failed, marked := s.prepare(ctx, parsed, pol, snap, admitter)

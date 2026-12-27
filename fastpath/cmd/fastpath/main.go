@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -279,6 +280,9 @@ func logFlags(fs *flag.FlagSet) (*string, func(cfg *service.Config) error) {
 	return project, func(cfg *service.Config) error { return nameLogs(cfg, *project, *topics, *subs) }
 }
 
+// pubsubName is the name of a topic or a subscription, without its project.
+var pubsubName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._~+%-]{2,254}$`)
+
 // nameLogs gives cfg its topics and subscriptions: the region's own, or the
 // two that topics or subs names. A node that is told its region's range has
 // other regions beside it, and opens no log but its own region's: another's
@@ -294,6 +298,11 @@ func nameLogs(cfg *service.Config, project, topics, subs string) error {
 	}
 	if len(topicNames) != 2 || len(subNames) != 2 {
 		return errors.New("-topics and -subscriptions name two each")
+	}
+	for _, name := range slices.Concat(topicNames, subNames) {
+		if !pubsubName.MatchString(name) {
+			return fmt.Errorf("-topics and -subscriptions: %q is no name that Pub/Sub takes", name)
+		}
 	}
 	if cfg.RegionRange != (netip.Prefix{}) && !(slices.Equal(topicNames, ownTopics) && slices.Equal(subNames, ownSubs)) {
 		return fmt.Errorf("with -region-range the topics and subscriptions are region %s's own: %s and %s",

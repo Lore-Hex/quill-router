@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -448,9 +449,9 @@ func TestAStalledSwitchReadEndsWithinItsDeadline(t *testing.T) {
 	})
 }
 
-// asksPubSub is a client whose Pub/Sub answers what a subscription reads as
-// answer says, and nothing else: no connection is made.
-func asksPubSub(t *testing.T, answer func(ctx context.Context, subscription string) (string, error)) *pubsub.Client {
+// asksPubSub is a client whose Pub/Sub answers what a subscription is as answer
+// says, and nothing else: no connection is made.
+func asksPubSub(t *testing.T, answer func(ctx context.Context, subscription string) (*pubsubpb.Subscription, error)) *pubsub.Client {
 	t.Helper()
 	conn, err := grpc.NewClient("passthrough:none", grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, _ *grpc.ClientConn,
@@ -459,9 +460,9 @@ func asksPubSub(t *testing.T, answer func(ctx context.Context, subscription stri
 			if !ok {
 				return status.Error(codes.Unimplemented, method)
 			}
-			topic, err := answer(ctx, ask.GetSubscription())
+			sub, err := answer(ctx, ask.GetSubscription())
 			if err == nil {
-				proto.Merge(reply.(proto.Message), &pubsubpb.Subscription{Name: ask.GetSubscription(), Topic: topic})
+				proto.Merge(reply.(proto.Message), sub)
 			}
 			return err
 		}))
@@ -490,63 +491,108 @@ func rangedConfig(t *testing.T, r *stallingRing) Config {
 
 // TestANodeWithARangeReadsWhatItPublishes: a node with a range takes its ring
 // row only when Pub/Sub says that each of its subscriptions reads the topic it
-// publishes to. One without a range, or that reads neither, does not ask.
+// publishes to, both by their whole names, and the settle log's in order. One
+// without a range, or that reads neither, does not ask.
 func TestANodeWithARangeReadsWhatItPublishes(t *testing.T) {
 	const topics, subs = "projects/spike/topics/", "projects/spike/subscriptions/"
+	type sub struct {
+		topic   string
+		ordered bool
+		err     error
+	}
 	past := errors.New("past the subscriptions")
+	log, records := sub{topic: topics + "settle-log", ordered: true}, sub{topic: topics + "records"}
+	first, both := []string{subs + "auditor"}, []string{subs + "auditor", subs + "stager"}
 	for _, tc := range []struct {
 		name            string
-		auditor, stager string // what the settle log's and the records' read
-		refuse          error
-		ranged, reads   bool
+		auditor, stager sub    // what the settle log's and the records' are
 		want            string // what the start fails with; empty is past's
 		asked           []string
 	}{
-		{"its own", "settle-log", "records", nil, true, true, "", []string{"auditor", "stager"}},
-		{"another settle log", "settle-log-us-east4", "records", nil, true, true,
-			subs + "auditor reads " + topics + "settle-log-us-east4, not " + topics + "settle-log", []string{"auditor"}},
-		{"another record topic", "settle-log", "records-us-east4", nil, true, true,
-			subs + "stager reads " + topics + "records-us-east4, not " + topics + "records", []string{"auditor", "stager"}},
-		{"each other's", "records", "settle-log", nil, true, true,
-			subs + "auditor reads " + topics + "records, not " + topics + "settle-log", []string{"auditor"}},
-		{"no leave to ask", "settle-log", "records", status.Error(codes.PermissionDenied, "refused"), true, true,
-			"what " + subs + "auditor reads: ", []string{"auditor"}},
-		{"no range", "settle-log-us-east4", "records-us-east4", nil, false, true, "", nil},
-		{"no auditor", "settle-log-us-east4", "records-us-east4", nil, true, false, "", nil},
+		{"its own", log, records, "", both},
+		{"records in order", log, sub{topic: topics + "records", ordered: true}, "", both},
+		{"another settle log", sub{topic: topics + "settle-log-us-east4", ordered: true}, records,
+			subs + "auditor reads " + topics + "settle-log-us-east4, not " + topics + "settle-log", first},
+		{"another record topic", log, sub{topic: topics + "records-us-east4"},
+			subs + "stager reads " + topics + "records-us-east4, not " + topics + "records", both},
+		{"each other's", sub{topic: topics + "records", ordered: true}, sub{topic: topics + "settle-log"},
+			subs + "auditor reads " + topics + "records, not " + topics + "settle-log", first},
+		{"another project's settle log", sub{topic: "projects/other/topics/settle-log", ordered: true}, records,
+			subs + "auditor reads projects/other/topics/settle-log, not " + topics + "settle-log", first},
+		{"another project's record topic", log, sub{topic: "projects/other/topics/records"},
+			subs + "stager reads projects/other/topics/records, not " + topics + "records", both},
+		{"a topic that is no more", log, sub{topic: "_deleted-topic_"},
+			subs + "stager reads _deleted-topic_, not " + topics + "records", both},
+		{"no order", sub{topic: topics + "settle-log"}, records, subs + "auditor reads " + topics + "settle-log in no order", first},
+		{"no such subscription", sub{err: status.Error(codes.NotFound, "none")}, records, "what " + subs + "auditor reads: ", first},
+		{"no such second one", log, sub{err: status.Error(codes.NotFound, "none")}, "what " + subs + "stager reads: ", both},
+		{"no leave to ask", sub{err: status.Error(codes.PermissionDenied, "refused")}, records, "what " + subs + "auditor reads: ", first},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var asked []string
-			client := asksPubSub(t, func(_ context.Context, subscription string) (string, error) {
-				name := strings.TrimPrefix(subscription, subs)
-				asked = append(asked, name)
-				return topics + map[string]string{"auditor": tc.auditor, "stager": tc.stager}[name], tc.refuse
+		for _, node := range []struct {
+			name                       string
+			ranged, admission, auditor bool
+			end                        string // of its region's names
+		}{
+			{"an auditor", true, false, true, ""},
+			{"both roles", true, true, true, ""}, // as each node runs
+			{"both roles of the second region", true, true, true, "-us-east4"},
+			{"no range", false, true, true, ""},
+			{"no auditor", true, true, false, ""},
+		} {
+			t.Run(tc.name+"/"+node.name, func(t *testing.T) {
+				named := func(name string) string { // as the second region has it
+					for _, own := range []string{"settle-log", "records", "auditor", "stager"} {
+						name = strings.ReplaceAll(name, own+"-us-east4", own+"-us-east4-too")
+						name = regexp.MustCompile(own+`\b([^-]|$)`).ReplaceAllString(name, own+node.end+"$1")
+					}
+					return name
+				}
+				var asked []string
+				client := asksPubSub(t, func(_ context.Context, subscription string) (*pubsubpb.Subscription, error) {
+					asked = append(asked, subscription)
+					is, ok := map[string]sub{named(subs + "auditor"): tc.auditor, named(subs + "stager"): tc.stager}[subscription]
+					if !ok {
+						t.Errorf("Pub/Sub was asked about %q", subscription)
+					}
+					return &pubsubpb.Subscription{Name: subscription, Topic: named(is.topic), EnableMessageOrdering: is.ordered}, is.err
+				})
+				cfg := rangedConfig(t, &stallingRing{failJoin: past})
+				cfg.startDeadline = hang
+				cfg.SettleTopic, cfg.RecordTopic = named(cfg.SettleTopic), named(cfg.RecordTopic)
+				cfg.SettleSubscription, cfg.RecordSubscription = named(cfg.SettleSubscription), named(cfg.RecordSubscription)
+				if !node.ranged {
+					cfg.RegionRange = netip.Prefix{}
+				}
+				if node.admission {
+					ln := bufconn.Listen(1 << 10)
+					t.Cleanup(func() { _ = ln.Close() })
+					cfg.Admission, cfg.Auditor, cfg.Listener = true, node.auditor, ln
+				}
+				want, wantAsked := named(tc.want), []string{}
+				if asks := node.ranged && node.auditor; asks {
+					for _, name := range tc.asked {
+						wantAsked = append(wantAsked, named(name))
+					}
+				} else {
+					want = ""
+				}
+				if want != "" {
+					// An edge that cannot start: the node is refused before it
+					// tries.
+					cfg.Edge.Address, cfg.Edge.Upstream = "127.0.0.1:0", "ftp://none"
+				}
+				err := lifecycle(t.Context(), func(p *parts) { p.start(p.caller, cfg, Clients{PubSub: client}, nil, nil, nil) })
+				switch {
+				case want == "" && !errors.Is(err, past):
+					t.Errorf("the start failed with %v, want it at its ring row", err)
+				case want != "" && (err == nil || errors.Is(err, past) || !strings.Contains(err.Error(), want)):
+					t.Errorf("the start failed with %v, want %q", err, want)
+				}
+				if !slices.Equal(asked, wantAsked) {
+					t.Errorf("Pub/Sub was asked about %q, want %q", asked, wantAsked)
+				}
 			})
-			cfg := rangedConfig(t, &stallingRing{failJoin: past})
-			cfg.startDeadline = hang
-			if !tc.ranged {
-				cfg.RegionRange = netip.Prefix{}
-			}
-			if tc.want != "" {
-				// An edge that cannot start: the node is refused before it
-				// tries.
-				cfg.Edge.Address, cfg.Edge.Upstream = "127.0.0.1:0", "ftp://none"
-			}
-			if !tc.reads {
-				ln := bufconn.Listen(1 << 10)
-				t.Cleanup(func() { _ = ln.Close() })
-				cfg.Admission, cfg.Auditor, cfg.Listener = true, false, ln
-			}
-			err := lifecycle(t.Context(), func(p *parts) { p.start(p.caller, cfg, Clients{PubSub: client}, nil, nil, nil) })
-			switch {
-			case tc.want == "" && !errors.Is(err, past):
-				t.Errorf("the start failed with %v, want it at its ring row", err)
-			case tc.want != "" && (err == nil || errors.Is(err, past) || !strings.Contains(err.Error(), tc.want)):
-				t.Errorf("the start failed with %v, want %q", err, tc.want)
-			}
-			if !slices.Equal(asked, tc.asked) {
-				t.Errorf("Pub/Sub was asked about %q, want %q", asked, tc.asked)
-			}
-		})
+		}
 	}
 }
 
@@ -558,10 +604,10 @@ func TestAStartStoppedAsItAsksPubSubEndsCleanly(t *testing.T) {
 		if before {
 			cancel()
 		}
-		client := asksPubSub(t, func(call context.Context, _ string) (string, error) {
+		client := asksPubSub(t, func(call context.Context, _ string) (*pubsubpb.Subscription, error) {
 			cancel()
 			<-call.Done()
-			return "", status.FromContextError(call.Err()).Err()
+			return nil, status.FromContextError(call.Err()).Err()
 		})
 		cfg := rangedConfig(t, &stallingRing{failJoin: errors.New("past the subscriptions")})
 		cfg.startDeadline = hang
@@ -573,24 +619,28 @@ func TestAStartStoppedAsItAsksPubSubEndsCleanly(t *testing.T) {
 	}
 }
 
-// TestAnAskOfPubSubIsBounded: Pub/Sub's answer is waited for until
-// StartDeadline, and a call that is deaf to it fails the process at
-// StartStall, which exits within FailStop.
+// TestAnAskOfPubSubIsBounded: Pub/Sub's two answers are waited for until one
+// StartDeadline, of which the first has here taken most, and a call that is
+// deaf to it fails the process at StartStall, which exits within FailStop.
 func TestAnAskOfPubSubIsBounded(t *testing.T) {
 	for _, deaf := range []bool{false, true} {
 		t.Run(fmt.Sprintf("deaf %v", deaf), func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
 				release := make(chan struct{})
 				openRelease := sync.OnceFunc(func() { close(release) })
-				client := asksPubSub(t, func(ctx context.Context, _ string) (string, error) {
+				cfg := rangedConfig(t, &stallingRing{failJoin: errors.New("past the subscriptions")})
+				client := asksPubSub(t, func(ctx context.Context, subscription string) (*pubsubpb.Subscription, error) {
+					if subscription == cfg.SettleSubscription {
+						time.Sleep(cfg.startDeadline * 3 / 4)
+						return &pubsubpb.Subscription{Topic: cfg.SettleTopic, EnableMessageOrdering: true}, nil
+					}
 					if deaf {
 						<-release
-						return "", status.Error(codes.Canceled, "released")
+						return nil, status.Error(codes.Canceled, "released")
 					}
 					<-ctx.Done()
-					return "", status.FromContextError(ctx.Err()).Err()
+					return nil, status.FromContextError(ctx.Err()).Err()
 				})
-				cfg := rangedConfig(t, &stallingRing{failJoin: errors.New("past the subscriptions")})
 				exited := make(chan int, 2)
 				cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond, 300*time.Millisecond
 				done := make(chan error, 1)

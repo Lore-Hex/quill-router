@@ -324,6 +324,9 @@ func (s *settles) compare(job *settleJob) {
 		ask, reason, failed, marked = s.prepare(context.Background(), parsed, job.pol, snap, job.admitter)
 		if !parsed.Streamed && marked {
 			job.req.notStreaming = true
+			if !job.pol.AnswersNotStreamingSettles() {
+				job.req.heldBack = false // the edge answers none of these, so it holds none back
+			}
 		}
 	}
 

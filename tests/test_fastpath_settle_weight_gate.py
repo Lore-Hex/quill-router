@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from scripts.fastpath import settle_weight_gate as gate
+from tests.test_logging_sampling import matches
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNBOOK = ROOT / "docs" / "runbooks" / "fastpath-deploy.md"
@@ -3836,13 +3837,6 @@ RUNBOOK_GCLOUD = (
     "start = re.search(r'timestamp>=?\"([^\"]+)\"', query).group(1)\n"
     "end = re.search(r'timestamp<=?\"([^\"]+)\"', query).group(1)\n"
     "if 'fastpath_journal' in query:\n"
-    # As gcloud gets it, after bash: a clause of its own, joined with AND to every other.
-    "    assert query.count('resource.labels.zone:\"us-central1-\"\\n') == 1, query\n"
-    "    outside = re.sub(r'\"[^\"]*\"', '', query)\n"
-    "    while re.search(r'[(][^()]*[)]', outside):\n"
-    "        outside = re.sub(r'[(][^()]*[)]', '', outside)\n"
-    "    assert outside.count(' AND resource.labels.zone:\\n') == 1, query\n"
-    "    assert re.search(r'\\bOR\\b', outside) is None, query\n"
     "    if 'fastpath edge settle pass total: ' in query:\n"
     "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
     "        assert 'fastpath edge settles total: metric=edge_settles ' in query, query\n"
@@ -3937,7 +3931,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
         'OR jsonPayload.MESSAGE=~\\"^fastpath[.]settle_differs \\"'
         ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
-    ) in journal_block
+    ) in " ".join(journal_block.split())
     assert 'jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"' in restart_block
     assert "--project=quill-cloud-proxy" in restart_block
     assert "--limit=100000" in restart_block
@@ -9692,7 +9686,7 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
         'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
         'OR jsonPayload.MESSAGE=~\\"^fastpath[.]settle_differs \\"'
         ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
-    ) in journal_block
+    ) in " ".join(journal_block.split())
 
     work = tmp_path / "rb_close_differs"
     work.mkdir()
@@ -17009,22 +17003,48 @@ def test_the_heartbeat_routes_steps_are_the_settle_routes_with_its_own_names(tmp
         assert left_out in settles and left_out not in steps
 
 
+def _journal_filter_takes(query: str, zone: str) -> list[str]:
+    """Which of a node's lines a read of the journal takes, had they come from one in `zone`."""
+    at = re.findall(r'timestamp>="([^"]+)"', query)[0]
+    lines = [{"labels": {"unit": "fastpath.service"}, "jsonPayload": {"MESSAGE": message}} for message in (
+        "fastpath edge settle pass total: metric=x", "fastpath edge heartbeat pass total: metric=x",
+        "fastpath edge settles total: metric=edge_settles x", "fastpath edge heartbeats total: metric=edge_heartbeats x",
+        "fastpath.settle_differs x", "fastpath.heartbeat_differs x", "fastpath.settle_apart x",
+        "fastpath edge snapshot: expired x",
+    )] + [{"jsonPayload": {"UNIT": "fastpath.service", "MESSAGE": "Started fastpath.service"}}]
+    query = query.replace('labels."unit"', "labels.unit")
+    return [line["jsonPayload"]["MESSAGE"] for line in lines if matches(query, {
+        **line, "timestamp": at, "logName": "projects/quill-cloud-proxy/logs/fastpath_journal",
+        "resource": {"labels": {"zone": zone}},
+    })]
+
+
 def test_every_read_of_a_routes_steps_takes_its_own_regions_nodes_alone(tmp_path: Path) -> None:
     """A node of another region, which the balancer does not send to, has to be
     out of every read of the journal that the gate or the counted day is made
-    from: the counted day has no list of nodes that would refuse its lines.
-    What gcloud is told by the gate's reads, RUNBOOK_GCLOUD checks."""
+    from: the counted day has no list of nodes that would refuse its lines. Each
+    read is taken as gcloud gets it from bash, and asked of a line of each node."""
     doc = RUNBOOK.read_text(encoding="utf-8")
     settles = doc[doc.index("### 5. Steps of the weight\n") : doc.index("\n## Raising the heartbeat route weight\n")]
     nodes = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
     (region,) = re.findall(r'^  fastpath_region\s*= "([a-z0-9-]+)"$', nodes, flags=re.M)
     for steps in (settles, _heartbeat_steps(tmp_path)):
-        blocks = re.findall(r"```bash\n(.*?)```", steps, flags=re.S)
-        reads = [read for block in blocks for read in block.split("gcloud logging read ")[1:]]
-        journals = [read for read in reads if "fastpath_journal" in read]
-        assert journals
+        asked = tmp_path / "asked"
+        asked.unlink(missing_ok=True)
+        gcloud = f"gcloud() {{ printf '%s\\0' \"$3\" >>'{asked}'; }}\n"
+        for block in re.findall(r"```bash\n(.*?)```", steps, flags=re.S):
+            if "fastpath_journal" in block:
+                ran = subprocess.run(  # noqa: S603
+                    ["bash", "-c", gcloud + textwrap.dedent(block)], cwd=tmp_path, capture_output=True, text=True,  # noqa: S607
+                    env={"HOME": str(tmp_path / "of-the-reads"), "PATH": os.environ["PATH"]})
+                assert ran.returncode == 0, ran.stderr
+        journals = asked.read_text(encoding="utf-8").split("\0")[:-1]
+        assert len(journals) == 5
         for read in journals:
-            assert re.search(rf'AND resource\.labels\.zone:\\?"{region}-\\?"', read), read
+            said = [_journal_filter_takes(read, zone) for zone in (f"{region}-a", f"{region}-b", f"{region}-f")]
+            assert said[0] and said[0] == said[1] == said[2], read
+            for zone in ("us-east4-a", "europe-west4-b", "southamerica-east1-c"):
+                assert not _journal_filter_takes(read, zone), read
 
 
 

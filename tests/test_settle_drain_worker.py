@@ -483,7 +483,7 @@ def test_the_worker_writes_its_held_back_totals_from_its_start():
     start, = [n for n in ast.walk(source) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_start_settle_drain"]
     said = [ast.unparse(statement) for statement in start.body]
     at = said.index("shape_counts.start()")
-    assert said[at - 1] == "shape_counts.HELD_BACK.on = settings.fastpath_marked_settles"
+    assert said[at - 1] == "shape_counts.start_held_back(settings)"
     # After the idle worker has returned: one that drains nothing counts nothing.
     assert any("settle_outbox_fast_drain_enabled" in statement for statement in said[:at - 1])
 
@@ -908,7 +908,7 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
         "    async def _start_shape_counts() -> None:\n"
         "        from trusted_router.services import shape_counts\n"
         "        shape_counts.HEARTBEAT_RULES.on = settings.fastpath_heartbeat_rules\n"
-        "        shape_counts.HELD_BACK.on = settings.fastpath_marked_settles\n"
+        "        shape_counts.start_held_back(settings)\n"
         "        shape_counts.start()\n").body[0])
     node.body.remove(shape_counts_start)
     # And New York Token Exchange's 404 relay, on the public surfaces only.

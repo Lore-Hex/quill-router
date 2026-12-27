@@ -22,6 +22,7 @@ import (
 type lostTopic struct {
 	err  error
 	call func(ctx context.Context) error // if set, a call's error
+	mute bool                            // it answers with no message's ID
 }
 
 func (l *lostTopic) publish(ctx context.Context, req *pubsubpb.PublishRequest) (*pubsubpb.PublishResponse, error) {
@@ -31,6 +32,9 @@ func (l *lostTopic) publish(ctx context.Context, req *pubsubpb.PublishRequest) (
 	}
 	if err != nil {
 		return nil, err
+	}
+	if l.mute {
+		return &pubsubpb.PublishResponse{}, nil
 	}
 	return &pubsubpb.PublishResponse{MessageIds: make([]string, len(req.Messages))}, nil
 }
@@ -42,6 +46,7 @@ type watched struct {
 	topic *lostTopic
 	turns atomic.Int64
 	say   func(key string)
+	send  func(key string, data []byte) error
 	publisher
 }
 
@@ -68,16 +73,17 @@ func bothTopics(t *testing.T, watch bool) []*watched {
 	}
 	t.Cleanup(records.Stop)
 	both := []*watched{
-		{name: "the settle log", topic: down, publisher: log, say: func(key string) {
+		{name: "the settle log", topic: down, publisher: log, send: func(key string, data []byte) error {
 			log.Resume(key)
-			_ = wait(t, log.Publish(key, []byte("x"), nil))
+			return wait(t, log.Publish(key, data, nil))
 		}},
-		{name: "the record topic", topic: up, publisher: records, say: func(key string) {
-			_ = wait(t, records.Publish(key, FullRecord, []byte("x")))
+		{name: "the record topic", topic: up, publisher: records, send: func(key string, data []byte) error {
+			return wait(t, records.Publish(key, FullRecord, data))
 		}},
 	}
-	if watch {
-		for _, w := range both {
+	for _, w := range both {
+		w.say = func(key string) { _ = w.send(key, []byte("x")) }
+		if watch {
 			w.Watch(func() { w.turns.Add(1) })
 		}
 	}
@@ -85,10 +91,10 @@ func bothTopics(t *testing.T, watch bool) []*watched {
 }
 
 // TestATopicIsLostOnceTwoKeysFail: with no call answered between them. One
-// key's failures say nothing, nor does a record that is refused for itself,
-// and any answer brings the topic back. Who watches hears of each turn.
+// key's failures say nothing, and any answer brings the topic back. Who watches
+// hears of each turn.
 func TestATopicIsLostOnceTwoKeysFail(t *testing.T) {
-	down, refused := status.Error(codes.Unavailable, "no answer"), status.Error(codes.InvalidArgument, "too large")
+	down, refused := status.Error(codes.Unavailable, "no answer"), status.Error(codes.InvalidArgument, "no such topic's name")
 	type call struct {
 		key  string
 		err  error
@@ -99,7 +105,7 @@ func TestATopicIsLostOnceTwoKeysFail(t *testing.T) {
 		"two keys fail":                 {{"a", down, false}, {"b", down, true}, {"a", down, true}, {"b", nil, false}},
 		"an answer between":             {{"a", down, false}, {"c", nil, false}, {"b", down, false}, {"c", down, true}},
 		"an answer, and one more fails": {{"a", down, false}, {"b", down, true}, {"c", nil, false}, {"b", down, false}},
-		"a record refused for itself":   {{"a", refused, false}, {"b", refused, false}, {"c", down, false}, {"d", refused, false}},
+		"a topic that refuses all":      {{"a", refused, false}, {"b", refused, true}},
 		"a refusal is no answer":        {{"a", down, false}, {"b", down, true}, {"c", refused, true}},
 		"an access that was taken away": {{"a", status.Error(codes.PermissionDenied, "no"), false}, {"b", context.DeadlineExceeded, true}},
 	} {
@@ -237,23 +243,73 @@ func TestATopicThatNoOneWatchesKeepsNothing(t *testing.T) {
 }
 
 // TestARecordNeverSentSaysNothing: one whose deadline passed while it was
-// queued had no call.
+// queued, or that is too large for a request by itself, had no call.
 func TestARecordNeverSentSaysNothing(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		now := time.Now()
-		log, err := openLog(nil, "settle-log", settings, func() time.Time {
+		late := func() time.Time {
 			now = now.Add(settings.Deadline)
 			return now
-		})
+		}
+		log, err := openLog(nil, "settle-log", settings, late)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer log.Stop()
+		records, err := openRecords(nil, "records", settings, late)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer records.Stop()
 		log.Watch(func() { t.Error("the log turned") })
+		records.Watch(func() { t.Error("the record topic turned") })
 		for _, key := range []string{"a", "b"} {
 			if err := wait(t, log.Publish(key, []byte("x"), nil)); !errors.Is(err, ErrDeadline) || log.Lost() != nil {
 				t.Errorf("%s: %v, lost %v; want its deadline passed, and the log not lost", key, err, log.Lost())
 			}
+			if err := wait(t, records.Publish(key, FullRecord, []byte("x"))); !errors.Is(err, ErrDeadline) || records.Lost() != nil {
+				t.Errorf("%s: %v, lost %v; want its deadline passed, and the record topic not lost", key, err, records.Lost())
+			}
+		}
+	})
+	bubble.Test(t, func(t *testing.T) {
+		for _, w := range bothTopics(t, true) {
+			w.topic.call = func(context.Context) error {
+				t.Errorf("%s: a record too large for a request was sent", w.name)
+				return nil
+			}
+			for _, key := range []string{"a", "b"} {
+				if err := w.send(key, make([]byte, maxBatchBytes)); !errors.Is(err, ErrTooLarge) || w.Lost() != nil {
+					t.Errorf("%s: %s: %v, lost %v; want it too large, and the topic not lost", w.name, key, err, w.Lost())
+				}
+			}
+		}
+	})
+}
+
+// TestABatchThatAHedgeSavesIsNoFailure: the first calls of two leases fail, and
+// the calls beside them are answered. A batch is one call of its lease's here.
+func TestABatchThatAHedgeSavesIsNoFailure(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		down, let := errors.New("no answer"), make(chan struct{})
+		c := &calls{answer: func(n int, ctx context.Context) error {
+			if n < 2 {
+				time.Sleep(hedging.Hedge * 2) // past the hedge
+				return down
+			}
+			return until(ctx, let, nil)
+		}}
+		l := openFake(t, c, hedging)
+		l.Watch(func() { t.Error("the log turned") })
+		first, second := l.Publish("la", []byte("la#1"), nil), l.Publish("lb", []byte("lb#1"), nil)
+		time.Sleep(hedging.Hedge * 5 / 2)
+		synctest.Wait()
+		if got := c.ends(); len(got) != 2 || !errors.Is(got[0], down) || !errors.Is(got[1], down) || l.Lost() != nil {
+			t.Fatalf("the calls that ended: %v, lost %v; want the two first ones failed, and the log not lost", got, l.Lost())
+		}
+		close(let)
+		if err := errors.Join(wait(t, first), wait(t, second)); err != nil || l.Lost() != nil {
+			t.Errorf("the hedges' answers: %v, lost %v", err, l.Lost())
 		}
 	})
 }
@@ -270,6 +326,12 @@ func TestAProbeBringsATopicBack(t *testing.T) {
 			if err := w.Probe(context.Background()); !errors.Is(err, down) || w.Lost() == nil {
 				t.Errorf("%s: a lost topic's probe: %v, lost %v; want it lost still", w.name, err, w.Lost())
 			}
+			// An answer that names no message is none, as a record's.
+			w.topic.err, w.topic.mute = nil, true
+			if err := w.Probe(context.Background()); err == nil || w.Lost() == nil {
+				t.Errorf("%s: a probe with no message's ID: %v, lost %v; want it lost still", w.name, err, w.Lost())
+			}
+			w.topic.mute = false
 			// Answered just before a record's deadline.
 			w.topic.call = func(ctx context.Context) error {
 				select {

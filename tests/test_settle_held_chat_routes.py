@@ -52,6 +52,7 @@ from trusted_router.provider_manifest_policy import (
 )
 from trusted_router.routes.internal import gateway
 from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
     endpoint_pricing_document,
@@ -332,12 +333,16 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
     # read. Only a recorded endpoint, or a sole authorized one, is settled.
     stored = STORE.get_gateway_authorization(aid)
     assert stored is not None
-    for recorded, candidates, settles in (
-        (other, [endpoint_id, other], False), (endpoint_id, [endpoint_id, other], True),
-        (None, [endpoint_id, other], False), (None, [endpoint_id], True), (other, [endpoint_id], False),
+    # A request that does not stream has none, so its settle has only the name to go by.
+    streams, whole = "ok", NOT_STREAMING_SNAPSHOT_REASON
+    for reason, recorded, candidates, settles in (
+        (streams, other, [endpoint_id, other], False), (streams, endpoint_id, [endpoint_id, other], True),
+        (streams, None, [endpoint_id, other], False), (streams, None, [endpoint_id], True),
+        (streams, other, [endpoint_id], False),
+        (whole, None, [endpoint_id, other], True), (whole, None, [endpoint_id], True),
     ):
         seen = replace(
-            stored, selected_endpoint_id=recorded, candidate_endpoint_ids=candidates,
+            stored, stage_d_reason=reason, selected_endpoint_id=recorded, candidate_endpoint_ids=candidates,
             pricing_snapshot=canonical_pricing_snapshot(endpoint_pricing_document(
                 replace(live, id=candidate) for candidate in candidates
             )),
@@ -345,6 +350,8 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
         assert billing_pricing_snapshot(seen) is not None
         held = gateway._held_settlement_endpoint(seen, named, endpoint_id, success=True)
         assert (held is not None) is settles
+        # The primary is not necessarily the one, whatever the request.
+        assert gateway._held_settlement_endpoint(seen, unnamed, endpoint_id, success=True) is None
         # A refund charges nothing, whichever route served.
         assert gateway._held_settlement_endpoint(seen, named, endpoint_id, success=False) is not None
     data = gateway._settle_gateway_authorization(named, success=True, settings=INTERNAL)["data"]

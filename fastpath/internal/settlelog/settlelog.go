@@ -76,6 +76,8 @@ func nameEnd(region string) string {
 var (
 	// ErrDeadline: the record's deadline passed before it could be sent.
 	ErrDeadline = errors.New("settlelog: the record's publish deadline passed")
+	// ErrTooLarge: the record by itself is past what a request may carry.
+	ErrTooLarge = errors.New("settlelog: the record is too large for a request")
 	// ErrPaused: the lease's key is paused by an earlier failure.
 	ErrPaused = errors.New("settlelog: the lease's key is paused by an earlier failure; resume it")
 	// ErrStopped: the publisher is stopped.
@@ -385,7 +387,7 @@ func (l *Log) send(lease string, k *key) {
 		reach := l.reach.Load()
 		began := reach.begin()
 		ids, err := l.sendBatch(batch)
-		if !errors.Is(err, ErrDeadline) { // which made no call
+		if !errors.Is(err, ErrDeadline) && !errors.Is(err, ErrTooLarge) { // which made no call
 			reach.ended(lease, began, err)
 		}
 		if err == nil {
@@ -412,9 +414,20 @@ func (l *Log) send(lease string, k *key) {
 	}
 }
 
+// sendable is why records of size, the first with deadline, are not sent now:
+// then no call is made, and the topic has said nothing.
+func sendable(size int, deadline, now time.Time) error {
+	switch {
+	case !now.Before(deadline):
+		return ErrDeadline
+	case size > maxBatchBytes:
+		return ErrTooLarge
+	}
+	return nil
+}
+
 // takeBatch takes records from the front of queue, within Pub/Sub's limits.
-// A record too large for a request by itself goes alone, and Pub/Sub's
-// refusal fails it like any other.
+// A record too large for a request by itself goes alone, and fails unsent.
 func takeBatch(queue *[]*Pending) []*Pending {
 	n, size := 0, 0
 	for n < len(*queue) && n < maxBatchMessages {
@@ -447,14 +460,14 @@ func takeBatch(queue *[]*Pending) []*Pending {
 // answers a slow call, never an error.
 func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 	deadline := batch[0].deadline
-	if !l.clock().Before(deadline) {
-		return nil, ErrDeadline
-	}
 	msgs := make([]*pubsubpb.PubsubMessage, len(batch))
 	size := 0
 	for i, p := range batch {
 		msgs[i] = p.msg
 		size += p.size
+	}
+	if err := sendable(size, deadline, l.clock()); err != nil {
+		return nil, err
 	}
 	req := &pubsubpb.PublishRequest{Topic: l.topic, Messages: msgs}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
@@ -600,6 +613,10 @@ func (r *Records) PublishWithOrigin(authorization, kind, origin string, data []b
 	r.calls.Add(1)
 	go func() {
 		defer r.calls.Done()
+		if err := sendable(p.size, p.deadline, r.clock()); err != nil {
+			p.finish("", err)
+			return
+		}
 		ctx, cancel := context.WithDeadline(context.Background(), p.deadline)
 		defer cancel()
 		reach := r.reach.Load()
@@ -686,14 +703,18 @@ type leftRecord struct {
 }
 
 // Reads returns an error unless subscription reads topic, both by their full
-// names. A subscription keeps the topic it was made on for good.
-func Reads(ctx context.Context, client *pubsub.Client, subscription, topic string) error {
+// names, and in order if ordered. A subscription keeps the topic it was made on,
+// and whether it has message ordering, for good.
+func Reads(ctx context.Context, client *pubsub.Client, subscription, topic string, ordered bool) error {
 	got, err := client.SubscriptionAdminClient.GetSubscription(ctx, &pubsubpb.GetSubscriptionRequest{Subscription: subscription})
 	if err != nil {
 		return fmt.Errorf("settlelog: what %s reads: %w", subscription, err)
 	}
 	if got.GetTopic() != topic {
 		return fmt.Errorf("settlelog: %s reads %s, not %s", subscription, got.GetTopic(), topic)
+	}
+	if ordered && !got.GetEnableMessageOrdering() {
+		return fmt.Errorf("settlelog: %s reads %s in no order", subscription, topic)
 	}
 	return nil
 }

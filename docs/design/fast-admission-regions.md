@@ -183,11 +183,13 @@ has it.
    A node with `-region-range` opens its own region's topics and subscriptions
    and no others, or does not start. A subscription that was made on the other
    cell's topic has its name right, and would leave its own cell's records
-   unread. So such a node also asks Pub/Sub which topic each of its two
-   subscriptions reads, and does not start unless they are the two that it
-   publishes to (`settlelog.Reads`). Its account has to be allowed to ask. A
-   subscription keeps its topic for good; one that is made again under its name
-   while the node runs is not asked about until the next start.
+   unread. So such a node that runs the auditor also asks Pub/Sub which topic
+   each of its two subscriptions reads, and does not start unless they are the
+   two that it publishes to, and unless the settle log's has message ordering
+   (`settlelog.Reads`): an auditor books a lease's records in their order. Its
+   account has to be allowed to ask. A subscription keeps its topic and its
+   ordering for good; one that is made again under its name while the node runs
+   is not asked about until the next start.
 
    **A subscription is not made again by hand while its cell has leases.** The
    new one has only what is published from then on. An auditor that reads it
@@ -216,9 +218,11 @@ has it.
    health check fails as well, for either reason. That covers the settle log and
    the record topic, each by its own calls: a topic is lost once the calls of two
    leases, or of two requests, have failed that both began after the last call
-   that was answered. A record that is refused for itself counts for neither. While a topic is lost the
-   node publishes a marked message to it every two seconds, which both
-   subscriptions acknowledge and hand to no one, and an answer brings it back.
+   that was answered. A record too large for a request is not sent, and counts for
+   neither. While a topic is lost the node publishes a marked message to it, the
+   next two seconds after the last at the earliest, and only once that one has
+   been answered or has failed, which takes up to five seconds. Both
+   subscriptions acknowledge it and hand it to no one, and an answer brings it back.
    So the balancer and Python both leave the node, and the others give its
    shards to owners that can publish. Until they have, its own owner answers
    what they send it that it has no room, and the node revokes no lease. Only a node with `-region-range` does so:
@@ -366,13 +370,15 @@ only check.
 
 **Two policies page when nothing is compared**, `TR Fast path: no settle
 compared` and `TR Fast path: no heartbeat compared`, and each sums the points of
-all nodes. The program of section 6 has the second cell compare something now and
-then: a hundredth of what it sends, once the edge answers settles and heartbeats.
-That alone could keep both from saying that the first cell has stopped. So before
-the second cell's first node each counts the nodes of the region that the balancer
-sends to, by their zone. From step 10 on it can send to either. One policy for each
-region would then page where no customer is, since that hundredth can be silent for
-hours with nothing wrong. How the two follow the traffic is settled before step 10.
+all nodes. Each pages only while the edge has all of its route, so the
+heartbeats' is off until step 13 is there. The program of section 6 has the
+second cell compare something now and then: a hundredth of what it sends, once
+the edge answers settles and heartbeats. That alone could keep both from saying
+that the first cell has stopped. So before the second cell's first node each
+counts the nodes of the region that the balancer sends to, by their zone. From
+step 10 on it can send to either. One policy for each region would then page
+where no customer is, since that hundredth can be silent for hours with nothing
+wrong. How the two follow the traffic is settled before step 10.
 
 The hourly gates, a counted day and the edge's report (`fastpathwatch edge`)
 read the lines of us-central1's nodes alone, by their zone. The hourly gate also

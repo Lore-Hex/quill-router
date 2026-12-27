@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 // ProbeAttr marks a message that says only that its publisher reached the
@@ -23,8 +21,10 @@ const probeKey = "probe"
 // reach is whether a topic takes what this node publishes. It does not once
 // the calls for two keys have failed that both began after the last one that
 // was answered: one lease's failures, however many, say nothing of the topic,
-// nor does a call that an answer overtook. It does again once any call is
-// answered. A publisher that no one watches has none (nil), and keeps nothing.
+// nor does a call that an answer overtook. Nor does a record that is refused
+// for itself: one too large for Pub/Sub is not sent (sendable), so a refusal is
+// the topic's. It does again once any call is answered. A publisher that no one
+// watches has none (nil), and keeps nothing.
 type reach struct {
 	topic   string
 	changed func()
@@ -46,9 +46,9 @@ func (r *reach) begin() int {
 }
 
 // ended notes how a call for key ended, which began when so many had been
-// answered. One that the topic refused for what it carried says neither.
+// answered.
 func (r *reach) ended(key string, answers int, err error) {
-	if r == nil || status.Code(err) == codes.InvalidArgument {
+	if r == nil {
 		return
 	}
 	r.mu.Lock()
@@ -87,8 +87,11 @@ func (r *reach) probe(ctx context.Context, publish publishFunc, topic, key strin
 	began := r.begin()
 	ctx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
-	_, err := publish(ctx, &pubsubpb.PublishRequest{Topic: topic, Messages: []*pubsubpb.PubsubMessage{
+	resp, err := publish(ctx, &pubsubpb.PublishRequest{Topic: topic, Messages: []*pubsubpb.PubsubMessage{
 		{Attributes: map[string]string{ProbeAttr: "1"}, OrderingKey: key}}})
+	if n := len(resp.GetMessageIds()); err == nil && n != 1 {
+		err = fmt.Errorf("settlelog: %d message IDs for one probe", n)
+	}
 	if err == nil {
 		r.ended(key, began, nil)
 	}

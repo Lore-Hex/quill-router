@@ -9,6 +9,7 @@ import base64
 import dataclasses
 import datetime as dt
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -1564,11 +1565,12 @@ def test_not_streaming_unleased_request_stays_unfrozen(door: _Door) -> None:
 
 
 def test_not_streaming_exclusions_stay_unfrozen_or_keep_own_snapshot(
-    door: _Door, monkeypatch: pytest.MonkeyPatch,
+    door: _Door, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """Requests excluded by section 2 stay unfrozen (uncovered workspace,
-    messages route, receipt fee) or keep their own frozen snapshot and
-    reason (Abliterate estimated usage)."""
+    messages route, receipt fee, Abliterate's estimated usage beside another
+    model) or keep their own frozen snapshot and reason (Abliterate alone)."""
+    from tests.pinned_manifests import serve_committed_route
     from trusted_router.services.fastpath_shares import STEP_NOT_STREAMING, share
     from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_REASON
 
@@ -1601,9 +1603,20 @@ def test_not_streaming_exclusions_stay_unfrozen_or_keep_own_snapshot(
     assert row is not None and row.fastpath_envelope == "sealed-pilot"
     assert row.pricing_snapshot is None and row.stage_d_reason == "not_streaming" and row.lease_mark is None
 
-    # Abliterate estimated usage keeps its own frozen prices and reason.
+    # Abliterate's committed route, whether or not the hourly refresh has it down this hour.
+    estimated = "abliterate/abliterate-0.3-fast"
+    serve_committed_route(monkeypatch, tmp_path, f"{estimated}@abliterate/prepaid")
+    # Its estimated usage beside another model's counted one, in either order.
+    for models in ([estimated, MODEL], [MODEL, estimated]):
+        row = store.get_gateway_authorization(gateway._authorize_gateway_sync(
+            _request(), _body(key.hash, model=models[0], models=models), covered)["data"]["authorization_id"])
+        assert row is not None and row.fastpath_envelope == "sealed-pilot"
+        assert row.model_id == models[0] and set(row.candidate_model_ids) == set(models)
+        assert row.pricing_snapshot is None and row.stage_d_reason == "not_streaming" and row.lease_mark is None
+
+    # Abliterate estimated usage alone keeps its own frozen prices and reason.
     abliterate_data = gateway._authorize_gateway_sync(
-        _request(), _body(key.hash, model="abliterate/abliterate-0.3-fast"), covered,
+        _request(), _body(key.hash, model=estimated), covered,
     )["data"]
     abliterate_row = store.get_gateway_authorization(abliterate_data["authorization_id"])
     assert abliterate_row is not None and abliterate_row.fastpath_envelope == "sealed-pilot"

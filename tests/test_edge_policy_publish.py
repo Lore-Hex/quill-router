@@ -2770,7 +2770,10 @@ def test_strict_streams_is_off_by_default_and_in_every_deploy(monkeypatch: pytes
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is False  # type: ignore[call-arg]
     monkeypatch.setenv("TR_FASTPATH_STRICT_STREAMS", "true")
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is True  # type: ignore[call-arg]
-    assert "TR_FASTPATH_STRICT_STREAMS" not in (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
+    given = {name.upper() for line in rollout.splitlines() if not line.lstrip().startswith("#")
+             for name in re.findall(r"\b(tr_\w+)=", line, re.I)}
+    assert "TR_FASTPATH_EDGE_SETTLES" in given and "TR_FASTPATH_STRICT_STREAMS" not in given
 
 
 # ------------------------------------------------- the settle marks' two members --
