@@ -73,10 +73,10 @@
   },
   "atlas-cloud": {
     "card_version": 2,
-    "model_count": 32,
+    "model_count": 31,
     "name": "Atlas Cloud",
     "privacy": "Policy documented",
-    "route_count": 32,
+    "route_count": 31,
     "route_mode": "Prepaid",
     "slug": "atlas-cloud"
   },
@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 22,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 42,
+    "route_count": 44,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -757,10 +757,10 @@
   },
   "particle": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 5,
     "name": "Particle",
     "privacy": "Policy documented",
-    "route_count": 1,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "particle"
   },
@@ -802,10 +802,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 3,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 7,
+    "route_count": 5,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
@@ -1009,10 +1009,10 @@
   },
   "tencent": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 24,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 35,
+    "route_count": 46,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },
