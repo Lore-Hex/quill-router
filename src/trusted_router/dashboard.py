@@ -6421,6 +6421,7 @@ def _passed_retirement(model: Model, now: datetime | None = None) -> dict[str, o
             {"href": f"/models/{replacement}", "name": _hero_model_name(other)}
             for replacement in listed.replacements
             if (other := MODELS.get(replacement)) is not None and is_publicly_listed(other)
+            and endpoints_for_model(replacement)
         ],
     }
 

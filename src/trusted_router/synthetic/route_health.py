@@ -1592,7 +1592,8 @@ def report_catalog_freshness(
 
 def report_listed_retirements(now: dt.datetime | None = None) -> list[str]:
     """Once a day, name each Google model on sale whose listed retirement date
-    is near while provider_lifecycle has no cutover, or another date, for it.
+    is near while provider_lifecycle has no cutover for it, or whose cutover
+    there is not the listed date (Google extended it, or took it back).
 
     A date that passed long ago is not repeated: the model's page says so, and
     the route tests take the model off sale when Google does turn it off.
@@ -1611,31 +1612,36 @@ def report_listed_retirements(now: dt.datetime | None = None) -> list[str]:
         if endpoint.provider == PROVIDER
         and not provider_model_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id, at=now)
     }
-    entered = {
-        model_id: retirement.effective_at.astimezone(dt.UTC).date()
-        for retirement in provider_retirements() if retirement.provider == PROVIDER
-        for model_id in retirement.model_ids
-    }
+    entered: dict[str, set[dt.date]] = {}
+    for retirement in provider_retirements():
+        if retirement.provider == PROVIDER:
+            for model_id in retirement.model_ids:
+                entered.setdefault(model_id, set()).add(retirement.effective_at.astimezone(dt.UTC).date())
+    listed, read_at = listed_retirements(), page_read_at()
     flagged = []
-    for model_id, listed in sorted(listed_retirements().items()):
-        days = (listed.on - today).days
-        ours = entered.get(model_id)
-        if model_id not in on_sale or ours == listed.on or not (
-            ours is not None or -LISTED_RETIREMENT_PAST_DAYS <= days <= LISTED_RETIREMENT_WARNING_DAYS
+    # Partner models (Claude) are not on Google's page.
+    for model_id in sorted(model_id for model_id in on_sale if model_id.startswith("google/")):
+        date = listed[model_id].on if model_id in listed else None
+        ours = entered.get(model_id, set())
+        if read_at is None or date in ours or (date is None and not ours):
+            continue
+        if not ours and date is not None and not (
+            -LISTED_RETIREMENT_PAST_DAYS <= (date - today).days <= LISTED_RETIREMENT_WARNING_DAYS
         ):
             continue
+        cutovers = ", ".join(str(day) for day in sorted(ours)) or "no cutover"
         ops_alert(
-            f"listed-retirement: Google lists {listed.on} as the retirement date of {model_id} on Vertex; "
-            f"provider_lifecycle has {ours or 'no cutover'}. Check Google's model versions page and enter the date.",
-            fingerprint=["listed-retirement", PROVIDER, model_id, listed.on.isoformat()],
+            f"listed-retirement: Google lists {date or 'no firm date'} for the retirement of {model_id} on Vertex; "
+            f"provider_lifecycle has {cutovers}. Check Google's model versions page and correct our date.",
+            fingerprint=["listed-retirement", PROVIDER, model_id, str(date)],
             tags={"route_provider": PROVIDER},
         )
         flagged.append(model_id)
-    read_at = page_read_at()
-    if read_at is not None and now - read_at > dt.timedelta(days=LISTED_RETIREMENT_PAGE_STALE_DAYS):
+    if read_at is None or now - read_at > dt.timedelta(days=LISTED_RETIREMENT_PAGE_STALE_DAYS):
         ops_alert(
-            f"listed-retirement: Google's model versions page was last read on {read_at.date()}, so new "
-            "retirement dates go unseen. Repair scripts/pricing/vertex_retirements.py.",
+            "listed-retirement: Google's model versions page was "
+            f"{f'last read on {read_at.date()}' if read_at else 'never read'}, so new retirement dates go "
+            "unseen. Repair scripts/pricing/vertex_retirements.py.",
             fingerprint=["listed-retirement", PROVIDER, "page-unread"],
             tags={"route_provider": PROVIDER},
         )

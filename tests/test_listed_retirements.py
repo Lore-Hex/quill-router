@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,9 +11,15 @@ from typing import Any
 import pytest
 
 from scripts.pricing import vertex_retirements
-from scripts.pricing.base import ProviderPricingResult
 from scripts.pricing.providers import google_vertex
-from trusted_router import catalog, dashboard, listed_retirements, provider_lifecycle
+from tests.test_vertex_native_discovery import _rates, _table
+from trusted_router import (
+    catalog,
+    dashboard,
+    listed_retirements,
+    provider_lifecycle,
+    refreshed_data,
+)
 from trusted_router.config import Settings
 from trusted_router.listed_retirements import ListedRetirement
 from trusted_router.synthetic import route_health
@@ -32,14 +37,33 @@ def test_the_page_gives_firm_dates_and_replacements_only() -> None:
     assert {listed[name][0] for name in ("gemini-4-argon", "gemini-embedding-001", "gemini-helium")} == {None}
 
 
+def _current(old: str, new: str) -> str:
+    """The page with a change before its last table, the one of long-retired models."""
+    current, last = PAGE.rsplit("<table", 1)
+    assert old in current
+    return current.replace(old, new) + "<table" + last
+
+
 @pytest.mark.parametrize("page", [
     "<html>moved</html>",
-    PAGE.replace("Retirement date", "End of life"),
-    re.sub(r"(October 20, 2026|January 28, 2027|March 1?[0-9]+, 2027|June 1, 2026|(May|September) 24, 2025|April 21, 2025)", "soon", PAGE),
-])
-def test_a_page_that_no_longer_reads_is_an_error_not_an_empty_list(page: str) -> None:
-    with pytest.raises(ValueError, match="google-vertex"):
+    PAGE.replace("Model ID", "Model"),
+    _current("Retirement date", "Discontinuation date"),
+    _current("Release date", "GA date"),
+    _current("October 20, 2026", "Oct 20, 2026"),
+    _current("October 20, 2026", "October 20, 2026 (extended)"),
+    PAGE.rsplit("<table", 1)[0].split("<table", 1)[0] + "<table" + PAGE.rsplit("<table", 1)[1],
+    PAGE + PAGE.replace("October 20, 2026", "October 21, 2026"),
+], ids=["moved", "first-heading", "date-heading", "release-heading", "short-month", "extended",
+        "old-table-only", "two-dates"])
+def test_a_page_that_reads_differently_is_an_error_even_if_old_tables_still_read(page: str) -> None:
+    with pytest.raises(ValueError):  # noqa: PT011 - strptime words its own
         vertex_retirements.parse(page)
+
+
+def test_a_footnote_mark_hides_neither_model_nor_date() -> None:
+    page = _current("October 20, 2026", "October 20, 2026<sup>*</sup>").replace(
+        ">gemini-2.5-pro</code>", ">gemini-2.5-pro</code><sup>*</sup>")
+    assert vertex_retirements.parse(page) == vertex_retirements.parse(PAGE)
 
 
 def test_a_date_that_google_takes_back_is_cleared_and_an_unlisted_model_keeps_its_own() -> None:
@@ -54,29 +78,51 @@ def test_a_date_that_google_takes_back_is_cleared_and_an_unlisted_model_keeps_it
 def test_the_refresh_writes_the_dates_and_an_unreadable_page_leaves_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    model_id = "google/gemini-2.5-flash"
     manifest = tmp_path / "google-vertex.json"
-    row = {"id": "google/gemini-2.5-flash", "upstream_id": "gemini-2.5-flash", "routable": False,
-           "routable_reason": "unsupported-vertex-api"}
-    manifest.write_text(json.dumps({"provider": "google-vertex", "models": [row]}))
+    manifest.write_text(json.dumps({"provider": "google-vertex", "models": []}))
+    pages = {google_vertex.URL: _table(_rates("Gemini 2.5 Flash")), vertex_retirements.URL: PAGE}
     monkeypatch.setattr(google_vertex, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(google_vertex, "_authorization", lambda: ({}, "test-project"))
+    monkeypatch.setattr(google_vertex, "_live_model_ids", lambda headers: {"gemini-2.5-flash"})
+    monkeypatch.setattr(google_vertex, "_live_claude_rows", lambda headers: {})
+    monkeypatch.setattr(google_vertex, "_metadata",
+                        lambda: {model_id: {"context_length": 1_048_576, "max_output_tokens": 65_536}})
+    monkeypatch.setattr(google_vertex, "_probe", lambda headers, project, mid: (True, 200))
+    monkeypatch.setattr(google_vertex, "fetch_html", lambda url: pages[url])
 
-    def refresh(page: str) -> dict[str, Any]:
-        monkeypatch.setattr(google_vertex, "fetch_html", lambda url: page)
-        rows = {row["id"]: dict(row)}
-        existing = {r["id"]: r for r in json.loads(manifest.read_text())["models"]}
-        monkeypatch.setattr(google_vertex, "_RETIREMENT_PAGE_READ_AT",
-                            google_vertex._read_retirement_dates(rows, existing))
-        monkeypatch.setattr(google_vertex, "_DISCOVERED_MANIFEST_ROWS", rows)
-        google_vertex.write_provider_manifest(ProviderPricingResult(
-            slug="google-vertex", prices={}, source="api", fetched_url="https://example.test"))
-        return json.loads(manifest.read_text())
+    def refresh() -> bytes:
+        google_vertex.write_provider_manifest(google_vertex.fetch())
+        row, = json.loads(manifest.read_text())["models"]
+        assert row["routable"] is True and row["input_token_price_per_m"] == 750_000
+        return manifest.read_bytes()
 
-    first = refresh(PAGE)
-    assert first["models"][0]["listed_retirement_on"] == "2026-10-20"
-    assert datetime.fromisoformat(first["retirement_page_read_at"]).tzinfo is not None
-    second = refresh("<html>moved</html>")
-    assert second["models"][0]["listed_retirement_on"] == "2026-10-20"
-    assert second["retirement_page_read_at"] == first["retirement_page_read_at"]
+    refresh()
+    monkeypatch.setattr(refreshed_data, "PROVIDER_MODELS", tmp_path)
+    listed, read_at = listed_retirements.listed_retirements(), listed_retirements.page_read_at()
+    assert listed == {model_id: ListedRetirement(
+        date(2026, 10, 20), ("google/gemini-3.8-flash", "google/gemini-3.5-flash-lite"))}
+    assert read_at is not None and read_at.tzinfo is not None
+
+    pages[vertex_retirements.URL] = "<html>moved</html>"
+    after = json.loads(refresh())
+    assert after["models"][0]["listed_retirement_on"] == "2026-10-20"
+    assert datetime.fromisoformat(after["retirement_page_read_at"]) == read_at
+
+
+@pytest.mark.parametrize("damage", [
+    "{", "{}",
+    json.dumps({"retirement_page_read_at": "2026-12-27T07:00:00", "models": []}),
+    json.dumps({"retirement_page_read_at": "2026-12-27T07:00:00+00:00",
+                "models": [{"id": "google/x", "listed_retirement_on": "soon"}]}),
+])
+def test_a_damaged_file_reads_as_never_read_and_breaks_no_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    (tmp_path / "google-vertex.json").write_text(damage)
+    monkeypatch.setattr(refreshed_data, "PROVIDER_MODELS", tmp_path)
+    assert listed_retirements.listed_retirements() == {}
+    assert listed_retirements.page_read_at() is None
 
 
 @pytest.fixture
@@ -117,13 +163,17 @@ def test_our_date_must_be_the_listed_one_however_far_off(google: dict[str, Any])
     assert route_health.report_listed_retirements(now=DIGEST) == []
     google["entered"] = (_entered("google/far", 100),)
     assert route_health.report_listed_retirements(now=DIGEST) == ["google/far"]
+    google["listed"] = {}  # Google took the date back; ours would still end the sale.
+    assert route_health.report_listed_retirements(now=DIGEST) == ["google/far"]
+    assert "no firm date" in google["alerts"][-1]
 
 
 def test_a_page_unread_for_days_is_reported(google: dict[str, Any]) -> None:
     google["read_at"] = DIGEST - timedelta(days=3)
     assert route_health.report_listed_retirements(now=DIGEST) == []
-    google["read_at"] = DIGEST - timedelta(days=3, hours=1)
-    assert route_health.report_listed_retirements(now=DIGEST) == ["google-vertex"]
+    for read_at in (DIGEST - timedelta(days=3, hours=1), None):
+        google["read_at"] = read_at
+        assert route_health.report_listed_retirements(now=DIGEST) == ["google-vertex"]
 
 
 def test_the_model_page_says_so_only_after_the_date(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -142,3 +192,6 @@ def test_the_model_page_says_so_only_after_the_date(monkeypatch: pytest.MonkeyPa
     assert f'<a href="/models/{other}">' in passed.split("data-passed-retirement")[1].split("</p>")[0]
     assert "google/unknown" not in passed
     assert "data-passed-retirement" not in page(date(2999, 1, 1))
+    served = catalog.endpoints_for_model
+    monkeypatch.setattr(dashboard, "endpoints_for_model", lambda name, **kw: [] if name == other else served(name, **kw))
+    assert "Google suggests" not in page(date(2026, 1, 20))
