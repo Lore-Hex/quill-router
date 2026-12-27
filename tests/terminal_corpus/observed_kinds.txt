@@ -1465,6 +1465,7 @@ wire=older kind=settle again=0 endpoint=first route=audio.speech fields=ss------
 wire=older kind=settle again=0 endpoint=first route=audio.transcriptions fields=00--------pppffp---p-p-p-------pppm----- extra=0
 wire=older kind=settle again=0 endpoint=first route=audio.transcriptions fields=00--------pppffp---p-p-p-------ppps----- extra=0
 wire=older kind=settle again=0 endpoint=first route=audio.transcriptions fields=00--------pppffp---p-p-p-----p-ppps----- extra=0
+wire=older kind=settle again=0 endpoint=first route=audio.transcriptions fields=ms--------pppffp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=audio.transcriptions fields=ss--------pppffp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=11--------pppffp---p-p-p-------ppp------ extra=0
 wire=older kind=settle again=0 endpoint=first route=chat.completions fields=1s--------ppptfpp--p-p-p-------ppp------ extra=0
