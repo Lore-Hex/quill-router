@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -596,8 +596,10 @@ def models_requiring_canary(
     discovered_model_ids: Collection[str],
     *,
     failure_reason: str = "provider-canary-failed",
+    upstream_ids: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
-    """Recheck new, failed, returning delisted, and newly priced routes.
+    """Recheck new, failed, returning delisted, and newly priced routes, and
+    with ``upstream_ids`` those whose published upstream ID is another.
 
     A row listed while unpriced ("awaiting-price") has never passed a canary.
     When a price first appears it must pass one before it becomes routable:
@@ -623,7 +625,12 @@ def models_requiring_canary(
         for model_id in discovered_model_ids
         if model_id not in existing
         or existing[model_id].get("routable_reason")
-        in {failure_reason, "delisted-upstream", "awaiting-price", "awaiting-canary"}
+        in {
+            failure_reason, "delisted-upstream", "awaiting-price", "awaiting-canary",
+            "awaiting-gateway-support",
+        }
+        or upstream_ids is not None
+        and existing[model_id].get("upstream_id") != upstream_ids[model_id]
     )
 
 

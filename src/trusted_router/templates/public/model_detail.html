@@ -62,10 +62,13 @@
   {% if model.id == 'deepseek/deepseek-v4-1-flash-1017-uncensored' %}
   <p class="md-note">Match the publisher prefix as well as the date. The <a href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored">1214 Maple release</a> uses a separate ID. For the undated ID, see <a href="/models/deepseek/deepseek-v4-1-flash-uncensored">DeepSeek V4.1 Flash Uncensored</a>.</p>
   {% elif model.id == 'deepseek/deepseek-v4-1-flash-uncensored' %}
-  <p class="md-note">Matching a request that specifies 1017? Use the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored">dated DeepSeek V4.1 Flash 1017 Uncensored listing</a>.</p>
+  <p class="md-note">This undated API ID is <code>{{ model.id }}</code>. <a href="#first-request">Try a first request</a> or compare <a href="/abliterated-deepseek">1214, 1017 and undated DeepSeek releases</a>. Matching a request that specifies 1017? Use the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored">dated DeepSeek V4.1 Flash 1017 Uncensored listing</a>.</p>
   {% endif %}
   {% if model.id == 'trustedrouter/trusted' %}
   <p class="md-note"><strong>Trusted.</strong> Confidential inference only through operators selected by TrustedRouter for operator physical security and reliability history. Every fallback remains in this tier. Also available as <code>nyte/trusted</code>. <a href="/docs#trusted-tier">API and qualification details</a></p>
+  {% endif %}
+  {% if model.id in ("deepseek/deepseek-v4-1-flash-uncensored", "moonshotai/kimi-k3-2-flash", "benthecarman/deepseek-v4.1-flash-1214-uncensored") %}
+  <p class="md-note">Compare <a href="/ultra-low-latency-llm-api">first-token delays</a> and <a href="/leaderboard/ultrafast">Ultrafast generation speeds</a> across measured routes.</p>
   {% endif %}
   <div class="md-stats">
     {% if page.lowest_input %}

@@ -2,10 +2,11 @@
 
 The authenticated [API catalog](https://api.river.ai/v1/models) lists open-weight
 inference models alongside training and unpriced models. TrustedRouter exposes
-the ten gateway-supported Credits-only chat routes on GCP:
+the eleven gateway-supported Credits-only chat routes on GCP:
 
 - `z-ai/glm-5.3` (`GLM-5.3`, text only)
 - `z-ai/glm-5.3-flash` (`zai-org/GLM-5.3-Flash`, text and images)
+- `z-ai/glm-5.4` (`zai-org/GLM-5.4`, text and images)
 - `qwen/qwen3.8-27b` (`Qwen/Qwen3.8-27B-FP8`, FP8, text and images)
 - `qwen/qwen4-35b-a3b` (`Qwen/Qwen4-35B-A3B-FP8`, FP8, text and images)
 - `deepseek/deepseek-v4.1-flash` (`deepseek-ai/DeepSeek-V4.1-Flash`, text and images)

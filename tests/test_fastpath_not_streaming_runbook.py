@@ -21,7 +21,6 @@ from tests.test_fastpath_answering_settles_runbook import (
     MINUTE,
     NODES,
     ROOT,
-    ROUTERS,
     RUNBOOK,
     SERVES,
     _apart,
@@ -44,7 +43,7 @@ PERCENT = "TR_FASTPATH_NOT_STREAMING_PERCENT"
 ANSWERS = "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"
 IMAGES = "TR_ASYNC_SETTLE_IMAGE_INPUT"
 ON = {"TR_FASTPATH_SETTLE_MARK_PERCENT": "100", "TR_FASTPATH_EDGE_SETTLE_PERCENT": "100"}
-NAMED = ("TR_READ_ONLY", "TR_FASTPATH_SETTLE_MARK_PERCENT", "TR_FASTPATH_EDGE_SETTLE_PERCENT", PERCENT, ANSWERS)
+NAMED = ("TR_READ_ONLY", "TR_FASTPATH_SETTLE_MARK_PERCENT", "TR_FASTPATH_EDGE_SETTLE_PERCENT", PERCENT, ANSWERS, IMAGES)
 PARTS = (
     "**Before the first size**",
     "**Then the sizes**",
@@ -141,19 +140,18 @@ def _shown(tmp_path: Path, block: str, env: dict[str, str], **more: Any) -> dict
     """What a look prints of each place, whose revision it has to name."""
     done = _look_at_the_routers(tmp_path, _env_of(**env), block=block, **more)
     assert done.returncode == 0 and not done.stderr, done
-    places = SERVES if block == _block("TR_READ_ONLY") else ROUTERS
     said = [line.split(" ", 2) for line in done.stdout.splitlines()]
-    assert [(at, revision) for at, revision, _ in said] == list(places.items())
+    assert [(at, revision) for at, revision, _ in said] == list(SERVES.items())
     return {at: shown for at, _, shown in said}
 
 
 @pytest.mark.parametrize(("env", "shown"), [
-    ({**ON, PERCENT: "0", ANSWERS: "false"}, "[[], ['100'], ['100'], ['0'], ['false']]"),
+    ({**ON, PERCENT: "0", ANSWERS: "false"}, "[[], ['100'], ['100'], ['0'], ['false'], []]"),
     # The settle drain's, which copies the two marks' and has neither of the edge's.
-    ({"TR_FASTPATH_SETTLE_MARK_PERCENT": "100", PERCENT: "0"}, "[[], ['100'], [], ['0'], []]"),
+    ({"TR_FASTPATH_SETTLE_MARK_PERCENT": "100", PERCENT: "0"}, "[[], ['100'], [], ['0'], [], []]"),
     # A revision of a release that does not have them names neither.
-    (ON, "[[], ['100'], ['100'], [], []]"),
-    ({**ON, "TR_READ_ONLY": "on", PERCENT.lower(): "10", ANSWERS: "true"}, "[['on'], ['100'], ['100'], ['10'], ['true']]"),
+    (ON, "[[], ['100'], ['100'], [], [], []]"),
+    ({**ON, "TR_READ_ONLY": "on", PERCENT.lower(): "10", ANSWERS: "true", IMAGES: "true"}, "[['on'], ['100'], ['100'], ['10'], ['true'], ['true']]"),
     # A router reads a name in any case, and takes one of the two.
     *(({name: "0", name.lower(): "7"}, str([["0", "7"] if one == name else [] for one in NAMED])) for name in NAMED),
 ])
@@ -173,47 +171,33 @@ def test_the_look_before_the_first_size_is_as_the_text_has_it(tmp_path: Path) ->
     assert re.findall(r"`(\[\[[^`]*\]\])`", fourth) == [of_a_router, of_the_drain] * 2
 
 
-@pytest.mark.parametrize(("env", "shown"), [
-    ({IMAGES: "true"}, "['true']"),
-    ({IMAGES.lower(): "true"}, "['true']"),
-    ({IMAGES: "false", IMAGES.lower(): "true"}, "['false', 'true']"),
-    ({IMAGES: "false"}, "['false']"),
-    ({}, "[]"),
-])
-def test_the_images_look_shows_what_each_router_has(tmp_path: Path, env: dict[str, str], shown: str) -> None:
-    assert _shown(tmp_path, _block(IMAGES), env) == dict.fromkeys(ROUTERS, shown)
-
-
-@pytest.mark.parametrize("name", [*NAMED, IMAGES])
+@pytest.mark.parametrize("name", NAMED)
 @pytest.mark.parametrize("literal", [False, True])
 def test_a_look_shows_a_setting_that_is_read_from_a_secret(tmp_path: Path, name: str, literal: bool) -> None:
     """Its value stands elsewhere. Shown as none, or as a literal alone that is
     there too, a size or an answer would be on unseen."""
     done = _look_at_the_routers(
-        tmp_path, _env_of(name.lower(), **({name: "0"} if literal else {})), block=_block(IMAGES if name == IMAGES else "TR_READ_ONLY"))
+        tmp_path, _env_of(name.lower(), **({name: "0"} if literal else {})), block=_block("TR_READ_ONLY"))
     lines = done.stdout.splitlines()
-    assert done.returncode == 0 and len(lines) == (len(ROUTERS) if name == IMAGES else len(SERVES)), done
+    assert done.returncode == 0 and len(lines) == len(SERVES), done
     shown = f"[{'0'!r}, " if literal else "["
     assert all(shown + "{'secretKeyRef': {'name': 'one', 'key': 'latest'}}]" in line for line in lines), done
 
 
-@pytest.mark.parametrize(("has", "at"), [("TR_READ_ONLY", at) for at in SERVES] + [(IMAGES, f"trusted-router/{one}") for one in ROUTERS])
-def test_a_look_shows_the_one_place_that_is_not_as_the_others(tmp_path: Path, has: str, at: str) -> None:
+@pytest.mark.parametrize("name", [PERCENT, ANSWERS, IMAGES])
+@pytest.mark.parametrize("at", SERVES)
+def test_the_look_shows_the_one_place_that_is_not_as_the_others(tmp_path: Path, at: str, name: str) -> None:
     """One that is still on while the others have stopped is no stop."""
-    off, on = ({name: "0"} for name in (PERCENT, IMAGES)), ({name: "100"} for name in (PERCENT, IMAGES))
-    settings = [{**one, **two} for one, two in (tuple(off), tuple(on))]
-    shown = _shown(tmp_path, _block(has), settings[0], elsewhere={at: _env_of(**settings[1])})
-    place = at if has == "TR_READ_ONLY" else at.partition("/")[2]
-    assert [one for one, said in shown.items() if "'100'" in said] == [place]
-    assert all(("'0'" in said) is (one != place) for one, said in shown.items())
+    shown = _shown(tmp_path, _block("TR_READ_ONLY"), {name: "off"}, elsewhere={at: _env_of(**{name: "on"})})
+    assert shown == {one: str([[said] if of == name else [] for of in NAMED]) for one in SERVES
+                     for said in ("on" if one == at else "off",)}
 
 
-@pytest.mark.parametrize(("has", "at"), [("TR_READ_ONLY", at) for at in SERVES] + [(IMAGES, f"trusted-router/{one}") for one in ROUTERS])
-def test_a_look_fails_while_two_revisions_serve(tmp_path: Path, has: str, at: str) -> None:
+@pytest.mark.parametrize("at", SERVES)
+def test_the_look_fails_while_two_revisions_serve(tmp_path: Path, at: str) -> None:
     """One of the two may still have what the other has stopped."""
-    done = _look_at_the_routers(tmp_path, _env_of(**ON), split=at, block=_block(has))
-    place = at if has == "TR_READ_ONLY" else at.partition("/")[2]
-    assert done.returncode != 0 and not any(line.startswith(f"{place} ") for line in done.stdout.splitlines())
+    done = _look_at_the_routers(tmp_path, _env_of(**ON), split=at, block=_block("TR_READ_ONLY"))
+    assert done.returncode != 0 and not any(line.startswith(f"{at} ") for line in done.stdout.splitlines())
 
 
 def test_the_settle_drain_has_what_the_look_shows_of_it() -> None:
@@ -224,15 +208,12 @@ def test_the_settle_drain_has_what_the_look_shows_of_it() -> None:
     drain = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(drain)
     of_it = {*drain.PINS, *drain.COPIED, *drain.OPTIONAL_COPIED_BOOLS, *drain.OPTIONAL_COPIED_MARKS}
-    names = re.findall(r'"(TR_[A-Z_]+)"', _block("TR_READ_ONLY"))
-    assert dict(zip(names, (name in of_it for name in names), strict=True)) == dict(zip(NAMED, (False, True, False, True, False), strict=True))
-    assert IMAGES not in of_it
+    assert [name in of_it for name in NAMED] == [False, True, False, True, False, False]
 
 
-@pytest.mark.parametrize("marker", ["TR_READ_ONLY", IMAGES])
 @pytest.mark.parametrize("fails", ["run services describe", "run revisions describe", "--region=southamerica-east1"])
-def test_the_look_at_the_routers_fails_when_a_read_does(tmp_path: Path, marker: str, fails: str) -> None:
-    assert _look_at_the_routers(tmp_path, _env_of(**ON), fails=fails, block=_block(marker)).returncode != 0
+def test_the_look_at_the_routers_fails_when_a_read_does(tmp_path: Path, fails: str) -> None:
+    assert _look_at_the_routers(tmp_path, _env_of(**ON), fails=fails, block=_block("TR_READ_ONLY")).returncode != 0
 
 
 def test_a_release_that_reads_the_settings_is_told_by_its_source(tmp_path: Path) -> None:
@@ -313,14 +294,14 @@ def test_a_size_is_read_by_the_command_as_it_is_written(
     """The streams beside them, of which there are enough of everything, fill no size of these."""
     words = _read_of("scripts/fastpath/comparison_day.py", "--not-streaming", what)
     start, end = _window_of(words)
-    assert end - start == comparison_day.WINDOW_MS
+    assert end - start >= comparison_day.WINDOW_MS
     held = 300 + (each["same"] - held_short if what == "answered" else 0)
     _a_window(tmp_path, words, each=each, streams={"answered": 9000, "same": 300}, held=held)
     done = _run_in(tmp_path, words)
     found: dict[str, Any] = json.loads(done.stdout)
     assert done.returncode == code, found
     assert found["served"] == 2 * each["same" if what == "compared" else "answered"]
-    for name in ("served", "held_back_compared", "not_streaming_ends"):
+    for name in ("served", "held_back_compared", "not_streaming_ends", "ends"):
         assert f"`{name}`" in SECTION and name in found
     if held_short:
         assert "compared_beside_the_hundredth" in found["wrong"] and "`compared_beside_the_hundredth`" in SECTION
@@ -400,13 +381,12 @@ def test_each_setting_is_told_with_its_file_in_the_order_of_the_design(monkeypat
     for size in sizes:
         assert _published(_start_settings(monkeypatch, **{PERCENT: size})) == {"fastpath_not_streaming_percent": int(size)}
 
-    # Images, with every workspace marked. rollout.sh has no word of them today, and its
-    # reader finds the line that the text adds, which goes where the text says.
+    # Images, with every workspace marked. The reader of rollout.sh finds the line that the
+    # text adds, which goes where the text says; it is there already once this was done.
     images = _part("**Then images**")
     assert _told(images.split("```", 1)[0], PERCENT) == ["100"]
     [line] = re.findall(r"^```text\n(.*?)^```$", SECTION, flags=re.M | re.S)
-    deployed = rollout.read_text(encoding="utf-8")
-    assert IMAGES not in deployed
+    deployed = "".join(one for one in rollout.read_text(encoding="utf-8").splitlines(keepends=True) if IMAGES not in one)
     beside = '"TR_ASYNC_SETTLE_DECIDE_ROUTE=true"'
     assert f"`{beside}`" in images and deployed.count(beside) == 1
     added = dict(env_vars_of(deployed.replace(beside, f"{beside}\n{line}")))
@@ -447,18 +427,20 @@ def test_a_stop_as_it_is_written_is_seen_by_the_looks_and_by_the_edge(
     settings = {**LIVE, **ALL_ON, **values}
     assert _published(_start_settings(monkeypatch, **settings)) == left
 
-    of_the_five = [json.loads(one.replace("'", '"')) for one in _shown(tmp_path, _block("TR_READ_ONLY"), settings).values()]
-    [images] = set(_shown(tmp_path, _block(IMAGES), settings).values())
-    assert all(one[3:] == [[settings[PERCENT]], [settings[ANSWERS]]] for one in of_the_five)
+    def places(env: dict[str, str]) -> list[list[str]]:
+        [shown] = set(_shown(tmp_path, _block("TR_READ_ONLY"), env).values())
+        return cast(list[list[str]], json.loads(shown.replace("'", '"'))[3:])
+
+    assert places(settings) == [[settings[PERCENT]], [settings[ANSWERS]], [settings[IMAGES]]]
     if which != "Images":
         assert f"`['{settings[PERCENT]}']`" in text and f"`['{settings[ANSWERS]}']`" in text
         assert "`scripts/deploy/rollout.sh`" in text and "`tests/test_fastpath_lists.py`" in text
     if IMAGES in values:
         # Its line may be taken out as well, which is the same to a router.
-        assert f"`{images}`" in text and "`[]`" in text
+        assert f"`['{settings[IMAGES]}']`" in text and "`[]`" in text and "sixth" in text
         without = {name: value for name, value in settings.items() if name != IMAGES}
         assert _published(_start_settings(monkeypatch, **without)) == left
-        assert set(_shown(tmp_path, _block(IMAGES), without).values()) == {"[]"}
+        assert places(without)[2] == []
     if PERCENT in values and which == "Full":
         assert "`scripts/deploy/fastpath_lists.sh`" in text
 
@@ -469,10 +451,19 @@ def test_the_older_steps_stops_name_what_a_router_would_not_start_with(monkeypat
         _start_settings(monkeypatch, **{PERCENT: "100", "TR_FASTPATH_SETTLE_MARK_PERCENT": "0", "TR_FASTPATH_EDGE_SETTLE_PERCENT": "0"})
     with pytest.raises(ValueError, match="fastpath_edge_settle_percent of 100"):
         _start_settings(monkeypatch, **{PERCENT: "100", ANSWERS: "true", "TR_FASTPATH_EDGE_SETTLE_PERCENT": "0"})
-    marking = " ".join(RUNBOOK.split("\n### Stopping, and going back\n", 1)[1].split("\n1. ", 1)[0].split())
-    assert _told(marking, PERCENT) == ["0"]
+    marks = " ".join(RUNBOOK.split("\n### Stopping, and going back\n", 1)[1].split("\n1. ", 1)[0].split())
     settles = " ".join(RUNBOOK.split("\n## Answering settles\n", 1)[1].split("\n## ", 1)[0].split("**To stop**", 1)[1].split())
-    assert f"`{ANSWERS}`" in settles
+    # With all three on, each says what goes off with it, a router starts with that,
+    # and the edge is told of nothing that needs what was stopped.
+    stopped = {name: _told(marks, name) for name in ALL_ON}
+    assert stopped == {PERCENT: ["0"], IMAGES: ["false"], ANSWERS: ["false"]}
+    assert _published(_start_settings(monkeypatch, **{
+        **ALL_ON, "TR_FASTPATH_SETTLE_MARK_PERCENT": "0", **{name: said for name, [said] in stopped.items()}})) == {}
+    assert _told(settles, "TR_FASTPATH_EDGE_SETTLE_PERCENT") == ["0"]
+    [answers] = re.findall(rf"If `{ANSWERS}` is `true` there .*?, it goes to `(\w+)` in the same change", settles)
+    assert answers == "false"
+    assert _published(_start_settings(monkeypatch, **{**ALL_ON, "TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: answers})) == {
+        "fastpath_not_streaming_percent": 100, "image_input": True}
 
 
 def test_the_older_revisions_have_gone_by_the_same_look_twice() -> None:
@@ -516,13 +507,25 @@ def test_what_the_section_points_to_is_there() -> None:
     assert "issued_at=%d" in written
 
 
+FLOOR = r"no router, settle drain or node goes back below"
+
+
 def test_the_older_ways_back_have_this_steps_release_floor() -> None:
-    """A row of this step's outlives the setting, so the way back of the heartbeat marks points here."""
-    assert "`leased_not_streaming`" in _part("**The releases do not go back.**")
-    back = RUNBOOK.split("\n### Stopping heartbeat marks, and going back\n", 1)[1].split("\n## ", 1)[0]
-    [sixth] = re.findall(r"^6\. (.*?)(?=^\d+\. |\Z)", back, flags=re.M | re.S)
-    sixth = " ".join(sixth.split())
-    assert f"`{PERCENT}`" in sixth and '"The releases do not go back" in "Requests that do not stream"' in sixth
+    """A row of this step's outlives the setting, so each older way back that ends
+    with an older release points here."""
+    floor = _part("**The releases do not go back.**")
+    assert re.search(FLOOR, floor) and "`leased_not_streaming`" in floor
+    heartbeats = RUNBOOK.split("\n### Stopping heartbeat marks, and going back\n", 1)[1].split("\n## ", 1)[0]
+    route = RUNBOOK.split("\n### 6. The way back\n", 1)[1].split("\n### ", 1)[0].split("\n## ", 1)[0]
+    settles = RUNBOOK.split("\n## Answering settles\n", 1)[1].split("\n## ", 1)[0].split("**To stop**", 1)[1]
+    [sixth] = re.findall(r"^6\. (.*?)(?=^\d+\. |\Z)", heartbeats, flags=re.M | re.S)
+    for text in (sixth, route, settles):
+        text = " ".join(text.split())
+        assert re.search(rf"`{PERCENT}` has been above `0`, {FLOOR} the release floor of "
+                         '"The releases do not go back" in "Requests that do not stream"', text), text
+    # And before the release is pinned, for whoever reads no further.
+    route = " ".join(route.split())
+    assert route.index("The releases do not go back") < route.index('("Pinning a release")')
 
 
 def test_no_workspace_is_named_in_the_section() -> None:

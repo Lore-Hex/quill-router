@@ -767,6 +767,14 @@ def _totals(process: str, minutes: float, counts: dict[int, int] | None = None, 
 A, B, C = "a" * 16, "b" * 16, "c" * 16
 
 
+def _ms(at: dt.datetime) -> int:
+    return int(at.timestamp() * 1000)
+
+
+def _parsed_at(line: str) -> int:
+    return int(line.split("at_ms=")[1].split(" ")[0])
+
+
 def _held(lines: list[str], **options: Any) -> dict[str, Any]:
     return close_off.close_held_back(close_off.read_held_back(lines), start=S, end=E, **options)
 
@@ -825,8 +833,7 @@ def test_a_sizes_count_is_each_processs_last_line_before_its_end_and_the_hours_a
         _totals(A, 720, {0: 41, 1: 3, 4: 2, 12: 9}), _totals(A, 800, {0: 41, 1: 3, 4: 2, 12: 9, 13: 5}),
         # Started within the size; its one line is enough, since its totals are from its start.
         _totals(B, 102.5, {2: 4}, last=True),
-        # An hour that begins at the end or after it: no request was admitted in it before the end.
-        _totals(C, 715, {5: 1, 13: 30}),
+        _totals(C, 715, {5: 1}),
         _totals("d" * 16, 10), _totals("d" * 16, 11, last=True),
     ]
     closed = _held(lines)
@@ -863,6 +870,28 @@ def test_the_hours_that_count_begin_ten_minutes_or_more_after_the_size(start: in
         close_off.close_held_back({}, start=_at(start + 1), end=_at(start + 720))
 
 
+def test_an_hour_that_has_not_begun_is_no_admission() -> None:
+    """The clock of the machine that admitted may be ten minutes ahead of the
+    one that writes the line, and no more: a line with a later hour is no
+    router's, whatever its other lines say."""
+    end = _at(690)  # 22:00, at which hour 12 begins
+
+    def held(at: float, hour: int, step: int) -> dict[str, Any]:
+        lines = [line for line in _steady(A, {1: 10}, step_17={2: 10}) if _parsed_at(line) < _ms(end)]
+        lines.append(_of_both_steps(685, {1: 10}, {2: 10}))
+        # Of each line at its own time: by the time of a later one the hour may have begun.
+        lines += [_of_both_steps(m, *(({hour: 30}, {}) if step == 8 else ({}, {hour: 30})), process=B) for m in sorted({at, max(at, 685)})]
+        return close_off.close_held_back(close_off.read_held_back(lines), start=S, end=end, not_streaming=step == 17)
+
+    for step in (8, 17):
+        # The end's own hour, by a clock that is ten minutes ahead: it is there, and is not counted.
+        assert held(680, 12, step)["held_back_at_least"] == 10
+        assert held(20, 1, step)["held_back_at_least"] == 40
+        for at, hour in ((680 - 1 / 60_000, 12), (20 - 1 / 60_000, 1), (5, 7), (689, 13), (700, 13)):
+            with pytest.raises(close_off.Refused, match="has the later hour"):
+                held(at, hour, step)
+
+
 def test_ten_are_needed_after_the_short_ones_are_taken_off() -> None:
     lines = _steady(A, {1: 11})
     assert _held(lines)["faults"] == []
@@ -871,7 +900,8 @@ def test_ten_are_needed_after_the_short_ones_are_taken_off() -> None:
     assert closed["compared_at_least"] == 9
     assert closed["faults"] == ["9 held back and compared at least, of 10 needed"]
     assert _held(lines, short=2, need=9)["faults"] == []
-    assert _held([])["faults"] == ["0 held back and compared at least, of 10 needed"]
+    assert _held([])["faults"] == [f"no process reports from {_ms(S)} to {_ms(E)}", "0 held back and compared at least, of 10 needed"]
+    assert _held([], need=0)["faults"] == [f"no process reports from {_ms(S)} to {_ms(E)}"]
     # Ten of the hour in which the size began are none.
     assert _held(_steady(A, {0: 10}))["faults"] == ["0 held back and compared at least, of 10 needed"]
 
@@ -885,7 +915,7 @@ def _of_both_steps(
 
 
 def test_each_steps_hundredth_is_read_by_itself() -> None:
-    lines = _steady(A, {0: 9, 1: 11, 13: 5}, step_17={0: 30, 2: 12, 13: 7})
+    lines = _steady(A, {0: 9, 1: 11}, step_17={0: 30, 2: 12})
     streams, not_streaming = _held(lines), _held(lines, not_streaming=True)
     # Without the word the answer is as it was, and names no step.
     assert "of" not in streams and (streams["held_back_at_least"], streams["faults"]) == (11, [])
@@ -1069,7 +1099,8 @@ def test_a_full_process_drops_its_oldest_hour_and_no_later_one(keep: int) -> Non
     full_after = {hour: 1 for hour in range(4 - keep, 4)}
     full_after[2] = 2
     assert len(full_before) == len(full_after) == keep
-    assert _held([_totals(A, 5, full_before), _totals(A, 6, full_after)])["held_back_at_least"] == 4
+    # At 12:55 and at 13:05, whose hours are the latest of each.
+    assert _held([_totals(A, 145, full_before), _totals(A, 155, full_after)])["held_back_at_least"] == 4
     # Dropping a non-oldest hour still refuses.
     dropped_middle = {hour: 1 for hour in range(3 - keep, 4)}
     del dropped_middle[4 - keep]
@@ -1092,6 +1123,15 @@ def test_a_process_that_said_more_than_48_hours_keeps_72() -> None:
     assert len(dropped) == 48
     with pytest.raises(close_off.Refused, match="before 72 later ones"):
         close_off.read_held_back([_totals(A, 5, more), _totals(A, 6, dropped)])
+    # One name of step 17's says so too, for a process has that step's hundredth only with 72 to keep:
+    # full at 48, a line drops its oldest name and has another.
+    for of_17 in ({47: 1}, {hour: 1 for hour in range(24)}):
+        of_8 = {hour: 1 for hour in range(48 - len(of_17))}
+        later_17 = {hour: 1 for hour in of_17 if hour}
+        later_8 = {hour: 1 for hour in of_8 if hour or len(later_17) < len(of_17)} | {60: 1}
+        assert len(of_8) + len(of_17) == len(later_8) + len(later_17) == 48
+        with pytest.raises(close_off.Refused, match="before 72 later ones"):
+            close_off.read_held_back([_of_both_steps(5, of_8, of_17), _of_both_steps(6, later_8, later_17)])
     # Also of a line from before the one that says so, however early it dropped.
     full = {hour: 1 for hour in range(48)}
     early = {hour: 1 for hour in range(1, 49)}
@@ -1156,13 +1196,13 @@ def test_process_history_after_last_line_is_refused() -> None:
     # Valid histories: last=0 to last=1 in the same millisecond (either order), repeated identical last=1,
     # and independent processes.
     for order in (
-        [_totals(A, 10, {1: 9}, last=False), _totals(A, 10, {1: 10}, last=True)],
-        [_totals(A, 10, {1: 10}, last=True), _totals(A, 10, {1: 9}, last=False)],
+        [_totals(A, 40, {1: 9}, last=False), _totals(A, 40, {1: 10}, last=True)],
+        [_totals(A, 40, {1: 10}, last=True), _totals(A, 40, {1: 9}, last=False)],
     ):
         assert _held(order)["held_back_at_least"] == 10
-    assert _held([_totals(A, 10, {1: 9}, last=False), _totals(A, 10, {1: 9}, last=True)])["held_back_at_least"] == 9
-    assert _held([_totals(A, 10, {1: 10}, last=True), _totals(A, 11, {1: 10}, last=True)])["held_back_at_least"] == 10
-    assert _held([_totals(A, 10, {1: 9}, last=True), _totals(B, 11, {1: 1}, last=False)])["held_back_at_least"] == 10
+    assert _held([_totals(A, 40, {1: 9}, last=False), _totals(A, 40, {1: 9}, last=True)])["held_back_at_least"] == 9
+    assert _held([_totals(A, 40, {1: 10}, last=True), _totals(A, 41, {1: 10}, last=True)])["held_back_at_least"] == 10
+    assert _held([_totals(A, 40, {1: 9}, last=True), _totals(B, 41, {1: 1}, last=False)])["held_back_at_least"] == 10
 
 
 @pytest.mark.parametrize(("not_streaming", "kept"), [(0, 48), (1, 72), (100, 72)])
@@ -1210,11 +1250,16 @@ FIELDS = [{"name": name, "type": {"code": code}} for name, code in (
 EMPTY: dict[str, Any] = {"transaction": {}, "undeclaredParameters": {}}
 
 
+def _printed(row: list[Any]) -> list[Any]:
+    """A row as gcloud prints it, without the NULLs that it ends with."""
+    return row[:max((at for at, value in enumerate(row, 1) if value is not None), default=0)]
+
+
 def _read(*rows: list[Any], **changes: Any) -> str:
     """The read's answer as gcloud prints it with --format=json. With no row it has no `rows`."""
     answer: dict[str, Any] = {"metadata": {"rowType": {"fields": FIELDS}, **EMPTY}}
     if rows:
-        answer["rows"] = list(rows)
+        answer["rows"] = [_printed(row) for row in rows]
     return json.dumps({**answer, **changes}, indent=2)
 
 
@@ -3277,8 +3322,30 @@ def _result_set(columns: tuple[tuple[str, str], ...], rows: list[list[Any]]) -> 
             "transaction": {},
             "undeclaredParameters": {},
         },
-        "rows": rows,
+        "rows": [_printed(row) for row in rows],
     })
+
+
+@pytest.mark.parametrize(("printed", "read"), [
+    ([["x", None, "7"]], [["x", None, "7"]]),
+    ([["x", "y"], ["x"]], [["x", "y", None], ["x", None, None]]),
+    ([["x", None, None]], [["x", None, None]]),
+    ([[None, "y"]], [[None, "y", None]]),
+    ([["x", "y", "7", None]], None),
+    ([["x", "y", "7"], []], None),
+    ([["x", "y", "7"], None], None),
+    ([["x", "y", "7"], {"a": "x"}], None),
+], ids=["whole", "without what it ends with", "with it", "NULL first", "too long", "empty", "no row", "no list"])
+def test_a_row_is_read_without_the_nulls_that_it_ends_with(printed: list[Any], read: list[Any] | None) -> None:
+    """gcloud prints ('x', NULL, NULL) as ["x"]: its printer leaves out the
+    empty values that a list ends with, and keeps those before another value."""
+    columns = (("a", "STRING"), ("b", "STRING"), ("c", "INT64"))
+    answer = json.dumps({**json.loads(_result_set(columns, [])), "rows": printed})
+    if read is None:
+        with pytest.raises(close_off.Refused, match="a row that is not one of the read's"):
+            close_off._read_result_set(answer, "the read", columns, columns_error="columns")
+    else:
+        assert close_off._read_result_set(answer, "the read", columns, columns_error="columns") == read
 
 
 def test_heartbeat_apart_allowance_matches_service_go() -> None:

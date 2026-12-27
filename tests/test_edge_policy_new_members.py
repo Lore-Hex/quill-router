@@ -11,9 +11,16 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_fastpath_lists import env_vars_of
+from tests.test_fastpath_p1 import _source_at
 from trusted_router.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
+DEPLOY = [ROOT / "scripts" / "deploy", ROOT / ".github"]
+IMAGES = "TR_ASYNC_SETTLE_IMAGE_INPUT"
+
+# The pinned-source check may fetch into the same shallow checkout.
+pytestmark = pytest.mark.xdist_group("fastpath-pinned-source")
 
 
 def _named_in(folders: list[Path], name: str) -> list[Path]:
@@ -48,15 +55,54 @@ def test_a_setting_is_found_in_whatever_file_names_it(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("name", ["fastpath_strict_streams", "async_settle_image_input"])
-def test_a_member_that_older_nodes_refuse_is_off_by_default_and_in_every_deploy(
-    monkeypatch: pytest.MonkeyPatch, name: str,
-) -> None:
-    """A node that does not know the member refuses the whole policy, so no
-    deploy may carry it before every node reads it."""
+def test_a_member_that_older_nodes_refuse_is_off_by_default(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     monkeypatch.delenv(f"TR_{name.upper()}", raising=False)
     assert getattr(Settings(_env_file=None, environment="test", sentry_dsn=None), name) is False  # type: ignore[call-arg]
     monkeypatch.setenv(f"TR_{name.upper()}", "true")
     assert getattr(Settings(_env_file=None, environment="test", sentry_dsn=None), name) is True  # type: ignore[call-arg]
-    deploy = [ROOT / "scripts" / "deploy", ROOT / ".github"]
-    assert ROOT / "scripts" / "deploy" / "rollout.sh" in _named_in(deploy, "fastpath_edge_settles")
-    assert _named_in(deploy, name) == []
+
+
+def test_no_deploy_has_the_strict_streams() -> None:
+    """A node that does not know a member refuses the whole policy, so no
+    deploy may carry it before every node reads it."""
+    assert ROOT / "scripts" / "deploy" / "rollout.sh" in _named_in(DEPLOY, "fastpath_edge_settles")
+    assert _named_in(DEPLOY, "fastpath_strict_streams") == []
+
+
+def _images(rollout: str, lists: str, policy: str) -> list[str]:
+    """What is wrong with the images' tickets in a deploy, by rollout.sh, by
+    fastpath_lists.sh and by the source of the policy that the nodes read."""
+    given = [value for name, value in env_vars_of(rollout) if name == IMAGES]
+    if len(re.findall(IMAGES, rollout, re.I)) != len(given) or len(given) > 1 or not set(given) <= {"true", "false"}:
+        return ["it is not one element of ENV_VARS, true or false"]
+    if given != ["true"]:
+        return []
+    return ["some workspace is not marked"] * (re.findall(r'^TR_FASTPATH_NOT_STREAMING_PERCENT="(\d+)"$', lists, re.M) != ["100"]) + [
+        "the nodes refuse the policy"] * ('json:"image_input' not in policy)
+
+
+def test_a_deploy_has_images_only_once_it_may() -> None:
+    """As "Then images" in "Requests that do not stream" has it (docs/runbooks/fastpath-deploy.md)."""
+    rollout = ROOT / "scripts" / "deploy" / "rollout.sh"
+    text, lists = (path.read_text(encoding="utf-8") for path in (rollout, ROOT / "scripts" / "deploy" / "fastpath_lists.sh"))
+    [pinned] = re.findall(r'^\s*fastpath_release\s*=\s*"([0-9a-f]{40})"', (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"), re.M)
+    given = any(name == IMAGES for name, _ in env_vars_of(text))
+    assert _named_in(DEPLOY, IMAGES) == [rollout] * given
+    assert _images(text, lists, _source_at(pinned, "fastpath/internal/routingsnapshot/edgepolicy.go")) == []
+
+    # And of a deploy that has them, whatever this one has.
+    beside = '  "TR_ASYNC_SETTLE_DECIDE_ROUTE=true"\n'
+    bare = "".join(line for line in text.splitlines(keepends=True) if IMAGES not in line)
+    assert bare.count(beside) == 1
+    of_all = 'TR_FASTPATH_NOT_STREAMING_PERCENT="100"\n'
+    reads = 'ImageInput bool `json:"image_input,omitempty"`'
+
+    def images(added: str, lists: str = of_all, policy: str = reads) -> list[str]:
+        return _images(bare.replace(beside, beside + added), lists, policy)
+
+    on, off = f'  "{IMAGES}=true"\n', f'  "{IMAGES}=false"\n'
+    assert images(on) == [] and images(off, "", "") == [] and images("", "", "") == []
+    assert images(on, of_all.replace("100", "50")) == ["some workspace is not marked"] == images(on, "")
+    assert images(on, policy="") == ["the nodes refuse the policy"]
+    for wrong in (on + off, on.replace("true", "yes"), on.replace("TR_", "tr_"), f"  # {on}"):
+        assert images(wrong) == ["it is not one element of ENV_VARS, true or false"], wrong

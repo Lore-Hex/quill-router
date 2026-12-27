@@ -767,14 +767,19 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, bool, dict
     for process, seen in processes.items():
         # RunningTotals only grows each kept count and evicts strictly older
         # names once it is full. It has one keep for its life, which is the
-        # larger if any line has more names than the smaller. last_lines
+        # larger if any line has more names than the smaller, or a name of step
+        # 17's, whose hundredth a process has only while its percent is above 0
+        # (fastpath_marks.not_streaming_held_back_of, start_held_back). last_lines
         # sets last=True only once after the server drains and never resets it
         # (shape_counts.py, last_lines; serve.py, _drain_completed). For any
         # valid transition between distinct snapshots, (last, len, sorted keys,
         # sum) strictly increases, so sorting by it places same-millisecond
         # lines in their unique valid order when one exists.
         keep = HELD_BACK_KEEP
-        if any(len(json.loads(text)) > keep for _, _, text in seen):
+        if any(
+            len(totals) > keep or any(name.startswith(f"{HELD_BACK_NOT_STREAMING_STEP} ") for name in totals)
+            for totals in (json.loads(text) for _, _, text in seen)
+        ):
             keep = HELD_BACK_KEEP_OF_TWO
         ordered = sorted(
             ((at, is_last, json.loads(text)) for at, is_last, text in seen),
@@ -829,6 +834,12 @@ def close_held_back(
     gap_faults: list[str] = []
     in_window_times: list[int] = []
     for process, lines in sorted(processes.items()):
+        # Nobody is admitted in an hour that has not begun when the line is
+        # written, but for what one machine's clock is ahead of another's.
+        for at, _, totals in lines:
+            for name in totals:
+                if (_held_back_hour(name)[1] - _EPOCH) // dt.timedelta(milliseconds=1) > at + CLOCK_SECONDS * 1000:
+                    raise Refused(f"process {process}: a line of {at} has the later hour of {name!r}")
         # A line's time is cut to the millisecond, so one of the end's own
         # millisecond may be of after it.
         before = [totals for at, _, totals in lines if at < last_ms]
@@ -847,11 +858,10 @@ def close_held_back(
         # Unless the process ended cleanly with last=1, silence until window end counts too.
         checked_times = times if lines[-1][1] else [*times, last_ms]
         gap_faults.extend(_report_gap_faults(process, checked_times, start_ms, last_ms))
-    if in_window_times:
-        in_window_times.sort()
-        for one, after in zip([start_ms, *in_window_times], [*in_window_times, last_ms], strict=True):
-            if after - one > SILENT:
-                gap_faults.append(f"no process reports from {one} to {after}")
+    in_window_times.sort()
+    for one, after in zip([start_ms, *in_window_times], [*in_window_times, last_ms], strict=True):
+        if after - one > SILENT:
+            gap_faults.append(f"no process reports from {one} to {after}")
     compared = held - short
     faults = [*gap_faults]
     if compared < need:
@@ -907,11 +917,14 @@ def _read_result_set(
     rows = data.get("rows", [])
     if not isinstance(rows, list):
         raise Refused(f"{what}: rows that are not a list")
+    # gcloud leaves out the NULLs that a row ends with, so a row with fewer
+    # values than the read has columns is one whose last columns are NULL. The
+    # reader of each row refuses a NULL where the read has none.
     width = len(columns)
     for row in rows:
-        if not isinstance(row, list) or len(row) != width:
+        if not isinstance(row, list) or not 0 < len(row) <= width:
             raise Refused(f"{what}: a row that is not one of the read's")
-    return rows
+    return [[*row, *[None] * (width - len(row))] for row in rows]
 
 
 def _canonical_int64(raw: Any) -> int | None:

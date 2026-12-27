@@ -682,47 +682,43 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
 
 
 @pytest.mark.parametrize(
-    ("step_8", "step_11", "step_17", "answers"),
+    ("step_8", "step_11", "step_12", "step_17", "answers"),
     [
-        ("0", "0", "0", "false"),
-        ("10", "0", "0", "false"),
-        ("100", "10", "0", "false"),
-        ("100", "50", "0", "false"),
-        ("100", "100", "0", "false"),
-        ("100", "100", "10", "false"),
-        ("100", "100", "50", "false"),
-        ("100", "100", "100", "false"),
-        ("100", "100", "100", "true"),
+        ("0", "0", "0", "0", "false"),
+        ("10", "0", "0", "0", "false"),
+        ("100", "10", "0", "0", "false"),
+        ("100", "50", "0", "0", "false"),
+        ("100", "100", "0", "0", "false"),
+        ("100", "100", "10", "0", "false"),
+        ("100", "100", "50", "0", "false"),
+        ("100", "100", "100", "0", "false"),
+        ("100", "100", "0", "10", "false"),
+        ("100", "100", "10", "50", "false"),
+        ("100", "100", "100", "100", "false"),
+        ("100", "100", "100", "100", "true"),
     ],
     ids=[
-        "step8-0", "step8-10", "step11-10", "step11-50", "step11-100",
+        "step8-0", "step8-10", "step11-10", "step11-50", "step11-100", "step12-10", "step12-50", "step12-100",
         "step17-10", "step17-50", "step17-100-off", "step17-100-on",
     ],
 )
-def test_the_checks_pass_at_every_deployed_size_of_steps_8_11_and_17(
+def test_the_checks_pass_at_every_deployed_size_of_steps_8_11_12_and_17(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     step_8: str,
     step_11: str,
+    step_12: str,
     step_17: str,
     answers: str,
 ) -> None:
     """Changing the deploy files' own texts to any size that the runbook takes
-    the fleet through must keep every step-settings check green."""
+    the fleet through must keep every step-settings check green, whatever size
+    the files have now."""
     lists_text = LISTS.read_text(encoding="utf-8")
-    lists_text, n1 = re.subn(
-        r'^TR_FASTPATH_SETTLE_MARK_PERCENT="[0-9]+"$',
-        f'TR_FASTPATH_SETTLE_MARK_PERCENT="{step_8}"',
-        lists_text,
-        flags=re.M,
-    )
-    lists_text, n2 = re.subn(
-        r'^TR_FASTPATH_NOT_STREAMING_PERCENT="[0-9]+"$',
-        f'TR_FASTPATH_NOT_STREAMING_PERCENT="{step_17}"',
-        lists_text,
-        flags=re.M,
-    )
-    assert (n1, n2) == (1, 1)
+    for of, percent in (("SETTLE_MARK", step_8), ("HEARTBEAT_MARK", step_12), ("NOT_STREAMING", step_17)):
+        lists_text, found = re.subn(
+            rf'^TR_FASTPATH_{of}_PERCENT="[0-9]+"$', f'TR_FASTPATH_{of}_PERCENT="{percent}"', lists_text, flags=re.M)
+        assert found == 1, of
     rollout_text = _with(ROLLOUT.read_text(encoding="utf-8"), {
         "TR_FASTPATH_EDGE_SETTLE_PERCENT": step_11, "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": answers})
     tmp_lists = tmp_path / "fastpath_lists.sh"
@@ -735,6 +731,7 @@ def test_the_checks_pass_at_every_deployed_size_of_steps_8_11_and_17(
     deployed, settings = _check_deployed_marks_and_step_sizes(monkeypatch, rollout_text)
     assert deployed["TR_FASTPATH_SETTLE_MARK_PERCENT"] == step_8
     assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == step_11
+    assert deployed["TR_FASTPATH_HEARTBEAT_MARK_PERCENT"] == step_12
     assert deployed["TR_FASTPATH_NOT_STREAMING_PERCENT"] == step_17
     assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == answers
     assert str(settings.fastpath_not_streaming_percent) == step_17
