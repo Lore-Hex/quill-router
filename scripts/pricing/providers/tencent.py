@@ -67,9 +67,12 @@ _MODEL_NAMES: dict[str, str] = {}
 _API_PRICES: dict[str, ModelPrice] | None = None
 _EXPLICIT_MAP: dict[str, str] = {}
 _SCHEDULED_NAMES = {"deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "deepseek-v4-flash 0731 ga", "deepseek-v4-pro 0813 ga"}
-# New in the November table, but not yet approved for Tencent scheduled billing.
-# Do not infer its runtime schedule from a similarly named DeepSeek route.
-_UNSUPPORTED_PRICE_NAMES = {"deepseek-v4.1-flash-1017"}
+_UNSUPPORTED_PRICE_NAMES = {
+    # Unreviewed schedule; do not inherit a similarly named DeepSeek tariff.
+    "deepseek-v4.1-flash-1017",
+    # TokenHub classifies this input-only decision meter as Text. Not chat.
+    "hy-decision-v0.1-flash",
+}
 # The Singapore table labels these "Vendor Direct"; DescribeModelList omits
 # that label on their display names. Never borrow a Tencent-hosted tariff.
 _VENDOR_DIRECT_IDS = frozenset({

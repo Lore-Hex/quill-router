@@ -52,6 +52,10 @@ DeepSeek-V4.1-Flash-1017 scheduled row is also excluded
 pending separate review; adding HY4 does not enable it or infer another route's
 schedule. Existing Tencent time-of-day prices are unchanged.
 
+TokenHub also labels `hy-decision-v0.1-flash` as Text. Its signed tariff has
+zero output price. Exclude that exact ID from chat until its separate
+decision contract is reviewed; ordinary chat still requires positive rates.
+
 ## Routing
 
 Use a model ID from `GET /v1/models`, then pin Tencent explicitly:

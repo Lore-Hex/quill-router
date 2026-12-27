@@ -357,6 +357,24 @@ def api_mode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
     return body
 
 
+def test_input_only_decision_tariff_does_not_break_chat_refresh(api_mode: dict[str, Any]) -> None:
+    response = api_mode["Response"]
+    rows = response["ModelSet"]
+    native = "hy-decision-v0.1-flash"
+    items = [{"PriceName": name, "Price": price, "PriceUnit": "USD/million tokens"}
+             for name, price in (("Input", "0.04219"), ("Cache", "0"), ("Output", "0"))]
+    decision = {**model("hy4", rows), "ModelId": native, "ExtraModelIds": [],
+                "ModelChargingInfo": [{"Type": "Uniform", "ChargingItems": items, "ChargeUnit": "TOKEN"}]}
+    rows.append(decision)
+    response["TotalCount"] = len(rows)
+    specs, prices = tencent._api_models(("test-id", "test-key"))
+    assert native not in specs and native not in prices
+    assert "hy4" in specs and "hy4" in prices
+    decision["ModelId"] = "hy-other-chat"
+    with pytest.raises(ValueError, match="invalid token price"):
+        tencent._api_models(("test-id", "test-key"))
+
+
 def test_refresh_uses_the_signed_api_instead_of_challenged_docs(
     monkeypatch: pytest.MonkeyPatch, api_mode: dict[str, Any],
 ) -> None:

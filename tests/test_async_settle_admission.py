@@ -12,6 +12,7 @@ from tests.test_async_settle_ticket import authorization, endpoint, runtime, set
 from trusted_router.billing_snapshot import Eligibility
 from trusted_router.config import Settings
 from trusted_router.schemas import GatewayAuthorizeRequest
+from trusted_router.services import async_settle
 from trusted_router.services.async_settle import (
     ORDINARY_PARAMETERS,
     Admission,
@@ -194,20 +195,22 @@ def test_route_fact_exclusions(change):
     (['text', 'image'], True), (['image'], True), (['text'], True), (['image', 'image'], True),
     (['text', 'image', 'audio'], False), (['video'], False), ([], False), (None, False),
 ])
-def test_an_image_keeps_a_ticket_from_a_request_unless_the_setting_is_on(route, on, named, only_text_and_images):
+def test_an_image_keeps_a_ticket_from_a_request_unless_the_setting_is_on(
+        monkeypatch, route, on, named, only_text_and_images):
     """With async_settle_image_input, a chat or responses request that names
     nothing but text and images is answered as one that sends no
     input_modalities. Any other list, null, and the decide route are as before."""
     cfg = settings(async_settle_image_input=on, async_settle_decide_route=True)
 
+    monkeypatch.setattr(async_settle.time, 'time', lambda: 1_791_979_200.0)  # when a ticket is signed
+
     def answer(**members):
-        said = authorize_additions(request=request(runtime()), body=body(**members).model_copy(
+        return authorize_additions(request=request(runtime()), body=body(**members).model_copy(
             update={'route_type': route}), authorization=authorization(), endpoints=[endpoint()], settings=cfg,
             typed=True, federated=False, replay=False, effective_at=None)
-        return {name: value for name, value in said.items() if name != 'settlement_ticket'}  # signed at the clock's time
 
     plain = answer()
-    assert plain['async_eligible'] is True
+    assert plain['async_eligible'] is True and plain['settlement_ticket'].count('.') == 2
     takes = on and only_text_and_images and route != 'decide'
     assert answer(input_modalities=named) == (plain if takes else {'async_eligible': False})
 

@@ -6372,9 +6372,20 @@ func TestSettleTryPostReturnsErrorThroughChannel(t *testing.T) {
 	})
 }
 
+// panicAtEndpoints has each lookup of an endpoint panic from now on: which a
+// settle's work does once its row was read.
+func (h *settleHarness) panicAtEndpoints() {
+	held := *h.edge.poller.current.Load()
+	snap := *held.snapshot
+	snap.Endpoints, held.snapshot = nil, &snap // its index has them still
+	h.edge.poller.current.Store(&held)
+}
+
 // TestSettleNotStreamingAnsweringAndTotals verifies Decision 6 of step 17:
 //   - Streams and unmarked non-streaming settles keep not_streaming omitted from
 //     the totals line (byte-for-byte identical to today).
+//   - Step 11's hundredth of the unmarked ones is in held_back, as it was
+//     before step 17, whichever way the setting is.
 //   - Without fastpath_edge_settle_not_streaming, marked non-streaming settles
 //     pass to Python, compare (same), stay out of held_back, and are counted in
 //     both totals and not_streaming.
@@ -6382,13 +6393,17 @@ func TestSettleTryPostReturnsErrorThroughChannel(t *testing.T) {
 //     non-streaming settles are answered by the edge (counted in totals and
 //     not_streaming), except step 11's hundredth which compares and is counted
 //     in totals, held_back and not_streaming.
+//   - One whose work panics once its row is read counts as it would have
+//     without, whether the edge answers it or compares it.
 func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
-	var heldID, normalID, unmarkedID, streamID string
-	for i := 0; heldID == "" || normalID == "" || unmarkedID == "" || streamID == ""; i++ {
+	var heldID, heldUnmarkedID, normalID, unmarkedID, streamID string
+	for i := 0; heldID == "" || heldUnmarkedID == "" || normalID == "" || unmarkedID == "" || streamID == ""; i++ {
 		id := fmt.Sprintf("gwa-ns-settle-%d", i)
 		if marks.HeldBack(id, marks.StepAnswers) {
 			if heldID == "" {
 				heldID = id
+			} else if heldUnmarkedID == "" {
+				heldUnmarkedID = id
 			}
 		} else {
 			switch {
@@ -6409,12 +6424,16 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 	ws := "ws-vec-1"
 	nsNormal := mintSettle(t, pub, priv, normalID, ws, now, false)
 	nsHeld := mintSettle(t, pub, priv, heldID, ws, now, false)
-	nsUnmarked := mintSettle(t, pub, priv, unmarkedID, ws, now, false)
-	nsUnmarked.Row.LeaseMark = nil
-	if nsUnmarked.Row.Payload != nil {
-		cleaned := strings.ReplaceAll(*nsUnmarked.Row.Payload, `"lease_mark":"settle",`, "")
-		nsUnmarked.Row.Payload = &cleaned
+	unmarked := func(id string) settleVectorCase {
+		c := mintSettle(t, pub, priv, id, ws, now, false)
+		c.Row.LeaseMark = nil
+		if c.Row.Payload != nil {
+			cleaned := strings.ReplaceAll(*c.Row.Payload, `"lease_mark":"settle",`, "")
+			c.Row.Payload = &cleaned
+		}
+		return c
 	}
+	nsUnmarked, nsHeldUnmarked := unmarked(unmarkedID), unmarked(heldUnmarkedID)
 	streamNormal := mintSettle(t, pub, priv, streamID, ws, now, true)
 
 	t.Run("unmarked_and_streams_omit_not_streaming", func(t *testing.T) {
@@ -6425,6 +6444,7 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 			}
 			h := newSettleHarness(t, streamNormal, nil, answerAll, nil)
 			h.rows.by[nsUnmarked.Row.AuthorizationID] = nsUnmarked.Row.toSettleRow(t)
+			h.rows.by[nsHeldUnmarked.Row.AuthorizationID] = nsHeldUnmarked.Row.toSettleRow(t)
 			streamDigest, _ := hex.DecodeString(streamNormal.Expect.Ask.FullSHA256)
 			h.admitter.settleFn = func(_ context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
 				return frontdoor.TerminalAnswer{
@@ -6437,6 +6457,7 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 			})
 			h.post(t, streamNormal.Body, nil)
 			h.post(t, nsUnmarked.Body, nil)
+			h.post(t, nsHeldUnmarked.Body, nil)
 			h.waitInflight()
 			h.edge.WaitSettles(context.Background())
 
@@ -6444,7 +6465,7 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 			lastLine := lines[len(lines)-1]
 			wantLine := settlesTotalPrefix + "process=" + h.edge.settles.process + " last=1 at_ms=" +
 				strconv.FormatInt(now*1000, 10) +
-				` totals={"answered":1,"arrived":2,"passed.not_marked":1} held_back={}`
+				` totals={"answered":1,"arrived":3,"passed.not_marked":2} held_back={"passed.not_marked":1}`
 			if lastLine != wantLine {
 				t.Fatalf("got:  %s\nwant: %s", lastLine, wantLine)
 			}
@@ -6479,11 +6500,16 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 				h.post(t, c.Body, nil)
 			}
 			h.waitInflight()
+			h.panicAtEndpoints()
+			for _, c := range []settleVectorCase{nsNormal, nsHeld} {
+				h.post(t, c.Body, nil)
+			}
+			h.waitInflight()
 			if sCalls, _ := h.admitter.counts(); sCalls != 0 {
 				t.Fatalf("flag off called SettleByOwner %d times, want 0", sCalls)
 			}
-			if len(h.pyRequests()) != 2 {
-				t.Fatalf("flag off forwarded %d requests to python, want 2", len(h.pyRequests()))
+			if len(h.pyRequests()) != 4 {
+				t.Fatalf("flag off forwarded %d requests to python, want 4", len(h.pyRequests()))
 			}
 			h.edge.WaitSettles(context.Background())
 
@@ -6491,7 +6517,7 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 			lastLine := lines[len(lines)-1]
 			wantLine := settlesTotalPrefix + "process=" + h.edge.settles.process + " last=1 at_ms=" +
 				strconv.FormatInt(now*1000, 10) +
-				` totals={"arrived":2,"same":2} held_back={} not_streaming={"same":2}`
+				` totals={"arrived":4,"failed.panic":2,"same":2} held_back={} not_streaming={"failed.panic":2,"same":2}`
 			if lastLine != wantLine {
 				t.Fatalf("got:  %s\nwant: %s", lastLine, wantLine)
 			}
@@ -6509,6 +6535,7 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 			h := newSettleHarness(t, nsNormal, nil, answerNotStreaming, nil)
 			h.rows.by[nsHeld.Row.AuthorizationID] = nsHeld.Row.toSettleRow(t)
 			h.rows.by[nsUnmarked.Row.AuthorizationID] = nsUnmarked.Row.toSettleRow(t)
+			h.rows.by[nsHeldUnmarked.Row.AuthorizationID] = nsHeldUnmarked.Row.toSettleRow(t)
 			normalDigest, _ := hex.DecodeString(nsNormal.Expect.Ask.FullSHA256)
 			heldDigest, _ := hex.DecodeString(nsHeld.Expect.Ask.FullSHA256)
 			h.admitter.settleFn = func(_ context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
@@ -6551,10 +6578,23 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 				_, _ = w.Write([]byte(`{"status":"accepted"}`))
 			})
 			h.post(t, nsUnmarked.Body, nil)
+			h.post(t, nsHeldUnmarked.Body, nil)
+
+			// 4. Marked non-streaming, normal id, whose answer panics: passed to
+			// Python, and still one of those that do not stream.
+			h.admitter.settleFn = func(context.Context, frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) { panic("boom") }
+			h.post(t, nsNormal.Body, nil)
+			h.waitInflight()
+
+			// 5. The same, and the held-back one, when the lookup after their
+			// rows' reads panics.
+			h.panicAtEndpoints()
+			h.post(t, nsNormal.Body, nil)
+			h.post(t, nsHeld.Body, nil)
 
 			h.waitInflight()
-			if len(h.pyRequests()) != 2 {
-				t.Fatalf("python forwarded count = %d, want 2 (held-back and unmarked)", len(h.pyRequests()))
+			if len(h.pyRequests()) != 6 {
+				t.Fatalf("python forwarded count = %d, want 6 (held-back, two unmarked and three panics)", len(h.pyRequests()))
 			}
 			h.edge.WaitSettles(context.Background())
 
@@ -6562,7 +6602,9 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 			lastLine := lines[len(lines)-1]
 			wantLine := settlesTotalPrefix + "process=" + h.edge.settles.process + " last=1 at_ms=" +
 				strconv.FormatInt(now*1000, 10) +
-				` totals={"answered":1,"arrived":3,"passed.not_marked":1,"same":1} held_back={"same":1} not_streaming={"answered":1,"same":1}`
+				` totals={"answered":1,"arrived":7,"failed.panic":3,"passed.not_marked":2,"same":1}` +
+				` held_back={"failed.panic":1,"passed.not_marked":1,"same":1}` +
+				` not_streaming={"answered":1,"failed.panic":3,"same":1}`
 			if lastLine != wantLine {
 				t.Fatalf("got:  %s\nwant: %s", lastLine, wantLine)
 			}

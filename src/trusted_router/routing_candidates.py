@@ -13,9 +13,11 @@ from __future__ import annotations
 
 from trusted_router.catalog_data import (
     ADVISOR_CATALOG_MODEL_ORDERS,
+    AUTHORS_NAMING_NO_MAKER,
     AUTO_MODEL_ID,
     CHEAP_MODEL_ID,
     DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
     DEEPSEEK_V4_PRO_0813_MODEL_ID,
     DEFAULT_AUTO_MODEL_ORDER,
     E2E_MODEL_ID,
@@ -25,7 +27,7 @@ from trusted_router.catalog_data import (
     FREE_MODEL_ID,
     FUSION_CODE_MODEL_ID,
     FUSION_MODEL_ID,
-    GLM_5_3_RECOMMENDED_MODEL_IDS,
+    GRADE_MEMBERS,
     IRIS_1_0_MODEL_ID,
     IRIS_2_0_MODEL_ID,
     IRIS_3_0_MODEL_ID,
@@ -98,6 +100,7 @@ from trusted_router.catalog_data import (
     ZEUS_CODE_MODEL_ID,
     ZEUS_MODEL_ID,
     Model,
+    ModelEndpoint,
     offers_chat,
 )
 from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slugs
@@ -110,6 +113,7 @@ from trusted_router.catalog_privacy import (
 from trusted_router.catalog_registry import MODEL_ENDPOINTS, MODELS
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.provider_contracts import PEANUT_ID, TASK_INPUT_PROVIDER_MODELS
+from trusted_router.provider_lifecycle import provider_model_retired
 
 # Compatibility re-export. Privacy remains the leaf implementation; older
 # callers import this symbol from routing_candidates and rely on object identity.
@@ -173,53 +177,80 @@ def free_candidate_models(limit: int = 16) -> list[Model]:
     return candidates[:limit]
 
 
+# The dearest route of a pool sets the credit hold of every request
+# (authorize_candidates.py), and new accounts start in `cheap` with a few cents.
+# The higher prices some hosts ask for very long prompts do not count: at
+# that length the prompt alone costs about as much as such an account holds.
+CHEAP_MAX_COMPLETION_MICRODOLLARS_PER_MILLION = 2_000_000
+
+
 def cheap_candidate_models(limit: int = 8) -> list[Model]:
-    if limit <= 0:
-        return []
-    # Keep the current general-purpose recommendations as available fallbacks,
-    # even when an older, cheaper model wins their family's catalog slot.
-    # Final ordering remains by price; recommendation is not a price override.
-    recommended = [
-        model
-        for model_id in GLM_5_3_RECOMMENDED_MODEL_IDS
-        if (model := MODELS.get(model_id)) is not None and _is_regular_chat_model(model)
-    ][: max(0, limit - 1)]
-    recommended_ids = {model.id for model in recommended}
-    by_provider: dict[str, Model] = {}
-    for model in MODELS.values():
-        if not _is_regular_chat_model(model) or model.id.endswith(":free"):
+    """Each lab's cheapest paid model that the day's Token Index grades,
+    cheapest first.
+
+    Price alone picks free previews that promise nothing about retention, tiny
+    old models and models for one task. The index grades what people use, every
+    day; the prices are those a request would pay now. A model with a dear
+    route is left out.
+    """
+    from trusted_router.catalog import effective_endpoint  # it imports this module
+
+    window = MODELS[CHEAP_MODEL_ID].context_length
+    graded = {member for grade in GRADE_MEMBERS.values() for member in grade}
+    routes: dict[str, list[ModelEndpoint]] = {}
+    for endpoint in MODEL_ENDPOINTS.values():
+        if (
+            endpoint.model_id in graded
+            and endpoint.usage_type == "Credits"
+            and endpoint.catalog_is_current()
+            and not provider_model_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id)
+        ):
+            routes.setdefault(endpoint.model_id, []).append(effective_endpoint(endpoint))
+    by_lab: dict[str, tuple[int, str]] = {}
+    for model_id, offers in routes.items():
+        model = MODELS.get(model_id)
+        lab = model_id.split("/", 1)[0]
+        if (
+            model is None
+            or model_id.endswith(":free")
+            or not _is_regular_chat_model(model)
+            # cerebras/gpt-oss-120b is OpenAI's: a host is not a lab.
+            or lab in AUTHORS_NAMING_NO_MAKER
+        ):
             continue
-        current = by_provider.get(model.provider)
-        if current is None or _price_sort_key(model) < _price_sort_key(current):
-            by_provider[model.provider] = model
-    remaining = [
-        model
-        for model in sorted(by_provider.values(), key=_price_sort_key)
-        if model.id not in recommended_ids
-    ][: limit - len(recommended)]
-    return sorted([*recommended, *remaining], key=_price_sort_key)
+        dearest = max(offer.completion_price_microdollars_per_million_tokens for offer in offers)
+        prices = [
+            offer.prompt_price_microdollars_per_million_tokens
+            + offer.completion_price_microdollars_per_million_tokens
+            for offer in offers
+            if offer.effective_context_length(model) >= window
+        ]
+        if dearest > CHEAP_MAX_COMPLETION_MICRODOLLARS_PER_MILLION or not any(prices):
+            continue
+        offer_price = min(price for price in prices if price)
+        by_lab[lab] = min(by_lab.get(lab, (offer_price, model_id)), (offer_price, model_id))
+    return [MODELS[model_id] for _price, model_id in sorted(by_lab.values())[: max(0, limit)]]
 
 
+# Fastest first, by the median of our own requests for 200 tokens or more
+# (14 days to 2026-12-26, tokens per second): 1221, 450 and 386. The first host
+# of each keeps no prompts. A request too long for one goes to the next.
 FAST_MODEL_ORDER = (
+    "cerebras/qwen-3.8-27b",
     "cerebras/gpt-oss-120b",
-    "cerebras/zai-glm-4.7",
+    "deepseek/deepseek-v4.1-flash-1214-fast",
 )
 
 
 def fast_candidate_models(limit: int = 8) -> list[Model]:
-    # Keep this as a small explicit Cerebras pool so callers who choose
+    # Keep this as a small explicit pool so callers who choose
     # `trustedrouter/fast` do not accidentally get a cheap-but-slower model
     # just because it has a lower token price.
-    candidates: list[Model] = []
-    seen: set[str] = set()
-    for model_id in FAST_MODEL_ORDER:
-        model = MODELS.get(model_id)
-        if model is not None and _is_regular_chat_model(model):
-            candidates.append(model)
-            seen.add(model.id)
-        if len(candidates) >= limit:
-            return candidates
-    return candidates
+    return [
+        model
+        for model_id in FAST_MODEL_ORDER
+        if (model := MODELS.get(model_id)) is not None and _is_regular_chat_model(model)
+    ][: max(0, limit)]
 
 
 def tier_candidate_models(model_id: str) -> list[Model]:
@@ -378,7 +409,7 @@ def green_candidate_models(limit: int = 12) -> list[Model]:
 def zdr_candidate_models(limit: int = 12) -> list[Model]:
     return _privacy_candidate_models(
         requirement=PRIVACY_TIER_ZERO_RETENTION,
-        preferred_models=(DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,),
+        preferred_models=(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,),
         preferred_providers=(
             "amazon-bedrock",
             "google-vertex",
@@ -396,7 +427,8 @@ def zdr_candidate_models(limit: int = 12) -> list[Model]:
 def e2e_candidate_models(limit: int = 12, *, require_gateway_admission: bool = False) -> list[Model]:
     return _privacy_candidate_models(
         requirement=PRIVACY_TIER_CONFIDENTIAL,
-        preferred_models=(DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,),
+        # AWS and Azure gateways reach 1017 only.
+        preferred_models=(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_1017_MODEL_ID),
         preferred_providers=("tinfoil", "phala"),
         require_gateway_admission=require_gateway_admission,
         limit=limit,
@@ -406,7 +438,8 @@ def e2e_candidate_models(limit: int = 12, *, require_gateway_admission: bool = F
 def trusted_candidate_models(limit: int = 12, *, require_gateway_admission: bool = False) -> list[Model]:
     return _privacy_candidate_models(
         requirement=PRIVACY_TIER_TRUSTED,
-        preferred_models=(DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,),
+        # AWS and Azure gateways reach 1017 only.
+        preferred_models=(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_1017_MODEL_ID),
         preferred_providers=TRUSTED_PROVIDER_ORDER,
         require_gateway_admission=require_gateway_admission,
         limit=limit,
