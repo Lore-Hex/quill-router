@@ -3544,6 +3544,9 @@ DEFAULT_AUTO_MODEL_ORDER = [
     "minimax/minimax-m3.1-flash",
     "openai/gpt-6-luna",
     "google/gemini-3.5-flash-lite",
+    # Of the models from American labs here, the one that hosts everywhere
+    # serve without keeping prompts.
+    "openai/gpt-oss-120b",
     "anthropic/claude-haiku-5.5",
 ]
 

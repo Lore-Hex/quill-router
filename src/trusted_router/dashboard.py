@@ -84,6 +84,7 @@ from trusted_router.catalog import (
     serves_bare_chat,
 )
 from trusted_router.catalog_aliases import (
+    canonical_listing_id,
     is_listing_alias,
     model_display_name,
     model_search_aliases,
@@ -8296,7 +8297,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
             )
         ).casefold(),
         "endpoints_url": None if is_meta else f"/v1/models/{model.id}/endpoints",
-        "detail_href": f"/models/{model.id}",
+        "detail_href": f"/models/{canonical_listing_id(model.id, MODELS)}",
         **model_kind_view(model, endpoints),
         "benchmarks_href": (
             f"/models/{model.id}/benchmarks"

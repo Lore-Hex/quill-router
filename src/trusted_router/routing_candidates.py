@@ -15,6 +15,7 @@ from trusted_router.catalog_data import (
     ADVISOR_CATALOG_MODEL_ORDERS,
     AUTO_MODEL_ID,
     CHEAP_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,
     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
     DEEPSEEK_V4_PRO_0813_MODEL_ID,
     DEFAULT_AUTO_MODEL_ORDER,
@@ -98,6 +99,7 @@ from trusted_router.catalog_data import (
     ZEUS_CODE_MODEL_ID,
     ZEUS_MODEL_ID,
     Model,
+    ModelEndpoint,
     offers_chat,
 )
 from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slugs
@@ -110,6 +112,7 @@ from trusted_router.catalog_privacy import (
 from trusted_router.catalog_registry import MODEL_ENDPOINTS, MODELS
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.provider_contracts import PEANUT_ID, TASK_INPUT_PROVIDER_MODELS
+from trusted_router.provider_lifecycle import provider_model_retired
 
 # Compatibility re-export. Privacy remains the leaf implementation; older
 # callers import this symbol from routing_candidates and rely on object identity.
@@ -173,29 +176,48 @@ def free_candidate_models(limit: int = 16) -> list[Model]:
     return candidates[:limit]
 
 
+# The dearest route of a pool sets the credit hold of every request
+# (authorize_candidates.py), and new accounts start in `cheap` with a few cents.
+CHEAP_MAX_COMPLETION_MICRODOLLARS_PER_MILLION = 2_000_000
+
+
 def cheap_candidate_models(limit: int = 8) -> list[Model]:
     """Each lab's cheapest paid model that the day's Token Index grades,
     cheapest first.
 
     Price alone picks free previews that promise nothing about retention, tiny
     old models and models for one task. The index grades what people use, every
-    day; the prices are the catalog's, refreshed hourly.
+    day; the prices are those of the routes on sale, refreshed hourly. A model
+    with a dear route is left out.
     """
     window = MODELS[CHEAP_MODEL_ID].context_length
-    by_lab: dict[str, Model] = {}
-    for model_id in {member for grade in GRADE_MEMBERS.values() for member in grade}:
-        model = MODELS.get(model_id)
+    graded = {member for grade in GRADE_MEMBERS.values() for member in grade}
+    routes: dict[str, list[ModelEndpoint]] = {}
+    for endpoint in MODEL_ENDPOINTS.values():
         if (
-            model is None
-            or not _is_regular_chat_model(model)
-            or model.context_length < window
-            or _price_sort_key(model)[0] <= 0
+            endpoint.model_id in graded
+            and endpoint.usage_type == "Credits"
+            and endpoint.catalog_is_current()
+            and not provider_model_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id)
         ):
+            routes.setdefault(endpoint.model_id, []).append(endpoint)
+    by_lab: dict[str, tuple[int, str]] = {}
+    for model_id, offers in routes.items():
+        model = MODELS.get(model_id)
+        if model is None or model_id.endswith(":free") or not _is_regular_chat_model(model):
             continue
-        lab = model_id.split("/", 1)[0]
-        if lab not in by_lab or _price_sort_key(model) < _price_sort_key(by_lab[lab]):
-            by_lab[lab] = model
-    return sorted(by_lab.values(), key=_price_sort_key)[: max(0, limit)]
+        dearest = max(offer.completion_price_microdollars_per_million_tokens for offer in offers)
+        prices = [
+            offer.prompt_price_microdollars_per_million_tokens
+            + offer.completion_price_microdollars_per_million_tokens
+            for offer in offers
+            if offer.effective_context_length(model) >= window
+        ]
+        if dearest > CHEAP_MAX_COMPLETION_MICRODOLLARS_PER_MILLION or not any(prices):
+            continue
+        lab, offer_price = model_id.split("/", 1)[0], min(price for price in prices if price)
+        by_lab[lab] = min(by_lab.get(lab, (offer_price, model_id)), (offer_price, model_id))
+    return [MODELS[model_id] for _price, model_id in sorted(by_lab.values())[: max(0, limit)]]
 
 
 # Fastest first, by the median of our own requests for 200 tokens or more
@@ -212,16 +234,11 @@ def fast_candidate_models(limit: int = 8) -> list[Model]:
     # Keep this as a small explicit pool so callers who choose
     # `trustedrouter/fast` do not accidentally get a cheap-but-slower model
     # just because it has a lower token price.
-    candidates: list[Model] = []
-    seen: set[str] = set()
-    for model_id in FAST_MODEL_ORDER:
-        model = MODELS.get(model_id)
-        if model is not None and _is_regular_chat_model(model):
-            candidates.append(model)
-            seen.add(model.id)
-        if len(candidates) >= limit:
-            return candidates
-    return candidates
+    return [
+        model
+        for model_id in FAST_MODEL_ORDER
+        if (model := MODELS.get(model_id)) is not None and _is_regular_chat_model(model)
+    ][: max(0, limit)]
 
 
 def tier_candidate_models(model_id: str) -> list[Model]:
@@ -398,7 +415,8 @@ def zdr_candidate_models(limit: int = 12) -> list[Model]:
 def e2e_candidate_models(limit: int = 12, *, require_gateway_admission: bool = False) -> list[Model]:
     return _privacy_candidate_models(
         requirement=PRIVACY_TIER_CONFIDENTIAL,
-        preferred_models=(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,),
+        # AWS and Azure gateways reach 1017 only.
+        preferred_models=(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_1017_MODEL_ID),
         preferred_providers=("tinfoil", "phala"),
         require_gateway_admission=require_gateway_admission,
         limit=limit,
@@ -408,7 +426,8 @@ def e2e_candidate_models(limit: int = 12, *, require_gateway_admission: bool = F
 def trusted_candidate_models(limit: int = 12, *, require_gateway_admission: bool = False) -> list[Model]:
     return _privacy_candidate_models(
         requirement=PRIVACY_TIER_TRUSTED,
-        preferred_models=(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,),
+        # AWS and Azure gateways reach 1017 only.
+        preferred_models=(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_1017_MODEL_ID),
         preferred_providers=TRUSTED_PROVIDER_ORDER,
         require_gateway_admission=require_gateway_admission,
         limit=limit,
