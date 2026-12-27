@@ -84,6 +84,7 @@ from trusted_router.catalog import (
     serves_bare_chat,
 )
 from trusted_router.catalog_aliases import (
+    canonical_listing_id,
     is_listing_alias,
     model_display_name,
     model_search_aliases,
@@ -91,6 +92,7 @@ from trusted_router.catalog_aliases import (
 from trusted_router.catalog_data import (
     ADVANCED_MODEL_ID,
     AUTHORS_NAMING_NO_MAKER,
+    CHEAP_MODEL_ID,
     PROFESSIONAL_MODEL_ID,
     maker_provider_slug,
     model_origin_for_model_id,
@@ -1220,7 +1222,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Is TrustedRouter as fast as Groq?",
-                "For a single request on a model Groq serves, Groq's LPU hardware is very fast. TrustedRouter's claim is about production: the trustedrouter/fast meta-route sends each request to the fastest measured provider for that model, gpt-oss-120b runs on a Cerebras-served fast route, and the latency numbers are published from real routed requests. When a provider goes down, requests roll over automatically.",
+                "For a single request on a model Groq serves, Groq's LPU hardware is very fast. TrustedRouter's claim is about production: the trustedrouter/fast meta-route tries a short list of models in order of measured output speed, starting on Cerebras hardware, and the latency numbers are published from real routed requests. When a provider goes down, requests roll over automatically.",
             ),
             (
                 "How do I migrate from Groq to TrustedRouter?",
@@ -8165,6 +8167,9 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
         candidates = billed_member_models(model.id)
         prompt = _price_range(candidates, "prompt_price_microdollars_per_million_tokens")
         completion = _price_range(candidates, "completion_price_microdollars_per_million_tokens")
+        if model.id == CHEAP_MODEL_ID and route_endpoints:
+            prompt = _endpoint_price_range(route_endpoints, "prompt_price_microdollars_per_million_tokens")
+            completion = _endpoint_price_range(route_endpoints, "completion_price_microdollars_per_million_tokens")
         if model.id in VARIABLE_PRICE_META_MODEL_IDS:
             prompt = completion = "varies by panel"
     elif endpoints:
@@ -8299,7 +8304,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
             )
         ).casefold(),
         "endpoints_url": None if is_meta else f"/v1/models/{model.id}/endpoints",
-        "detail_href": f"/models/{model.id}",
+        "detail_href": f"/models/{canonical_listing_id(model.id, MODELS)}",
         **model_kind_view(model, endpoints),
         "benchmarks_href": (
             f"/models/{model.id}/benchmarks"
