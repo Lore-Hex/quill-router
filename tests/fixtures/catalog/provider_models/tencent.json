@@ -1041,6 +1041,31 @@
       "cached_input_token_price_per_m": 200000
     },
     {
+      "display_name": "Hy-Image-3.5",
+      "title": "hy-image-v3.5",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "tencent/hy-image-v3.5",
+      "upstream_id": "hy-image-v3.5",
+      "supported_features": [
+        "image-generation"
+      ],
+      "routable": true,
+      "fixed_output_price_microdollars": {
+        "1k": 24000
+      },
+      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937"
+    },
+    {
       "display_name": "Kinfra Text Embedding 0.6B",
       "title": "kinfra-text-embedding-0.6b",
       "model_type": "embedding",
@@ -1125,8 +1150,8 @@
       "output_token_price_per_m": 0
     },
     {
-      "display_name": "Hy-Image-3.5",
-      "title": "hy-image-v3.5",
+      "display_name": "Seedream 5.0 Flash",
+      "title": "seedream-image-v5.0-flash",
       "model_type": "image",
       "input_modalities": [
         "text"
@@ -1138,21 +1163,46 @@
         "images"
       ],
       "status": 1,
-      "id": "tencent/hy-image-v3.5",
-      "upstream_id": "hy-image-v3.5",
+      "id": "tencent/seedream-image-v5.0-flash",
+      "upstream_id": "seedream-image-v5.0-flash",
       "supported_features": [
         "image-generation"
       ],
       "routable": true,
       "fixed_output_price_microdollars": {
-        "1k": 24000
+        "1k": 18000
+      },
+      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937"
+    },
+    {
+      "display_name": "Seedream 5.5",
+      "title": "seedream-image-v5.5",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "tencent/seedream-image-v5.5",
+      "upstream_id": "seedream-image-v5.5",
+      "supported_features": [
+        "image-generation"
+      ],
+      "routable": true,
+      "fixed_output_price_microdollars": {
+        "1k": 20000
       },
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937"
     }
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
   "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
-  "generated_at": "2026-12-27T02:50:25Z",
+  "generated_at": "2026-12-27T04:36:21Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 40
+  "model_count": 42
 }

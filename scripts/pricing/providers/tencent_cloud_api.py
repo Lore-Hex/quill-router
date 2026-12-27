@@ -254,9 +254,10 @@ def _kimi_price(info: Mapping[str, Any]) -> ModelPrice | None:
     return ModelPrice(tiers=[tier])
 
 
-def qualified_hy_image_ga(model: Mapping[str, Any]) -> bool:
-    """One regular 1K PNG uses 15,000 TokenHub tokens; the gateway checks both meters."""
-    if (model.get("ModelId") != "hy-image-v3.5" or model.get("Status") != "online"
+def qualified_image_tariff(model: Mapping[str, Any]) -> bool:
+    """Only the exact signed USD schedules for the tested single 1K PNG contracts."""
+    native = model.get("ModelId")
+    if (native not in ("hy-image-v3.5", "seedream-image-v5.0-flash", "seedream-image-v5.5") or model.get("Status") != "online"
             or model.get("ModelType") != "Vision" or not _international(model)):
         return False
     infos = model.get("ModelChargingInfo")
@@ -265,11 +266,23 @@ def qualified_hy_image_ga(model: Mapping[str, Any]) -> bool:
     info = infos[0]
     items = info.get("ChargingItems")
     if (info.get("ChargeUnit") != "TOKEN" or info.get("Type") != "Uniform" or info.get("Scenario")
-            or not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)):
+            or not isinstance(items, list) or not items or not all(isinstance(i, dict) for i in items)):
         return False
-    item = items[0]
-    return (item.get("PriceName") == "Token" and not _charged(item, "PeakPrice")
-            and _micro(item.get("Price"), unit=item.get("PriceUnit")) == 1_600_000)
+    if any(_charged(i, "PeakPrice") or _micro(i.get("Price"), unit=i.get("PriceUnit")) != 1_600_000 for i in items):
+        return False
+    if items[0].get("PriceName") != "Token" or any(i.get("PriceName") != "" for i in items[1:]):
+        return False
+    if native == "hy-image-v3.5":
+        return len(items) == 1
+    # Normalize full-width punctuation from the signed Singapore pricing rows.
+    schedule = [(i.get("Specification", ""), str(i.get("Usage", "")).replace("\uff1a", ":").replace("\uff1b", ";"))
+                for i in items[1:]]
+    if native == "seedream-image-v5.0-flash":
+        return schedule == [("", "11250 tokens/ image")]
+    return schedule == [
+        ("92.1w\u2264 Output image resolution \u2264 261w", "Input image:5000 tokens/image; Output image:12500 tokens/image"),
+        ("261w\uff1cOutput image resolution \u2264 463w", "Input image:5000 tokens/image; Output image:21875 tokens/image"),
+    ]
 
 
 def text_embedding_price(model: Mapping[str, Any]) -> ModelPrice | None:

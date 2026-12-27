@@ -14,7 +14,7 @@ from trusted_router.gateway_confidential_routes import (
 from trusted_router.image_generation import (
     ALIBABA_IMAGES,
     GOOGLE_SQUARE_IMAGES,
-    HY_IMAGES,
+    TENCENT_IMAGES,
     XAI_IMAGINE_2,
 )
 from trusted_router.provider_contracts import (
@@ -134,8 +134,8 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
         or endpoint.upstream_id != endpoint.model_id.removeprefix("google/")
     ):
         return False
-    if endpoint.model_id in HY_IMAGES and (
-        endpoint.provider != "tencent" or endpoint.usage_type != "Credits" or endpoint.upstream_id != HY_IMAGES[endpoint.model_id]
+    if endpoint.model_id in TENCENT_IMAGES and (
+        endpoint.provider != "tencent" or endpoint.usage_type != "Credits" or endpoint.upstream_id != TENCENT_IMAGES[endpoint.model_id]
     ):
         return False
     if endpoint.provider == "grok" and endpoint.model_id == XAI_IMAGINE_2:
@@ -221,7 +221,7 @@ def apply_gateway_admission_holds(
              or tinfoil_scoped or xai_image or endpoint.provider in DECISION_MODELS_PROVIDERS
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio or route in USAGE_TRAILER_ROUTES
              or endpoint.model_id in LOCAL_GATEWAY_MODELS or endpoint.model_id in SYSTEM_ONE_ROUTES
-             or endpoint.model_id in HY_IMAGES or endpoint.model_id in GOOGLE_SQUARE_IMAGES
+             or endpoint.model_id in TENCENT_IMAGES or endpoint.model_id in GOOGLE_SQUARE_IMAGES
              or endpoint.model_id in ATLAS_IMAGES
              or endpoint.model_id in GCP_NATIVE_SPEECH
              or endpoint.model_id in MINIMAX_SPEECH_28 or endpoint.model_id in OPENAI_IMAGE_26)

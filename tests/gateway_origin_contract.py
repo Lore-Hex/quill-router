@@ -137,6 +137,8 @@ _GCP_ROUTES = {
     ("subquadratic", "subquadratic/subq-snap-1.3"),
     ("tencent", "tencent/hy-image-v3.5-preview"),
     ("tencent", "tencent/hy-image-v3.5"),
+    ("tencent", "tencent/seedream-image-v5.0-flash"),
+    ("tencent", "tencent/seedream-image-v5.5"),
     ("tencent", "tencent/kinfra-text-embedding-0.6b"),
     ("tencent", "tencent/kinfra-text-embedding-4b"),
     ("tencent", "tencent/kinfra-vl-embedding-2b"),
