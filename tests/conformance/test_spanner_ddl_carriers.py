@@ -202,12 +202,20 @@ def test_two_migrations_cannot_add_one_column_differently(repo, definition):
         with_line(repo, f'ensure_column tr_generation end_shard "{definition}"')
 
 
-@pytest.mark.parametrize("definition", ["INT64 NOT NULL", DUE.replace("16", "8"), DUE.replace("'#'", "' #'"), DUE.replace(" STORED", "")])
-def test_a_computed_column_is_added_as_a_fresh_table_has_it(repo, definition):
+@pytest.mark.parametrize(("column", "definition"), [
+    ("due_shard", "INT64 NOT NULL"), ("due_shard", DUE.replace("16", "8")), ("due_shard", DUE.replace("'#'", "' #'")),
+    ("due_shard", DUE.replace(" STORED", "")), ("generation", DUE), ("generation", "INT64 NOT NULL AS (1)"),
+])
+def test_a_computed_column_is_added_as_a_fresh_table_has_it(repo, column, definition):
     """A plain column may be added looser than a fresh table has it. One that is
-    computed has to be the same, or old and new tables would disagree on it."""
-    with pytest.raises(AssertionError, match=r"tr_settle_followup\.due_shard is added as"):
-        with_line(repo, f'ensure_column tr_settle_followup due_shard "{definition}"')
+    computed in either has to be the same, or old and new tables would disagree on it."""
+    with pytest.raises(AssertionError, match=rf"tr_settle_followup\.{column} is added as"):
+        with_line(repo, f'ensure_column tr_settle_followup {column} "{definition}"')
+
+
+def test_a_plain_column_may_be_added_looser(repo):
+    before = schema.migration_ddl(repo)
+    assert with_line(repo, 'ensure_column tr_settle_followup generation "INT64"') == before
 
 
 @pytest.mark.parametrize(("column", "definition"), [("tr_generation end_shard", SHARD), ("tr_settle_followup due_shard", DUE)])
@@ -228,7 +236,13 @@ def test_a_helper_called_within_a_line_is_refused(repo, line):
         with_line(repo, line)
 
 
+def test_a_helper_named_in_a_message_is_no_call(repo):
+    before = schema.migration_ddl(repo)
+    assert with_line(repo, 'log "ensure_column tr_generation end_shard"') == before
+
+
 def test_what_stands_in_quotes_is_kept_as_written():
+    assert schema.sql_words("array<string(32)>") == schema.sql_words("ARRAY<STRING(32)>")
     assert schema.spaced("STRING(8)\n  DEFAULT ('a  b')") == "STRING(8) DEFAULT ('a  b')"
     assert schema.sql_words("string(8) default ('A  b')") == schema.sql_words("STRING(8)\nDEFAULT ('A  b')")
     assert schema.sql_words("STRING(8) DEFAULT ('a  b')") != schema.sql_words("STRING(8) DEFAULT ('a b')")

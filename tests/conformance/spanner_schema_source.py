@@ -215,8 +215,8 @@ def normalized_statement(text: str) -> str:
 
 _SQL = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`|\w+|[^\w\s]""")
 _SQL_WORDS = frozenset(
-    "AS BOOL BYTES CASE DATE DEFAULT ELSE END FALSE FLOAT64 INT64 INTERVAL IS JSON MAX NOT NULL NUMERIC OPTIONS "
-    "STORED STRING THEN TIMESTAMP TRUE WHEN AND OR IN DAY HOUR MINUTE SECOND".split())
+    "ARRAY AS BOOL BYTES CASE DATE DEFAULT ELSE END FALSE FLOAT32 FLOAT64 HIDDEN INT64 INTERVAL IS JSON MAX NOT NULL NUMERIC OPTIONS "
+    "STORED STRING STRUCT THEN TIMESTAMP TRUE WHEN AND OR IN DAY HOUR MINUTE SECOND".split())
 
 
 def sql_words(text: str) -> tuple[str, ...]:
@@ -749,9 +749,10 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
         unknown = set(calls) - {"ensure_column", "ensure_policy", "ensure_commit_ts_col", "ensure_project_role"}
         assert not unknown, f"Unknown schema helper in {path}: {sorted(unknown)}; extend the parser"
         # One within a line (after `then`, `&&` or `run`) is not read below.
+        shell_words = [token[0] for token in shell_tokens(source)]
         for helper in ("ensure_column", "ensure_policy", "ensure_commit_ts_col"):
-            named = re.findall(rf"(?<![\w./-]){helper}(?![\w./-]|\s*\(\))", source)
-            assert len(named) == calls.count(helper), f"unparsed {helper} call in {path}: put it on a line of its own"
+            named = sum(pair[0] == helper and pair[1] != "(" for pair in zip(shell_words, [*shell_words[1:], ""], strict=True))
+            assert named == calls.count(helper), f"unparsed {helper} call in {path}: put it on a line of its own"
         commit_calls = re.findall(r"(?m)^\s*ensure_commit_ts_col\s+(\w+)\s+(\w+)\s*$", source)
         assert len(commit_calls) == calls.count("ensure_commit_ts_col"), f"unparsed commit timestamp call in {path}"
         if commit_calls:
@@ -761,7 +762,7 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
         variables = dict(re.findall(r"(?m)^([A-Z_]+)=([a-zA-Z_][a-zA-Z_0-9]*)$", source))
         for match in re.finditer(r'''(["'])(CREATE\s+(?:TABLE|(?:UNIQUE\s+)?(?:NULL_FILTERED\s+)?INDEX)\b.*?)\1''', source, re.I | re.S):
             consume(match)
-            ddl = " ".join(match[2].split())
+            ddl = spaced(match[2])
             ddl = re.sub(r"\$([A-Z_]+)", lambda variable, variables=variables: variables.get(variable[1], variable[0]), ddl)
             assert_no_shell_variables(ddl, location(match))
             if ddl.upper().startswith("CREATE TABLE"):
@@ -792,7 +793,7 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
             table, column, default_expr = match.groups()
             consume(match)
             assert_no_shell_variables(default_expr, location(match))
-            defaults[table, column] = " ".join(default_expr.split())
+            defaults[table, column] = spaced(default_expr)
         policy_calls = list(re.finditer(r'(?m)^\s*ensure_policy (\w+)\s*$', source))
         assert len(policy_calls) == calls.count("ensure_policy"), f"unparsed ensure_policy call in {path}"
         for match in policy_calls:
