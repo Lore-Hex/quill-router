@@ -393,7 +393,8 @@ def test_a_nodes_own_wait_wins_over_the_fleets() -> None:
     # shows. They are two of the map's, whichever it has: no node is named
     # here, so a change of the map changes the two inventories and no more.
     carrier, bare = sorted(waits)[:2]
-    tf = real
+    tf, fleet = re.subn(r'^(\s*fastpath_edge_decide_cache_wait\s*=\s*)"[^"]*"$', r'\1""', real, flags=re.M)
+    assert fleet == 1
     for name in waits:
         tf = _with_wait(tf, name, "100ms" if name == carrier else "")
     assert _merged_cache_wait(tf, carrier) == "100ms"

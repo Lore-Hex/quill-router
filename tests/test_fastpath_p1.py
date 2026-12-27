@@ -25,8 +25,11 @@ def test_release_ships_the_load_generator_and_its_mix() -> None:
     assert '-o "$out/loadgen" ./cmd/loadgen' in workflow
     assert '-o "$out/fastpathwatch" ./cmd/fastpathwatch' in workflow
     assert 'cp testdata/load-mix.json "$out/load-mix.json"' in workflow
-    assert "sha256sum fastpath fastpathctl loadgen fastpathwatch load-mix.json > SHA256SUMS" in workflow
-    assert "for file in fastpath fastpathctl loadgen fastpathwatch load-mix.json SHA256SUMS; do" in workflow
+    # In whatever order; the sums go up last (tests/test_fastpath_release_integrity.py).
+    files = {"fastpath", "fastpathctl", "loadgen", "fastpathwatch", "load-mix.json"}
+    [summed] = re.findall(r"sha256sum ([\w. -]+) > SHA256SUMS", workflow)
+    [*sent, last] = re.findall(r"for file in ([\w. -]+); do", workflow)[0].split()
+    assert sorted(summed.split()) == sorted(sent) == sorted(files) and last == "SHA256SUMS"
 
 
 def test_node_installs_the_load_generator_when_the_release_carries_it() -> None:

@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from tests.terraform_eval import Infra, Resource
-from tests.test_fastpath_p1 import _command_flags, _source_at
+from tests.test_fastpath_p1 import _command_flags, _flag_takes_a_word, _source_at
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
@@ -35,10 +35,17 @@ UC, UK = "https://trusted-router-vsjf6qu4la-uc.a.run.app", "https://trusted-rout
 pytestmark = pytest.mark.xdist_group("fastpath-pinned-source")
 
 
-def _fleet(first_region_range: bool = True, **local: Any) -> Infra:
-    """With the settings that an operator may change as they are here, whatever they are now."""
-    return Infra(each={NODE: FLEET}, local={
-        "fastpath_first_region_range": first_region_range, "fastpath_fleet_audit": True, "fastpath_edge_decide_cache_wait": "", **local})
+def _fleet(first_region_range: bool = True, *, waits: bool = True, edge: dict[str, str] | None = None, **local: Any) -> Infra:
+    """With the settings that an operator may change as they are here, whatever
+    they are now, among them a key that begins as a flag does. `edge` has other
+    values for the edge's, and without `waits` no node has one of its own."""
+    fleet = FLEET if waits else {name: {**node, "cache_wait": ""} for name, node in FLEET.items()}
+    return Infra(each={NODE: fleet}, local={
+        "fastpath_first_region_range": first_region_range, "fastpath_fleet_audit": True, "fastpath_edge_decide_cache_wait": "",
+        "fastpath_edge_snapshot": {
+            **Infra().local("fastpath_edge_snapshot"), "fastpath-edge-decide-shadow": "true", "fastpath-edge-decide": "true",
+            "fastpath-edge-snapshot-public-key": "-" + "k" * 42, **(edge or {})},
+        **local})
 
 
 def _differ(one: dict[str, str], other: dict[str, str]) -> dict[str, tuple[str | None, str | None]]:
@@ -67,19 +74,16 @@ def _run(script: str, given: dict[str, str], address: str, at: Path) -> subproce
 
 
 def _flags_of(unit: str) -> tuple[dict[str, str], str]:
-    """The command's flags with their values, and the unit without its command."""
+    """The command's flags with their values, read as Go reads them, and the unit
+    without its command. A switch has its value behind "=" or none."""
     (command,) = re.findall(r"^ExecStart=/opt/fastpath/fastpath (.+)$", unit, re.M)
+    takes_a_word = _flag_takes_a_word((ROOT / COMMAND).read_text(encoding="utf-8"))
     flags: dict[str, str] = {}
-    name = ""
-    for word in command.split():
-        if word.startswith("-"):
-            name, _, value = word[1:].partition("=")
-            assert name not in flags, name
-            flags[name] = value
-        else:
-            # Go takes a switch's value only behind "=": a word beside it ends the flags.
-            assert name and not flags[name] and word not in ("true", "false"), word
-            flags[name] = word
+    words = iter(command.split())
+    for word in words:
+        name, given, value = word.removeprefix("-").partition("=")
+        assert word.startswith("-") and name in takes_a_word and name not in flags, word
+        flags[name] = next(words) if takes_a_word[name] and not given else value
     return flags, unit.replace(command, "")
 
 
@@ -152,6 +156,19 @@ def test_a_node_takes_the_fleets_settings_where_it_has_none_of_its_own(tmp_path:
     assert ("fleet-audit" in flags) is (audit and FLEET[name]["zone"].startswith("us-central1-"))
 
 
+@pytest.mark.parametrize("name", ["one", "leaving", "east", "east-plain"])
+def test_the_decide_path_is_off_in_both_regions_once_the_fleet_has_it_off(tmp_path: Path, name: str) -> None:
+    """With no node's own wait, which needs it (docs/runbooks/fastpath-edge-decide.md, "The node attribute")."""
+    off = {"fastpath-edge-decide": "false"}
+    _, on, unit, _ = _node(_fleet(waits=False), name, tmp_path)
+    (tmp_path / "off").mkdir()
+    _, flags, unit_off, _ = _node(_fleet(waits=False, edge=off), name, tmp_path / "off")
+    assert on.pop("edge-decide") == "" and flags == on and unit_off == unit and "edge-decide-cache-wait" not in flags
+    node = _fleet(edge=off).of(NODE)[name]
+    ran = _run(node.get("metadata_startup_script"), node.get("metadata"), ADDRESS[name], tmp_path / "with a wait")
+    assert (ran.returncode == 0) is not bool(FLEET[name]["cache_wait"])
+
+
 @pytest.mark.parametrize(("zone", "bucket"), [
     *((f"us-central1-{letter}", "tr-fastpath-releases-quill-cloud-proxy") for letter in "abcf"),
     *((f"us-east4-{letter}", "tr-fp-releases-us-east4-quill-cloud-proxy") for letter in "abc"),
@@ -176,8 +193,8 @@ def test_a_second_regions_node_is_made_as_one_of_the_firsts_is() -> None:
     first, second = (_says(infra.of(NODE)[name]) for name in ("one", "east"))
     assert {name for name in first.keys() | second.keys() if first.get(name) != second.get(name)} == {
         "name", "zone", "metadata", "metadata_startup_script"}
-    # What is said for each node is said alike in both regions.
-    entries = [(node.get("zone").rsplit("-", 1)[0], {name: value for name, value in node.scope["each"]["value"].items() if name != "zone"})
+    # What a node has of its own is had alike in both regions, its own wait or the fleet's.
+    entries = [(node.get("zone").rsplit("-", 1)[0], (node.get("machine_type"), node.get("metadata").get("fastpath-edge-decide-cache-wait")))
                for node in Infra().of(NODE).values()]
     of_first = [said for region, said in entries if region == "us-central1"]
     assert of_first and all(said in of_first for region, said in entries if region == "us-east4")
@@ -212,7 +229,7 @@ def test_the_first_regions_nodes_have_their_range_before_the_second_has_a_node()
         pinned = infra.local("fastpath_release")
         assert "region-range" in _command_flags(_source_at(pinned, COMMAND))
         assert re.search(r"^const ProbeAttr\b", _source_at(pinned, "fastpath/internal/settlelog/reach.go"), re.M)
-    # The two flags that turn the second region's audits off are older than every pin.
+    # The two flags that turn the second region's audits off are in the release that is pinned.
     assert {"fleet-audit", "compare-records"} <= _command_flags(_source_at(infra.local("fastpath_release"), COMMAND))
 
 
