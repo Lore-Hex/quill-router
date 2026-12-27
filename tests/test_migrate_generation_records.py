@@ -109,25 +109,27 @@ if [ "$3" = "spanner" ] && [ "$4" = "databases" ] && [ "${5:-}" = "execute-sql" 
   [ "$seen_instance" -eq 1 ] && [ "$seen_sql" -eq 1 ] && [ "$seen_format" -eq 1 ] || refuse "missing execute-sql flags: $*"
   [ "$format" = "value(rows[0])" ] || refuse "unsupported format: $format"
 
-  norm="$(printf '%s' "$sql" | tr '\n\t' '  ' | tr '[:lower:]' '[:upper:]' | sed 's/  */ /g; s/ *= */=/g; s/^ //; s/ $//')"
+  # Words in any letter case and spacing; what stands in quotes is a name as Spanner has it.
+  norm="$(printf '%s' "$sql" | tr '\n\t' '  ' | awk -F"'" -v OFS="'" '{for (i = 1; i <= NF; i += 2) $i = toupper($i)} 1' | sed 's/  */ /g; s/ *= */=/g; s/^ //; s/ $//')"
   case "$norm" in
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='TR_GENERATION'")
+    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='tr_generation'")
       [ "${FAKE_FAIL_QUERY:-}" != "table" ] || { printf 'ERROR: table query failed\n' >&2; exit 1; }
       if [ -e "$state/table" ]; then echo 1; else echo 0; fi
       ;;
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='TR_GENERATION' AND COLUMN_NAME='END_SHARD'")
+    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='tr_generation' AND COLUMN_NAME='end_shard'")
       [ "${FAKE_FAIL_QUERY:-}" != "column" ] || { printf 'ERROR: column query failed\n' >&2; exit 1; }
       if [ -e "$state/column" ]; then echo 1; else echo 0; fi
       ;;
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='TR_GENERATION_BY_TERMINAL_AT'")
+    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='tr_generation_by_terminal_at'")
       [ "${FAKE_FAIL_QUERY:-}" != "old_index" ] || { printf 'ERROR: old_index query failed\n' >&2; exit 1; }
       if [ -e "$state/old_index" ]; then echo 1; else echo 0; fi
       ;;
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='TR_GENERATION_BY_END'")
+    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='tr_generation_by_end'")
       [ "${FAKE_FAIL_QUERY:-}" != "end_index" ] || { printf 'ERROR: end_index query failed\n' >&2; exit 1; }
       if [ -e "$state/end_index" ]; then echo 1; else echo 0; fi
       ;;
-    "SELECT INDEX_STATE FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='TR_GENERATION_BY_END'")
+    "SELECT INDEX_STATE FROM INFORMATION_SCHEMA.INDEXES WHERE INDEX_NAME='tr_generation_by_end'")
+      printf 'x' >> "$state/state_polls"
       if [ "${FAKE_FAIL_QUERY:-}" = "state" ]; then
         if [ -n "${FAKE_FAIL_STATE_STDOUT:-}" ]; then
           printf '%s\n' "$FAKE_FAIL_STATE_STDOUT"
@@ -241,6 +243,8 @@ class MigrationRun:
     stderr: str
     argvs: list[list[str]]
     sleeps: list[str]
+    # How often the state of the new index was asked for.
+    state_polls: int
     state_dir: Path
 
     @property
@@ -251,16 +255,6 @@ class MigrationRun:
                 raw = next(arg.removeprefix("--ddl=") for arg in argv if arg.startswith("--ddl="))
                 statements.append(_words(raw))
         return statements
-
-    @property
-    def state_polls(self) -> list[list[str]]:
-        return [
-            argv
-            for argv in self.argvs
-            if len(argv) >= 5
-            and argv[2:5] == ["spanner", "databases", "execute-sql"]
-            and any("SELECT INDEX_STATE" in arg for arg in argv)
-        ]
 
 
 def _parse_argvs(path: Path) -> list[list[str]]:
@@ -301,7 +295,7 @@ def _run_migration(
 
     state = state_dir or (tmp_path / "state")
     state.mkdir(exist_ok=True)
-    for log_name in ("argvs.bin", "sleeps.log"):
+    for log_name in ("argvs.bin", "sleeps.log", "state_polls"):
         (state / log_name).unlink(missing_ok=True)
     for item in present:
         (state / item).touch()
@@ -349,6 +343,7 @@ def _run_migration(
         stderr=completed.stderr,
         argvs=_parse_argvs(state / "argvs.bin"),
         sleeps=sleeps,
+        state_polls=polls.stat().st_size if (polls := state / "state_polls").is_file() else 0,
         state_dir=state,
     )
 
@@ -392,7 +387,7 @@ def test_nothing_there_creates_table_with_column_both_indexes_and_waits(tmp_path
         EXPECTED_OLD_INDEX_DDL,
         EXPECTED_END_INDEX_DDL,
     ]
-    assert len(run.state_polls) == 1
+    assert run.state_polls == 1
     assert run.sleeps == []
     # Every recorded call carried the configured project and database.
     spanner_calls = [argv for argv in run.argvs if len(argv) > 2 and argv[2] == "spanner"]
@@ -415,7 +410,7 @@ def test_table_alone_adds_column_before_new_index_and_keeps_old_index(
         expected.insert(1, EXPECTED_OLD_INDEX_DDL)
     assert run.ddl_statements == expected
     assert run.ddl_statements.index(EXPECTED_COLUMN_DDL) < run.ddl_statements.index(EXPECTED_END_INDEX_DDL)
-    assert len(run.state_polls) == 1
+    assert run.state_polls == 1
     assert run.sleeps == []
 
 
@@ -423,7 +418,7 @@ def test_table_and_column_adds_only_new_index_and_waits(tmp_path: Path) -> None:
     run = _run_migration(tmp_path, apply=True, present=("table", "column", "old_index"))
     assert run.returncode == 0, run.stderr
     assert run.ddl_statements == [EXPECTED_END_INDEX_DDL]
-    assert len(run.state_polls) == 1
+    assert run.state_polls == 1
     assert run.sleeps == []
 
 
@@ -433,7 +428,7 @@ def test_repeated_run_when_all_there_applies_nothing_and_still_checks_read_write
     second = _run_migration(tmp_path, apply=True, state_dir=first.state_dir)
     assert second.returncode == 0, second.stderr
     assert second.ddl_statements == []
-    assert len(second.state_polls) == 1
+    assert second.state_polls == 1
     assert second.sleeps == []
 
 
@@ -452,17 +447,17 @@ def test_waits_until_the_index_can_be_read(tmp_path: Path, resumed: bool, not_re
         run = _run_migration(tmp_path, present=there, not_ready=not_ready, backfill_on_create=3)
     assert run.returncode == 0, run.stderr
     assert run.ddl_statements == ([] if resumed else [EXPECTED_END_INDEX_DDL])
-    assert len(run.state_polls) == 4
+    assert run.state_polls == 4
     assert run.sleeps == ["5", "5", "5"]
 
 
-@pytest.mark.parametrize("not_ready", ["", "WRITE_ONLY"], ids=["no-row", "write-only"])
+@pytest.mark.parametrize("not_ready", NOT_READY)
 def test_an_index_that_is_never_ready_ends_the_deploy(tmp_path: Path, not_ready: str) -> None:
     run = _run_migration(
         tmp_path, present=("table", "column", "old_index", "end_index"), not_ready=not_ready, not_ready_polls="always")
     assert run.returncode == 1, run.stderr
     assert run.ddl_statements == []
-    assert len(run.state_polls) == 360
+    assert run.state_polls == 360
     assert run.sleeps == ["5"] * 360
 
 
@@ -479,7 +474,7 @@ def test_unreadable_existence_state_stops_without_applying_after_it(tmp_path: Pa
         assert run.ddl_statements == [EXPECTED_COLUMN_DDL]
     else:
         assert run.ddl_statements == [EXPECTED_COLUMN_DDL, EXPECTED_OLD_INDEX_DDL]
-    assert run.state_polls == []
+    assert run.state_polls == 0
     assert run.sleeps == []
 
 
@@ -495,7 +490,7 @@ def test_failed_index_state_read_is_never_read_write_and_hits_bound(tmp_path: Pa
     )
     assert run.returncode == 1, run.stderr
     assert run.ddl_statements == []
-    assert len(run.state_polls) == 360
+    assert run.state_polls == 360
     assert run.sleeps == ["5"] * 360
 
 
@@ -507,7 +502,7 @@ def test_transient_state_read_failure_retries_then_succeeds(tmp_path: Path) -> N
         fail_state_once=True,
     )
     assert run.returncode == 0, run.stderr
-    assert len(run.state_polls) == 2
+    assert run.state_polls == 2
     assert run.sleeps == ["5"]
 
 
@@ -527,7 +522,7 @@ def test_failed_ddl_update_stops_immediately(
     run = _run_migration(tmp_path, apply=True, present=present, fail_ddl=fail_ddl)
     assert run.returncode == 1, run.stderr
     assert run.ddl_statements == expected_sent
-    assert run.state_polls == []
+    assert run.state_polls == 0
     assert run.sleeps == []
 
 
@@ -546,7 +541,7 @@ def test_dry_run_prints_the_statements_and_changes_nothing(
     run = _run_migration(tmp_path, apply=False, present=present)
     assert run.returncode == 0, run.stderr
     assert run.ddl_statements == []
-    assert run.state_polls == []
+    assert run.state_polls == 0
     assert run.sleeps == []
     told = _words(run.stdout + run.stderr)
     every = [EXPECTED_TABLE_DDL, EXPECTED_COLUMN_DDL, EXPECTED_OLD_INDEX_DDL, EXPECTED_END_INDEX_DDL]
