@@ -6,6 +6,7 @@ import pytest
 
 from scripts.axiom_growth import partition_shadow as shadow
 from scripts.axiom_growth import partition_store as p
+from scripts.axiom_growth import runtime
 from scripts.axiom_growth.partition_bench import LocalObjects
 
 DAY = '2026-11-27'
@@ -104,6 +105,36 @@ def test_hash_only_shadow_reconciles_source_changes_removals_and_expiry(store):
     snapshot['watermark'] = '2026-11-30T12:00:00+00:00'
     assert shadow.reconcile(store, snapshot)['checked'] == 0
     assert not p.Transaction(store).head['days']
+
+
+@pytest.mark.parametrize('same_rows', [True, False])
+def test_shadow_window_full_of_new_rows_is_within_its_budget_through_compaction(store, monkeypatch, same_rows):
+    """Measured at a small size, by the row: the most that a checkpoint can hold,
+    each with another hash every time, or each another row."""
+    monkeypatch.setattr(p, 'MAX_IO_BYTES', 100_000)  # The writer's own, which is less than one of these.
+
+    def snapshot(check):
+        of = 0 if same_rows else check
+        rows = {kind: [{'event_id': hashlib.sha256(f'{kind}:{of}:{n}'.encode()).hexdigest(), '_time': MARK}
+                       for n in range(count)] for kind, count in (('events', 3_000), ('daily', 1_000))}
+        return {'watermark': MARK, **rows, 'hashes': {
+            row['event_id']: hashlib.sha256(f'{check}:{row["event_id"]}'.encode()).hexdigest() for kind in rows.values() for row in kind}}
+
+    moved = []
+    for check in range(p.MAX_DEPTH + 3):
+        receipt = shadow.reconcile(store, snapshot(check))
+        assert receipt['checked'] == 4_000 and receipt['changed'] == (4_000 if same_rows or not check else 8_000)
+        moved.append(receipt['bytes'])
+    # More with each layer, and little again after the layers were made one.
+    assert moved.index(max(moved)) == p.MAX_DEPTH and moved[p.MAX_DEPTH + 1] < moved[p.MAX_DEPTH] / 2
+    whole = runtime.MAX_EVENTS + runtime.MAX_DAILY
+    assert max(moved) / 4_000 * whole < shadow.RECONCILE_IO_BYTES
+    # It has a budget all the same, and one that goes over it changes nothing.
+    before = store.head()
+    monkeypatch.setattr(shadow, 'RECONCILE_IO_BYTES', max(moved) // 4)
+    with pytest.raises(ValueError, match='IO budget'):
+        shadow.reconcile(store, snapshot(99))
+    assert store.head() == before
 
 
 def test_shadow_gcs_never_writes_to_legacy_and_checks_preconditions():

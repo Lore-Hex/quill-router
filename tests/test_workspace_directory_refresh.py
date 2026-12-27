@@ -283,6 +283,13 @@ def test_workspace_directory_budget_matches_worker_and_warns_before_refusing(
     assert "max_source_rows=1000" in captured.out and "limit_pct=69.9" in captured.out
     assert captured.err == ""
 
+    # A little below, 69.96%, is printed as 70.0 and is still below.
+    monkeypatch.setattr(refresh_module, "MAX_WORKSPACES", 5000)
+    assert main(["--dry-run"], source=FakeSpannerSource([body(i) for i in range(3498)]), writer=FakeWriter()) == 0
+    captured = capsys.readouterr()
+    assert "limit_pct=70.0" in captured.out and captured.err == ""
+    monkeypatch.setattr(refresh_module, "MAX_WORKSPACES", 1000)
+
     # At warning threshold (70.0%): warns on stderr so the limit is not approached in silence.
     assert main(["--dry-run"], source=FakeSpannerSource([body(i) for i in range(700)]), writer=FakeWriter()) == 0
     captured = capsys.readouterr()

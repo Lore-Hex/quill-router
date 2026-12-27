@@ -342,7 +342,10 @@ and on JSON would both have been reached around January 5, 2027. They were raise
 once more on December 25 ("Growth capacity"), which at that growth is enough until
 the first days of February. The partitioned writer must have taken over by then. An
 image from before that change reads at most 180 MB of JSON, 60 MB of gzip and
-750,000 hashes: after a larger checkpoint is committed, roll forward, and give the
+750,000 hashes: after a larger checkpoint is committed, roll forward. That is so
+too when the deploy workflow has put the old image back because the first run of
+the new one failed: if a larger checkpoint had been committed by then, the old
+image cannot read it, so mend the cause and dispatch the workflow again. Give the
 seed inventory and the writer trial an image with the change, and apply
 `ops/growth-source-replay`, which has their memory and time.
 

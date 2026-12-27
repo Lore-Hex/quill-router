@@ -324,22 +324,29 @@ def test_a_run_holds_the_lease_and_gives_it_back(monkeypatch):
     assert held - given_back == runtime.LEASE == dt.timedelta(minutes=10)
 
 
-def _parse_gcloud_flags(args: list[str]) -> dict[str, str | bool]:
-    flags: dict[str, str | bool] = {}
+def _options(args: list[str]) -> list[tuple[str, str | bool]]:
+    options: list[tuple[str, str | bool]] = []
     i = 0
     while i < len(args):
         token = args[i]
         assert token.startswith('--'), f'unexpected positional argument: {token!r}'
         if '=' in token:
             key, val = token.split('=', 1)
-            flags[key] = val
+            options.append((key, val))
             i += 1
         elif i + 1 < len(args) and not args[i + 1].startswith('--'):
-            flags[token] = args[i + 1]
+            options.append((token, args[i + 1]))
             i += 2
         else:
-            flags[token] = True
+            options.append((token, True))
             i += 1
+    return options
+
+
+def _parse_gcloud_flags(args: list[str]) -> dict[str, str | bool]:
+    options = _options(args)
+    flags = dict(options)
+    assert len(flags) == len(options), f'a flag twice: {args}'  # gcloud takes the last one and says nothing.
     return flags
 
 
@@ -404,7 +411,7 @@ def _before_job_fixture(
 
 
 class _Ran(NamedTuple):
-    failed: str | None  # The step that failed, and with it the job.
+    failed: str | None  # The id of the step that failed, and with it the job.
     output: str
     calls: list[list[str]]  # Of gcloud, for Cloud Run jobs.
     others: list[list[str]]  # The other commands, their names first.
@@ -465,7 +472,9 @@ def _run_release(
     import subprocess
     import sys
 
-    _, job = _load_growth_deploy_workflow()
+    workflow, job = _load_growth_deploy_workflow()
+    # Nothing beside a step's own text says how it runs, or that the job may go on without it.
+    assert not (job.keys() | workflow.keys()) & {'defaults', 'continue-on-error', 'container', 'strategy', 'services'}
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir(parents=True)
     log, github_env, summary = (tmp_path / name for name in ('commands.jsonl', 'github-env', 'summary.md'))
@@ -500,6 +509,7 @@ def _run_release(
         assert step.get('if', 'success()') == 'success()' and step.get('continue-on-error', False) is False, step
         if 'run' not in step:
             continue
+        assert step.keys() <= {'name', 'id', 'if', 'continue-on-error', 'env', 'run', 'timeout-minutes'}, step
         ran = subprocess.run(  # noqa: S603
             [shutil.which('bash') or '/bin/bash', '-e', '-c', step['run']],
             env={**env, **_eval_workflow_env(step.get('env'), workflow_inputs)},
@@ -507,7 +517,7 @@ def _run_release(
         )
         output += ran.stdout + ran.stderr
         if ran.returncode:
-            failed = step['name']
+            failed = step['id']
             break
         env.update(line.split('=', 1) for line in github_env.read_text().splitlines())
     commands = [json.loads(line) for line in log.read_text().splitlines()]
@@ -529,6 +539,9 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
     assert {part.strip() for part in job['if'].split('&&')} == {
         "github.repository == 'Lore-Hex/quill-router'", "github.ref == 'refs/heads/main'",
     }
+    # Two releases never run beside each other, and one that has begun is not stopped half way.
+    assert workflow['concurrency'] == {'group': 'deploy-growth-sync', 'cancel-in-progress': False}
+    assert 'concurrency' not in job
     steps = job['steps']
     run = '\n'.join(s.get('run', '') for s in steps)
     assert 'sha256:' in run
@@ -590,7 +603,11 @@ def test_worker_release_updates_and_rolls_back_varied_configurations(
     gh_flags = _parse_gcloud_flags(gh[3:])
     assert gh_flags.pop('--jq') and set(str(gh_flags.pop('--json')).split(',')) == {'status', 'conclusion', 'event'}
     assert gh_flags == {'--repo': 'Lore-Hex/quill-router', '--workflow': 'ci.yml', '--commit': _SHA}
-    assert uv[0] == 'uv' and uv[-2:] == ['scripts.axiom_growth.provision', 'source-filter']
+    # The job has no environment of the project: what the command needs is given to it.
+    python = uv.index('python')
+    assert uv[:2] == ['uv', 'run'] and uv[python:] == ['python', '-m', 'scripts.axiom_growth.provision', 'source-filter']
+    assert sorted(_options(uv[2:python])) == [
+        ('--no-project', True), ('--with', 'google-auth'), ('--with', 'httpx'), ('--with', 'requests')]
     assert submit[:4] == ['gcloud', 'builds', 'submit', 'scripts/axiom_growth']
     assert _parse_gcloud_flags(submit[4:]) == {
         '--project': 'quill-cloud-proxy', '--config': 'scripts/axiom_growth/cloudbuild.yaml',
@@ -669,11 +686,7 @@ def test_worker_release_updates_and_rolls_back_varied_configurations(
     }
 
 
-_GATE = 'Require confirmation and green CI for this exact commit'
-_KEEP = 'Preserve the existing worker configuration and exact source filter'
-_BUILD = 'Build the reviewed worker and resolve its immutable image'
-_UPDATE = 'Update image and export memory, preserve flags, rollback on failure'
-_SHADOW = 'Put the partition shadow on the same image'
+_GATE, _KEEP, _BUILD, _UPDATE, _SHADOW = 'gate', 'keep', 'build', 'update', 'shadow'
 _JOB, _SHADOW_JOB = 'trusted-router-growth-sync', 'trusted-router-growth-partition-shadow'
 _GREEN = {'status': 'completed', 'conclusion': 'success', 'event': 'push'}
 

@@ -280,7 +280,7 @@ def main(
         dry_run=args.dry_run,
         started_at=dt.datetime.now(dt.UTC),
     )
-    limit_pct = round(100 * result.source_rows / MAX_WORKSPACES, 1)
+    limit_pct = 100 * result.source_rows / MAX_WORKSPACES
     if limit_pct >= WARN_LIMIT_PCT:
         print(
             f"WARNING: workspace directory near row budget "

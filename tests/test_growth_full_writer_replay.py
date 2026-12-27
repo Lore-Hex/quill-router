@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from scripts.axiom_growth import (
+    checkpoint_index,
     model,
     partition_shadow,
     runtime,
@@ -17,7 +18,7 @@ from scripts.axiom_growth import (
 )
 from scripts.axiom_growth import partition_store as ps
 from scripts.axiom_growth.partition_bench import LocalObjects
-from scripts.axiom_growth.writer_witness import Reference
+from scripts.axiom_growth.writer_witness import Reference, collection
 
 NOW = dt.datetime(2026, 11, 29, 1, tzinfo=dt.UTC)
 
@@ -97,11 +98,14 @@ class PrivateStore(LocalObjects):
         self.seeds = {'default': runtime.pack_checkpoint(runtime.checkpoint_facts(seed))[0]}
         self.manifest_data = {}
         self.version = 0
+        self.directories = {}
+        self.seed_reads = 0
 
     def stage(self, generation, state):
         self.seeds[generation] = runtime.pack_checkpoint(runtime.checkpoint_facts(state))[0]
 
     def seed(self, generation):
+        self.seed_reads += 1
         blob = self.seeds.get(generation, self.seeds['default'])
         return f'frozen-{generation}', blob
 
@@ -111,6 +115,13 @@ class PrivateStore(LocalObjects):
         return ref
 
     get_wire = LocalObjects.get
+
+    def get_directory(self, digest):
+        return self.directories.get(digest)
+
+    def put_directory(self, digest, data):
+        assert digest not in self.directories
+        self.directories[digest] = data
 
     def manifest(self):
         return self.version, copy.deepcopy(self.manifest_data)
@@ -307,6 +318,8 @@ def test_broken_generation_chain_waits_from_first_visibility_and_rechecks_before
     assert _step(store, inp, g0, NOW)['phase'] == 'active'
 
     class LoggingStub:
+        billing_owners = inp.billing_owners
+
         def __init__(self, entries):
             self.entries = entries
             self.queries = []
@@ -431,6 +444,8 @@ def test_first_sight_and_log_delay_account_for_slow_lookups(tmp_path, monkeypatc
     assert _step(store, inp, g0, NOW)['phase'] == 'active'
 
     class SlowLookup:
+        billing_owners = inp.billing_owners
+
         def google(self, method, url, **kwargs):
             filt = kwargs['json']['filter']
             if f'source_generation="{g0}"' in filt:
@@ -517,8 +532,8 @@ def _active_trial(tmp_path, monkeypatch):
     return store, inp, *refs
 
 
-@pytest.mark.parametrize('split', [False, True])
-@pytest.mark.parametrize('empty', [0, 1, writer_trial.MAX_LOG_PAGES - 2])
+@pytest.mark.parametrize(('empty', 'split'), [
+    (0, False), (0, True), (1, False), (1, True), (8, True), (9, False)])  # On page ten, or on nine with a tenth after it.
 def test_reference_after_empty_pages_is_found_and_a_second_one_refused(tmp_path, monkeypatch, empty, split):
     store, inp, ref, after = _active_trial(tmp_path, monkeypatch)
     now = NOW + dt.timedelta(minutes=6)
@@ -561,12 +576,12 @@ def test_search_that_is_cut_short_is_no_answer(tmp_path, monkeypatch, search):
 
         def find_cut(*args):
             looks.append(args)
-            log.empty['exact'] = 0 if len(looks) == 1 else writer_trial.MAX_LOG_PAGES
+            log.empty['exact'] = 0 if len(looks) == 1 else 10
             return whole(*args)
 
         monkeypatch.setattr(writer_trial, 'find_cut', find_cut)
     else:
-        log.empty[search] = writer_trial.MAX_LOG_PAGES
+        log.empty[search] = 10  # So that what there is stands on page eleven.
         log.found['exact'] = [ref] if search == 'exact' else []
     before, version = copy.deepcopy(store.manifest_data), store.version
     log.pages = {'exact': [], 'later': []}
@@ -575,10 +590,9 @@ def test_search_that_is_cut_short_is_no_answer(tmp_path, monkeypatch, search):
     assert seen == [{'event': 'growth.trial_awaiting_reference', 'search': 'incomplete', 'full_writer_parity': False}]
     # Neither a find nor an absence: the trial stands as it did.
     assert (store.manifest_data, store.version) == (before, version)
-    ten = writer_trial.MAX_LOG_PAGES
     assert {name: len(pages) for name, pages in log.pages.items()} == {
-        'exact': {'exact': ten, 'later': 1, 'recheck': 1 + ten}[search],
-        'later': {'exact': 0, 'later': ten, 'recheck': 1}[search],
+        'exact': {'exact': 10, 'later': 1, 'recheck': 11}[search],
+        'later': {'exact': 0, 'later': 10, 'recheck': 1}[search],
     }
 
 
@@ -595,6 +609,211 @@ def test_one_reference_before_the_search_is_cut_short_is_not_yet_the_only_one(tm
     with pytest.raises(writer_trial.IncompleteSearch):
         _step(store, log, G0, NOW + dt.timedelta(minutes=6))
     assert store.manifest_data == before
+
+
+def minute(minutes):
+    return NOW + dt.timedelta(minutes=minutes)
+
+
+class Directory(Inputs):
+    """The sources of a day on which the workspace directory is replaced: each
+    version from its minute on, with whom it says the workspace belongs to."""
+
+    def __init__(self, *versions):
+        super().__init__()
+        self.versions, self.at, self.reads = versions, NOW, 0
+
+    def billing_owners(self):
+        self.reads += 1
+        since, owner = [one for one in self.versions if minute(one[0]) <= self.at][-1]
+        return [{'workspace_fingerprint': 'b'*64, 'billing_account_fingerprint': owner*64,
+                 'billing_owner_observed_at': minute(since).isoformat()}]
+
+
+def _directory_day(tmp_path, monkeypatch, *versions, cuts=(5, 10, 15)):
+    """A primary that has exported every few minutes since its seed, and the empty store of the seed's trial."""
+    monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
+    monkeypatch.setattr(writer_trial, 'SEED_BATCH', 1)
+    io, start = Directory(*versions), minute(-5).isoformat()
+    initial = {'events': [], 'daily': [], 'hashes': {}, 'watermark': start, 'gateway_watermark': start}
+    seed, _ = runtime.cycle(initial, Reference(io), NOW, generation=str(int(G0) - 1))
+    state, refs, generation = seed, {}, int(G0)
+    for minutes in cuts:
+        io.at, seen = minute(minutes), Reference(io)
+        state, _ = runtime.cycle(state, seen, io.at, generation=str(generation))
+        refs[str(generation)] = {**seen.receipt(str(generation), state), 'committed_generation': str(generation + 1)}
+        generation += 1
+
+    def google(method, url, **kwargs):
+        # Each reference is in the log view from its own cycle on.
+        found = [ref for source, ref in refs.items()
+                 if f'source_generation="{source}"' in kwargs['json']['filter'] and model.date(ref['cycle_at']) <= io.at]
+        return httpx.Response(200, json={'entries': [{'jsonPayload': ref} for ref in found]})
+
+    io.google, io.reads = google, 0
+    return io, PrivateStore(tmp_path / 'trial.sqlite', seed), refs
+
+
+def _run_at(io, store, minutes):
+    """One run of the trial's job, and what it says."""
+    io.at, said = minute(minutes), []
+    assert writer_trial.catch_up(store, io, G0, emit=said.append, utcnow=lambda: io.at) == 0
+    return [line.get('phase') or line.get('committed_generation') or line['event'] for line in said]
+
+
+def test_directory_replaced_since_a_cut_is_the_one_that_the_trial_kept(tmp_path, monkeypatch):
+    # New with nothing changed but its time, then with another owner, while the seed is still read and after.
+    io, store, refs = _directory_day(tmp_path, monkeypatch, (0, 'c'), (12, 'c'), (31, 'd'), (58, 'e'), cuts=(5, 10, 15, 32, 40, 59, 62))
+    monkeypatch.setattr(writer_trial, 'RUN_SECONDS', -1)  # One step a run.
+    assert [_run_at(io, store, minutes) for minutes in (6, 11, 14)] == [['seed'], ['active'], [str(int(G0) + 1)]]
+    assert len(store.directories) == 2
+    # Behind by most of an hour: each run sees what the directory is then, and cuts older than that are still made with theirs.
+    monkeypatch.setattr(writer_trial, 'RUN_SECONDS', 280)
+    waiting = 'growth.trial_awaiting_reference'
+    monkeypatch.setattr(writer_trial, 'find_cut', lambda *_args: None)
+    monkeypatch.setattr(writer_trial, '_references', lambda *_args: [])
+    assert [_run_at(io, store, minutes) for minutes in (33, 57)] == [[waiting], [waiting]]
+    monkeypatch.undo()
+    monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
+    io.reads = 0
+    # Up to the first one that is fresh, with which a run ends.
+    assert _run_at(io, store, 63) == [str(int(G0) + n) for n in range(2, 7)]
+    assert len(store.directories) == 4 and io.reads == 1
+    assert _run_at(io, store, 63) == [str(int(G0) + 7)]
+    read_at = {ref['billing_read_at'] for ref in refs.values()}
+    assert len(read_at) == 7 and store.manifest_data['generation'] == str(int(G0) + 7)
+    # And what it certifies names the owner of then.
+    control = checkpoint_index.expand(runtime.unpack_checkpoint(store.get_wire(store.manifest_data['control'])))
+    assert [row['billing_account_fingerprint'] for row in control['billing_owners']] == ['e'*64]
+
+
+def test_first_cut_has_the_directory_of_the_seed_when_the_first_run_does_not(tmp_path, monkeypatch):
+    io, store, _refs = _directory_day(tmp_path, monkeypatch, (0, 'c'), (8, 'd'), cuts=(5, 10))
+    assert _run_at(io, store, 11) == ['seed', 'active', str(int(G0) + 1)]
+    assert store.seed_reads == 1  # A run reads the whole seed once, however many steps it takes of it.
+    assert _run_at(io, store, 11) == [str(int(G0) + 2)]
+    assert len(store.directories) == 2
+
+
+def test_directory_that_was_there_only_while_the_seed_was_read_is_kept(tmp_path, monkeypatch):
+    """Each of these runs has another one, and the cut has the first run's."""
+    io, store, _refs = _directory_day(tmp_path, monkeypatch, (0, 'c'), (7, 'd'), (31, 'e'), (61, 'f'), cuts=(10,))
+    monkeypatch.setattr(writer_trial, 'RUN_SECONDS', -1)  # One step a run.
+    assert [_run_at(io, store, minutes) for minutes in (11, 33, 63)] == [['seed'], ['active'], [str(int(G0) + 1)]]
+    assert len(store.directories) == 4
+
+
+def test_directory_replaced_during_a_run_is_read_once_more(tmp_path, monkeypatch):
+    io, store, _refs = _directory_day(tmp_path, monkeypatch, (0, 'c'), (9, 'd'), cuts=(5, 10))
+    assert _run_at(io, store, 6)[-1] == str(int(G0) + 1)
+    find_cut = writer_trial.find_cut
+
+    def slow(*args):
+        io.at = minute(10)
+        return find_cut(*args)
+
+    monkeypatch.setattr(writer_trial, 'find_cut', slow)
+    io.reads = 0
+    assert _run_at(io, store, 8) == [str(int(G0) + 2)]
+    assert io.reads == 2 and len(store.directories) == 2
+
+
+def test_cut_whose_directory_was_never_seen_is_not_certified(tmp_path, monkeypatch):
+    io, store, _refs = _directory_day(tmp_path, monkeypatch, (0, 'c'), (9, 'd'), (36, 'd'), cuts=(5, 10))
+    assert _run_at(io, store, 6)[-1] == str(int(G0) + 1)
+    before, version = copy.deepcopy(store.manifest_data), store.version
+    for _run in range(2):
+        with pytest.raises(ValueError) as missed:
+            _run_at(io, store, 37)
+        assert writer_trial.failure(missed.value) == {
+            'event': 'growth.independent_writer_failed', 'stage': 'directory_missed',
+            'error_type': 'ValueError', 'full_writer_parity': False}
+        assert (store.manifest_data, store.version) == (before, version)
+
+
+@pytest.mark.parametrize('kept', ['another', 'fewer', 'none'])
+def test_kept_directory_that_is_not_what_it_was_is_not_used(tmp_path, monkeypatch, kept):
+    io, store, _refs = _directory_day(tmp_path, monkeypatch, (0, 'c'), (9, 'd'), cuts=(5, 10))
+    assert _run_at(io, store, 6)[-1] == str(int(G0) + 1)
+    monkeypatch.setattr(writer_trial, 'find_cut', lambda *_args: None)
+    monkeypatch.setattr(writer_trial, '_references', lambda *_args: [])
+    _run_at(io, store, 11)
+    monkeypatch.undo()
+    monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
+    one, two = store.directories
+    rows = ps.decode(store.directories[two])
+    store.directories[two] = {'another': store.directories[one], 'fewer': ps.encode([]), 'none': ps.encode([*rows, *rows])}[kept]
+    before = copy.deepcopy(store.manifest_data)
+    with pytest.raises(ValueError) as differs:
+        _run_at(io, store, 12)
+    assert writer_trial.failure(differs.value)['stage'] == 'directory_kept' and store.manifest_data == before
+
+
+def test_kept_directory_is_written_once_and_holds_the_most_there_can_be():
+    objects, wrote = {}, []
+
+    def respond(request):
+        if request.method == 'POST':
+            name = request.url.params['name']
+            wrote.append(name)
+            if request.url.params['ifGenerationMatch'] != '0' or name in objects:
+                return httpx.Response(412)
+            objects[name] = request.content
+            return httpx.Response(200, json={'generation': '1'})
+        body = objects.get(request.url.path.split('/o/', 1)[1])
+        if body is None:
+            return httpx.Response(404)
+        media = request.url.params.get('alt') == 'media'
+        return httpx.Response(200, content=body) if media else httpx.Response(200, json={'generation': '1', 'size': str(len(body))})
+
+    io = Inputs()
+    io.credentials = type('Credentials', (), {'valid': True, 'token': 'test'})()
+    rows = [{'workspace_fingerprint': model.digest(f'w{n}'), 'billing_account_fingerprint': model.digest(f'a{n}'),
+             'billing_owner_observed_at': '2026-11-29T01:00:00.123456Z'} for n in range(50_000)]
+    read = {'source': 'billing_owners', **collection(rows)}
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        io.http = client
+        store = writer_trial.PrivateData(io, G0)
+        for _run in range(2):
+            writer_trial.keep_directory(store, rows)
+        assert wrote == [f'trial-v1/{G0}/owners/{read["sha256"]}'] == list(objects)
+        # Another run may have written it since this one looked.
+        store.put_directory(read['sha256'], b'')
+        # Any other answer is said at once, and not by a cut that finds nothing.
+        for refused, said in ((404, 'workspace directory write failed'), (403, 'HTTP 403'), (503, 'HTTP 503')):
+            with httpx.Client(transport=httpx.MockTransport(
+                lambda request, status=refused: httpx.Response(404 if request.method == 'GET' else status),
+            )) as io.http, pytest.raises((ValueError, RuntimeError), match=said):
+                writer_trial.keep_directory(writer_trial.PrivateData(io, G0), rows[:1])
+        assert writer_trial.directory_of(store, io, {'sources': [read]}) == rows
+        assert len(rows) == runtime.MAX_BILLING_OWNERS
+
+
+@pytest.mark.parametrize('sources', [[], [{'source': 'billing_owners', 'rows': 1, 'sha256': '../manifest'}], 'twice'])
+def test_reference_without_one_directory_is_no_cut(tmp_path, monkeypatch, sources):
+    store, inp, ref, _ = _active_trial(tmp_path, monkeypatch)
+    owners = [read for read in ref['sources'] if read['source'] == 'billing_owners']
+    others = [read for read in ref['sources'] if read['source'] != 'billing_owners']
+    log = PagedLog(inp, exact=[{**ref, 'sources': others + (owners * 2 if sources == 'twice' else sources)}])
+    before = copy.deepcopy(store.manifest_data)
+    with pytest.raises(ValueError, match='independent source cut or cursor differs'):
+        _step(store, log, G0, NOW + dt.timedelta(minutes=6))
+    assert store.manifest_data == before
+
+
+@pytest.mark.parametrize('over', ['expired', 'failed', 'seed too old'])
+def test_trial_that_is_over_keeps_no_more_of_the_directory(tmp_path, monkeypatch, over):
+    io, store, _refs = _directory_day(tmp_path, monkeypatch, (0, 'c'), (9, 'd'), cuts=(5,))
+    if over != 'seed too old':
+        _run_at(io, store, 6)
+        store.manifest_data.update({'expired': {'expires': minute(10).isoformat()}, 'failed': {'phase': 'failed'}}[over])
+    kept, io.reads = dict(store.directories), 0
+    with pytest.raises(ValueError):
+        _run_at(io, store, 10 if over != 'seed too old' else 36 * 60)
+    assert store.directories == kept and io.reads == 0
 
 
 class Clock:
@@ -917,6 +1136,10 @@ def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch
             assert verified['event'] == 'growth.independent_writer_verified'
             assert verified['committed_generation'] == ref['committed_generation']
         assert not any(k.startswith(f'trial-v1/{g0}/') for k in objects)
+        # The seed's workspace directory and that of each cut, beside the rest and by the reference's own digests.
+        kept = {k.removeprefix(f'trial-v1/{g_new}/owners/') for k in objects if '/owners/' in k}
+        assert len(kept) == 4 and kept > {
+            read['sha256'] for _, _, ref in cuts for read in ref['sources'] if read['source'] == 'billing_owners'}
 
         # Lineage check still rejects a manifest whose internal seed does not match.
         ver, meta = cold_store2.manifest()
@@ -973,6 +1196,8 @@ def test_single_trial_stops_at_36_hour_horizon_before_bucket_expiry(tmp_path, mo
     assert store.manifest_data['expires'] == (end + dt.timedelta(hours=36)).isoformat()
 
     class EmptyLog:
+        billing_owners = inp.billing_owners
+
         def google(self, method, url, **kwargs):
             return httpx.Response(200, json={'entries': []})
 

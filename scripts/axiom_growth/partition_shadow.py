@@ -32,6 +32,11 @@ PREFIX = 'partition-shadow-v1/'
 # saved-state limits so a valid checkpoint verifies in one transaction.
 MAX_COMPONENT = MAX_EVENTS + MAX_DAILY
 MAX_WORKING_SET = 4 * MAX_STATE_BYTES
+# What reconcile may move for a window that holds every row there can be, all of
+# them new since the last time. A row is its ID and its hash in JSON, and the ID
+# of one that went: 134 and 72 bytes. Each is read in every layer of its slot
+# before that is compacted, written once and read back once.
+RECONCILE_IO_BYTES = (ps.MAX_DEPTH + 2) * (134 + 72) * MAX_COMPONENT
 
 
 class ShadowObjects:
@@ -224,7 +229,7 @@ def component_receipt(snapshot):
 
 
 def reconcile(store, snapshot, *, days=2):
-    tx = ps.Transaction(store)
+    tx = ps.Transaction(store, max_io_bytes=RECONCILE_IO_BYTES)
     watermark = snapshot['watermark']
     cutoff = (dt.datetime.fromisoformat(watermark).date() - dt.timedelta(days=days - 1)).isoformat()
     groups = sample(snapshot, cutoff)

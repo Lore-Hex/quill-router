@@ -315,8 +315,15 @@ checkpoint CAS. Neither event starts the independent 12-hour clock.
    If the source generation expired, select and verify a fresh seed before
    starting, never mid-trial. The private trial refuses data 36 hours
    old or older; the bucket schedules object deletion at age two days.
-3. Run the manual smoke before enabling the `:04 + every five minutes`
-   schedule. Bootstrap, waiting for a reference, stale catch-up, source-only
+3. Run the manual smoke within 20 minutes of the seed's watermark, and enable the
+   `:04 + every five minutes` schedule as soon as it has passed. The primary's
+   references name the workspace directory by its hash alone, and only the newest
+   version of it can be read. It is replaced every 30 minutes, so each run of the
+   trial keeps the version that it finds under `trial-v1/<seed>/owners/`, and a cut
+   of an hour ago is replayed with the version of then. Runs less than 25 minutes
+   apart see every version. After a longer gap one can be missing: the trial then
+   logs `growth.independent_writer_failed` with `stage=directory_missed` at every
+   run and certifies nothing more, and only a fresh seed helps (step 5). Bootstrap, waiting for a reference, stale catch-up, source-only
    reads and synthetic fixtures are **not** parity receipts. On an unequal
    source cut, preserve the mismatch; do not change the reference to match a
    reread of mutable aggregates.

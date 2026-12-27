@@ -12,6 +12,7 @@ import pytest
 from scripts.axiom_growth import checkpoint_index, gateway_attempts, runtime
 from tests.test_axiom_growth_worker import NOW, FakeIO, cycle, event, state
 from tests.test_growth_completion import audit
+from tests.test_logging_sampling import matches
 
 ROOT = Path(__file__).resolve().parents[1]
 TF = re.sub(r"^\s*#.*$", "", (ROOT / "infra" / "growth_export_alerts.tf").read_text(encoding="utf-8"), flags=re.M)
@@ -23,15 +24,38 @@ def _resource(kind: str, name: str) -> str:
     return match[1]
 
 
-def _committed_terms() -> dict[str, str]:
-    """The log filter's terms, field to value."""
-    block = re.search(r'growth_export_committed_filter = join\(" AND ", \[\n(.*?)^  \]\)$', TF, re.M | re.S)
+TEXT = r'"((?:[^"\\]|\\.)*)"'
+
+
+def _filter(kind: str, name: str) -> str:
+    """The one log filter of a metric or a policy, as Terraform gives it to Google."""
+    block = re.search(r'^\s*growth_export_committed_filter\s*=\s*join\(\s*"\s*AND\s*"\s*,\s*\[(.*?)\]\s*\)', TF, re.M | re.S)
     assert block is not None
-    terms = [re.fullmatch(r'\s*"([\w.]+)=\\"([^"\\]+)\\"",', line) for line in block[1].splitlines()]
-    assert all(terms), block[1]
-    fields = {term[1]: term[2] for term in terms if term is not None}
-    assert len(fields) == len(terms), "a field twice matches nothing"
-    return fields
+    committed = " AND ".join(json.loads(f'"{term}"') for term in re.findall(TEXT, block[1]))
+    [text] = re.findall(rf"^\s*filter\s*=\s*{TEXT}\s*$", _resource(kind, name), re.M)
+    text = json.loads(f'"{text}"').replace("${local.growth_export_committed_filter}", committed)
+    assert "${" not in text
+    return text
+
+
+def _entry(line: dict, *, kind: str = "cloud_run_job", job: str = "trusted-router-growth-sync", at: str = "us-central1") -> dict:
+    """A line that the worker prints, as it stands in the log."""
+    return {"resource": {"type": kind, "labels": {"job_name": job, "location": at}}, "jsonPayload": line}
+
+
+def _mailed(name: str, line: dict) -> bool:
+    return matches(_filter("google_monitoring_alert_policy", name), _entry(line))
+
+
+def _set(text: str, name: str) -> str:
+    [value] = re.findall(rf"^\s*{name}\s*=\s*{TEXT}\s*$", text, re.M)
+    return value
+
+
+def _is_mailed_once_a_day(name: str) -> bool:
+    policy = _resource("google_monitoring_alert_policy", name)
+    limit = re.search(r"^\s*notification_rate_limit\s*\{(.*?)\}", policy, re.M | re.S)
+    return limit is not None and _set(limit[1], "period") == _set(policy, "auto_close") == "86400s"
 
 
 def _saved(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str, events: int) -> list[dict]:
@@ -49,12 +73,12 @@ def test_the_filter_is_the_line_of_a_saved_state(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     [line] = _saved(monkeypatch, capsys, "state.json.gz", 85)
-    assert _committed_terms() == {
-        "resource.type": "cloud_run_job",
-        "resource.labels.job_name": "trusted-router-growth-sync",
-        "resource.labels.location": "us-central1",
-        "jsonPayload.event": line["event"],
-    }
+    saved = _filter("google_logging_metric", "growth_checkpoint_committed")
+    assert matches(saved, _entry(line))
+    # And no other line, nor that of another job.
+    for other in (_entry({**line, "event": "growth.sync_failed"}), _entry(line, kind="cloud_run_revision"),
+                  _entry(line, job="trusted-router-growth-partition-shadow"), _entry(line, at="us-east4")):
+        assert not matches(saved, other)
     # The run's lease is saved the same way, and is no export.
     assert _saved(monkeypatch, capsys, "lock.json.gz", 85) == []
 
@@ -71,12 +95,11 @@ def test_committed_log_warns_at_70_percent(
 def test_near_a_limit_is_85_percent_of_the_nearest(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], events: int, mailed: bool,
 ) -> None:
-    policy = _resource("google_monitoring_alert_policy", "growth_export_near_limit")
-    limit = re.search(r'filter = "\$\{local\.growth_export_committed_filter\} AND jsonPayload\.max_limit_pct>=(\d+)"', policy)
-    assert limit is not None
     [line] = _saved(monkeypatch, capsys, "state.json.gz", events)
-    assert (line["max_limit_pct"] >= int(limit[1])) is mailed
-    assert re.search(r'notification_rate_limit \{\s*period = "86400s"\s*\}', policy)
+    assert line["max_limit_pct"] == events
+    assert _mailed("growth_export_near_limit", line) is mailed is _mailed("growth_export_near_limit", {**line, "replanned": True})
+    assert not _mailed("growth_export_near_limit", {**line, "event": "growth.sync_failed"})
+    assert _is_mailed_once_a_day("growth_export_near_limit")
 
 
 @pytest.mark.parametrize(
@@ -165,14 +188,7 @@ def test_gateway_stalled_alert_fires_after_an_hour_and_not_for_one_slow_cycle(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     enabled: str, lag_seconds: int, mailed: bool,
 ) -> None:
-    policy = _resource("google_monitoring_alert_policy", "growth_export_gateway_stalled")
-    threshold = re.search(
-        r'filter = "\$\{local\.growth_export_committed_filter\} AND jsonPayload\.gateway_lag_seconds>=(\d+)"',
-        policy,
-    )
-    assert threshold is not None and int(threshold[1]) == 3600
-    assert re.search(r'notification_rate_limit \{\s*period = "86400s"\s*\}', policy)
-    assert re.search(r'^\s+auto_close = "86400s"$', policy, re.M)
+    assert _is_mailed_once_a_day("growth_export_gateway_stalled")
     monkeypatch.setenv("GROWTH_GATEWAY_ATTEMPTS_ENABLED", enabled)
     run_at = dt.datetime(2026, 12, 24, 5, 0, 0, tzinfo=dt.UTC)
     watermark = run_at
@@ -181,12 +197,10 @@ def test_gateway_stalled_alert_fires_after_an_hour_and_not_for_one_slow_cycle(
         "watermark": watermark.isoformat(),
         "gateway_watermark": (run_at - dt.timedelta(seconds=lag_seconds)).isoformat(),
     }, now=run_at)
-    if enabled == "true":
-        assert logged["gateway_lag_seconds"] == lag_seconds
-        assert (logged["gateway_lag_seconds"] >= int(threshold[1])) is mailed
-    else:
-        assert "gateway_lag_seconds" not in logged
-        assert not mailed
+    assert logged.get("gateway_lag_seconds") == (lag_seconds if enabled == "true" else None)
+    for line in (logged, {**logged, "replanned": True}):
+        assert _mailed("growth_export_gateway_stalled", line) is mailed
+    assert not _mailed("growth_export_gateway_stalled", {**logged, "event": "growth.sync_failed"})
 
 
 @pytest.mark.parametrize(
@@ -206,16 +220,7 @@ def test_directory_stale_alert_fires_after_an_hour_and_not_when_current_or_disab
     status: str, stale_seconds: int, use_read_at: bool, mailed: bool,
 ) -> None:
     monkeypatch.setenv("GROWTH_BILLING_OWNERS_ENABLED", "false" if status == "disabled" else "true")
-    policy = _resource("google_monitoring_alert_policy", "growth_export_directory_stale")
-    match = re.search(
-        r'filter = "\$\{local\.growth_export_committed_filter\} AND '
-        r'\(jsonPayload\.billing_owner_status=\\"stale\\" OR jsonPayload\.billing_owner_status=\\"unavailable\\"\) '
-        r'AND jsonPayload\.billing_directory_stale_seconds>=(\d+)"',
-        policy,
-    )
-    assert match is not None and int(match[1]) == 3600
-    assert re.search(r'notification_rate_limit \{\s*period = "86400s"\s*\}', policy)
-    assert re.search(r'^\s+auto_close = "86400s"$', policy, re.M)
+    assert _is_mailed_once_a_day("growth_export_directory_stale")
     run_at = dt.datetime(2026, 12, 24, 5, 0, 0, tzinfo=dt.UTC)
     checkpoint: dict = {
         "events": [], "daily": [], "hashes": {},
@@ -229,16 +234,12 @@ def test_directory_stale_alert_fires_after_an_hour_and_not_when_current_or_disab
         checkpoint["billing_owners"] = [{"billing_owner_observed_at": observed.isoformat()}]
     logged = _save_state(monkeypatch, capsys, checkpoint, now=run_at)
     assert logged["billing_owner_status"] == status
-    if status == "disabled":
-        assert "billing_directory_stale_seconds" not in logged
-        assert not mailed
-    else:
-        matched = (
-            logged["billing_owner_status"] in {"stale", "unavailable"}
-            and logged["billing_directory_stale_seconds"] >= int(match[1])
-        )
-        assert logged["billing_directory_stale_seconds"] == (0 if status == "current" else stale_seconds)
-        assert matched is mailed
+    assert logged.get("billing_directory_stale_seconds") == {"current": 0, "disabled": None}.get(status, stale_seconds)
+    for line in (logged, {**logged, "replanned": True}):
+        assert _mailed("growth_export_directory_stale", line) is mailed
+    # It is of both: a directory that is current again says nothing, whatever its age was, and neither does another line.
+    for line in ({**logged, "billing_owner_status": "current"}, {**logged, "event": "growth.sync_failed"}):
+        assert not _mailed("growth_export_directory_stale", line)
 
 
 def test_segmented_recovery_reports_outage_from_run_clock_and_healthy_catchup_never_pages(
@@ -456,11 +457,9 @@ def test_refused_collector_reads_name_failure_location_when_saved_limit_is_anoth
 
 
 def test_stopped_is_an_hour_without_a_saved_state() -> None:
-    metric = _resource("google_logging_metric", "growth_checkpoint_committed")
-    assert re.search(
-        r'^\s*filter\s*=\s*"\$\{local\.growth_export_committed_filter\} AND NOT jsonPayload\.replanned=true"$',
-        metric, re.M,
-    )
+    counted, line = _filter("google_logging_metric", "growth_checkpoint_committed"), {"event": "growth.checkpoint_committed"}
+    assert matches(counted, _entry(line)) and matches(counted, _entry({**line, "replanned": False}))
+    assert not matches(counted, _entry({**line, "replanned": True}))
     policy = _resource("google_monitoring_alert_policy", "growth_export_stopped")
     assert "growth.source_replanned" in policy and "replanned: true" in policy
     condition = re.search(r"^    condition_absent \{\n(.*?)^    \}$", policy, re.M | re.S)
@@ -473,15 +472,11 @@ def test_stopped_is_an_hour_without_a_saved_state() -> None:
         " trigger { count = 1 }"
     )
     # No data is the stop itself: it must not close the incident.
-    assert re.search(r'^\s+auto_close\s*=\s*"604800s"$', policy, re.M)
-    # The other three alerts keep reading all committed lines, including replans.
+    assert _set(policy, "auto_close") == "604800s"
+    # The other three alerts are each of one line, and of that alone.
     for other in ("growth_export_near_limit", "growth_export_gateway_stalled", "growth_export_directory_stale"):
         reads = _resource("google_monitoring_alert_policy", other)
-        cond = re.search(r"^    condition_matched_log \{\n(.*?)^    \}$", reads, re.M | re.S)
-        assert cond is not None and reads.count("condition_") == 1
-        lines = cond[1].splitlines()
-        assert len(lines) == 1 and re.match(r'\s+filter = "\$\{local\.growth_export_committed_filter\} AND ', lines[0])
-        assert "replanned" not in lines[0]
+        assert re.findall(r"^\s*(condition_\w+)\s*\{", reads, re.M) == ["condition_matched_log"]
 
 
 def test_capacity_replans_recalculate_directory_staleness_and_exclude_stopped_metric(

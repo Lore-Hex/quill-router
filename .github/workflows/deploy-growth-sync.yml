@@ -44,6 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require confirmation and green CI for this exact commit
+        id: gate
         run: |
           set -euo pipefail
           test "$CONFIRMATION" = APPLY
@@ -59,6 +60,7 @@ jobs:
       - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Preserve the existing worker configuration and exact source filter
+        id: keep
         run: |
           set -euo pipefail
           gcloud run jobs describe "$JOB" --project "$PROJECT" --region "$REGION" \
@@ -66,6 +68,7 @@ jobs:
           uv run --no-project --with httpx --with google-auth --with requests \
             python -m scripts.axiom_growth.provision source-filter
       - name: Build the reviewed worker and resolve its immutable image
+        id: build
         run: |
           set -euo pipefail
           build=$(gcloud builds submit scripts/axiom_growth --project "$PROJECT" \
@@ -88,6 +91,7 @@ jobs:
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "GROWTH_IMAGE=$image@$digest" >> "$GITHUB_ENV"
       - name: Update image and export memory, preserve flags, rollback on failure
+        id: update
         run: |
           set -euo pipefail
           repo="$REGION-docker.pkg.dev/$PROJECT/trusted-router/growth-sync"
@@ -149,6 +153,7 @@ jobs:
       # The shadow rebuilds this worker's rows and compares the hashes. On another
       # version of the code, a row that version labels differently is a mismatch.
       - name: Put the partition shadow on the same image
+        id: shadow
         run: |
           set -euo pipefail
           gcloud run jobs update "$SHADOW_JOB" --project "$PROJECT" --region "$REGION" \
