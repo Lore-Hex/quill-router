@@ -22,11 +22,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 900000,
       "cached_input_token_price_per_m": 3000,
-      "missing_since": "2026-12-27"
+      "missing_since": "2026-12-27",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "deepseek-ai/deepseek-v41-flash-1017",
@@ -187,7 +188,7 @@
     }
   ],
   "source": "https://us.api.particle.ai/v1/models",
-  "generated_at": "2026-12-27T03:45:21Z",
+  "generated_at": "2026-12-27T04:46:26Z",
   "price_scale": "microdollars_per_million",
   "model_count": 7
 }
