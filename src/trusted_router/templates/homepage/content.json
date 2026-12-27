@@ -55,6 +55,7 @@
     "headline": "Encrypt all your",
     "headline_emphasis": "AI chats",
     "subtitle": "Browse {breadth} with one OpenAI-compatible API. Choose an end-to-end encrypted route to run confidentially.",
+    "skyline_subtitle": "{breadth} through one OpenAI-compatible API. Our gateway runs in secure hardware you can verify and keeps no prompt logs. For sensitive work, choose an end-to-end encrypted route.",
     "four_words": [
       {
         "word": "Secure",
