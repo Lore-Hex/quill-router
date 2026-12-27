@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from scripts.check_price_coverage import _DISCOVERABLE_MANIFEST_PROVIDERS
+from scripts.pricing import refresh
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.openai_catalog import discover_available_priced_chat_catalog
 from scripts.pricing.providers import (
@@ -65,8 +66,14 @@ from trusted_router.provider_contracts import (
 from trusted_router.provider_manifest_policy import (
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
     PROVIDER_MANIFEST_MAX_AGE_DAYS,
+    UNSERVED_ROUTE_HELD_AT_FIELD,
+    UNSERVED_ROUTE_HOLD_REASON,
 )
 from trusted_router.services.inference_errors import default_provider_secret_ref
+from trusted_router.unserved_route_hold_plan import (
+    lift_expired_unserved_holds,
+    record_routability_before_hold,
+)
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "provider_wave3"
 
@@ -406,6 +413,7 @@ class _Sail:
         self.rows: list[dict[str, object]] = []
         self.manifest, self.asked, self.refuses = manifest, [], ""
         self.probed: list[tuple[str, str]] = []
+        self.refuses_all = False
         monkeypatch.setenv("SAIL_RESEARCH_API_KEY", "test-secret")
         monkeypatch.setattr(_direct_openai, "fetch_json", self._list)
         monkeypatch.setattr(_direct_openai, "probe_openai_chat", self._probe)
@@ -416,14 +424,25 @@ class _Sail:
 
     def _probe(self, *, base_url: str, model: str, **_kwargs: object) -> bool:
         self.probed.append((base_url, model))
-        return model != self.refuses
+        return model != self.refuses and not self.refuses_all
 
     def fetch(self, rows: list[dict[str, object]], *published: tuple[str, str]) -> ProviderPricingResult:
-        self.rows, self.probed = rows, []
         self.manifest.write_text(json.dumps({"models": [
             {"id": model_id, "upstream_id": native_id} for model_id, native_id in published]}), encoding="utf-8")
+        return self.refresh(rows)
+
+    def refresh(self, rows: list[dict[str, object]]) -> ProviderPricingResult:
+        """The next hour's, by the manifest as it stands."""
+        self.rows, self.probed = rows, []
         self.catalog = type(sail_research.CATALOG)(sail_research.CATALOG.spec, manifest_path=self.manifest)
         return self.catalog.fetch()
+
+    def publish(self, rows: list[dict[str, object]]) -> None:
+        result = self.refresh(rows)
+        self.catalog.write_provider_manifest(result)
+
+    def models(self) -> dict[str, dict[str, object]]:
+        return {row["id"]: row for row in json.loads(self.manifest.read_text(encoding="utf-8"))["models"]}
 
 
 @pytest.fixture
@@ -448,6 +467,11 @@ def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int)
                   max_output_tokens=4_096, input_modalities=["text", "image"], output_modalities=["text", "audio"]),
         # As text, to the half of a millionth of a dollar.
         _sail_row("zai-org/GLM-5.3", _sail_rates("0.98", "0.18", "3.0800005")),
+        # A cache that costs what the rest does, and one to the half of a millionth.
+        _sail_row("zai-org/GLM-97.4", _sail_rates(0.5, "0.5", 0.5)),
+        _sail_row("zai-org/GLM-97.5", _sail_rates(1, "0.0000995", 2)),
+        # The default tier and the slowest one alone.
+        {"id": "zai-org/GLM-97.6", "pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX, "asap": _sail_rates(2, 1, 3)}},
         # A cache that costs nothing, and the most that a rate may be.
         _sail_row("zai-org/GLM-97.2", _sail_rates(1000, 0, "1000.0000004")),
         # One that we have never sold, which has the default tier alone.
@@ -459,15 +483,18 @@ def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int)
         "z-ai/glm-5.3": ModelPrice(980_000, 3_080_001, prompt_cached_micro_per_m=180_000),
         "z-ai/glm-97.2": ModelPrice(1_000_000_000, 1_000_000_000, prompt_cached_micro_per_m=0),
         "z-ai/glm-97.3": ModelPrice(1_000_000, 2_500_000, prompt_cached_micro_per_m=10),
+        "z-ai/glm-97.4": ModelPrice(500_000, 500_000, prompt_cached_micro_per_m=500_000),
+        "z-ai/glm-97.5": ModelPrice(1_000_000, 2_000_000, prompt_cached_micro_per_m=100),
+        "z-ai/glm-97.6": ModelPrice(2_000_000, 3_000_000, prompt_cached_micro_per_m=1_000_000),
     }
     row = sail.catalog.discovered_rows["deepseek/deepseek-v4-flash-0731"]
     assert (row["upstream_id"], row["context_length"], row["max_output_tokens"], row["input_modalities"], row["output_modalities"]) == (
         "deepseek-ai/DeepSeek-V4-Flash-0731", 163_840, 4_096, ["text", "image"], ["text", "audio"])
     # What was not on sale is asked for once, by the name that a customer's request will have.
     assert sorted(sail.probed) == [("https://api.sailresearch.com/v1", name) for name in (
-        "deepseek-ai/DeepSeek-V4-Flash-0731", "zai-org/GLM-97.2", "zai-org/GLM-97.3")]
+        "deepseek-ai/DeepSeek-V4-Flash-0731", *(f"zai-org/GLM-97.{n}" for n in range(2, 7)))]
     assert {model_id: row.get("routable") for model_id, row in sail.catalog.discovered_rows.items()} == {
-        "deepseek/deepseek-v4-flash-0731": True, "z-ai/glm-5.3": None, "z-ai/glm-97.2": True, "z-ai/glm-97.3": True}
+        "deepseek/deepseek-v4-flash-0731": True, "z-ai/glm-5.3": None, **{f"z-ai/glm-97.{n}": True for n in range(2, 7)}}
 
 
 @pytest.mark.parametrize("without", [
@@ -490,7 +517,7 @@ def test_sail_offer_without_the_default_tier_is_not_sold(sail: _Sail, without: d
 @pytest.mark.parametrize("prices", [
     # An axis that is missing, no number, nothing, or below it.
     *({"asap": {**_SAIL_RATES, axis: value}} for axis in _SAIL_RATES
-      for value in (None, "", "$0.09", " 0.09", "0.0_9", "NaN", "Infinity", float("nan"), True, -0.01, "-0.01", [0.09])),
+      for value in (None, "", "$0.09", " 0.09", "0.0_9", "9e1", "9e+1", "NaN", "Infinity", float("nan"), True, -0.01, "-0.01", [0.09])),
     *({"asap": {key: value for key, value in _SAIL_RATES.items() if key != axis}} for axis in _SAIL_RATES),
     *({"asap": {**_SAIL_RATES, axis: value}} for axis in ("input", "output") for value in (0, "0.0", 0.0000001)),
     {"asap": _sail_rates(0, 0, 0.18)}, {"asap": _sail_rates(0, 0, 0)},
@@ -503,7 +530,8 @@ def test_sail_offer_without_the_default_tier_is_not_sold(sail: _Sail, without: d
     {"asap": None, "balanced": _SAIL_RATES}, {"asap": 0.09}, {"asap": []}, {"asap": ""},
     # Nor is the slowest one's a price, alone or not, if it cannot be read.
     *({**asap, "flex": flex} for asap in ({}, {"asap": _SAIL_RATES}) for flex in (
-        0.09, {}, {"input": "bad"}, _sail_rates(0.09, 0.02, 0), _sail_rates(1001, 0.02, 0.18), _sail_rates(0.09, 0.02, 1001))),
+        0.09, {}, {"input": "bad"}, _sail_rates(0.09, 0.02, 0), _sail_rates(1001, 0.02, 0.18), _sail_rates(0.09, 0.02, 1001),
+        _sail_rates(0.09, None, 0.18), _sail_rates(0.09, "bad", 0.18), _sail_rates(0.09, 0.090001, 0.18))),
     {"flex": _SAIL_FLEX, "more": {}},
     [_SAIL_RATES], [], 0.09, 0, "", False,
 ])
@@ -513,12 +541,14 @@ def test_sail_malformed_prices_hold_the_whole_list(sail: _Sail, prices: object, 
     after: also an offer of the same model that can be read."""
     if isinstance(prices, dict) and "asap" in prices:
         prices = {**others, **prices}
-    bad = {"id": "zai-org/GLM-5.2-FP8", "pricing_usd_per_million_tokens": prices}
-    for other in ("zai-org/GLM-5.3", "zai-org/GLM-5.2"):
+    malformed = "zai-org/GLM-5.2-FP8"
+    bad = {"id": malformed, "pricing_usd_per_million_tokens": prices}
+    for model_id, other in (("z-ai/glm-5.3", "zai-org/GLM-5.3"), ("z-ai/glm-5.2", "zai-org/GLM-5.2")):
         good = _sail_row(other, _SAIL_RATES)
         for rows in ([good, bad], [bad, good]):
-            for published in ((), (("z-ai/glm-5.2", other),)):
-                with pytest.raises(RuntimeError, match="malformed prices for 'zai-org/GLM-5.2-FP8'"):
+            # With neither on sale, with the one that can be read, and with the one that cannot.
+            for published in ((), ((model_id, other),), (("z-ai/glm-5.2", malformed),)):
+                with pytest.raises(RuntimeError, match=f"malformed prices for '{malformed}'"):
                     sail.fetch(rows, *published)
 
 
@@ -572,6 +602,69 @@ def test_sail_two_offers_of_one_model_are_one_route(sail: _Sail, published: list
     for other in ((0.81, 0.16, 3), (0.8, 0.17, 3), (0.8, 0.16, 3.1)):
         with pytest.raises(RuntimeError, match="conflicting prices for z-ai/glm-5.2"):
             sail.fetch(rows(*other), *published)
+
+
+def test_sail_list_that_would_end_most_routes_sells_nothing_new(sail: _Sail, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its prices wait with the manifest that the mass-prune guard kept: that one
+    does not say which of the new offers failed the canary."""
+    names = [f"zai-org/GLM-97.{n}" for n in range(1, 11)]
+    sail.fetch([_sail_row(name, _SAIL_RATES) for name in names])
+    monkeypatch.setattr(sail_research, "MANIFEST_PATH", sail.manifest)
+
+    def written(result: ProviderPricingResult) -> tuple[list[str], list[tuple[str, str]]]:
+        monkeypatch.setattr(sail_research, "write_provider_manifest", sail.catalog.write_provider_manifest)
+        return refresh._write_provider_manifests({"sail_research": result})
+
+    assert written(sail.refresh([_sail_row(name, _SAIL_RATES) for name in names]))[1] == []
+    before = sail.manifest.read_bytes()
+    assert [row["routable"] for row in sail.models().values()] == [True] * 10
+    renamed = [_sail_row(name.casefold(), _sail_rates(0.08, 0.02, 0.18)) for name in names]
+    monkeypatch.setattr(sail, "refuses_all", True)
+    [(slug, why)] = written(sail.refresh([*renamed, _sail_row("Qwen/Qwen97", _SAIL_RATES)]))[1]
+    assert len(sail.probed) == 11 and slug == "sail_research" and "stage=manifest" in why
+    assert sail.manifest.read_bytes() == before
+
+
+def test_sail_renamed_offer_that_failed_is_not_sold_once_a_temporary_hold_ends(sail: _Sail) -> None:
+    """The hold outranks the canary's own, and ends by the clock."""
+    start = datetime(2026, 12, 1, tzinfo=UTC)
+    others = [_sail_row(f"zai-org/GLM-97.{n}", _SAIL_RATES) for n in range(1, 4)]
+    old, new = "zai-org/GLM-5.2", "zai-org/GLM-5.2-FP8"
+
+    def held_and_lifted(*seen: tuple[str, bool]) -> dict[str, object]:
+        """The route after a hold in whose hours it was offered by these names,
+        each with what its canary would say."""
+        sail.refuses = ""
+        sail.manifest.write_text('{"models": []}', encoding="utf-8")
+        sail.publish([_sail_row(old, _SAIL_RATES), *others])
+        document = json.loads(sail.manifest.read_text(encoding="utf-8"))
+        [row] = [row for row in document["models"] if row["id"] == "z-ai/glm-5.2"]
+        assert row["routable"] is True
+        record_routability_before_hold(row)
+        row.update(routable=False, routable_reason=UNSERVED_ROUTE_HOLD_REASON, **{UNSERVED_ROUTE_HELD_AT_FIELD: "2026-12-01T00:00:00Z"})
+        sail.manifest.write_text(json.dumps(document), encoding="utf-8")
+        for name, passes in seen:
+            sail.refuses = "" if passes else name
+            sail.publish([_sail_row(name, _SAIL_RATES), *others])
+            row = sail.models()["z-ai/glm-5.2"]
+            assert (row["upstream_id"], row["routable"], row["routable_reason"]) == (name, False, UNSERVED_ROUTE_HOLD_REASON)
+        rows = list(sail.models().values())
+        assert lift_expired_unserved_holds(rows, now=start + timedelta(hours=23), provider="sail-research") == []
+        assert lift_expired_unserved_holds(rows, now=start + timedelta(hours=25), provider="sail-research") == ["z-ai/glm-5.2"]
+        sail.manifest.write_text(json.dumps({"models": rows}), encoding="utf-8")
+        return sail.models()["z-ai/glm-5.2"]
+
+    for passed in ([(new, True)], [(old, False)]):  # By the old name nobody asks.
+        assert held_and_lifted(*passed)["routable"] is True
+    # One that failed stays so until it is asked after the hold, whatever came later.
+    for failed in ([(new, True), (old, False)], [(new, False), (new, False)], [(new, False), (old, True)]):
+        row = held_and_lifted(*failed)
+        assert (row["routable"], row["routable_reason"]) == (False, "provider-canary-failed")
+    # It is asked again, and sold once it answers.
+    sail.refuses = ""
+    sail.publish([_sail_row(old, _SAIL_RATES), *others])
+    assert [name for _url, name in sail.probed] == [old]
+    assert sail.models()["z-ai/glm-5.2"]["routable"] is True
 
 
 @pytest.mark.parametrize("prices", [{}, {"pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX}}])

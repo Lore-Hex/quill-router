@@ -6,6 +6,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from scripts.pricing.base import MAX_PRICE_MICRO_PER_M, ModelPrice, ProviderPricingResult
+from scripts.pricing.manifest import refresh_refused
 from scripts.pricing.openai_catalog import _supports_text_output
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from trusted_router import refreshed_data
@@ -95,6 +96,14 @@ class SailCatalog(DirectOpenAIProvider):
 
     def _joined_prices(self) -> dict[str, ModelPrice]:
         return self._prices
+
+    def write_provider_manifest(self, result: ProviderPricingResult, **kwargs: Any) -> list[str]:
+        """A manifest kept as it was has none of what this refresh's tests
+        showed, so its prices do not go out either."""
+        notes = super().write_provider_manifest(result, **kwargs)
+        if refresh_refused(notes):
+            raise RuntimeError("sail-research: the manifest was kept, and its prices with it")
+        return notes
 
 
 CATALOG = SailCatalog(

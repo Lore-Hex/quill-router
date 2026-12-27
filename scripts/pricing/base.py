@@ -43,7 +43,11 @@ from scripts.pricing.catalog_pages import collect_catalog, collect_text_pages
 from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD
 from trusted_router.provider_contracts import BASETEN_SYSTEMONE_HOLD_REASON
 from trusted_router.provider_lifecycle import provider_model_retired
-from trusted_router.provider_manifest_policy import provider_manifest_row_price_is_valid
+from trusted_router.provider_manifest_policy import (
+    UNSERVED_ROUTE_HOLD_REASON,
+    provider_manifest_row_price_is_valid,
+)
+from trusted_router.unserved_route_hold_plan import record_routability_before_hold
 
 log = logging.getLogger("pricing")
 
@@ -952,6 +956,10 @@ def reconcile_manifest_tombstones(
                 if present_operator_hold:
                     row.pop("unresolved_since", None)
                 elif old_operator_hold and old_reason not in retired_hold_reasons:
+                    if old_reason == UNSERVED_ROUTE_HOLD_REASON and present_reason == "provider-canary-failed":
+                        # This hold ends by itself. The route is then held for
+                        # its failed test, until it passes one.
+                        record_routability_before_hold(row)
                     row["routable"] = False
                     row["routable_reason"] = old_reason
                 elif (
