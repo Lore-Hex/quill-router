@@ -1258,7 +1258,6 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
     # The gateway serves GET /v1/standard/models from this flag, endpoints
     # included, so one non-standard endpoint keeps the whole row off that list.
     tr_block["standard"] = is_standard_model(model) and all(is_standard_route(model, e) for e in endpoints)
-    tr_block["aligned"] = tr_block["standard"]  # the old name, read by gateways from before 2026-12-27
     if model.id == FETCH_MODEL_ID:
         tr_block["supports_fetch"] = True
         tr_block["fetch"] = fetch_metadata()
