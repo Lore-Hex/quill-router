@@ -217,6 +217,70 @@ def test_picker_variants_follow_base_grade_only() -> None:
     assert "abliteration/abliterated-model" not in grades
 
 
+def test_picker_speed_variants_do_not_borrow_measurements(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
+
+    grades = choose_catalog._picker_grades()
+    for suffix in ("fast", "ultrafast", "ultra", "ultra-chat", "us"):
+        assert grades[f"{DEEPSEEK_FLASH_1214}-{suffix}"] == grades[DEEPSEEK_FLASH_1214]
+    assert f"{DEEPSEEK_FLASH_1214}-experimental" not in grades
+    model = MODELS[f"{DEEPSEEK_FLASH_1214}-ultra"]
+    drop_routes(monkeypatch, model.id)
+    serve_on_fixture_route(monkeypatch, model.id, "lithosai", author="deepseek")
+    sample = {"provider": "lithosai", "ttft_sample_count": 2, "p50_ttft_ms": 123}
+    assert not build_choose_catalog_payload(
+        catalog_models=[model], measured={"models": [dict(sample, model=DEEPSEEK_FLASH_1214)]},
+    )["models"]
+    row, = build_choose_catalog_payload(
+        catalog_models=[model], measured={"models": [dict(sample, model=model.id)]},
+    )["models"]
+    assert row["name"] == "DeepSeek V4.1 Flash 1214 Ultra"
+    assert row["endpoints"][0]["performance"]["p50_ttft_ms"] == 123
+
+
+def test_picker_client_tests_use_exact_public_monitor_identity() -> None:
+    from trusted_router.provider_contracts import PEANUT_ID, WALNUT_ID
+
+    sample = {"provider": "hixtube", "ttft_sample_count": 3}
+    payload = build_choose_catalog_payload(
+        catalog_models=[MODELS[PEANUT_ID], MODELS[WALNUT_ID]],
+        measured={"models": [dict(sample, model=PEANUT_ID, p50_ttft_ms=140)]},
+        weekly={"window": "7d", "models": [dict(sample, model=WALNUT_ID, p50_ttft_ms=180)]},
+    )
+    models = {m["id"]: m for m in payload["models"]}
+    for key, expected in ((PEANUT_ID, 140), (WALNUT_ID, 180)):
+        assert choose_catalog._picker_grades()[key] == 1
+        assert models[key]["quality"] is None and models[key]["client_test_only"] is True
+        endpoint, = models[key]["endpoints"]
+        assert endpoint["provider"] == "hixtube"
+        assert endpoint["performance"]["p50_ttft_ms"] == expected
+        assert endpoint["performance"]["estimated_ttlt_ms"] is None
+    assert models[WALNUT_ID]["endpoints"][0]["performance"]["ttft_source"] == "benchmark_7d"
+
+
+def test_picker_links_current_comparisons_and_sample_report(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router import dashboard
+    from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
+
+    link = f"/models/{DEEPSEEK_FLASH_1214}/performance"
+    monkeypatch.setattr(dashboard, "_performance_hrefs", lambda settings: {DEEPSEEK_FLASH_1214: link})
+    page = client.get("/choose").text
+    assert f'href="{link}"' in page
+    assert "/models/moonshotai/kimi-k3.1-pro/performance" not in page
+    for path in ("/leaderboard", "/leaderboard?window=7d", "/leaderboard/ultrafast", "/leaderboard/video"):
+        assert f'href="{path}"' in page
+    prompt = page.split('<textarea id="picker-prompt"', 1)[1].split("</textarea>", 1)[0]
+    assert "DeepSeek V4.1 Flash 1214" in prompt
+    assert "Make a PDF report I can share with my boss and coworkers" in prompt.split("\n\n")[-1]
+    sample = "/static/NYTE-TrustedRouter-Model-Review.pdf"
+    assert f'href="{sample}"' in page
+    response = client.get(sample)
+    assert response.status_code == 200 and response.headers["content-type"] == "application/pdf"
+    assert response.content.startswith(b"%PDF-")
+
+
 def test_choose_catalog_never_inherits_privacy_from_another_provider(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

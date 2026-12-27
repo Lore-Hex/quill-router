@@ -16,6 +16,7 @@ from trusted_router.benchmark_samples import (
     PUBLIC_BENCHMARK_SAMPLE_LIMIT,
     public_benchmark_samples,
 )
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 from trusted_router.public_analytics_snapshots import (
     current_public_analytics_snapshot,
     log_public_analytics_snapshot_read_failure,
@@ -28,6 +29,40 @@ _TTL_SECONDS = 300
 _EVIDENCE_RETRY_SECONDS = 60
 logger = logging.getLogger(__name__)
 TASK_OUTPUT_TOKENS = 1_000
+
+# Exact catalog relationships, not prefix matches: different releases and
+# models with "fast" in their names must not silently join a comparison.
+_SPEED_TIERS = {
+    DEEPSEEK_FLASH_1214: ("fast", "ultrafast", "ultra", "ultra-chat", "us"),
+    "deepseek/deepseek-v4.1-flash": ("fast",),
+    "deepseek/deepseek-v4.1-flash-1017": ("fast",),
+    "deepseek/deepseek-v4-flash-0731": ("fast",),
+    "google/gemma-4-31b-it": ("turbo", "ultra"),
+    "meta-llama/llama-3.3-70b-instruct": ("turbo", "fp8-fast"),
+    "moonshotai/kimi-k3": ("fast",),
+    "moonshotai/kimi-k3.1-pro": ("ultra", "ultrafast", "us"),
+    "openai/gpt-oss-120b": ("ultra",),
+    "z-ai/glm-5.2": ("fast",),
+    "z-ai/glm-5.3": ("fast", "ultra-chat"),
+    "z-ai/glm-5.3-flash": ("ultra", "ultra-chat"),
+}
+_TIER_NAMES = {"us": "US", "fp8-fast": "FP8 Fast", "ultra-chat": "Ultra Chat"}
+SPEED_VARIANTS = {
+    f"{base}-{tier}": (base, _TIER_NAMES.get(tier, tier.title()))
+    for base, tiers in _SPEED_TIERS.items() for tier in tiers
+}
+SPEED_VARIANTS["deepseek/deepseek-v4-1-flash-1017-ultrafast"] = ("deepseek/deepseek-v4.1-flash-1017", "Ultrafast")
+
+# Some historical catalog labels omit the size or revision being compared.
+SPEED_MODEL_LABELS = {
+    "cerebras/gpt-oss-120b": "GPT-OSS 120B",
+    "openai/gpt-oss-120b-ultra": "GPT-OSS 120B Ultra",
+    "google/gemma-4-31b-it-ultra": "Gemma 4 31B IT Ultra",
+    "deepseek/deepseek-v4.1-flash-1214-ultra-chat": "DeepSeek V4.1 Flash 1214 Ultra Chat",
+    "deepseek/deepseek-v4.1-flash-1214-ultra": "DeepSeek V4.1 Flash 1214 Ultra",
+    "deepseek/deepseek-v4.1-flash-1214-ultrafast": "DeepSeek V4.1 Flash 1214 Ultra-fast",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b": "Nemotron 3.5 Super VL 120B A12B",
+}
 
 
 @dataclass(frozen=True)
