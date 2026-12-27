@@ -474,6 +474,8 @@ def test_every_emitted_nonpublic_wildcard_has_an_exact_bare_twin(terminal_enable
         ("/v1/bedrock-group-buy", LEGACY_BACKEND),
         ("/console", LEGACY_BACKEND),
         ("/auth/session", LEGACY_BACKEND),
+        ("/keys/self/disable", LEGACY_BACKEND),
+        ("/v1/keys/self/disable", LEGACY_BACKEND),
         ("/oauth/apps/verified-app", LEGACY_BACKEND),
         ("/signup", LEGACY_BACKEND),
         ("/internal/gateway/settle", LEGACY_BACKEND),

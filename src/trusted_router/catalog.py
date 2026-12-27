@@ -7,7 +7,6 @@ from datetime import datetime
 from typing import Any
 
 from trusted_router import design_billing
-from trusted_router.aligned_models import is_aligned_model, is_aligned_route
 from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
@@ -302,6 +301,7 @@ from trusted_router.routing_candidates import (  # noqa: F401 - re-exported for 
     zdr_candidate_models,
 )
 from trusted_router.speech import SPEECH_MODELS, speech_metadata
+from trusted_router.standard_models import is_standard_model, is_standard_route
 from trusted_router.transcription import TRANSCRIPTION_MODELS, transcription_metadata
 from trusted_router.web_fetch import FETCH_MODEL_ID, fetch_metadata, fetch_pricing
 
@@ -1255,9 +1255,10 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         )
     if documentation is not None:
         tr_block["documentation"] = documentation
-    # The gateway serves GET /v1/aligned/models from this flag, endpoints
-    # included, so one unaligned endpoint keeps the whole row off that list.
-    tr_block["aligned"] = is_aligned_model(model) and all(is_aligned_route(model, e) for e in endpoints)
+    # The gateway serves GET /v1/standard/models from this flag, endpoints
+    # included, so one non-standard endpoint keeps the whole row off that list.
+    tr_block["standard"] = is_standard_model(model) and all(is_standard_route(model, e) for e in endpoints)
+    tr_block["aligned"] = tr_block["standard"]  # the old name, read by gateways from before 2026-12-27
     if model.id == FETCH_MODEL_ID:
         tr_block["supports_fetch"] = True
         tr_block["fetch"] = fetch_metadata()
