@@ -12,6 +12,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	gotoken "go/token"
 	"io"
 	"maps"
 	"math/big"
@@ -5112,7 +5115,11 @@ func TestHeartbeatAnsweringStreamVectors(t *testing.T) {
 						hbAssertOwnerAsk(t, adm.last(), step.Expect.OwnerAsk)
 						var wantEnd string
 						if step.Expect.Accepted {
-							wantEnd = "answered.accepted"
+							if isReplay {
+								wantEnd = "answered.replay"
+							} else {
+								wantEnd = "answered.accepted"
+							}
 						} else {
 							wantEnd = "answered.owner_" + step.Expect.Reason
 						}
@@ -9418,4 +9425,927 @@ func (b *hbEOFAfterCloseBody) Read(p []byte) (int, error) {
 func (b *hbEOFAfterCloseBody) Close() error {
 	b.once.Do(func() { close(b.closed) })
 	return nil
+}
+
+// TestHeartbeatOwnerDisagreementMinuteReport verifies that every owner verdict
+// that is not as the rules have it is counted in the minute report's diffs map
+// under its own class (even when the async diff-line queue drops the detail
+// line), while ends and totals still count each heartbeat once, and normal
+// pass-through owner statuses leave diffs empty.
+func TestHeartbeatOwnerDisagreementMinuteReport(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	baseRow := vec.Row.toSettleRow(t)
+	deadline, err := time.Parse(time.RFC3339Nano, vec.OwnerDeadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq2Body := hbRewriteRequestField(t, vec.RequestBody, "seq", int64(2))
+	pyBody := pythonAcceptBody(2, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	cases := []struct {
+		name      string
+		ans       frontdoor.HeartbeatAnswer
+		wantEnd   string
+		wantDiff  string
+		wantLines int
+	}{
+		{
+			name:      "asked_accepted",
+			ans:       frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: deadline, Hold: nil},
+			wantEnd:   "asked.accepted",
+			wantDiff:  hbDiffOwnerAccepted,
+			wantLines: 1,
+		},
+		{
+			name:      "asked_stale",
+			ans:       frontdoor.HeartbeatAnswer{Status: frontdoor.Stale, Hold: nil},
+			wantEnd:   "asked.stale",
+			wantDiff:  hbDiffOwnerStale,
+			wantLines: 1,
+		},
+		{
+			name:      "asked_rejected",
+			ans:       frontdoor.HeartbeatAnswer{Status: frontdoor.Rejected, Hold: nil},
+			wantEnd:   "asked.rejected",
+			wantDiff:  hbDiffOwnerRejected,
+			wantLines: 1,
+		},
+		{
+			name:      "asked_invalid",
+			ans:       frontdoor.HeartbeatAnswer{Status: frontdoor.Invalid},
+			wantEnd:   "asked.invalid",
+			wantDiff:  hbDiffOwnerInvalid,
+			wantLines: 1,
+		},
+		{
+			name:      "asked_retry_no_diff",
+			ans:       frontdoor.HeartbeatAnswer{Status: frontdoor.Retry},
+			wantEnd:   "asked.retry",
+			wantDiff:  "",
+			wantLines: 0,
+		},
+		{
+			name:      "asked_decided_no_diff",
+			ans:       frontdoor.HeartbeatAnswer{Status: frontdoor.Decided},
+			wantEnd:   "asked.decided",
+			wantDiff:  "",
+			wantLines: 0,
+		},
+		{
+			name:      "asked_deadline_passed_no_diff",
+			ans:       frontdoor.HeartbeatAnswer{Status: frontdoor.DeadlinePassed},
+			wantEnd:   "asked.deadline_passed",
+			wantDiff:  "",
+			wantLines: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				adm := &hbFakeAdmitter{
+					fn: func(_ context.Context, _ frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+						return tc.ans
+					},
+				}
+				h := newHeartbeatHarness(t, hbOpts{
+					answerWorkspaces: []string{baseRow.WorkspaceID},
+					admitter:         adm,
+				})
+				h.rows.by[baseRow.AuthorizationID] = baseRow
+				h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(pyBody))
+				})
+
+				rec := h.sendSigned(seq2Body)
+				ev := h.waitEnd()
+				if rec.Code != http.StatusOK || ev.end != tc.wantEnd || ev.diffClass != tc.wantDiff {
+					t.Fatalf("code=%d ev=%+v, want 200 end=%q diff=%q", rec.Code, ev, tc.wantEnd, tc.wantDiff)
+				}
+				h.edge.WaitHeartbeats(context.Background())
+
+				if got := len(h.diffLines()); got != tc.wantLines {
+					t.Fatalf("diff lines = %d, want %d", got, tc.wantLines)
+				}
+				lines := parsedLines(t, h.logs)
+				if len(lines) != 1 || lines[0].Of != CountsHeartbeats {
+					t.Fatalf("parsed count lines = %+v, want 1 heartbeats line", lines)
+				}
+				got := lines[0]
+				if got.Counts["arrived"] != 1 || got.Counts["answered"] != 0 {
+					t.Fatalf("counts = %v, want arrived=1 answered=0", got.Counts)
+				}
+				if !maps.Equal(got.ByName["ends"], map[string]int64{"asked": 1}) {
+					t.Fatalf("ends = %v, want map[asked:1]", got.ByName["ends"])
+				}
+				wantDiffs := map[string]int64{}
+				if tc.wantDiff != "" {
+					wantDiffs[tc.wantDiff] = 1
+				}
+				if !maps.Equal(got.ByName["diffs"], wantDiffs) {
+					t.Fatalf("diffs = %v, want %v", got.ByName["diffs"], wantDiffs)
+				}
+
+				h.logs.mu.Lock()
+				allLogs := append([]string(nil), h.logs.lines...)
+				h.logs.mu.Unlock()
+				var totalLine string
+				for _, l := range allLogs {
+					if strings.HasPrefix(l, heartbeatsTotalPrefix) && strings.Contains(l, " last=1 ") {
+						totalLine = l
+					}
+				}
+				if totalLine == "" {
+					t.Fatalf("missing last=1 totals line in %v", allLogs)
+				}
+				var gotTotals map[string]int64
+				if err := json.Unmarshal([]byte(logFields(totalLine)["totals"]), &gotTotals); err != nil {
+					t.Fatalf("parse totals: %v", err)
+				}
+				wantTotals := map[string]int64{"arrived": 1, tc.wantEnd: 1}
+				if !maps.Equal(gotTotals, wantTotals) {
+					t.Fatalf("totals = %v, want %v", gotTotals, wantTotals)
+				}
+			})
+		})
+	}
+
+	t.Run("dropped_diff_line_still_counts_in_minute_diffs", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			adm := &hbFakeAdmitter{
+				fn: func(_ context.Context, _ frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					return frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: deadline, Hold: nil}
+				},
+			}
+			h := newHeartbeatHarness(t, hbOpts{
+				answerWorkspaces: []string{baseRow.WorkspaceID},
+				admitter:         adm,
+			})
+			h.rows.by[baseRow.AuthorizationID] = baseRow
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(pyBody))
+			})
+			// Saturate the async diff queue so writeDiffLine drops the detail line.
+			h.edge.heartbeats.lineMu.Lock()
+			h.edge.heartbeats.diffQueued = maxHeartbeatLineQueued
+			h.edge.heartbeats.lineMu.Unlock()
+
+			rec := h.sendSigned(seq2Body)
+			ev := h.waitEnd()
+			if rec.Code != http.StatusOK || ev.end != "asked.accepted" || ev.diffClass != hbDiffOwnerAccepted {
+				t.Fatalf("code=%d ev=%+v", rec.Code, ev)
+			}
+			h.edge.heartbeats.lineMu.Lock()
+			h.edge.heartbeats.diffQueued = 0
+			h.edge.heartbeats.lineMu.Unlock()
+			h.edge.WaitHeartbeats(context.Background())
+
+			if got := len(h.diffLines()); got != 0 {
+				t.Fatalf("diff lines = %d, want 0 (dropped)", got)
+			}
+			lines := parsedLines(t, h.logs)
+			if len(lines) != 1 || lines[0].Of != CountsHeartbeats {
+				t.Fatalf("parsed count lines = %+v", lines)
+			}
+			if !maps.Equal(lines[0].ByName["ends"], map[string]int64{"asked": 1}) ||
+				!maps.Equal(lines[0].ByName["diffs"], map[string]int64{hbDiffOwnerAccepted: 1}) {
+				t.Fatalf("minute line = %+v, want ends={asked:1} diffs={owner_accepted:1}", lines[0])
+			}
+		})
+	})
+}
+
+// TestHeartbeatAnswerReplayCount verifies that an accepted heartbeat already
+// taken by the owner (Hold.Before == Seq) ends as answered.replay while fresh
+// accepts end as answered.accepted, with identical HTTP responses.
+func TestHeartbeatAnswerReplayCount(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	baseRow := vec.Row.toSettleRow(t)
+	deadline, err := time.Parse(time.RFC3339Nano, vec.OwnerDeadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq2Body := hbRewriteRequestField(t, vec.RequestBody, "seq", int64(2))
+
+	bubble.Test(t, func(t *testing.T) {
+		var lastSeq int64
+		adm := &hbFakeAdmitter{
+			fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+				before := lastSeq
+				lastSeq = hb.GatewaySeq
+				return frontdoor.HeartbeatAnswer{
+					Status:   frontdoor.Accepted,
+					Deadline: deadline,
+					Hold: &frontdoor.HeartbeatHold{
+						Before:   before,
+						Counts:   hb.Counts.Clone(),
+						Endpoint: hb.Endpoint,
+					},
+				}
+			},
+		}
+		h := newHeartbeatHarness(t, hbOpts{
+			answerWorkspaces: []string{baseRow.WorkspaceID},
+			admitter:         adm,
+		})
+		h.rows.by[baseRow.AuthorizationID] = baseRow
+
+		rec1 := h.sendSigned(vec.RequestBody)
+		ev1 := h.waitEnd()
+		rec1Replay := h.sendSigned(vec.RequestBody)
+		ev1Replay := h.waitEnd()
+		rec2 := h.sendSigned(seq2Body)
+		ev2 := h.waitEnd()
+		rec2Replay := h.sendSigned(seq2Body)
+		ev2Replay := h.waitEnd()
+
+		if ev1.end != "answered.accepted" || ev1Replay.end != "answered.replay" ||
+			ev2.end != "answered.accepted" || ev2Replay.end != "answered.replay" {
+			t.Fatalf("ends = (%q, %q, %q, %q), want (accepted, replay, accepted, replay)",
+				ev1.end, ev1Replay.end, ev2.end, ev2Replay.end)
+		}
+		if rec1.Code != http.StatusOK || rec1Replay.Code != http.StatusOK ||
+			rec1.Body.String() != rec1Replay.Body.String() {
+			t.Fatalf("seq 1 reply changed on replay: %d %s vs %d %s",
+				rec1.Code, rec1.Body.String(), rec1Replay.Code, rec1Replay.Body.String())
+		}
+		if rec2.Code != http.StatusOK || rec2Replay.Code != http.StatusOK ||
+			rec2.Body.String() != rec2Replay.Body.String() {
+			t.Fatalf("seq 2 reply changed on replay: %d %s vs %d %s",
+				rec2.Code, rec2.Body.String(), rec2Replay.Code, rec2Replay.Body.String())
+		}
+
+		h.edge.WaitHeartbeats(context.Background())
+		lines := parsedLines(t, h.logs)
+		if len(lines) != 1 || lines[0].Of != CountsHeartbeats {
+			t.Fatalf("parsed count lines = %+v", lines)
+		}
+		if lines[0].Counts["answered"] != 4 ||
+			!maps.Equal(lines[0].ByName["ends"], map[string]int64{"answered": 4}) ||
+			!maps.Equal(lines[0].ByName["reasons"], map[string]int64{"accepted": 2, "replay": 2}) {
+			t.Fatalf("minute line = %+v", lines[0])
+		}
+		h.logs.mu.Lock()
+		allLogs := append([]string(nil), h.logs.lines...)
+		h.logs.mu.Unlock()
+		var totalLine string
+		for _, l := range allLogs {
+			if strings.HasPrefix(l, heartbeatsTotalPrefix) && strings.Contains(l, " last=1 ") {
+				totalLine = l
+			}
+		}
+		var gotTotals map[string]int64
+		if err := json.Unmarshal([]byte(logFields(totalLine)["totals"]), &gotTotals); err != nil {
+			t.Fatalf("parse totals: %v", err)
+		}
+		wantTotals := map[string]int64{"arrived": 4, "answered.accepted": 2, "answered.replay": 2}
+		if !maps.Equal(gotTotals, wantTotals) {
+			t.Fatalf("totals = %v, want %v", gotTotals, wantTotals)
+		}
+	})
+}
+
+type edgeHeartbeatWordsFile struct {
+	Asked            []string          `json:"asked"`
+	HeldBack         []string          `json:"held_back"`
+	NotTheRules      []string          `json:"not_the_rules"`
+	OwnerDiffClasses map[string]string `json:"owner_diff_classes"`
+	Served           []string          `json:"served"`
+	Totals           []string          `json:"totals"`
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// TestEdgeHeartbeatVocabularyAndHeldBack holds fastpath/testdata/edge_heartbeat_words_v1.json
+// to the real Go edge code: running real requests for every frontdoor heartbeat
+// status (plus the empty fallback) and every held-back eligibility branch, and
+// inspecting the Go AST (not line patterns) so line wrapping never breaks it.
+func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_heartbeat_words_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want edgeHeartbeatWordsFile
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	baseRow := vec.Row.toSettleRow(t)
+	deadline, err := time.Parse(time.RFC3339Nano, vec.OwnerDeadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq2Body := hbRewriteRequestField(t, vec.RequestBody, "seq", int64(2))
+	pySeq1 := pythonAcceptBody(1, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+	pySeq2 := pythonAcceptBody(2, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	// 1. Run every status in frontdoor.HeartbeatStatuses (and empty fallback)
+	// through the real answering handler to collect asked, not_the_rules,
+	// owner_diff_classes, and served directly from execution.
+	t.Run("runtime_asked_served_and_owner_diffs", func(t *testing.T) {
+		gotAsked := map[string]bool{}
+		gotNotTheRules := map[string]bool{}
+		gotDiffClasses := map[string]string{}
+		gotServed := map[string]bool{}
+
+		runOne := func(body, pyResp string, fn func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer) (hbEndEvent, int) {
+			var (
+				ev        hbEndEvent
+				diffCount int
+			)
+			bubble.Test(t, func(t *testing.T) {
+				adm := &hbFakeAdmitter{
+					fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+						return fn(hb)
+					},
+				}
+				h := newHeartbeatHarness(t, hbOpts{
+					answerWorkspaces: []string{baseRow.WorkspaceID},
+					admitter:         adm,
+				})
+				h.rows.by[baseRow.AuthorizationID] = baseRow
+				h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(pyResp))
+				})
+				h.sendSigned(body)
+				ev = h.waitEnd()
+				h.edge.WaitHeartbeats(context.Background())
+				diffCount = len(h.diffLines())
+			})
+			return ev, diffCount
+		}
+
+		for _, st := range append(slices.Clone(frontdoor.HeartbeatStatuses), frontdoor.Status("")) {
+			switch st {
+			case frontdoor.Accepted:
+				evFresh, dFresh := runOne(vec.RequestBody, pySeq1, func(hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					return frontdoor.HeartbeatAnswer{
+						Status:   frontdoor.Accepted,
+						Deadline: deadline,
+						Hold:     &frontdoor.HeartbeatHold{Before: 0, Counts: hb.Counts.Clone(), Endpoint: hb.Endpoint},
+					}
+				})
+				if dFresh != 0 {
+					t.Fatalf("fresh accept wrote %d diff lines", dFresh)
+				}
+				gotServed[evFresh.end] = true
+
+				evReplay, dReplay := runOne(vec.RequestBody, pySeq1, func(hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					return frontdoor.HeartbeatAnswer{
+						Status:   frontdoor.Accepted,
+						Deadline: deadline,
+						Hold:     &frontdoor.HeartbeatHold{Before: 1, Counts: hb.Counts.Clone(), Endpoint: hb.Endpoint},
+					}
+				})
+				if dReplay != 0 {
+					t.Fatalf("replay accept wrote %d diff lines", dReplay)
+				}
+				gotServed[evReplay.end] = true
+
+				evBad, dBad := runOne(vec.RequestBody, pySeq1, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					return frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: deadline}
+				})
+				if dBad != 1 || evBad.diffClass == "" {
+					t.Fatalf("inconsistent accepted: diffs=%d ev=%+v", dBad, evBad)
+				}
+				gotAsked[evBad.end] = true
+				gotNotTheRules[evBad.end] = true
+				gotDiffClasses[evBad.end] = evBad.diffClass
+
+			case frontdoor.Stale:
+				evGood, dGood := runOne(vec.RequestBody, pySeq1, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					return frontdoor.HeartbeatAnswer{
+						Status: frontdoor.Stale,
+						Hold:   &frontdoor.HeartbeatHold{Before: 1, Rule: ownerRuleStaleSeq},
+					}
+				})
+				if dGood != 0 {
+					t.Fatalf("valid stale wrote %d diff lines", dGood)
+				}
+				gotServed[evGood.end] = true
+
+				evBad, dBad := runOne(vec.RequestBody, pySeq1, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					return frontdoor.HeartbeatAnswer{Status: frontdoor.Stale}
+				})
+				if dBad != 1 || evBad.diffClass == "" {
+					t.Fatalf("inconsistent stale: diffs=%d ev=%+v", dBad, evBad)
+				}
+				gotAsked[evBad.end] = true
+				gotNotTheRules[evBad.end] = true
+				gotDiffClasses[evBad.end] = evBad.diffClass
+
+			case frontdoor.Rejected:
+				for _, rule := range []string{ownerRuleEndpointMismatch, ownerRuleUsageRegression} {
+					evGood, dGood := runOne(seq2Body, pySeq2, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+						return frontdoor.HeartbeatAnswer{
+							Status: frontdoor.Rejected,
+							Hold:   &frontdoor.HeartbeatHold{Before: 1, Rule: rule},
+						}
+					})
+					if dGood != 0 {
+						t.Fatalf("valid rejected (%s) wrote %d diff lines", rule, dGood)
+					}
+					gotServed[evGood.end] = true
+				}
+				evBad, dBad := runOne(seq2Body, pySeq2, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					return frontdoor.HeartbeatAnswer{Status: frontdoor.Rejected}
+				})
+				if dBad != 1 || evBad.diffClass == "" {
+					t.Fatalf("inconsistent rejected: diffs=%d ev=%+v", dBad, evBad)
+				}
+				gotAsked[evBad.end] = true
+				gotNotTheRules[evBad.end] = true
+				gotDiffClasses[evBad.end] = evBad.diffClass
+
+			case frontdoor.Invalid:
+				evBad, dBad := runOne(vec.RequestBody, pySeq1, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					return frontdoor.HeartbeatAnswer{Status: frontdoor.Invalid}
+				})
+				if dBad != 1 || evBad.diffClass == "" {
+					t.Fatalf("invalid: diffs=%d ev=%+v", dBad, evBad)
+				}
+				gotAsked[evBad.end] = true
+				gotNotTheRules[evBad.end] = true
+				gotDiffClasses[evBad.end] = evBad.diffClass
+
+			default:
+				evPass, dPass := runOne(vec.RequestBody, pySeq1, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+					return frontdoor.HeartbeatAnswer{Status: st}
+				})
+				if dPass != 0 || evPass.diffClass != "" {
+					t.Fatalf("status %q wrote diff: count=%d ev=%+v", st, dPass, evPass)
+				}
+				gotAsked[evPass.end] = true
+			}
+		}
+
+		if got := sortedKeys(gotAsked); !slices.Equal(got, want.Asked) {
+			t.Fatalf("asked = %v, want %v", got, want.Asked)
+		}
+		if got := sortedKeys(gotNotTheRules); !slices.Equal(got, want.NotTheRules) {
+			t.Fatalf("not_the_rules = %v, want %v", got, want.NotTheRules)
+		}
+		if !maps.Equal(gotDiffClasses, want.OwnerDiffClasses) {
+			t.Fatalf("owner_diff_classes = %v, want %v", gotDiffClasses, want.OwnerDiffClasses)
+		}
+		if got := sortedKeys(gotServed); !slices.Equal(got, want.Served) {
+			t.Fatalf("served = %v, want %v", got, want.Served)
+		}
+	})
+
+	// 2. Run the real held-back eligibility rule through ServeHTTP so reversing
+	// !marks.HeldBack or any part of eligible fails immediately, while line
+	// wrapping never affects this test.
+	t.Run("runtime_held_back_eligibility", func(t *testing.T) {
+		findID := func(prefix string, wantHeld bool) string {
+			for i := 0; ; i++ {
+				id := fmt.Sprintf("%s-%d", prefix, i)
+				if marks.HeldBack(id, marks.StepHeartbeatAnswers) == wantHeld {
+					return id
+				}
+			}
+		}
+		heldID := findID("gwa-vocab-held", true)
+		answeredID := findID("gwa-vocab-ans", false)
+
+		settledVec := heartbeatVectorNamed(t, "refuse_settled_row")
+		settledBaseRow := settledVec.Row.toSettleRow(t)
+		makeRow := func(t *testing.T, src store.SettleRow, authID, ws string) (store.SettleRow, string) {
+			t.Helper()
+			r := hbRowCopy(t, src, func(sr *store.SettleRow, obj *pyjson.Object) {
+				sr.AuthorizationID = authID
+				sr.WorkspaceID = ws
+				hbSetObjectField(obj, "id", authID)
+				hbSetObjectField(obj, "workspace_id", ws)
+			})
+			return r, hbRewriteRequestField(t, vec.RequestBody, "authorization_id", authID)
+		}
+
+		type hbCase struct {
+			name         string
+			authID       string
+			setup        func(*testing.T, *hbHarness) string
+			pyStatus     int
+			pyBody       string
+			wantOwner    int
+			wantUpstream int
+			wantHeldBack map[string]int64
+		}
+		cases := []hbCase{
+			{
+				name:   "eligible_held_back_goes_to_compare_and_counts_held_back",
+				authID: heldID,
+				setup: func(t *testing.T, h *hbHarness) string {
+					r, body := makeRow(t, baseRow, heldID, baseRow.WorkspaceID)
+					h.rows.by[heldID] = r
+					return body
+				},
+				pyStatus:     http.StatusOK,
+				pyBody:       pySeq1,
+				wantOwner:    0,
+				wantUpstream: 1,
+				wantHeldBack: map[string]int64{"same": 1},
+			},
+			{
+				name:   "eligible_not_held_back_answers_and_does_not_count_held_back",
+				authID: answeredID,
+				setup: func(t *testing.T, h *hbHarness) string {
+					r, body := makeRow(t, baseRow, answeredID, baseRow.WorkspaceID)
+					h.rows.by[answeredID] = r
+					return body
+				},
+				pyStatus:     http.StatusOK,
+				pyBody:       pySeq1,
+				wantOwner:    1,
+				wantUpstream: 0,
+				wantHeldBack: map[string]int64{},
+			},
+			{
+				name:   "ineligible_settled_row_never_counts_held_back",
+				authID: heldID,
+				setup: func(t *testing.T, h *hbHarness) string {
+					h.rows.by[heldID] = cloneSettledVectorRowWithID(t, settledBaseRow, heldID)
+					return hbRewriteRequestField(t, vec.RequestBody, "authorization_id", heldID)
+				},
+				pyStatus:     http.StatusConflict,
+				pyBody:       pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal),
+				wantOwner:    0,
+				wantUpstream: 1,
+				wantHeldBack: map[string]int64{},
+			},
+			{
+				name:   "ineligible_not_marked_row_never_counts_held_back",
+				authID: heldID,
+				setup: func(t *testing.T, h *hbHarness) string {
+					r, body := makeRow(t, baseRow, heldID, baseRow.WorkspaceID)
+					r.LeaseMark = spanner.NullString{StringVal: marks.Settles, Valid: true}
+					r.Payload = spanner.NullString{
+						StringVal: strings.Replace(r.Payload.StringVal, `"settle,hb"`, `"settle"`, 1),
+						Valid:     true,
+					}
+					h.rows.by[heldID] = r
+					return body
+				},
+				pyStatus:     http.StatusOK,
+				pyBody:       pySeq1,
+				wantOwner:    0,
+				wantUpstream: 1,
+				wantHeldBack: map[string]int64{},
+			},
+			{
+				name:   "ineligible_unreadable_row_never_counts_held_back",
+				authID: heldID,
+				setup: func(t *testing.T, h *hbHarness) string {
+					r, body := makeRow(t, baseRow, heldID, baseRow.WorkspaceID)
+					r.Payload = spanner.NullString{StringVal: "{broken", Valid: true}
+					h.rows.by[heldID] = r
+					return body
+				},
+				pyStatus:     http.StatusOK,
+				pyBody:       pySeq1,
+				wantOwner:    0,
+				wantUpstream: 1,
+				wantHeldBack: map[string]int64{},
+			},
+			{
+				name:   "ineligible_missing_row_never_counts_held_back",
+				authID: heldID,
+				setup: func(t *testing.T, _ *hbHarness) string {
+					return hbRewriteRequestField(t, vec.RequestBody, "authorization_id", heldID)
+				},
+				pyStatus:     http.StatusNotFound,
+				pyBody:       pythonRefusalBody(http.StatusNotFound, edgeheartbeat.ReasonUnknownAuthorization),
+				wantOwner:    0,
+				wantUpstream: 1,
+				wantHeldBack: map[string]int64{},
+			},
+			{
+				name:   "ineligible_unread_row_never_counts_held_back",
+				authID: heldID,
+				setup: func(t *testing.T, h *hbHarness) string {
+					h.rows.err = errors.New("spanner down")
+					return hbRewriteRequestField(t, vec.RequestBody, "authorization_id", heldID)
+				},
+				pyStatus:     http.StatusOK,
+				pyBody:       pySeq1,
+				wantOwner:    0,
+				wantUpstream: 1,
+				wantHeldBack: map[string]int64{},
+			},
+			{
+				name:   "ineligible_unanswered_workspace_never_counts_held_back",
+				authID: heldID,
+				setup: func(t *testing.T, h *hbHarness) string {
+					r, body := makeRow(t, baseRow, heldID, "ws-other-not-answered")
+					h.rows.by[heldID] = r
+					return body
+				},
+				pyStatus:     http.StatusOK,
+				pyBody:       pySeq1,
+				wantOwner:    0,
+				wantUpstream: 1,
+				wantHeldBack: map[string]int64{},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					adm := &hbFakeAdmitter{
+						fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+							return hbAcceptedAnswer(deadline, hb)
+						},
+					}
+					h := newHeartbeatHarness(t, hbOpts{
+						answerWorkspaces: []string{baseRow.WorkspaceID},
+						admitter:         adm,
+					})
+					body := tc.setup(t, h)
+					h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+						w.Header().Set("Content-Type", "application/json")
+						if tc.pyStatus != http.StatusOK {
+							w.Header().Set(heartbeatRefusalByHeader, "python")
+						}
+						w.WriteHeader(tc.pyStatus)
+						_, _ = w.Write([]byte(tc.pyBody))
+					})
+					h.sendSigned(body)
+					h.waitEnd()
+					h.edge.WaitHeartbeats(context.Background())
+
+					if adm.count() != tc.wantOwner || h.upstreamCount() != tc.wantUpstream {
+						t.Fatalf("owner=%d upstream=%d, want %d and %d",
+							adm.count(), h.upstreamCount(), tc.wantOwner, tc.wantUpstream)
+					}
+					h.logs.mu.Lock()
+					allLogs := append([]string(nil), h.logs.lines...)
+					h.logs.mu.Unlock()
+					var totalLine string
+					for _, l := range allLogs {
+						if strings.HasPrefix(l, heartbeatsTotalPrefix) && strings.Contains(l, " last=1 ") {
+							totalLine = l
+						}
+					}
+					var gotHeld map[string]int64
+					if err := json.Unmarshal([]byte(logFields(totalLine)["held_back"]), &gotHeld); err != nil {
+						t.Fatalf("parse held_back: %v", err)
+					}
+					if !maps.Equal(gotHeld, tc.wantHeldBack) {
+						t.Fatalf("held_back = %v, want %v", gotHeld, tc.wantHeldBack)
+					}
+				})
+			})
+		}
+	})
+
+	// 3. Parse the Go AST of heartbeat.go, heartbeat_compare.go,
+	// edgeheartbeat/verdict.go, and frontdoor to verify no end word or
+	// frontdoor heartbeat status exists outside edge_heartbeat_words_v1.json.
+	// Using go/parser makes this completely independent of line wrapping.
+	t.Run("ast_complete_vocabulary", func(t *testing.T) {
+		fset := gotoken.NewFileSet()
+		parseGo := func(path string) *ast.File {
+			f, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", path, err)
+			}
+			return f
+		}
+		hbFile := parseGo("heartbeat.go")
+		cmpFile := parseGo("heartbeat_compare.go")
+		verdictFile := parseGo(filepath.Join("..", "edgeheartbeat", "verdict.go"))
+
+		stringConsts := func(file *ast.File, prefix, wantType string) map[string]string {
+			out := map[string]string{}
+			for _, decl := range file.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != gotoken.CONST {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					if wantType != "" {
+						id, ok := vs.Type.(*ast.Ident)
+						if !ok || id.Name != wantType {
+							continue
+						}
+					}
+					for i, name := range vs.Names {
+						if !strings.HasPrefix(name.Name, prefix) {
+							continue
+						}
+						lit, ok := vs.Values[i].(*ast.BasicLit)
+						if !ok || lit.Kind != gotoken.STRING {
+							continue
+						}
+						val, err := strconv.Unquote(lit.Value)
+						if err != nil {
+							t.Fatal(err)
+						}
+						out[name.Name] = val
+					}
+				}
+			}
+			return out
+		}
+
+		refused := stringConsts(verdictFile, "Reason", "")
+		preOwner := stringConsts(verdictFile, "Pass", "PassCause")
+		delete(preOwner, "PassNone")
+		ownerRules := stringConsts(hbFile, "ownerRule", "")
+
+		unquoteLit := func(expr ast.Expr) (string, bool) {
+			lit, ok := expr.(*ast.BasicLit)
+			if !ok || lit.Kind != gotoken.STRING {
+				return "", false
+			}
+			s, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return "", false
+			}
+			return s, true
+		}
+
+		collectEnds := func(node ast.Node) (literals map[string]bool, prefixes map[string]bool) {
+			literals = map[string]bool{}
+			prefixes = map[string]bool{}
+			recordExpr := func(expr ast.Expr) {
+				if s, ok := unquoteLit(expr); ok && s != "" {
+					literals[s] = true
+					return
+				}
+				if bin, ok := expr.(*ast.BinaryExpr); ok && bin.Op == gotoken.ADD {
+					if s, ok := unquoteLit(bin.X); ok {
+						prefixes[s] = true
+					}
+				}
+			}
+			ast.Inspect(node, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.CallExpr:
+					sel, ok := x.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					switch sel.Sel.Name {
+					case "finish", "finishWithReason":
+						if len(x.Args) >= 3 {
+							recordExpr(x.Args[2])
+						}
+					case "passObservedHeartbeat":
+						if len(x.Args) >= 10 {
+							recordExpr(x.Args[9])
+						}
+					}
+				case *ast.ReturnStmt:
+					// (*heartbeats).answer returns (reply, answered, seenVerdict, end, diffClass).
+					if len(x.Results) == 5 {
+						recordExpr(x.Results[3])
+					}
+				}
+				return true
+			})
+			return literals, prefixes
+		}
+
+		findFunc := func(file *ast.File, name string) *ast.FuncDecl {
+			for _, d := range file.Decls {
+				if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == name {
+					return fn
+				}
+			}
+			t.Fatalf("function %s not found", name)
+			return nil
+		}
+
+		allLits := map[string]bool{"arrived": true}
+		allPrefs := map[string]bool{}
+		for _, f := range []*ast.File{hbFile, cmpFile} {
+			lits, prefs := collectEnds(f)
+			maps.Copy(allLits, lits)
+			maps.Copy(allPrefs, prefs)
+		}
+		wantPrefs := map[string]bool{"passed.": true, "answered.": true, "answered.owner_": true, "asked.": true}
+		if !maps.Equal(allPrefs, wantPrefs) {
+			t.Fatalf("dynamic end prefixes = %v, want %v", allPrefs, wantPrefs)
+		}
+		for _, v := range refused {
+			allLits["answered."+v] = true
+		}
+		for _, v := range preOwner {
+			allLits["passed."+v] = true
+		}
+		for _, v := range ownerRules {
+			allLits["answered.owner_"+v] = true
+		}
+		for _, st := range frontdoor.HeartbeatStatuses {
+			allLits["asked."+string(st)] = true
+		}
+		allLits["asked.unknown"] = true
+
+		if got := sortedKeys(allLits); !slices.Equal(got, want.Totals) {
+			t.Fatalf("AST totals = %v, want %v", got, want.Totals)
+		}
+
+		// Held-back ends are the ends reachable from compare and compareVerdict
+		// for an already-read eligible open second-marked row.
+		cmpLits, cmpPrefs := collectEnds(findFunc(cmpFile, "compare"))
+		cvLits, cvPrefs := collectEnds(findFunc(cmpFile, "compareVerdict"))
+		maps.Copy(cmpLits, cvLits)
+		maps.Copy(cmpPrefs, cvPrefs)
+		if !maps.Equal(cmpPrefs, map[string]bool{"passed.": true}) {
+			t.Fatalf("compare dynamic prefixes = %v, want passed.", cmpPrefs)
+		}
+		for _, v := range preOwner {
+			cmpLits["passed."+v] = true
+		}
+		for _, preRow := range []string{
+			"gap.body", "passed.body", "passed.row_canceled", "passed.row_unread",
+			"passed.not_marked", "passed.row_unreadable",
+		} {
+			if !cmpLits[preRow] {
+				t.Fatalf("expected pre-row end %q in compare", preRow)
+			}
+			delete(cmpLits, preRow)
+		}
+		if got := sortedKeys(cmpLits); !slices.Equal(got, want.HeldBack) {
+			t.Fatalf("AST held_back = %v, want %v", got, want.HeldBack)
+		}
+
+		// Also confirm every HeartbeatAnswer{Status: ...} in ../frontdoor is
+		// in frontdoor.HeartbeatStatuses, so go test ./internal/edge catches a
+		// newly added frontdoor status too.
+		fdDir := filepath.Join("..", "frontdoor")
+		fdEntries, err := os.ReadDir(fdDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fdStatusConsts := map[string]frontdoor.Status{}
+		fdReturned := map[frontdoor.Status]bool{}
+		var fdFiles []*ast.File
+		for _, entry := range fdEntries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			file := parseGo(filepath.Join(fdDir, name))
+			fdFiles = append(fdFiles, file)
+			for k, v := range stringConsts(file, "", "Status") {
+				fdStatusConsts[k] = frontdoor.Status(v)
+			}
+		}
+		for _, file := range fdFiles {
+			ast.Inspect(file, func(n ast.Node) bool {
+				cl, ok := n.(*ast.CompositeLit)
+				if !ok {
+					return true
+				}
+				id, ok := cl.Type.(*ast.Ident)
+				if !ok || id.Name != "HeartbeatAnswer" {
+					return true
+				}
+				for _, elt := range cl.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					key, ok := kv.Key.(*ast.Ident)
+					if !ok || key.Name != "Status" {
+						continue
+					}
+					valIdent, ok := kv.Value.(*ast.Ident)
+					if !ok {
+						t.Errorf("non-identifier HeartbeatAnswer.Status at %s", fset.Position(kv.Pos()))
+						continue
+					}
+					fdReturned[fdStatusConsts[valIdent.Name]] = true
+				}
+				return true
+			})
+		}
+		fdListed := map[frontdoor.Status]bool{}
+		for _, st := range frontdoor.HeartbeatStatuses {
+			fdListed[st] = true
+		}
+		if !maps.Equal(fdListed, fdReturned) {
+			t.Fatalf("frontdoor.HeartbeatStatuses = %v, returned in frontdoor = %v", fdListed, fdReturned)
+		}
+	})
 }

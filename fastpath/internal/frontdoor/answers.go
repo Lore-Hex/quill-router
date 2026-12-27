@@ -62,6 +62,17 @@ const (
 	EndpointMismatch Status = "endpoint_mismatch"
 )
 
+// HeartbeatStatuses lists every Status that FrontDoor.Heartbeat can return.
+var HeartbeatStatuses = []Status{
+	Accepted,
+	DeadlinePassed,
+	Decided,
+	Invalid,
+	Rejected,
+	Retry,
+	Stale,
+}
+
 // OwnerAuthorize is an authorize as a front door forwards it to its shard's
 // owner.
 type OwnerAuthorize struct {

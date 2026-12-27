@@ -28,11 +28,16 @@ def _joined(block: str, name: str) -> list[str]:
 COUNTS = ((0, 0), (7, 7), (12, 0), (0, 3), (1234, 56))
 
 
-def _minute(what: str, ends: dict[str, int], counts: tuple[int, int] = (7, 7)) -> str:
+def _minute(
+    what: str,
+    ends: dict[str, int],
+    counts: tuple[int, int] = (7, 7),
+    diffs: dict[str, int] | None = None,
+) -> str:
     """A node's minute line, by the format that the Go code has for it. The Go
-    logger puts the date and the time before it. The maps beside its ends are
-    empty, or, when one arrived, have the ends' names in them; one that it
-    answered by itself is among the ends too."""
+    logger puts the date and the time before it. For heartbeats, diffs defaults
+    to empty so only real differences populate it, while reasons still holds
+    differs and same when requests arrived."""
     go = _read("fastpath", "internal", "edge", {"settles": "settle.go", "heartbeats": "heartbeat.go"}[what])
     (form,) = re.findall(rf'"(fastpath edge {what}: [^"]*)"', go)
     assert form.count("ends=%s") == 1
@@ -42,6 +47,9 @@ def _minute(what: str, ends: dict[str, int], counts: tuple[int, int] = (7, 7)) -
     said = form.replace("ends=%s", "ends=" + json.dumps(ends, separators=(",", ":")))
     said = said.replace("arrived=%d answered=%d", f"arrived={arrived} answered={answered}")
     assert "%d" not in said
+    if what == "heartbeats":
+        assert said.count("diffs=%s") == 1
+        said = said.replace("diffs=%s", "diffs=" + json.dumps(diffs or {}, separators=(",", ":")))
     return LOGGED + said.replace("%s", '{"differs":7,"same":7}' if arrived else "{}")
 
 
@@ -73,15 +81,42 @@ def test_each_heartbeat_difference_pages() -> None:
                   journal("fastpath.settle_differs authorization_id=fastpath.heartbeat_differs what=answer", severity="ERROR")):
         assert not matches(query, other), other
 
-    # A line that a node dropped is in its minute's counts.
+    # A line that a node dropped is in its minute's counts, either under ends.differs
+    # or under diffs (including the four owner disagreement classes).
     for ends, counted in (({"passed": 42, "same": 3, "differs": 1}, True), ({"differs": 20}, True), ({"differs": 7, "same": 1}, True),
                           ({"passed": 42, "same": 12}, False), ({"differs": 0, "same": 1}, False), ({}, False)):
         for counts in COUNTS:
             minute = journal(_minute("heartbeats", ends, counts))
             assert matches(query, minute) is counted, (ends, counts)
             assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), minute)]
+
+    words = json.loads(_read("fastpath", "testdata", "edge_heartbeat_words_v1.json"))
+    owner_diff_classes: dict[str, str] = words["owner_diff_classes"]
+    assert set(owner_diff_classes) == {"asked.accepted", "asked.stale", "asked.rejected", "asked.invalid"}
+    for asked_word, diff_class in owner_diff_classes.items():
+        status = asked_word.removeprefix("asked.")
+        # Exact minute report shape Go writes for an owner disagreement whose diff line was dropped.
+        exact = journal(
+            f'{LOGGED}fastpath edge heartbeats: arrived=1 answered=0 ends={{"asked":1}} '
+            f'diffs={{"{diff_class}":1}} reasons={{"{status}":1}}'
+        )
+        assert matches(query, exact), (asked_word, diff_class)
+        assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), exact)]
+        for counts in COUNTS:
+            minute = journal(_minute("heartbeats", {"asked": 1}, counts, diffs={diff_class: 1}))
+            assert matches(query, minute), (diff_class, counts)
+        assert not matches(query, journal(_minute("heartbeats", {"asked": 1}, (1, 0), diffs={diff_class: 0})))
+
+    # A normal asked pass-through (empty diffs) or zero-count diffs never pages.
+    for status in ("retry", "decided", "deadline_passed"):
+        normal_asked = journal(
+            f'{LOGGED}fastpath edge heartbeats: arrived=1 answered=0 ends={{"asked":1}} '
+            f'diffs={{}} reasons={{"{status}":1}}'
+        )
+        assert not matches(query, normal_asked), status
+    assert matches(query, journal(_minute("heartbeats", {"passed": 1}, (1, 0), diffs={"seq": 1})))
     assert not matches(query, journal(_minute("settles", {"differs": 1})))
-    assert not matches(query, journal(f'{LOGGED}x fastpath edge heartbeats: arrived=1 ends={{"differs":1}}'))
+    assert not matches(query, journal(f'{LOGGED}x fastpath edge heartbeats: arrived=1 ends={{"differs":1}} diffs={{}} reasons={{}}'))
     # The totals of a process keep a difference until it ends.
     for prefix in ("heartbeats total: metric=edge_heartbeats process=a last=1 at_ms=1", "heartbeats: arrived=1 answered=0 ends={}"):
         assert not matches(query, journal(f'{LOGGED}fastpath edge {prefix} totals={{"differs":1}} held_back={{}}'))

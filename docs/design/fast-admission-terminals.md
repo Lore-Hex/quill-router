@@ -2009,7 +2009,10 @@ before the hold is dropped: the owner when it takes the stream's settle,
 and the auditor for a settle that wins from the drain log, which no
 owner sees (a killed owner's, below). The edge counts both the same way
 from the step in which it first reads them (10 and 13), so the counts go
-on once Python no longer answers. A signature names no endpoint, model,
+on once Python no longer answers; when it answers heartbeats (step 14),
+an accepted heartbeat the owner had taken before is counted as
+`answered.replay` beside `answered.accepted`, as Python separates
+`leased.replay` from `leased.accepted`. A signature names no endpoint, model,
 key, workspace or request, no count as a number, and nothing that ties
 one request's lines together: what no handler sees (a retry that never
 arrived) is not in it. A signature or a verdict production counts that no

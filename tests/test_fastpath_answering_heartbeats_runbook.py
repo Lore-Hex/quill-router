@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -26,6 +27,7 @@ from tests.test_fastpath_answering_settles_runbook import (
     _look_at_the_routers,
     comparison_day,
 )
+from trusted_router.config import Settings
 from trusted_router.services import edge_policy_publisher
 
 SECTION = RUNBOOK.split("\n## Answering heartbeats\n", 1)[1].split("\n## ", 1)[0]
@@ -64,12 +66,49 @@ def test_the_look_has_each_setting_that_withholds_the_answers() -> None:
     assert withholds == set(re.findall(r'"(TR_\w+)"', _block("TR_READ_ONLY")))
 
 
-def test_a_stop_is_seen_by_the_same_look(tmp_path: Path) -> None:
+def _stop_assignment() -> tuple[str, str]:
+    """The exact setting and value that the section's To stop paragraph tells
+    an operator to set."""
+    stop = TEXT.split("**To stop**", 1)[1]
+    [(name, value)] = re.findall(r"^,\s*set `([A-Z0-9_]+)` to `([^`]+)`", stop)
+    return str(name), str(value)
+
+
+def test_a_stop_is_seen_by_the_same_look(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apply the exact assignment written in To stop: the router look prints
+    what To stop says, and the real Settings loader stops publishing edge
+    heartbeat answers."""
+    name, value = _stop_assignment()
     done = _look_at_the_routers(
-        tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true", TR_FASTPATH_EDGE_HEARTBEAT_PERCENT="0"),
+        tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true", **{name: value}),
         block=_block("TR_READ_ONLY"))
     [shown] = {line.split(" ", 2)[2] for line in done.stdout.splitlines()}
     assert f"prints `{shown}` of each" in TEXT.split("**To stop**", 1)[1]
+
+    for key in list(os.environ):
+        if key.upper().startswith("TR_"):
+            monkeypatch.delenv(key)
+    live = {
+        "TR_FASTPATH_PILOT_ALL": "true",
+        "TR_FASTPATH_FULL_RECORD": "true",
+        "TR_FASTPATH_HEARTBEAT_FIELDS": "true",
+        "TR_FASTPATH_HEARTBEAT_RULES": "true",
+        "TR_FASTPATH_MARKED_SETTLES": "true",
+        "TR_FASTPATH_SETTLE_FOLLOWUPS": "true",
+        "TR_FASTPATH_MARKED_HEARTBEATS": "true",
+        "TR_FASTPATH_SETTLE_MARK_PERCENT": "100",
+        "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100",
+        "TR_FASTPATH_EDGE_SETTLES": "true",
+        "TR_FASTPATH_EDGE_SETTLE_PERCENT": "100",
+        "TR_ASYNC_SETTLE_ENABLED": "true",
+        "TR_ASYNC_SETTLE_PROTECTION": "true",
+        "TR_FASTPATH_EDGE_HEARTBEATS": "true",
+        "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT": "100",
+    }
+    for key, val in {**live, name: value}.items():
+        monkeypatch.setenv(key, val)
+    settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+    assert edge_policy_publisher.edge_heartbeats(settings) == {"fastpath_edge_heartbeats": {}}
 
 
 @pytest.mark.parametrize("fails", ["run services describe", "run revisions describe", "--region=southamerica-east1"])
@@ -175,11 +214,68 @@ def test_the_sizes_are_as_the_design_and_the_settles_section_have_them() -> None
     assert '"Marking heartbeats" and "Answering heartbeats").' in design
 
 
+def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_path: Path) -> None:
+    """Step 4 runs comparison_day.py --of heartbeat --size --no-least over the
+    size's window, passing when most routers saw no heartbeat and failing on
+    any Python failed, differs, or unexplained forced stop."""
+    assert "not read again" not in TEXT
+    words = shlex.split(_block("--of heartbeat --size --no-least").replace("\\\n", " "))
+    assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
+    start, end = (comparison_day.milliseconds(words[words.index(flag) + 1]) for flag in ("--start", "--end"))
+    assert (start, end) == _written_window()
+
+    def write_exports(*, quiet_extra: dict[str, int] | None = None, quiet_stop: bool = False) -> None:
+        lines: list[str] = []
+        for at in range(start - 15 * MINUTE, end + 16 * MINUTE, 5 * MINUTE):
+            marked = 5 if at < start + 5 * MINUTE else 7
+            lines.append(
+                f"router-1 {_iso(at)} INFO trusted_router.services.shape_counts "
+                f"metric=heartbeat_rules process=aa11 last=0 at_ms={at} "
+                f'totals={{"arrived":{marked},"heartbeat_marked":{marked}}}\n'
+            )
+        for idx, proc in enumerate(("bb22", "cc33", "dd44"), start=2):
+            until = start + 30 * MINUTE if (quiet_stop and idx == 2) else end + 16 * MINUTE
+            for at in range(start - 15 * MINUTE, until, 5 * MINUTE):
+                totals: dict[str, int] = {}
+                if quiet_extra and idx == 2 and at >= start + 10 * MINUTE:
+                    totals = {"arrived": sum(quiet_extra.values()), **quiet_extra}
+                lines.append(
+                    f"router-{idx} {_iso(at)} INFO trusted_router.services.shape_counts "
+                    f"metric=heartbeat_rules process={proc} last=0 at_ms={at} "
+                    f"totals={json.dumps(totals, separators=(',', ':'))}\n"
+                )
+        (tmp_path / "hb_rules_size.txt").write_text("".join(lines), encoding="utf-8")
+        (tmp_path / "hb_served_size.txt").write_text(f"router-1 {_iso(start + 5 * MINUTE)}\n", encoding="utf-8")
+
+    def run_cmd() -> tuple[int, dict[str, Any]]:
+        done = subprocess.run(  # noqa: S603
+            [sys.executable, str(READER), *words[2:]], cwd=tmp_path, capture_output=True, text=True, check=False)
+        return done.returncode, json.loads(done.stdout)
+
+    write_exports()
+    code, found = run_cmd()
+    assert code == 0 and found["counts"] and found["served"] == 2 and found["served_least"] == 0, found
+
+    write_exports(quiet_extra={"failed": 1})
+    code, found = run_cmd()
+    assert code == 1 and not found["counts"] and found["wrong"] == {"failed": 1}, found
+
+    write_exports(quiet_extra={"differs": 1})
+    code, found = run_cmd()
+    assert code == 1 and not found["counts"] and found["wrong"] == {"differs": 1}, found
+
+    write_exports(quiet_stop=True)
+    code, found = run_cmd()
+    assert code == 1 and not found["counts"] and found["unexplained"] == ["bb22"], found
+
+
 def test_the_stop_names_both_files_that_have_the_size() -> None:
+    name, value = _stop_assignment()
+    assert (name, value) == ("TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", "0")
     said = TEXT.split("**To stop**", 1)[1]
     assert "`scripts/deploy/rollout.sh`" in said and "`tests/test_fastpath_lists.py`" in said
-    for name in ("scripts/deploy/rollout.sh", "tests/test_fastpath_lists.py"):
-        assert "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT" in (ROOT / name).read_text(encoding="utf-8")
+    for path in ("scripts/deploy/rollout.sh", "tests/test_fastpath_lists.py"):
+        assert name in (ROOT / path).read_text(encoding="utf-8")
 
 
 def test_what_the_section_points_to_is_there() -> None:

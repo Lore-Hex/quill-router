@@ -4840,8 +4840,19 @@ these is so:
    edge is not doing what the step is for: find out why before the next size.
 4. All of the list "While any stream is second-marked" held in the window, with
    its latencies read by step 4 of "Closing off a heartbeat gate day, or a size"
-   for this S and E. Its `comparison_day.py --of heartbeat --size` is of step 12's
-   sizes, and is not read again.
+   for this S and E, and Python's heartbeat counts (`hb_rules_size.txt` and
+   `hb_served_size.txt`, taken by step 1 of that section for this S and E) read
+   without step 12's traffic minimums:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of heartbeat --size --no-least \
+     --start 2026-12-30T14:00:00Z --end 2026-12-30T18:00:00Z \
+     --served hb_served_size.txt hb_rules_size.txt
+   ```
+
+   with S and E in place of the times. It exits 0 only when every router process
+   reported whole and nothing failed or differed, even when most routers saw no
+   heartbeat in the window.
 
 **A deploy that ended on the way** is undone as in "Answering settles", with the
 heartbeat route in the place of the settle route.

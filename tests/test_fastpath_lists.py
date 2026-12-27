@@ -9,6 +9,7 @@ import inspect
 import os
 import re
 import runpy
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -265,40 +266,103 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert ns_answering.fastpath_edge_settle_not_streaming
 
 
+# Settings that rollout.sh sets for production/secret-backed services and that
+# have nothing to do with edge_heartbeats: overridden only so Settings loads
+# under environment="test" without live Secret Manager secrets.
+_STEP14_TEST_OVERRIDES = {
+    "TR_ENVIRONMENT": "test",
+    "TR_STORAGE_BACKEND": "spanner-clickhouse",
+    "TR_TURNSTILE_MODE": "off",
+    "TR_GIFT_CARD_SALES_ENABLED": "false",
+    "TR_VERIFF_ENABLED": "false",
+}
+_STEP14_TEST_DELETED = frozenset({"TR_RATE_LIMIT_CLIENT_IP_MODE"})
+
+
+def _edge_heartbeats_for_rollout(
+    rollout_text: str, monkeypatch: pytest.MonkeyPatch, percent: int,
+) -> dict[str, Any]:
+    """Load the real Settings from rollout_text's ENV_VARS (preserving every
+    variable's exact letter case), with step 14 enabled at `percent`, and
+    return edge_policy_publisher.edge_heartbeats(settings)."""
+    for name in list(os.environ):
+        if name.upper().startswith("TR_"):
+            monkeypatch.delenv(name)
+    looked_at = {
+        f"TR_{field.removesuffix('_workspace_ids').upper()}"
+        if field.endswith("_workspace_ids")
+        else f"TR_{field.upper()}"
+        for field in re.findall(r"settings\.(\w+)", inspect.getsource(edge_policy_publisher.edge_heartbeats))
+    }
+    if "TR_FASTPATH_EDGE_HEARTBEAT" in looked_at:
+        looked_at = looked_at - {"TR_FASTPATH_EDGE_HEARTBEAT"} | {"TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES"}
+    assert {"TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS"} < looked_at
+    assert looked_at.isdisjoint(set(_STEP14_TEST_OVERRIDES) | _STEP14_TEST_DELETED)
+
+    script = "\n".join(
+        line for line in rollout_text.splitlines() if not line.lstrip().startswith("#"))
+    [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", rollout_text, re.M | re.S)
+    entries = []
+    for item in shlex.split(array, comments=True):
+        key, eq, value = item.partition("=")
+        assert eq == "=", item
+        entries.append((key, value))
+    # No duplicate keys in ENV_VARS even across different letter cases.
+    assert len({key.upper() for key, _ in entries}) == len(entries)
+    literal = [(key, value) for key, value in entries if "$" not in value and "`" not in value]
+    for name in looked_at:
+        # Case-insensitive: any reference anywhere in rollout.sh must be at most
+        # one literal entry in ENV_VARS (catching ENV_VARS+=, secrets, or ${VAR}).
+        mentions = re.findall(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", script, re.I)
+        in_env = [value for key, value in literal if key.upper() == name]
+        assert len(mentions) == len(in_env) <= 1, (name, mentions, in_env)
+
+    # Give the real Settings loader every literal ENV_VARS entry in its exact letter case.
+    for key, value in literal:
+        if key.upper() in _STEP14_TEST_DELETED:
+            continue
+        monkeypatch.setenv(key, value)
+    for key, value in _STEP14_TEST_OVERRIDES.items():
+        monkeypatch.setenv(key, value)
+    for name, value in _every_region_with_the_plan_on().items():
+        monkeypatch.setenv(name, value)
+    for of in ("SETTLE", "HEARTBEAT"):
+        monkeypatch.setenv(f"TR_FASTPATH_{of}_MARK_PERCENT", "100")
+    monkeypatch.setenv("TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", str(percent))
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    return edge_policy_publisher.edge_heartbeats(settings)
+
+
 @pytest.mark.parametrize("percent", [10, 50, 100])
 def test_a_size_of_step_14_is_published_with_the_settings_that_a_deploy_gives(
     monkeypatch: pytest.MonkeyPatch, percent: int,
 ) -> None:
-    """The publisher withholds the heartbeats' answers under some settings. Each
-    that it looks at is taken as rollout.sh gives it to every region, or else is
-    the default, and none of them is one that withholds: a size would then answer
-    nothing, with nothing to show for it."""
-    for name in list(os.environ):
-        if name.upper().startswith("TR_"):
-            monkeypatch.delenv(name)
-    looked_at = {f"TR_{field.upper()}" for field in re.findall(
-        r"settings\.(\w+)", inspect.getsource(edge_policy_publisher.edge_heartbeats))}
-    assert {"TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS"} < looked_at
-    script = "\n".join(
-        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
-    given = re.findall(r'"(TR_[A-Z0-9_]+)=([^"$`]*)"', script)
-    for name in looked_at:
-        # A literal, given once, or the default.
-        assert len(re.findall(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", script)) == len(
-            [value for key, value in given if key == name]) <= 1, name
-    for name, value in _every_region_with_the_plan_on().items():
-        monkeypatch.setenv(name, value)
-    for name, value in given:
-        if name in looked_at:
-            monkeypatch.setenv(name, value)
-    for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
-        monkeypatch.setenv(name, "true")
-    for of in ("SETTLE", "HEARTBEAT"):
-        monkeypatch.setenv(f"TR_FASTPATH_{of}_MARK_PERCENT", "100")
-    monkeypatch.setenv("TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", str(percent))
-    settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
-    assert edge_policy_publisher.edge_heartbeats(settings) == {
-        "fastpath_edge_heartbeats": {"answer_percent": percent}}
+    """The publisher withholds the heartbeats' answers under some settings.
+    Handing rollout.sh's ENV_VARS to the real Settings loader confirms none of
+    them withholds a step 14 size."""
+    assert _edge_heartbeats_for_rollout(ROLLOUT.read_text(encoding="utf-8"), monkeypatch, percent) == {
+        "fastpath_edge_heartbeats": {"answer_percent": percent},
+    }
+
+
+@pytest.mark.parametrize("line", [
+    '  "tr_read_only=true"',
+    "  'Tr_Read_Only=true'",
+    '  "tr_max_request_body_bytes=1024"',
+    '  "tr_request_body_read_timeout_seconds=10"',
+])
+def test_a_withholding_setting_in_any_case_in_rollout_withholds_step_14(
+    monkeypatch: pytest.MonkeyPatch, line: str,
+) -> None:
+    """A withholding setting written in lowercase or mixed case in rollout.sh is
+    recognized by the real Settings loader and caught by the deploy test."""
+    base = ROLLOUT.read_text(encoding="utf-8")
+    mutated = base.replace("ENV_VARS=(\n", f"ENV_VARS=(\n{line}\n", 1)
+    assert _edge_heartbeats_for_rollout(mutated, monkeypatch, 10) == {"fastpath_edge_heartbeats": {}}
+    # Adding it outside ENV_VARS (via ENV_VARS+=) is also refused.
+    appended = base + '\nENV_VARS+=("tr_read_only=true")\n'
+    with pytest.raises(AssertionError, match="TR_READ_ONLY"):
+        _edge_heartbeats_for_rollout(appended, monkeypatch, 10)
 
 
 @pytest.mark.parametrize(
