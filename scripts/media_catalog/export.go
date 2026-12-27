@@ -55,7 +55,7 @@ func main() {
 	const k = "offline"
 	reg := video.NewRegistry(video.ProviderKeys{BytePlus: k, Venice: k, FAL: k, Google: k, MiniMax: k,
 		AtlasCloud: k, XAI: k, Alibaba: k, LTX: k, Runway: k, Kling: k, Decart: k,
-		VertexProject: k, VertexLocation: k}, &http.Client{Transport: noNetwork{}})
+		VertexProject: k, VertexLocation: k, Tencent: k}, &http.Client{Transport: noNetwork{}})
 	rows := map[string]any{}
 	var legacy struct{ Data []fields }
 	body, err := video.ModelsJSON(reg)

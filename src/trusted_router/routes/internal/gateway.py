@@ -35,7 +35,13 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from trusted_router import design_billing, design_jobs, featherless_on_demand, provider_choice
+from trusted_router import (
+    design_billing,
+    design_jobs,
+    featherless_on_demand,
+    provider_choice,
+    tencent_media,
+)
 from trusted_router import provider_contracts as _provider_contracts
 from trusted_router import routing as _routing
 from trusted_router.acquisition import (
@@ -1410,8 +1416,10 @@ def _authorize_gateway_sync_impl(
     a thin wrapper; behavior is byte-identical to the prior inline handler."""
     require_internal_gateway(request, settings)
     video_allowed_providers = _video_allowed_providers_header(request, body.route_type, validate_catalog=False)
+    hub_video = tencent_media.VIDEO.get(body.model)
     if body.video_resolution is not None and (
-        body.route_type != "videos" or body.video_resolution not in {"480p", "720p", "1080p"}
+        body.route_type != "videos" or (body.video_resolution not in {"480p", "720p", "1080p"}
+                                        and (hub_video is None or hub_video.resolution != body.video_resolution))
     ):
         raise api_error(400, "video_resolution requires route_type videos and 480p, 720p, or 1080p", ErrorType.BAD_REQUEST)
     # key_lookup_ms covers the single folded auth snapshot: key, workspace, the
@@ -3675,7 +3683,7 @@ def _video_cross_region_replay_matches(
         resolution = frozen.get("video_tariff_resolution")
     except (TypeError, ValueError, AttributeError):
         return False
-    if type(limit) is not int or limit < 1 or resolution not in {None, "480p", "720p", "1080p"}:
+    if type(limit) is not int or limit < 1 or resolution not in {None, "360p", "480p", "540p", "720p", "1080p"}:
         return False
     token_fields = ("max_tokens", "max_output_tokens", "max_completion_tokens")
     # Old enclaves used one or multiple aliases with the same effective limit.

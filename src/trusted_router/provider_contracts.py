@@ -2,6 +2,8 @@
 
 import re
 
+from trusted_router import tencent_media
+
 PEANUT_ID = "hixtube/peanut"
 PEANUT_NATIVE = "vertex-0.6-15m-instruct-q4-0"
 PEANUT_ENDPOINT = f"{PEANUT_ID}@trustedrouter/prepaid"
@@ -470,6 +472,7 @@ GEMINI_PREVIEW_SPEECH = {
     "google/gemini-3.1-flash-tts-preview": "gemini-3.1-flash-tts-preview",
 }
 GCP_NATIVE_SPEECH = {
+    tencent_media.MUREKA: ("tencent", "mureka-music-v9.5"),
     **{mid: ("fish-audio", native) for mid, native in FISH_SPEECH.items()},
     **{mid: ("google-ai-studio", native) for mid, native in GEMINI_PREVIEW_SPEECH.items()},
 }
@@ -628,6 +631,8 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     ("tencent", "tencent/hy-image-v3.5"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("tencent", "tencent/seedream-image-v5.0-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("tencent", "tencent/seedream-image-v5.5"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    **{("tencent", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid in tencent_media.METERED},
     # QCP #1400 validates text-only usage and handles OpenAI base64 requests.
     **{("tencent", f"tencent/{native}"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for native in TENCENT_KINFRA_DIMENSIONS},

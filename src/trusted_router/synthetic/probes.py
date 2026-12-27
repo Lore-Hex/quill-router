@@ -1355,6 +1355,7 @@ async def video_generation_probe(
     generate_audio: bool = False,
     aspect_ratio: str | None = "16:9",
     input_video: bytes | None = None,
+    first_frame: str | None = None,
     poll_interval_seconds: float = 5.0,
     total_timeout_seconds: float = 300.0,
 ) -> SyntheticProbeSample:
@@ -1377,6 +1378,8 @@ async def video_generation_probe(
     if input_video is not None:
         encoded = base64.b64encode(input_video).decode()
         body["input_references"] = [{"type": "video", "url": f"data:video/mp4;base64,{encoded}"}]
+    if first_frame is not None:
+        body["frame_images"] = [{"frame_type": "first_frame", "image_url": first_frame}]
     started = time.perf_counter()
     try:
         async with asyncio.timeout(total_timeout_seconds):

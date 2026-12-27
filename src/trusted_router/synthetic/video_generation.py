@@ -18,7 +18,7 @@ from trusted_router.media_discovery import (
     video_maker_provider,
 )
 from trusted_router.synthetic.internal_auth import synthetic_observer_token
-from trusted_router.synthetic.media_probes import media_file
+from trusted_router.synthetic.media_probes import media_file, source_frame
 from trusted_router.synthetic.media_routes import MediaRoute, prepaid_media_routes
 from trusted_router.synthetic.probes import (
     SyntheticTarget,
@@ -38,6 +38,7 @@ class DailyVideoProfile:
     # None for a model that edits a video: its shape follows the source.
     aspect_ratio: str | None = "16:9"
     edits_video: bool = False
+    requires_frame: bool = False
 
 
 def daily_video_profiles() -> list[DailyVideoProfile]:
@@ -86,6 +87,7 @@ def _cheapest_profile(route: MediaRoute) -> DailyVideoProfile:
         audio,
         aspect_ratio="16:9" if "16:9" in shapes else shapes[0],
         edits_video=references.get("required_reference_type") == "video",
+        requires_frame=parameters.get("frame_images", {}).get("required", False),
     )
 
 
@@ -146,6 +148,7 @@ async def run() -> int:
             generate_audio=profile.generate_audio,
             aspect_ratio=profile.aspect_ratio,
             input_video=media_file("square.mp4") if profile.edits_video else None,
+            first_frame=source_frame() if profile.requires_frame else None,
             poll_interval_seconds=poll_interval_seconds,
             total_timeout_seconds=timeout_seconds,
         )
