@@ -49,6 +49,11 @@ GCP_PROJECT_ID="$PROJECT" \
 SPANNER_INSTANCE_ID="${SPANNER_INSTANCE_ID:-trusted-router-nam6}" \
 SPANNER_DATABASE_ID="${SPANNER_DATABASE_ID:-trusted-router}" \
   "${SCRIPT_DIR}/migrate_operational_outbox_heartbeat.sh"
+# The delivery check in this bundle reads an index that this makes, and waits for.
+GCP_PROJECT_ID="$PROJECT" \
+SPANNER_INSTANCE_ID="${SPANNER_INSTANCE_ID:-trusted-router-nam6}" \
+SPANNER_DATABASE_ID="${SPANNER_DATABASE_ID:-trusted-router}" \
+  "${SCRIPT_DIR}/migrate_generation_records.sh" --apply
 # The workspace directory refresh reads the role's view; create it first too.
 GCP_PROJECT_ID="$PROJECT" \
 SPANNER_INSTANCE_ID="${SPANNER_INSTANCE_ID:-trusted-router-nam6}" \

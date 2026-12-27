@@ -2,12 +2,25 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from clickhouse.verify_spanner_delivery import verify_delivery
+from clickhouse.verify_spanner_delivery import (
+    END_SHARDS,
+    SpannerGenerationSource,
+    verify_delivery,
+)
+from tests.conformance.spanner_ddl import DDL
+from tests.test_clickhouse_worker_role import BASH, FAKE_GCLOUD
+from trusted_router.storage_gcp_generation_records import generation_record_body
 from trusted_router.storage_gcp_operational_analytics_outbox import activity_payload
 from trusted_router.storage_models import Generation
 from trusted_router.types import UsageType
@@ -315,3 +328,172 @@ def test_the_projection_migration_leaves_lightweight_deletes_refused(variant: st
     sql = "\n".join(line for line in migration.splitlines() if not line.lstrip().startswith("--"))
     assert "lightweight_mutation_projection_mode" not in sql
     assert "ALTER TABLE ... DELETE" in migration
+
+
+def test_the_readers_shards_are_those_of_the_column() -> None:
+    pattern = (
+        r"end_shard\s+INT64\s+AS\s*\(\s*"
+        r"MOD\(\s*MOD\(\s*FARM_FINGERPRINT\(generation_id\),\s*(\d+)\s*\)\s*"
+        r"\+\s*(\d+),\s*(\d+)\s*\)\s*\)"
+    )
+    root = Path(__file__).resolve().parents[1]
+
+    (table_ddl,) = [stmt for stmt in DDL if stmt.startswith("CREATE TABLE tr_generation ")]
+    ddl_match = re.search(pattern, table_ddl)
+    assert ddl_match is not None
+    assert {int(value) for value in ddl_match.groups()} == {END_SHARDS}
+
+    fastpath_sql = (root / "fastpath/schema/fastpath.sql").read_text(encoding="utf-8")
+    fastpath_match = re.search(pattern, fastpath_sql)
+    assert fastpath_match is not None
+    assert {int(value) for value in fastpath_match.groups()} == {END_SHARDS}
+
+    migration_sh = (root / "scripts/deploy/migrate_generation_records.sh").read_text(encoding="utf-8")
+    migration_matches = re.findall(pattern, migration_sh)
+    assert len(migration_matches) == 2
+    for groups in migration_matches:
+        assert {int(value) for value in groups} == {END_SHARDS}
+
+
+START = dt.datetime(2025, 1, 15, 10, 0, tzinfo=dt.UTC)
+END = START + dt.timedelta(hours=1)
+
+
+class _Database:
+    """Answers the reader's one statement with SQLite.
+
+    A read of tr_generation by an index sees that index's own columns and no others, in a table that is
+    ordered as the index is. A read without one sees the whole row, by its key.
+    """
+
+    def __init__(self, rows: list[tuple[str, int, dt.datetime]]) -> None:
+        self.db = sqlite3.connect(":memory:")
+        self.db.execute("CREATE TABLE tr_generation (generation_id TEXT PRIMARY KEY, end_shard INT, terminal_at TEXT, payload TEXT) WITHOUT ROWID")
+        self.db.execute(
+            "CREATE TABLE tr_generation_by_end (end_shard INT, terminal_at TEXT, generation_id TEXT,"
+            " PRIMARY KEY (end_shard, terminal_at DESC, generation_id)) WITHOUT ROWID")
+        for name, shard, ended in rows:
+            self.db.execute("INSERT INTO tr_generation VALUES (?, ?, ?, ?)", (name, shard, ended.isoformat(), generation_record_body(_generation(name))))
+            self.db.execute("INSERT INTO tr_generation_by_end VALUES (?, ?, ?)", (shard, ended.isoformat(), name))
+        self.sent: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+    @contextmanager
+    def snapshot(self) -> Any:
+        yield self
+
+    def _in_sqlite(self, sql: str) -> str:
+        sql = " ".join(sql.split())
+        read = re.compile(r"\btr_generation\s*@\s*\{([^}]*)\}", re.I)
+        sql = read.sub(lambda hint: _hints(hint[1])["FORCE_INDEX"], sql)
+        sql = re.sub(r"@\s*\{[^}]*\}", " ", sql)
+        # SQLite takes an arm with an order and a limit of its own only as a table of its own.
+        return re.sub(r"\(\s*SELECT\b((?:[^()]|\([^()]*\))*?)\)(?=\s*(?:UNION ALL|\)))", r"SELECT * FROM (SELECT\1)", sql, flags=re.I)
+
+    def execute_sql(self, sql: str, *, params: dict[str, Any], param_types: dict[str, Any]) -> list[tuple[str]]:
+        self.sent.append((sql, params, param_types))
+        return list(self.db.execute(self._in_sqlite(sql), self._values(params)))
+
+    @staticmethod
+    def _values(params: dict[str, Any]) -> dict[str, Any]:
+        return {name: value.isoformat() if isinstance(value, dt.datetime) else value for name, value in params.items()}
+
+    def plan(self) -> list[str]:
+        [(sql, params, _)] = self.sent
+        return [row[3] for row in self.db.execute("EXPLAIN QUERY PLAN " + self._in_sqlite(sql), self._values(params))]
+
+
+def _hints(text: str) -> dict[str, str]:
+    return dict(re.fullmatch(r"\s*(\w+)\s*=\s*(\w+)\s*", part).groups() for part in text.split(","))  # type: ignore[union-attr]
+
+
+def _ended(*rows: tuple[str, int, float]) -> list[tuple[str, int, dt.datetime]]:
+    """Rows by their name, their shard and the minutes after START at which they ended."""
+    return [(name, shard, START + dt.timedelta(minutes=minutes)) for name, shard, minutes in rows]
+
+
+# More rows in one shard than most limits, equal ends within a shard and across shards, a shard for each
+# number, the first instant of the hour, and rows before it, at its end and after it.
+ROWS = _ended(
+    *((f"busy-{at}", 0, 55 if at < 4 else 50) for at in range(8)),
+    *((f"other-{shard:02d}", shard, 50 if shard < 7 else 60 - shard * 3) for shard in range(1, END_SHARDS)),
+    ("first", 5, 0), ("before", 3, -0.01), ("at-the-end", 0, 60), ("after", 9, 61),
+)
+
+
+@pytest.mark.parametrize("limit", [1, 3, 4, 5, 9, 14, 23, 24, 25, 1000])
+def test_the_reader_takes_the_newest_of_the_hour_from_every_shard(limit: int) -> None:
+    database = _Database(ROWS)
+    source = SpannerGenerationSource.from_database(database)
+
+    got = source.fetch(start=START, end=END, limit=limit)
+
+    hour = sorted((row for row in ROWS if START <= row[2] < END), key=lambda row: (END - row[2], row[0]))
+    assert len(hour) == 24
+    assert [item.id for item in got] == [name for name, _, _ in hour][:limit]
+    [(_, params, types)] = database.sent
+    assert params == {"start": START, "end": END, "limit": limit}
+    assert types == {"start": source._pt.TIMESTAMP, "end": source._pt.TIMESTAMP, "limit": source._pt.INT64}
+
+
+def test_each_shard_is_read_by_its_own_seek_and_no_further_than_the_limit() -> None:
+    database = _Database(ROWS)
+    SpannerGenerationSource.from_database(database).fetch(start=START, end=END, limit=25)
+
+    # One seek of each shard's hour in the index, and one of each payload by its key.
+    plan = database.plan()
+    seeks = [step for step in plan if "tr_generation_by_end" in step]
+    assert len(seeks) == END_SHARDS
+    assert all(re.search(r"^SEARCH .*\(end_shard=\? AND terminal_at>\? AND terminal_at<\?\)$", step) for step in seeks), seeks
+    [by_key] = [step for step in plan if re.match(r"(SEARCH|SCAN) g\b", step)]
+    assert re.search(r"\(generation_id=\?\)$", by_key), by_key
+    # Each arm has the limit, and so has what they come to together.
+    [(sql, _, _)] = database.sent
+    assert len(re.findall(r"\bLIMIT\s+@limit\b", sql, re.I)) == END_SHARDS + 1
+    # The join goes from the few names to their rows, one at a time, whatever the optimizer would choose.
+    joins = [_hints(hint) for hint in re.findall(r"\bJOIN\s*@\s*\{([^}]*)\}", sql, re.I)]
+    assert joins == [{"JOIN_METHOD": "APPLY_JOIN", "FORCE_JOIN_ORDER": "TRUE"}]
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_the_check_ships_only_once_its_index_can_be_read(tmp_path: Path, ready: bool) -> None:
+    """clickhouse_live_ingestion.sh puts the delivery check on the node, where a timer runs it."""
+    scripts = tmp_path / "repo/scripts/deploy"
+    scripts.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / "scripts/deploy"
+    for name in ("clickhouse_live_ingestion.sh", "_clickhouse_bundle.sh", "_clickhouse_publisher.sh"):
+        shutil.copy(source / name, scripts / name)
+    log = tmp_path / "steps.log"
+    # Each migration writes down its name, its arguments and the database that it is given. The bundle
+    # is not this test's, so the run ends there with a code of its own.
+    for migration in source.glob("migrate_*.sh"):
+        ends = 0 if ready or migration.name != "migrate_generation_records.sh" else 3
+        (scripts / migration.name).write_text(
+            f'#!/bin/sh\necho "{migration.name} $* $GCP_PROJECT_ID/$SPANNER_INSTANCE_ID/$SPANNER_DATABASE_ID" >> "{log}"\nexit {ends}\n')
+        (scripts / migration.name).chmod(0o755)
+    with (scripts / "_clickhouse_bundle.sh").open("a") as bundle:
+        bundle.write(f'\nbuild_clickhouse_bundle() {{ echo "the bundle" >> "{log}"; exit 7; }}\n')
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    (fake / "gcloud").write_text(FAKE_GCLOUD)
+    (fake / "gcloud").chmod(0o755)
+    (fake / "instances.json").write_text(json.dumps({
+        "tr-clickhouse-1": {"role": "publisher", "status": "RUNNING"},
+        "tr-clickhouse-2": {"role": "standby", "status": "RUNNING"},
+        "tr-clickhouse-3": {"role": "standby", "status": "RUNNING"},
+    }))
+    (fake / "gcloud.jsonl").write_text("")
+
+    run = subprocess.run(  # noqa: S603 - the script under test
+        [BASH, str(scripts / "clickhouse_live_ingestion.sh")],
+        env={"PATH": f"{fake}:{os.environ['PATH']}", "HOME": str(tmp_path), "TMPDIR": str(tmp_path), "FAKE_DIR": str(fake)},
+        capture_output=True, text=True, check=False)
+
+    steps = log.read_text().splitlines()
+    made = "migrate_generation_records.sh --apply quill-cloud-proxy/trusted-router-nam6/trusted-router"
+    assert made in steps, run.stderr
+    if ready:
+        assert run.returncode == 7 and steps[-1] == "the bundle"
+    else:
+        assert run.returncode == 3 and steps[-1] == made
+    sent = [json.loads(line)["argv"] for line in (fake / "gcloud.jsonl").read_text().splitlines()]
+    assert not [argv for argv in sent if argv[:2] == ["compute", "ssh"]]
