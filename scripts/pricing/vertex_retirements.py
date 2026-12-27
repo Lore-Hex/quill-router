@@ -13,7 +13,10 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
-from trusted_router.listed_retirements import LISTED_ON, REPLACEMENTS
+from trusted_router.provider_manifest_policy import (
+    LISTED_RETIREMENT_ON,
+    LISTED_RETIREMENT_REPLACEMENTS,
+)
 
 URL = "https://docs.cloud.google.com/gemini/platform/models/model-versions"
 _CELL = re.compile(r"<t[hd]\b[^>]*>(.*?)</t[hd]>", re.S | re.I)
@@ -64,8 +67,8 @@ def annotate(
     for model_id, row in rows.items():
         date, replacements = listed.get(row["upstream_id"], (None, ()))
         if date:
-            row[LISTED_ON] = date
-            row[REPLACEMENTS] = [f"google/{native}" for native in replacements]
-        elif row["upstream_id"] in listed and LISTED_ON in existing.get(model_id, {}):
-            row[LISTED_ON] = None
-            row[REPLACEMENTS] = []
+            row[LISTED_RETIREMENT_ON] = date
+            row[LISTED_RETIREMENT_REPLACEMENTS] = [f"google/{native}" for native in replacements]
+        elif row["upstream_id"] in listed and LISTED_RETIREMENT_ON in existing.get(model_id, {}):
+            row[LISTED_RETIREMENT_ON] = None
+            row[LISTED_RETIREMENT_REPLACEMENTS] = []

@@ -12,10 +12,12 @@ from datetime import date, datetime
 from functools import lru_cache
 
 from trusted_router import refreshed_data
+from trusted_router.provider_manifest_policy import (
+    LISTED_RETIREMENT_ON,
+    LISTED_RETIREMENT_REPLACEMENTS,
+    RETIREMENT_PAGE_READ_AT,
+)
 
-LISTED_ON = "listed_retirement_on"
-REPLACEMENTS = "listed_retirement_replacements"
-READ_AT = "retirement_page_read_at"
 PROVIDER = "google-vertex"
 
 
@@ -28,10 +30,10 @@ class ListedRetirement:
 @lru_cache(maxsize=1)
 def _manifest() -> tuple[dict[str, ListedRetirement], datetime | None]:
     raw = json.loads((refreshed_data.PROVIDER_MODELS / f"{PROVIDER}.json").read_text(encoding="utf-8"))
-    read_at = raw.get(READ_AT)
+    read_at = raw.get(RETIREMENT_PAGE_READ_AT)
     return {
-        row["id"]: ListedRetirement(date.fromisoformat(row[LISTED_ON]), tuple(row.get(REPLACEMENTS) or ()))
-        for row in raw["models"] if row.get(LISTED_ON)
+        row["id"]: ListedRetirement(date.fromisoformat(row[LISTED_RETIREMENT_ON]), tuple(row.get(LISTED_RETIREMENT_REPLACEMENTS) or ()))
+        for row in raw["models"] if row.get(LISTED_RETIREMENT_ON)
     }, datetime.fromisoformat(read_at) if read_at else None
 
 

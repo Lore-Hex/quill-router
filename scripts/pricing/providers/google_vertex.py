@@ -25,7 +25,7 @@ from scripts.pricing.manifest import (
 )
 from scripts.pricing.vertex_prices import cache_write_held, parse
 from trusted_router import refreshed_data
-from trusted_router.listed_retirements import READ_AT
+from trusted_router.provider_manifest_policy import RETIREMENT_PAGE_READ_AT
 
 log = logging.getLogger("pricing")
 
@@ -337,6 +337,6 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     )
     if _RETIREMENT_PAGE_READ_AT and not refresh_refused(notes):
         raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-        raw[READ_AT] = _RETIREMENT_PAGE_READ_AT
+        raw[RETIREMENT_PAGE_READ_AT] = _RETIREMENT_PAGE_READ_AT
         MANIFEST_PATH.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return notes
