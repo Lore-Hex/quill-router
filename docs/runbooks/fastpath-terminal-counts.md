@@ -516,7 +516,7 @@ For step 13's heartbeat comparison (`fastpath/internal/edge/heartbeat.go`,
 ended):
 
 ```text
-fastpath edge heartbeats: arrived=<n> ends={...} diffs={...} reasons={...}
+fastpath edge heartbeats: arrived=<n> answered=<n> ends={...} diffs={...} reasons={...}
 fastpath edge heartbeats total: metric=edge_heartbeats process=<hex> last=<0|1> at_ms=<epoch> totals={"arrived":<n>,"<word>":<n>,...} held_back={"<word>":<n>,...}
 ```
 

@@ -3084,6 +3084,64 @@ def test_each_answer_that_is_not_as_the_rules_have_it_is_one_disagreement(counte
     assert found["whole"] and not found["counts"] and found["wrong"] == wrong, found
 
 
+@pytest.mark.parametrize("words", [("asked.stale", "asked.stale"), ("asked.stale", "asked.invalid"), ("differs", "asked.accepted")])
+def test_each_of_two_processes_of_a_node_has_its_own_disagreements(words: tuple[str, str]) -> None:
+    """One began when the other had ended, and each counts from nothing: what the
+    second says is added to what the first did, under the word of each."""
+    turn = START + 2 * HOUR
+    ends = {word: dict.fromkeys([word], 1) for word in words}
+    lines = _settle_size(end=turn - 10 * MINUTE, of="edge_heartbeat", **ends[words[0]])[:-2]
+    last = json.loads(lines[-1].split("totals=")[1].split(" held_back=")[0])
+    last.pop("arrived")
+    lines += [
+        _line(turn - 5 * MINUTE, last=1, of="edge_heartbeat", held_back={"same": 13}, **last),
+        _line(turn, "b2", of="edge_heartbeat", instance="inst-a1", held_back={}),
+        *(_line(at, "b2", of="edge_heartbeat", instance="inst-a1", held_back={}, **ends[words[1]])
+          for at in range(turn + 5 * MINUTE, SETTLE_SIZE_END + 11 * MINUTE, 5 * MINUTE)),
+    ]
+    told = [_diff(f"gwa-{n}", "edge_heartbeat", at=turn + (2 * n - 1) * 3 * MINUTE - 6 * MINUTE * (n == 0), owner=_owner_of(word))
+            for n, word in enumerate(words)]
+    found = _read_settle_size([*lines, *told], of="edge_heartbeat")
+    assert found["whole"] and not found["counts"], found
+    assert found["wrong"] == {word: words.count(word) for word in words}, found
+    # Nor does the line of one stand for the other's: a lost one is missed, whichever it is.
+    for there in told:
+        found = _read_settle_size([*lines, there], of="edge_heartbeat")
+        assert not found["whole"] and not found["counts"], found
+        assert any("totals report 2 differs" in fault and "only 1 " in fault for fault in found["first_of_them"]), found
+
+
+@pytest.mark.parametrize(("first", "second"), [("a1", "b2"), ("c3", "b2")])
+def test_two_processes_of_a_node_disagreed_at_the_two_edges_of_a_size(first: str, second: str) -> None:
+    """The first just before the size began and the second just after it ended, so
+    neither counts one more within it. Whichever's name comes first, both are of the
+    size, the lines of both are where they should be, and a lost one is missed."""
+    turn, late, word = START + 2 * HOUR, SETTLE_SIZE_END + 5 * MINUTE, "asked.stale"
+
+    def line(at: int, process: str, held: int, last: int = 0, **ends: int) -> str:
+        return _line(at, process, last, "edge_heartbeat", instance="inst-a1", held_back={"same": held} if held else {},
+                     **{name: n for name, n in ends.items() if n})
+
+    had, did = {"answered.accepted": 50, "same": 23}, {"answered.accepted": 1050, "same": 233, word: 1}
+    lines = [
+        line(START - 11 * MINUTE, first, 3, **had),
+        *(line(START + n * MINUTE, first, 3, **had, **{word: 1}) for n in (-5, -1, 1)),
+        *(line(at, first, 13, **did) for at in range(START + 5 * MINUTE, turn - 5 * MINUTE, 5 * MINUTE)),
+        line(turn - 5 * MINUTE, first, 13, 1, **did),
+        *(line(at, second, 0, **{word: int(at >= late)}) for at in range(turn, SETTLE_SIZE_END + 11 * MINUTE, 5 * MINUTE)),
+    ]
+    told = [_diff(f"gwa-{n}", "edge_heartbeat", at=at, owner=_owner_of(word))
+            for n, at in enumerate((START - 10 * MINUTE - 30_000, late - MINUTE))]
+    found = _read_settle_size([*lines, *told], of="edge_heartbeat")
+    assert found["whole"] and not found["counts"] and found["wrong"] == {word: 2}, found
+    for there in told:
+        found = _read_settle_size([*lines, there], of="edge_heartbeat")
+        assert not found["whole"] and not found["counts"] and found["wrong"] == {word: 2}, found
+        assert [fault for fault in found["first_of_them"] if "differs" in fault] == [
+            "instance inst-a1 totals report 2 differs across the day boundary "
+            "but only 1 fastpath.heartbeat_differs lines were logged in that span"], found
+
+
 @pytest.mark.parametrize("word", ["answered.usage_exceeds_cap", "answered.heartbeats_disabled", "asked.retry", "unwritten"])
 def test_a_size_of_step_14_counts_the_owners_verdicts_and_not_what_the_edge_refused_by_itself(word: str) -> None:
     """A thousand refusals would tell nothing of how it asks a lease's owner."""

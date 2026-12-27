@@ -45,18 +45,38 @@ def _env_of(by_reference: str = "TR_OTHER", **env: str) -> str:
     return json.dumps({"spec": {"containers": [{"env": listed}]}})
 
 
-def _look_at_the_routers(tmp_path: Path, env: str, *, fails: str = "", block: str = "") -> subprocess.CompletedProcess[str]:
-    """Run the look with a gcloud that prints what the real one would, and that
-    exits 1 after it when its words have `fails` in them."""
-    (tmp_path / "service.json").write_text(
-        json.dumps({"status": {"traffic": [{"revisionName": "trusted-router-00001", "percent": 100}]}}),
-        encoding="utf-8",
-    )
-    (tmp_path / "revision.json").write_text(env, encoding="utf-8")
+# Where each region's router runs, and the settle drain, with the revision that
+# serves there: a name that no other place knows.
+SERVES = {
+    "trusted-router/us-central1": "trusted-router-00011-abc",
+    "trusted-router/us-east4": "trusted-router-00012-def",
+    "trusted-router/europe-west4": "trusted-router-00013-ghi",
+    "trusted-router/southamerica-east1": "trusted-router-00014-jkl",
+    "trusted-router-settle-drain/us-central1": "trusted-router-settle-drain-00015-mno",
+}
+ROUTERS = {at.partition("/")[2]: revision for at, revision in SERVES.items() if at.startswith("trusted-router/")}
+
+
+def _look_at_the_routers(
+    tmp_path: Path, env: str, *, elsewhere: dict[str, str] | None = None, fails: str = "", block: str = "",
+) -> subprocess.CompletedProcess[str]:
+    """Run the look with a gcloud that answers the ten reads of SERVES, whole, as
+    the real one would, and no other. Each revision has the settings `env`, or
+    those that `elsewhere` has for its place. A read whose words have `fails` in
+    them exits 1 after its answer."""
+    cases = ""
+    for n, (at, revision) in enumerate(SERVES.items()):
+        service, _, region = at.partition("/")
+        for of, name, said in (
+            ("services", service, json.dumps({"status": {"traffic": [{"revisionName": revision, "percent": 100}]}})),
+            ("revisions", revision, (elsewhere or {}).get(at, env)),
+        ):
+            (tmp_path / f"{of}{n}.json").write_text(said, encoding="utf-8")
+            words = ["run", of, "describe", name, f"--region={region}", "--project=quill-cloud-proxy", "--format=json"]
+            cases += f"{shlex.quote('|'.join(words) + '|')}) cat {shlex.quote(str(tmp_path / f'{of}{n}.json'))};;\n"
     gcloud = tmp_path / "gcloud"
     gcloud.write_text(
-        "#!/bin/sh\n"
-        f'case "$*" in "run services "*) cat {tmp_path}/service.json;; "run revisions "*) cat {tmp_path}/revision.json;; esac\n'
+        f"""#!/bin/sh\ncase "$(printf '%s|' "$@")" in\n{cases}*) echo "no such read: $*" >&2; exit 64;;\nesac\n"""
         + (f'case "$*" in *"{fails}"*) exit 1;; esac\n' if fails else ""),
         encoding="utf-8",
     )
@@ -82,13 +102,19 @@ def _look_at_the_routers(tmp_path: Path, env: str, *, fails: str = "", block: st
 def test_the_look_at_the_routers_shows_what_each_publishes(tmp_path: Path, env: dict[str, str], shown: str) -> None:
     """A read-only router names nobody, so that it is one shows before a size."""
     done = _look_at_the_routers(tmp_path, _env_of(TR_FASTPATH_EDGE_SETTLES="true", **env))
-    assert done.returncode == 0, done
-    assert done.stdout.splitlines() == [
-        f"{region} trusted-router-00001 {shown}"
-        for region in ("us-central1", "us-east4", "europe-west4", "southamerica-east1")
-    ]
+    assert done.returncode == 0 and not done.stderr, done
+    assert done.stdout.splitlines() == [f"{region} {revision} {shown}" for region, revision in ROUTERS.items()]
     if not env:
         assert f"prints `{shown}`" in SECTION
+
+
+@pytest.mark.parametrize("region", ROUTERS)
+def test_the_look_shows_the_one_region_that_is_not_as_the_others(tmp_path: Path, region: str) -> None:
+    done = _look_at_the_routers(
+        tmp_path, _env_of(TR_FASTPATH_EDGE_SETTLES="true", TR_FASTPATH_EDGE_SETTLE_PERCENT="0"),
+        elsewhere={f"trusted-router/{region}": _env_of(TR_FASTPATH_EDGE_SETTLES="true", TR_FASTPATH_EDGE_SETTLE_PERCENT="10")})
+    assert done.stdout.splitlines() == [
+        f"{at} {revision} [[], ['true'], [], ['{'10' if at == region else '0'}']]" for at, revision in ROUTERS.items()]
 
 
 @pytest.mark.parametrize("name", ["TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES"])
@@ -119,10 +145,13 @@ def test_the_lists_that_the_looks_for_an_instance_left_need_are_of_whole_reads(
     """Taken before the look and after it, two lists of failed reads would agree."""
     [block] = [textwrap.dedent(one) for one in re.findall(r"```bash\n(.*?)```", RUNBOOK, re.S)
                if f'v["name"]=="{name}"' in one]
-    done = _look_at_the_routers(tmp_path, _env_of(**{name: "true"}), fails=fails, block=block)
-    assert (done.returncode == 0) is (not fails), done
-    if not fails:
-        assert {line.split(" ", 2)[2] for line in done.stdout.splitlines()} == {"['true']"}
+    read = [at for at in SERVES if at.startswith("trusted-router/") or name == "TR_FASTPATH_FULL_RECORD"]
+    for odd in read:
+        done = _look_at_the_routers(
+            tmp_path, _env_of(**{name: "true"}), elsewhere={odd: _env_of(**{name: "false"})}, fails=fails, block=block)
+        assert (done.returncode == 0) is (not fails), done
+        if not fails:
+            assert done.stdout.splitlines() == [f"{at} {SERVES[at]} ['{'false' if at == odd else 'true'}']" for at in read]
 
 
 def _settles(at: int, process: str, instance: str, *, held: int = 0, **totals: int) -> str:

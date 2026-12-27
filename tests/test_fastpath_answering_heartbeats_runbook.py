@@ -21,6 +21,7 @@ from tests.test_fastpath_answering_settles_runbook import (
     NODES,
     READER,
     ROOT,
+    ROUTERS,
     RUNBOOK,
     _env_of,
     _iso,
@@ -41,30 +42,39 @@ def _block(starts: str) -> str:
     return str(found)
 
 
-def _read_of(*names: str) -> list[str]:
-    """The words of the section's one python3 command that has these. A shell runs
-    each of its blocks with stand-ins that tell what they were given, and has no
-    other program: a line that lost its end is an error there. The block of a
-    command that fails fails with it."""
+def _reads_of(*names: str) -> list[list[str]]:
+    """The words of the section's python3 commands that have these. A shell runs
+    each of its blocks as an operator's does, under no option that the block does
+    not set, with stand-ins that tell what they were given, and has no other
+    program: a line that lost its end is an error there. A block in which any one
+    of its commands fails, fails."""
     commands = []
     for block in re.findall(r"^ *```bash\n(.*?)^ *```$", SECTION, flags=re.M | re.S):
-        ended = {}
-        for status in (0, 3):
-            stand_ins = f"""exec 3>&1 >/dev/null
-                python3() {{ printf '%s\\0' "$#" "$@" >&3; return {status}; }}
-                gcloud() {{ :; }}
+        def run(fails: str, block: str = block) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+            stand_ins = """exec 3>&1 >/dev/null
+                python3() { printf '%s\\0' "$#" "$@" >&3; [[ "$*" != "$FAILS" ]] || return 3; }
+                gcloud() { :; }
                 """
-            ended[status] = subprocess.run(  # noqa: S603
-                [BASH, "-euo", "pipefail", "-c", stand_ins + block],
-                capture_output=True, text=True, check=False, env={"PATH": "/nonexistent"})
-        assert ended[0].returncode == 0, (block, ended[0].stderr)
-        said = ended[0].stdout.split("\0")[:-1]
-        assert (ended[3].returncode != 0) is bool(said), (block, ended[3].returncode)
-        while said:
-            count = int(said.pop(0))
-            commands.append(["python3", *said[:count]])
-            del said[:count]
-    [found] = [words for words in commands if set(names) <= set(words)]
+            done = subprocess.run(  # noqa: S603
+                [BASH, "-c", stand_ins + block], capture_output=True, text=True, check=False,
+                env={"PATH": "/nonexistent", "FAILS": fails})
+            said, given = done.stdout.split("\0")[:-1], []
+            while said:
+                count = int(said.pop(0))
+                given.append(said[:count])
+                del said[:count]
+            return done, given
+
+        done, given = run("none of them")
+        assert done.returncode == 0 and not done.stderr, (block, done.stderr)
+        for words in given:
+            assert run(" ".join(words))[0].returncode != 0, (block, words)
+        commands += [["python3", *words] for words in given]
+    return [words for words in commands if set(names) <= set(words)]
+
+
+def _read_of(*names: str) -> list[str]:
+    [found] = _reads_of(*names)
     return found
 
 
@@ -76,13 +86,22 @@ def _read_of(*names: str) -> list[str]:
 ])
 def test_the_look_at_the_routers_shows_what_each_publishes(tmp_path: Path, env: dict[str, str], shown: str) -> None:
     done = _look_at_the_routers(tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true", **env), block=_block("TR_READ_ONLY"))
-    assert done.returncode == 0, done
-    assert done.stdout.splitlines() == [
-        f"{region} trusted-router-00001 {shown}"
-        for region in ("us-central1", "us-east4", "europe-west4", "southamerica-east1")
-    ]
+    assert done.returncode == 0 and not done.stderr, done
+    assert done.stdout.splitlines() == [f"{region} {revision} {shown}" for region, revision in ROUTERS.items()]
     if not env:
         assert f"each of the four regions prints `{shown}`" in TEXT
+
+
+@pytest.mark.parametrize("region", ROUTERS)
+def test_the_look_shows_the_one_region_that_is_not_as_the_others(tmp_path: Path, region: str) -> None:
+    """One that still answers while the others have stopped is no stop."""
+    done = _look_at_the_routers(
+        tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true", TR_FASTPATH_EDGE_HEARTBEAT_PERCENT="0"),
+        elsewhere={f"trusted-router/{region}": _env_of(
+            TR_FASTPATH_EDGE_HEARTBEATS="true", TR_FASTPATH_EDGE_HEARTBEAT_PERCENT="100")},
+        block=_block("TR_READ_ONLY"))
+    assert done.stdout.splitlines() == [
+        f"{at} {revision} [[], [], [], ['true'], [], ['{'100' if at == region else '0'}']]" for at, revision in ROUTERS.items()]
 
 
 def test_the_look_has_each_setting_that_withholds_the_answers() -> None:
@@ -247,8 +266,9 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
     size's window, passing when most routers saw no heartbeat and failing on
     any Python failed, differs, or unexplained forced stop."""
     assert "not read again" not in TEXT
-    words = _read_of("heartbeat", "--size", "--no-least")
-    assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
+    words, *parts = _reads_of("heartbeat", "--size", "--no-least")
+    for one in (words, *parts):
+        assert one[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
     start, end = (comparison_day.milliseconds(words[words.index(flag) + 1]) for flag in ("--start", "--end"))
     assert (start, end) == _written_window()
 
@@ -265,8 +285,8 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
                 f'totals={{"arrived":{marked},"heartbeat_marked":{marked}}}\n'
             )
         for idx, proc in enumerate(("bb22", "cc33", "dd44"), start=2):
-            until = start + 30 * MINUTE if (quiet_stop and idx == 2) else end + 16 * MINUTE
-            for at in range(start - 15 * MINUTE, until, 5 * MINUTE):
+            stops = start + 30 * MINUTE if (quiet_stop and idx == 2) else end + 16 * MINUTE
+            for at in range(start - 15 * MINUTE, stops, 5 * MINUTE):
                 totals: dict[str, int] = {}
                 if quiet_extra and idx == 2 and at >= since:
                     totals = {"arrived": sum(quiet_extra.values()), **quiet_extra}
@@ -282,11 +302,6 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
     def run(asked: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(  # noqa: S603
             [sys.executable, str(READER), *asked], cwd=tmp_path, capture_output=True, text=True, check=False)
-
-    def run_over(first: int, last: int) -> subprocess.CompletedProcess[str]:
-        asked = [*words[2:]]
-        asked[asked.index("--start") + 1], asked[asked.index("--end") + 1] = _iso(first), _iso(last)
-        return run(asked)
 
     def run_cmd() -> tuple[int, dict[str, Any]]:
         done = run(words[2:])  # as it is written
@@ -308,16 +323,22 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
     code, found = run_cmd()
     assert code == 1 and not found["counts"] and found["unexplained"] == ["bb22"], found
 
-    # Of a window longer than a day, by parts that cover it: a fault after the
-    # first day is in the second one's answer.
-    assert "each is from four hours to a day long" in TEXT
-    late = start + comparison_day.DAY_MS + 10 * MINUTE
-    parts = [(start, start + comparison_day.DAY_MS), (late - comparison_day.WINDOW_MS, late)]
+    # Of a window longer than a day, by the parts that the section has for one:
+    # they have every hour of it, so a fault in any is in one's answer.
+    times = [[comparison_day.milliseconds(one[one.index(flag) + 1]) for flag in ("--start", "--end")] for one in parts]
+    late = times[-1][1]
+    assert times[0][0] == start and late - start > comparison_day.DAY_MS
+    assert all(later[0] <= earlier[1] for earlier, later in zip(times, times[1:], strict=False))
     write_exports(end=late)
-    assert run_over(start, late).returncode == 2
-    assert [run_over(*part).returncode for part in parts] == [0, 0]
-    write_exports(end=late, quiet_extra={"differs": 1}, since=late - 5 * MINUTE)
-    assert run_over(*parts[1]).returncode == 1
+    whole = [*words[2:]]
+    whole[whole.index("--end") + 1] = _iso(late)
+    assert run(whole).returncode == 2
+    assert [run(one[2:]).returncode for one in parts] == [0] * len(parts)
+    for hour in (0, 12, 22, (late - start) // (60 * MINUTE) - 1):
+        at = start + hour * 60 * MINUTE + 30 * MINUTE
+        write_exports(end=late, quiet_extra={"differs": 1}, since=at)
+        seen = [int(first <= at < last) for first, last in times]
+        assert sum(seen) and [run(one[2:]).returncode for one in parts] == seen, hour
 
 
 def test_the_stop_names_both_files_that_have_the_size() -> None:

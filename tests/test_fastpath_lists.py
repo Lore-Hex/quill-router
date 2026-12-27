@@ -190,6 +190,25 @@ def _every_region() -> dict[str, str]:
     return deployed
 
 
+@pytest.fixture(params=["", "a name in quotes of its own", "the array on a line of its own"])
+def rollout(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """rollout.sh, and as Bash would read it no other way: what these tests hold
+    is what a router gets, not how the script spells it."""
+    text = ROLLOUT.read_text(encoding="utf-8")
+    if request.param:
+        plain, other = {
+            "a name in quotes of its own": ('"TR_FASTPATH_EDGE_HEARTBEATS=true"', '"TR_FASTPATH_EDGE_HEARTBEATS"=true'),
+            "the array on a line of its own": ("ENV_VARS=(\n", "ENV_VARS=\\\n(\n"),
+        }[request.param]
+        assert text.count(plain) == 1
+        respelled = text.replace(plain, other)
+        assert env_vars_of(respelled) == env_vars_of(text)
+        text = respelled
+        (tmp_path / "rollout.sh").write_text(text, encoding="utf-8")
+        monkeypatch.setitem(globals(), "ROLLOUT", tmp_path / "rollout.sh")
+    return text
+
+
 def _every_region_with_the_plan_on() -> dict[str, str]:
     """As once steps 9 to 14 have all, whichever of the switches is off now: a
     way back starts from there."""
@@ -199,7 +218,7 @@ def _every_region_with_the_plan_on() -> dict[str, str]:
     )} | {f"TR_FASTPATH_EDGE_{of}_PERCENT": "100" for of in ("SETTLE", "HEARTBEAT")}
 
 
-def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest.MonkeyPatch, rollout: str) -> None:
     """The switches that a mark needs are on in every region, literals, whoever is
     marked, and together with the lists they are settings that a router starts with:
     each workspace marked is one that the pilot covers and async settle does not
@@ -234,21 +253,16 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
     assert "TR_FASTPATH_EDGE_SETTLE_WORKSPACES" not in deployed
     # Nor anywhere else in the script, in any quoting or case.
-    script = code_of(ROLLOUT.read_text(encoding="utf-8"))
+    script = code_of(rollout)
     assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_WORKSPACES", script, re.I)
     # Step 13: the same of second-marked heartbeats, whose answers wait for step 14.
     assert deployed["TR_FASTPATH_EDGE_HEARTBEATS"] == "true"
     assert not re.findall(r"TR_FASTPATH_EDGE_HEARTBEAT_(?:WORKSPACES|PERCENT)", script, re.I)
-    # Each is set nowhere else in the script, in any case, for a region of its
-    # own or by a line added to the list later: what is read here is what a
-    # router gets. And no line of the script makes a setting of these kinds
-    # from anything but its own name.
-    for name in deployed:
-        assert len(re.findall(rf"(?<![A-Za-z0-9_]){name}=", script, re.I)) == 1, name
-    # And each is named by its own element of the array alone, which names it
-    # twice if it gives a list: whatever adds to its variable (`NAME+=`), exports
-    # it, or reads it into another, would change what a router gets with no
-    # `NAME=` to count.
+    # Each is named nowhere else in the script, in any case, but by its own
+    # element of the array, which names it twice if it gives a list: what is read
+    # here is what a router gets. Whatever sets it for a region of its own, adds
+    # to its variable (`NAME+=`), exports it, or reads it into another, would
+    # name it once more.
     for name in deployed:
         named = re.findall(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", script, re.I)
         assert len(named) == (2 if name in lists else 1), (name, named)
@@ -256,7 +270,7 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     for name, value in deployed.items():
         monkeypatch.setenv(name, value)
     # The edge's settles need async settle admitted, as every region has it.
-    given = env_vars_of(ROLLOUT.read_text(encoding="utf-8"))
+    given = env_vars_of(rollout)
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
         assert [value for one, value in given if one == name] == ["true"], name
         monkeypatch.setenv(name, "true")
@@ -362,12 +376,12 @@ def _edge_heartbeats_for_rollout(
 
 @pytest.mark.parametrize("percent", [10, 50, 100])
 def test_a_size_of_step_14_is_published_with_the_settings_that_a_deploy_gives(
-    monkeypatch: pytest.MonkeyPatch, percent: int,
+    monkeypatch: pytest.MonkeyPatch, rollout: str, percent: int,
 ) -> None:
     """The publisher withholds the heartbeats' answers under some settings.
     Handing rollout.sh's ENV_VARS to the real Settings loader confirms none of
     them withholds a step 14 size."""
-    assert _edge_heartbeats_for_rollout(ROLLOUT.read_text(encoding="utf-8"), monkeypatch, percent) == {
+    assert _edge_heartbeats_for_rollout(rollout, monkeypatch, percent) == {
         "fastpath_edge_heartbeats": {"answer_percent": percent},
     }
 
@@ -379,14 +393,14 @@ def test_a_size_of_step_14_is_published_with_the_settings_that_a_deploy_gives(
     '  "tr_request_body_read_timeout_seconds=10"',
 ])
 def test_a_withholding_setting_in_any_case_in_rollout_withholds_step_14(
-    monkeypatch: pytest.MonkeyPatch, line: str,
+    monkeypatch: pytest.MonkeyPatch, rollout: str, line: str,
 ) -> None:
     """A withholding setting written in lowercase or mixed case in rollout.sh is
     recognized by the real Settings loader and caught by the deploy test."""
-    base = ROLLOUT.read_text(encoding="utf-8")
-    mutated, arrays = re.subn(r"^[^#\n]*\bENV_VARS=\(", lambda head: f"{head[0]}\n{line}\n", base, flags=re.M)
-    assert arrays == 1
-    assert _edge_heartbeats_for_rollout(mutated, monkeypatch, 10) == {"fastpath_edge_heartbeats": {}}
+    base = code_of(rollout)
+    more, arrays = re.subn(r"\bENV_VARS=\(", lambda head: f"{head[0]}{line} ", base)
+    assert arrays == 1 and len(env_vars_of(more)) == len(env_vars_of(rollout)) + 1
+    assert _edge_heartbeats_for_rollout(more, monkeypatch, 10) == {"fastpath_edge_heartbeats": {}}
     # Adding it outside ENV_VARS (via ENV_VARS+=) is also refused.
     appended = base + '\nENV_VARS+=("tr_read_only=true")\n'
     with pytest.raises(AssertionError, match="TR_READ_ONLY"):

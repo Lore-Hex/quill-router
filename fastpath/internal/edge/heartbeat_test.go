@@ -713,6 +713,9 @@ func newHeartbeatHarness(t *testing.T, opts hbOpts) *hbHarness {
 	if e.heartbeats != nil {
 		words := heartbeatWords(t)
 		e.heartbeats.ended = func(number int64, authID string, seq int64, end, diffClass string) {
+			if !slices.Contains(words.Totals, end) {
+				t.Errorf("%s ended as %q, which the readers of the counts do not know", authID, end)
+			}
 			// A class is what pages, so an end has one if, and only if, it is a difference.
 			_, notTheRules := words.OwnerDiffClasses[end]
 			if differs := end == "differs" || notTheRules; differs != (diffClass != "") {
@@ -10027,7 +10030,8 @@ func (c checkedGo) text(expr ast.Expr) (string, bool) {
 var endGivers = []string{"finish", "finishWithReason", "passObservedHeartbeat"}
 
 // begins gives what a string expression is worth, or what it is known to begin
-// with: of a sum, what its first part gives, and of a variable, what each value
+// with: of a sum, however its parts are grouped, what they are worth up to the
+// first that is not known before it runs, and of a variable, what each value
 // that the file gives it does. A parameter of endGivers has its callers' values,
 // and what (*heartbeats).answer returned has those of its returns: they are read
 // there. A word that is made in another way is an error.
@@ -10036,18 +10040,33 @@ func (c checkedGo) begins(t *testing.T, file *ast.File, expr ast.Expr, value fun
 	read := map[types.Object]bool{} // so that x = x + "y" ends
 	var from func(ast.Expr, func(string, bool))
 	from = func(expr ast.Expr, value func(string, bool)) {
-		expr = ast.Unparen(expr)
-		if text, ok := c.text(expr); ok {
-			value(text, true)
+		parts := []ast.Expr{ast.Unparen(expr)}
+		for i := 0; i < len(parts); {
+			if sum, ok := parts[i].(*ast.BinaryExpr); ok {
+				parts = slices.Replace(parts, i, i+1, ast.Unparen(sum.X), ast.Unparen(sum.Y))
+			} else {
+				i++
+			}
+		}
+		begin, isSum := "", len(parts) > 1
+		for len(parts) > 0 {
+			text, ok := c.text(parts[0])
+			if !ok {
+				break
+			}
+			begin, parts = begin+text, parts[1:]
+		}
+		if begin != "" || len(parts) == 0 {
+			value(begin, len(parts) == 0)
 			return
 		}
-		if sum, ok := expr.(*ast.BinaryExpr); ok {
-			from(sum.X, func(text string, _ bool) { value(text, false) })
+		if isSum {
+			from(parts[0], func(text string, _ bool) { value(text, false) })
 			return
 		}
-		id, ok := expr.(*ast.Ident)
+		id, ok := parts[0].(*ast.Ident)
 		if !ok {
-			t.Errorf("an end's word is made in a way that is not read here: %T", expr)
+			t.Errorf("an end's word is made in a way that is not read here: %T", parts[0])
 			return
 		}
 		of := c.info.ObjectOf(id)
@@ -10180,8 +10199,8 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 	pySeq1 := pythonAcceptBody(1, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
 	pySeq2 := pythonAcceptBody(2, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
 
-	// 1. Run every status in frontdoor.HeartbeatStatuses (and empty fallback)
-	// through the real answering handler to collect asked, not_the_rules,
+	// 1. Run every status that a front door has, and two that none has, through
+	// the real answering handler to collect asked, not_the_rules,
 	// owner_diff_classes, and served directly from execution.
 	t.Run("runtime_asked_served_and_owner_diffs", func(t *testing.T) {
 		gotAsked := map[string]bool{}
@@ -10247,8 +10266,18 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				t.Fatalf("end %q, diff %q; want %q, %q", ev.end, ev.diffClass, end, diffClass)
 			}
 		}
-		// Nor has the list one that a front door might come to give.
-		for _, st := range append(slices.Clone(frontdoor.HeartbeatStatuses), "", frontdoor.Busy, "new") {
+		// The list is of a heartbeat's answers. Each other of a front door's, now or
+		// to come, has the one word that the readers have for it.
+		statuses := []frontdoor.Status{"", "new"}
+		for _, st := range checkGo(t, filepath.Join("..", "frontdoor"), goModule{t: t, read: map[string]*types.Package{}}).strings(t, "", "Status") {
+			statuses = append(statuses, frontdoor.Status(st))
+		}
+		for _, st := range frontdoor.HeartbeatStatuses {
+			if !slices.Contains(statuses, st) {
+				t.Fatalf("%q is no status of a front door's", st)
+			}
+		}
+		for _, st := range statuses {
 			asked, notTheRules := "asked."+string(st), "owner_"+string(st)
 			if !slices.Contains(frontdoor.HeartbeatStatuses, st) {
 				asked = "asked.unknown"
@@ -10572,16 +10601,21 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 						w.WriteHeader(tc.pyStatus)
 						_, _ = w.Write([]byte(tc.pyBody))
 					})
+					// Its minute, a quiet one, and the last, in which it comes twice more.
+					const inAll = 3
 					h.sendSigned(body)
 					h.waitEnd()
-					// Its minute, a quiet one, and the last.
 					h.edge.heartbeats.flush(false)
 					h.edge.heartbeats.flush(false)
+					for range inAll - 1 {
+						h.sendSigned(body)
+						h.waitEnd()
+					}
 					h.edge.WaitHeartbeats(context.Background())
 
-					if adm.count() != tc.wantOwner || h.upstreamCount() != tc.wantUpstream {
-						t.Fatalf("owner=%d upstream=%d, want %d and %d",
-							adm.count(), h.upstreamCount(), tc.wantOwner, tc.wantUpstream)
+					if adm.count() != inAll*tc.wantOwner || h.upstreamCount() != inAll*tc.wantUpstream {
+						t.Fatalf("owner=%d upstream=%d, want %d and %d of each of %d",
+							adm.count(), h.upstreamCount(), tc.wantOwner, tc.wantUpstream, inAll)
 					}
 					h.logs.mu.Lock()
 					allLogs := append([]string(nil), h.logs.lines...)
@@ -10596,9 +10630,12 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 							gotHeld = append(gotHeld, held)
 						}
 					}
-					want := tc.wantHeldBack
-					if !slices.EqualFunc(gotHeld, []map[string]int64{want, want, want}, maps.Equal) {
-						t.Fatalf("held_back = %v, want %v in each of three minutes", gotHeld, want)
+					want, last := tc.wantHeldBack, map[string]int64{}
+					for word, n := range want {
+						last[word] = inAll * n
+					}
+					if !slices.EqualFunc(gotHeld, []map[string]int64{want, want, last}, maps.Equal) {
+						t.Fatalf("held_back = %v, want %v in each of two minutes and then %v", gotHeld, want, last)
 					}
 				})
 			})
