@@ -41,7 +41,7 @@ def _pilot(**overrides: Any) -> Settings:
         "settle_outbox_enabled": True,
     }
     options.update(overrides)
-    return Settings(**options)
+    return Settings(_env_file=None, **options)
 
 
 def _seed() -> tuple[Any, Any, Any]:
