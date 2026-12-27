@@ -5,7 +5,8 @@ import re
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from scripts.pricing.base import ModelPrice, ProviderPricingResult
+from scripts.pricing.base import MAX_PRICE_MICRO_PER_M, ModelPrice, ProviderPricingResult
+from scripts.pricing.openai_catalog import _supports_text_output
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from trusted_router import refreshed_data
 
@@ -40,6 +41,8 @@ def _price(rates: object) -> ModelPrice:
     prompt, cached, completion = micro
     if not (0 < prompt and 0 < completion and cached <= prompt):
         raise ValueError("a rate of nothing, or a cache that costs more than none")
+    if max(prompt, completion) > MAX_PRICE_MICRO_PER_M:
+        raise ValueError("a rate above any that we sell")
     return ModelPrice(prompt, completion, prompt_cached_micro_per_m=cached)
 
 
@@ -61,27 +64,25 @@ class SailCatalog(DirectOpenAIProvider):
         self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
     ) -> ProviderPricingResult:
         """One row a model goes on, with a price of the default tier, so that a
-        route has the price, the upstream ID, the limits and the canary of one
-        offer: the published one, else the list's first. A row that cannot be
-        read holds the whole list at what was published."""
+        route has the price, the name, the limits and the canary of one offer
+        of text: the published one, else the list's first. A row that cannot be
+        read, or whose model cannot, holds the whole list at what was published."""
         manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         published = {row["id"]: row.get("upstream_id") for row in manifest["models"]}
         offers: dict[str, tuple[ModelPrice, dict[str, Any]]] = {}
         for row in rows:
             native_id, tiers = row.get("id"), row.get("pricing_usd_per_million_tokens")
-            if tiers is None:
-                continue
-            if not isinstance(native_id, str) or not native_id.strip():
-                raise RuntimeError(f"sail-research: prices for no model ({native_id!r})")
-            model_id = self.model_id(native_id)
-            if model_id is None:
+            if tiers is None or not _supports_text_output(row):
                 continue
             try:
                 price = _default_price(tiers)
             except ValueError as exc:
-                raise RuntimeError(f"sail-research: malformed prices for {native_id} ({exc})") from exc
+                raise RuntimeError(f"sail-research: malformed prices for {native_id!r} ({exc})") from exc
             if price is None:
                 continue
+            model_id = self.model_id(native_id) if isinstance(native_id, str) else None
+            if model_id is None:
+                raise RuntimeError(f"sail-research: prices for no model that we can name ({native_id!r})")
             if model_id in offers and offers[model_id][0] != price:
                 raise RuntimeError(f"sail-research: conflicting prices for {model_id}")
             if model_id not in offers or native_id == published.get(model_id):
@@ -105,6 +106,7 @@ CATALOG = SailCatalog(
         expected_models=("z-ai/glm-5.2", "deepseek/deepseek-v4-flash-0731"),
         pricing_source_url=URL,
         canary_max_tokens=64,
+        canary_renamed=True,
     ),
     manifest_path=MANIFEST_PATH,
 )

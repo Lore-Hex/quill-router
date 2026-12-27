@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -430,19 +431,33 @@ def sail(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Sail:
     return _Sail(monkeypatch, tmp_path / "sail-research.json")
 
 
-def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail) -> None:
-    result = sail.fetch([
+@pytest.mark.parametrize("order", range(6))
+def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int) -> None:
+    """By their names, in whatever order the tiers and their rates stand."""
+    def ordered(row: dict[str, object]) -> dict[str, object]:
+        tiers = row["pricing_usd_per_million_tokens"]
+        assert isinstance(tiers, dict)
+        if len(tiers) == 3:
+            tiers = {tier: tiers[tier] for tier in list(itertools.permutations(tiers))[order]}
+        axes = list(itertools.permutations(_SAIL_RATES))[order]
+        return {**row, "pricing_usd_per_million_tokens": {
+            tier: {axis: rates[axis] for axis in axes} for tier, rates in tiers.items()}}
+
+    result = sail.fetch([ordered(row) for row in (
         _sail_row("deepseek-ai/DeepSeek-V4-Flash-0731", _sail_rates(0.09, 0.02, 0.18), context_window=163_840,
                   max_output_tokens=4_096, input_modalities=["text", "image"], output_modalities=["text", "audio"]),
-        # As text, to the half of a millionth of a dollar, and with a cache that costs nothing.
-        _sail_row("zai-org/GLM-5.3", _sail_rates("0.98", 0, "3.0800005")),
+        # As text, to the half of a millionth of a dollar.
+        _sail_row("zai-org/GLM-5.3", _sail_rates("0.98", "0.18", "3.0800005")),
+        # A cache that costs nothing, and the most that a rate may be.
+        _sail_row("zai-org/GLM-97.2", _sail_rates(1000, 0, "1000.0000004")),
         # One that we have never sold, which has the default tier alone.
         {"id": "zai-org/GLM-97.3", "pricing_usd_per_million_tokens": {"asap": _sail_rates(1, 1e-05, 2.5)}},
-    ], ("z-ai/glm-5.3", "zai-org/GLM-5.3"))
+    )], ("z-ai/glm-5.3", "zai-org/GLM-5.3"))
     assert sail.asked == ["https://api.sailresearch.com/v1/models"] == [result.fetched_url]
     assert result.prices == {
         "deepseek/deepseek-v4-flash-0731": ModelPrice(90_000, 180_000, prompt_cached_micro_per_m=20_000),
-        "z-ai/glm-5.3": ModelPrice(980_000, 3_080_001, prompt_cached_micro_per_m=0),
+        "z-ai/glm-5.3": ModelPrice(980_000, 3_080_001, prompt_cached_micro_per_m=180_000),
+        "z-ai/glm-97.2": ModelPrice(1_000_000_000, 1_000_000_000, prompt_cached_micro_per_m=0),
         "z-ai/glm-97.3": ModelPrice(1_000_000, 2_500_000, prompt_cached_micro_per_m=10),
     }
     row = sail.catalog.discovered_rows["deepseek/deepseek-v4-flash-0731"]
@@ -450,8 +465,9 @@ def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail) -> None:
         "deepseek-ai/DeepSeek-V4-Flash-0731", 163_840, 4_096, ["text", "image"], ["text", "audio"])
     # What was not on sale is asked for once, by the name that a customer's request will have.
     assert sorted(sail.probed) == [("https://api.sailresearch.com/v1", name) for name in (
-        "deepseek-ai/DeepSeek-V4-Flash-0731", "zai-org/GLM-97.3")]
-    assert [row.get("routable") for row in sail.catalog.discovered_rows.values()] == [True, None, True]
+        "deepseek-ai/DeepSeek-V4-Flash-0731", "zai-org/GLM-97.2", "zai-org/GLM-97.3")]
+    assert {model_id: row.get("routable") for model_id, row in sail.catalog.discovered_rows.items()} == {
+        "deepseek/deepseek-v4-flash-0731": True, "z-ai/glm-5.3": None, "z-ai/glm-97.2": True, "z-ai/glm-97.3": True}
 
 
 @pytest.mark.parametrize("without", [
@@ -480,29 +496,54 @@ def test_sail_offer_without_the_default_tier_is_not_sold(sail: _Sail, without: d
     {"asap": _sail_rates(0, 0, 0.18)}, {"asap": _sail_rates(0, 0, 0)},
     # A cache that costs more than none.
     {"asap": _sail_rates(0.09, 0.090001, 0.18)}, {"asap": _sail_rates(0.09, 20_000, 0.18)},
+    # A rate above any that is sold.
+    {"asap": _sail_rates("1000.000001", 0.02, 0.18)}, {"asap": _sail_rates(0.09, 0.02, 1000.000001)},
     # No tiers, or none that we know the meaning of.
     _SAIL_RATES, {"default": _SAIL_RATES}, {"default": _SAIL_RATES, "flex": _SAIL_FLEX}, {"balanced": _SAIL_RATES, "flex": _SAIL_FLEX},
     {"asap": None, "balanced": _SAIL_RATES}, {"asap": 0.09}, {"asap": []}, {"asap": ""},
-    # Nor is the slowest one's alone a price, if it cannot be read.
-    {"flex": 0.09}, {"flex": {}}, {"flex": {"input": "bad"}}, {"flex": _sail_rates(0.09, 0.02, 0)}, {"flex": _SAIL_FLEX, "more": {}},
+    # Nor is the slowest one's a price, alone or not, if it cannot be read.
+    *({**asap, "flex": flex} for asap in ({}, {"asap": _SAIL_RATES}) for flex in (
+        0.09, {}, {"input": "bad"}, _sail_rates(0.09, 0.02, 0), _sail_rates(1001, 0.02, 0.18), _sail_rates(0.09, 0.02, 1001))),
+    {"flex": _SAIL_FLEX, "more": {}},
     [_SAIL_RATES], [], 0.09, 0, "", False,
 ])
 @pytest.mark.parametrize("others", [{}, {"flex": _SAIL_FLEX, "balanced": _SAIL_BALANCED}])
 def test_sail_malformed_prices_hold_the_whole_list(sail: _Sail, prices: object, others: dict[str, object]) -> None:
-    """Whatever stands beside them, in the row and in the list."""
+    """Whatever stands beside them, in the row and in the list, before them or
+    after: also an offer of the same model that can be read."""
     if isinstance(prices, dict) and "asap" in prices:
         prices = {**others, **prices}
-    bad = {"id": "deepseek-ai/DeepSeek-V4-Flash-0731", "pricing_usd_per_million_tokens": prices}
-    with pytest.raises(RuntimeError, match="malformed prices for deepseek-ai/DeepSeek-V4-Flash-0731"):
-        sail.fetch([_sail_row("zai-org/GLM-5.3", _SAIL_RATES), bad])
+    bad = {"id": "zai-org/GLM-5.2-FP8", "pricing_usd_per_million_tokens": prices}
+    for other in ("zai-org/GLM-5.3", "zai-org/GLM-5.2"):
+        good = _sail_row(other, _SAIL_RATES)
+        for rows in ([good, bad], [bad, good]):
+            for published in ((), (("z-ai/glm-5.2", other),)):
+                with pytest.raises(RuntimeError, match="malformed prices for 'zai-org/GLM-5.2-FP8'"):
+                    sail.fetch(rows, *published)
 
 
-@pytest.mark.parametrize("native_id", [None, "", " ", 7, ["zai-org/GLM-5.3"]])
+@pytest.mark.parametrize("native_id", [None, "", " ", 7, ["zai-org/GLM-5.3"], "zai-org/", "/GLM-5.3"])
 def test_sail_price_of_a_model_without_a_name_holds_the_whole_list(sail: _Sail, native_id: object) -> None:
-    with pytest.raises(RuntimeError, match="prices for no model"):
-        sail.fetch([_sail_row("zai-org/GLM-5.3", _SAIL_RATES), _sail_row(native_id, _SAIL_RATES)])
-    # One that has no price either is no offer.
-    assert list(sail.fetch([_sail_row("zai-org/GLM-5.3", _SAIL_RATES), {"id": native_id}]).prices) == ["z-ai/glm-5.3"]
+    good = _sail_row("zai-org/GLM-5.3", _SAIL_RATES)
+    for rows in ([good, _sail_row(native_id, _SAIL_RATES)], [_sail_row(native_id, _SAIL_RATES), good]):
+        with pytest.raises(RuntimeError, match="prices for no model that we can name"):
+            sail.fetch(rows)
+    # One that has no price of the default tier either is no offer.
+    for tiers in (None, {}, {"asap": None, "flex": None}, {"flex": _SAIL_FLEX}):
+        rows = [good, {"id": native_id, "pricing_usd_per_million_tokens": tiers}]
+        assert list(sail.fetch(rows).prices) == ["z-ai/glm-5.3"]
+
+
+@pytest.mark.parametrize("last", [True, False])
+@pytest.mark.parametrize("rates", [_SAIL_RATES, _sail_rates(3, 2, 1), {"input": 4}])
+def test_sail_offer_of_no_text_is_not_sold(sail: _Sail, rates: object, last: bool) -> None:
+    """Nor does it stand in the way of one that is, though it was published and
+    whatever it costs."""
+    text = _sail_row("zai-org/GLM-5.2", _SAIL_RATES, output_modalities=["audio", "text"])
+    audio = _sail_row("zai-org/GLM-5.2-FP8", rates, output_modalities=["audio"])
+    result = sail.fetch([text, audio] if last else [audio, text], ("z-ai/glm-5.2", "zai-org/GLM-5.2-FP8"))
+    assert result.prices == {"z-ai/glm-5.2": ModelPrice(90_000, 180_000, prompt_cached_micro_per_m=20_000)}
+    assert [(row["upstream_id"], row["routable"]) for row in sail.catalog.discovered_rows.values()] == [("zai-org/GLM-5.2", True)]
 
 
 @pytest.mark.parametrize(("published", "sold"), [
@@ -520,12 +561,14 @@ def test_sail_two_offers_of_one_model_are_one_route(sail: _Sail, published: list
     [row] = sail.catalog.discovered_rows.values()
     assert (row["upstream_id"], row["context_length"]) == (sold, len(sold))
     assert sail.catalog.upstream_id_map["z-ai/glm-5.2"] == sold
-    # The canary asks the one that will be sold, and its answer is that one's.
-    assert [name for _url, name in sail.probed] == ([] if published else [sold])
+    # The canary asks the one that will be sold, unless it is on sale by that name.
+    on_sale = published == [("z-ai/glm-5.2", sold)]
+    assert [name for _url, name in sail.probed] == ([] if on_sale else [sold])
+    assert row.get("routable") is (None if on_sale else True)
     sail.refuses = sold
     sail.fetch(rows("0.80", 0.16, 3.0), *published)
     [row] = sail.catalog.discovered_rows.values()
-    assert row.get("routable") is (None if published else False)
+    assert row.get("routable") is (None if on_sale else False)
     for other in ((0.81, 0.16, 3), (0.8, 0.17, 3), (0.8, 0.16, 3.1)):
         with pytest.raises(RuntimeError, match="conflicting prices for z-ai/glm-5.2"):
             sail.fetch(rows(*other), *published)
