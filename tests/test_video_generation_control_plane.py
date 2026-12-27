@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -612,3 +613,46 @@ def test_video_job_can_persist_an_authorized_fallback_route_and_exact_charge(
         },
     )
     assert unauthorized.status_code == 400
+
+
+@pytest.mark.usefixtures("archived_video_routes")
+@pytest.mark.parametrize("archive", ["HELD_PREPAID_SETTLEMENT_ENDPOINTS", "CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS"])
+def test_a_submitted_job_is_kept_when_its_route_left_the_catalog(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, archive: str,
+) -> None:
+    from trusted_router import catalog_registry
+
+    auth = _authorize_video(
+        client, inference_key, quote=900_000, idempotency_key="video-withdrawn", provider="venice",
+    )
+    endpoint_id = str(auth["endpoint_id"])
+    route = {
+        "provider": "venice", "endpoint_id": endpoint_id,
+        "provider_model": "minimax-h3-text-to-video", "quoted_microdollars": 850_500,
+    }
+
+    def prepare(job_id: str) -> int:
+        return client.post("/v1/internal/gateway/video/jobs/prepare", json={
+            "job_id": job_id, "authorization_id": auth["authorization_id"], "model": "minimax/hailuo-3",
+            "duration_seconds": 5, "resolution": "2K", **route,
+        }).status_code
+
+    def queue() -> Any:
+        return client.post(
+            "/v1/internal/gateway/video/jobs/job-withdrawn/queued",
+            json={"provider_job_id": "upstream-job", "poll_after_seconds": 5, **route},
+        )
+
+    assert prepare("job-withdrawn") == 200
+    # A release withdraws the route while the provider accepts the job.
+    left = catalog_registry.MODEL_ENDPOINTS[endpoint_id]
+    monkeypatch.delitem(catalog_registry.MODEL_ENDPOINTS, endpoint_id)
+    for name in ("HELD_PREPAID_SETTLEMENT_ENDPOINTS", "CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS"):
+        monkeypatch.delitem(getattr(catalog_registry, name), endpoint_id, raising=False)
+    assert queue().status_code == 400
+    monkeypatch.setitem(getattr(catalog_registry, archive), endpoint_id, left)
+    queued = queue()
+    assert queued.status_code == 200, queued.text
+    assert queued.json()["data"]["provider_job_id"] == "upstream-job"
+    # Only a job that exists may use it: a new one needs a route on sale.
+    assert prepare("job-too-late") == 400

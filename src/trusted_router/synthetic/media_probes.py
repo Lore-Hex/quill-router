@@ -126,8 +126,10 @@ async def speech_route_probe(
 def valid_speech(audio: bytes, audio_format: str) -> bool:
     if audio_format == "mp3":
         if audio[:3] == b"ID3" and len(audio) > 10:
-            # A tag comes first; its length has seven bits in each byte.
-            audio = audio[10 + sum((byte & 127) << 7 * (3 - n) for n, byte in enumerate(audio[6:10])) :]
+            # A tag comes first; its length has seven bits in each byte, and
+            # leaves out the header and the footer that a flag announces.
+            length = sum((byte & 127) << 7 * (3 - n) for n, byte in enumerate(audio[6:10]))
+            audio = audio[10 + length + (10 if audio[5] & 0x10 else 0) :]
         # An MPEG frame starts with eleven set bits.
         return audio[:1] == b"\xff" and audio[1:2] >= b"\xe0" and len(audio) >= _MIN_MP3_BYTES
     if audio_format == "wav":

@@ -255,6 +255,11 @@ def test_the_speech_sentence_suits_every_model() -> None:
         ("elevenlabs/eleven-v4", "pcm", b"\x01" * 20_000),
         ("minimax/speech-2.8-hd", "mp3", b"\xff\xfb" + b"\x01" * 5_000),
         ("minimax/speech-2.8-hd", "mp3", _ID3 + b"\xff\xfb" + b"\x01" * 5_000),
+        # The same tag, whose flag announces a footer of ten bytes.
+        (
+            "minimax/speech-2.8-hd", "mp3",
+            _ID3[:5] + b"\x10" + _ID3[6:] + b"3DI" + bytes(7) + b"\xff\xfb" + b"\x01" * 5_000,
+        ),
     ],
 )
 async def test_speech_route_probe_uses_the_model_own_voice_and_format(
