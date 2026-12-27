@@ -62,18 +62,6 @@ const (
 	EndpointMismatch Status = "endpoint_mismatch"
 )
 
-// HeartbeatStatuses are a heartbeat's answers that the edge counts by their
-// names. It counts any other as unknown.
-var HeartbeatStatuses = []Status{
-	Accepted,
-	DeadlinePassed,
-	Decided,
-	Invalid,
-	Rejected,
-	Retry,
-	Stale,
-}
-
 // OwnerAuthorize is an authorize as a front door forwards it to its shard's
 // owner.
 type OwnerAuthorize struct {

@@ -3320,6 +3320,8 @@ def test_a_size_reads_every_end_that_the_edge_writes_of_a_heartbeat_and_no_other
     root = Path(__file__).resolve().parents[1]
     shared = json.loads((root / "fastpath" / "testdata" / "edge_heartbeat_words_v1.json").read_text(encoding="utf-8"))
     assert comparison_day.EDGE_HEARTBEAT_WORDS == set(shared["totals"])
+    # An end that the edge has no word for: refused, as any other that is not in the list.
+    assert shared["unlisted"] and shared["unlisted"] not in comparison_day.EDGE_HEARTBEAT_WORDS
     assert comparison_day.EDGE_HEARTBEAT_ASKED == set(shared["asked"])
     assert comparison_day.EDGE_HEARTBEAT_HELD_BACK_WORDS == set(shared["held_back"])
     assert comparison_day.EDGE_HEARTBEAT_NOT_THE_RULES == set(shared["not_the_rules"])
@@ -3872,7 +3874,7 @@ def test_an_explained_stop_excuses_nothing_after_the_next_process_started(next_b
     ("edge_heartbeat", "passed.other"), ("edge_heartbeat", "answered.other"), ("edge_heartbeat", "asked.other"),
 ])
 def test_a_word_for_what_a_node_did_not_tell_apart_fails_a_size(of: str, word: str) -> None:
-    """A node counts 64 words, and may have put a wrong end under this one."""
+    """A node that counts 64 words may have put a wrong end under this one."""
     lines = [*_settle_size(of=of), _line(START + HOUR, "b2", last=1, of=of, held_back={}, **{word: 1})]
     found = _read_settle_size(lines, of=of)
     assert not found["counts"]
