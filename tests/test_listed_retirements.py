@@ -107,17 +107,38 @@ def test_the_refresh_writes_the_dates_and_an_unreadable_page_leaves_them(
     assert listed["veo-3.1-generate-001"].on is None
     assert read_at is not None and read_at.tzinfo is not None
 
+    # The table of video models no longer reads, and one of them is on sale here.
+    assert {"veo-3.1-generate-001", "gemini-2.5-flash"} <= google_vertex._native_ids_on_sale()
+    assert "gemini-3.6-flash" not in google_vertex._native_ids_on_sale()  # Retired.
+    before, veo = PAGE.split("veo-3.1-generate-001", 1)
+    table = before.rindex("<table")
+    pages[vertex_retirements.URL] = (
+        before[:table] + before[table:].replace("Model ID", "Model").replace("Retirement date", "Ends")
+        + "veo-3.1-generate-001" + veo
+    )
+    assert "veo-3.1-generate-001" not in vertex_retirements.parse(pages[vertex_retirements.URL])
+    assert json.loads(refresh())["retirement_page"]["models"]["veo-3.1-generate-001"]["on"] is None
+
     pages[vertex_retirements.URL] = "<html>moved</html>"
     after = json.loads(refresh())["retirement_page"]
     assert after["models"]["gemini-2.5-flash"]["on"] == "2026-10-20"
     assert datetime.fromisoformat(after["read_at"]) == read_at
 
+    damaged = json.loads(manifest.read_text()) | {"retirement_page": {"models": None}}
+    manifest.write_text(json.dumps(damaged))
+    pages[vertex_retirements.URL] = PAGE
+    assert "gemini-2.5-flash" in json.loads(refresh())["retirement_page"]["models"]
+
 
 _READ = "2026-12-27T07:00:00+00:00"
+_MODELS = {"x": {"on": None, "replacements": []}}
 
 
 @pytest.mark.parametrize("damage", ["{", "[]", *(json.dumps({"retirement_page": page}) for page in (
-    [], {}, {"read_at": "2026-12-27T07:00:00", "models": {}}, {"read_at": _READ, "models": [None]},
+    [], {}, {"read_at": "2026-12-27T07:00:00", "models": _MODELS}, {"read_at": _READ, "models": [None]},
+    {"read_at": _READ, "models": {}}, {"read_at": "0001-01-01T00:00:00+01:00", "models": _MODELS},
+    {"read_at": _READ, "models": {"x": {"on": None, "replacements": "gemini-3.8-flash"}}},
+    {"read_at": _READ, "models": {"x": {"on": None, "replacements": [123]}}},
     {"read_at": _READ, "models": {"x": None}}, {"read_at": _READ, "models": {"x": {"on": "soon", "replacements": []}}},
 ))])
 def test_a_damaged_file_reads_as_never_read_and_breaks_no_page(

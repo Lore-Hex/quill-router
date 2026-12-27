@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -38,6 +38,12 @@ def _read(path: Path) -> tuple[dict[str, ListedRetirement], datetime | None]:
         read_at = datetime.fromisoformat(page["read_at"])
         if read_at.tzinfo is None:
             raise ValueError("no time zone")
+        read_at = read_at.astimezone(UTC)
+        if not page["models"] or not all(
+            isinstance(row["replacements"], list) and all(isinstance(name, str) for name in row["replacements"])
+            for row in page["models"].values()
+        ):
+            raise ValueError("no models, or replacements that are no list of names")
         return {
             native: ListedRetirement(
                 date.fromisoformat(row["on"]) if row["on"] is not None else None, tuple(row["replacements"]),

@@ -2396,7 +2396,6 @@ def test_venice_privacy_is_model_specific_and_never_claims_tee(
     # route only through their makers.
     assert not {
         "google/veo-3.1", "google/veo-3.1-fast", "google/gemini-omni-flash",
-        "openai/sora-2", "openai/sora-2-pro",
         "bytedance/seedance-2.5", "bytedance/seedance-2.0", "bytedance/seedance-2.0-fast",
         "minimax/hailuo-3", "runway/gen-4.5",
     } & {endpoint.model_id for endpoint in endpoints}

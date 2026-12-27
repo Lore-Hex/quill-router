@@ -73,8 +73,8 @@ def reading(page: str, before: Any, on_sale: Collection[str]) -> dict[str, Any]:
     """What the manifest keeps of the page. A model on sale that was on the page
     BEFORE and is gone sits in a table that no longer reads: an error."""
     listed = parse(page)
-    known = before.get("models", {}) if isinstance(before, dict) else {}
-    lost = sorted(native for native in known if native in on_sale and native not in listed)
+    known = before.get("models") if isinstance(before, dict) else None
+    lost = sorted(native for native in (known if isinstance(known, dict) else ()) if native in on_sale and native not in listed)
     if lost:
         raise ValueError(f"google-vertex: no longer on the retirement page: {lost}")
     return {

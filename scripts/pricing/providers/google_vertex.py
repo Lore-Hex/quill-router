@@ -23,7 +23,8 @@ from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
 from scripts.pricing.vertex_prices import cache_write_held, parse
-from trusted_router import refreshed_data
+from trusted_router import catalog, refreshed_data
+from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.provider_manifest_policy import RETIREMENT_PAGE
 
 log = logging.getLogger("pricing")
@@ -209,14 +210,23 @@ def _refuse_price_regressions(
         )
 
 
-def _read_retirement_page(native_ids: set[str]) -> dict[str, Any] | None:
+def _native_ids_on_sale() -> set[str]:
+    """What the website sells at Vertex, video models too, less what has retired."""
+    return {
+        endpoint.upstream_id for endpoint in catalog.MODEL_ENDPOINTS.values()
+        if endpoint.provider == SLUG and endpoint.upstream_id
+        and not provider_model_retired(SLUG, endpoint.model_id, endpoint.upstream_id)
+    }
+
+
+def _read_retirement_page() -> dict[str, Any] | None:
     """Prices do not wait for that page: if it cannot be read, the last good
     reading stays, and an alert follows once it is days old
     (report_listed_retirements)."""
     try:
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")) if MANIFEST_PATH.exists() else {}
         return vertex_retirements.reading(
-            fetch_html(vertex_retirements.URL), manifest.get(RETIREMENT_PAGE), native_ids,
+            fetch_html(vertex_retirements.URL), manifest.get(RETIREMENT_PAGE), _native_ids_on_sale(),
         )
     except Exception as exc:
         log.warning("pricing.retirement_page_unread slug=%s err=%s message=%r", SLUG, type(exc).__name__, str(exc)[:300])
@@ -307,9 +317,7 @@ def fetch() -> ProviderPricingResult:
     errors = validate(priced, [])
     if errors or not priced:
         raise RuntimeError(f"google-vertex: invalid or empty current prices: {errors}")
-    _RETIREMENT_PAGE = _read_retirement_page(
-        {row["upstream_id"] for row in rows.values() if row.get("routable") is not False}
-    )
+    _RETIREMENT_PAGE = _read_retirement_page()
     _DISCOVERED_MANIFEST_ROWS = rows
     return ProviderPricingResult(
         slug=SLUG,
