@@ -918,7 +918,10 @@ def build_fixture(case: older.OlderCase, case_index: int) -> BuiltFixture:
             doc["fetch_upstream_cost_microdollars"] = FETCH_UPSTREAM_COST_MICRODOLLARS
             stage_d_reason = stage_d.FETCH_SNAPSHOT_REASON
         else:
-            stage_d_reason = "ok"
+            stage_d_reason = {
+                "speech": stage_d.SPEECH_SNAPSHOT_REASON,
+                "transcription": stage_d.TRANSCRIPTION_SNAPSHOT_REASON,
+            }.get(req.route_kind, "ok")
         pricing_snapshot_str = stage_d.canonical_pricing_snapshot(doc)
 
     if req.partner_mode == "top_level":

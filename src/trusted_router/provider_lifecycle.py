@@ -354,6 +354,7 @@ ALIBABA_FLASH_1214_PRICES = {
 # Tencent Singapore prices its own routes independently of DeepSeek direct.
 # The refresh adapter verifies these against the official regional table.
 TENCENT_OFF_PEAK_PRICES = {
+    DEEPSEEK_FLASH_1214: ProviderPrice(150_000, 600_000, 3_000),
     "deepseek/deepseek-v4.1-flash": ProviderPrice(150_000, 600_000, 3_000),
     "deepseek/deepseek-v4-flash-0731": ProviderPrice(220_000, 660_000, 7_000),
     "deepseek/deepseek-v4-pro-0813": ProviderPrice(660_000, 1_980_000, 22_000),

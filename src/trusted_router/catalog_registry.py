@@ -180,6 +180,7 @@ from trusted_router.catalog_ingest import (  # noqa: F401 - used by import-time 
     _filter_unserved_provider_endpoints,
     _ingested_models_and_endpoints,
     _is_provider_deprecated_model,
+    _merged_output_modalities,
     _rerank_models,
     _supplemental_provider_models_and_endpoints,
 )
@@ -1071,9 +1072,7 @@ for _model_id, _model in _SUPPLEMENTAL_MODELS.items():
         input_modalities=tuple(
             dict.fromkeys((*_existing_model.input_modalities, *_model.input_modalities))
         ),
-        output_modalities=tuple(
-            dict.fromkeys((*_existing_model.output_modalities, *_model.output_modalities))
-        ),
+        output_modalities=_merged_output_modalities(_existing_model, _model),
     )
 
 # Archimedes is a one-model private proxy. Clone the canonical model after
