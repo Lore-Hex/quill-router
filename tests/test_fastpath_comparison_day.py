@@ -4048,6 +4048,15 @@ def test_a_forbidden_comparison_on_first_line_or_boundary_stops_answered_size() 
     for more, wrong in ((earlier_bad, 1), ([*earlier_bad, *restarted_bad], 2)):
         assert _read_step_17([*more, *base], "answered")["wrong"] == {"compared_beside_the_hundredth": wrong}
 
+    # One that counts a settle of its hundredth only after the comparison was in an
+    # earlier line has none to spare for another process.
+    late = [
+        _line(at, "a0", of="settle", instance="inst-a0", held_back={"same": 1} if at > START else {}, not_streaming={"same": 1}, same=1)
+        for at in range(START - 5 * MINUTE, SETTLE_SIZE_END + 11 * MINUTE, 5 * MINUTE)
+    ]
+    for more, wrong in ((late, {}), ([*late, *restarted_bad], {"compared_beside_the_hundredth": 1})):
+        assert _read_step_17([*more, *base], "answered")["wrong"] == wrong
+
     # Same restarted process, with its first comparison explained by held_back.
     restarted_ok = [
         _line(at, "b2", of="settle", instance="inst-b2", held_back={"same": 1}, not_streaming={"same": 1}, same=1)

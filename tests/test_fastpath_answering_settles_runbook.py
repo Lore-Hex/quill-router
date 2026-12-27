@@ -51,7 +51,7 @@ def _value(words: list[str], flag: str) -> str:
 
 
 def _reads_of(section: str, *names: str) -> list[list[str]]:
-    """A section's python3 commands that have these words. A shell runs each of
+    """A section's python3 and git commands that have these words. A shell runs each of
     its blocks as an operator's does, under no option that the block does not
     set, with stand-ins that tell what they were given, and has no other program:
     a line that lost its end is an error there. A block in which any one of its
@@ -60,7 +60,9 @@ def _reads_of(section: str, *names: str) -> list[list[str]]:
     for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, flags=re.M | re.S):
         def run(fails: str, block: str = block) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
             stand_ins = """exec 3>&1 >/dev/null
-                python3() { printf '%s\\0' "$#" "$@" >&3; [[ "$*" != "$FAILS" ]] || return 3; }
+                tell() { printf '%s\\0' "$#" "$@" >&3; [[ "$*" != "$FAILS" ]] || return 3; }
+                python3() { tell python3 "$@"; }
+                git() { tell git "$@"; }
                 gcloud() { :; }
                 """
             done = subprocess.run(  # noqa: S603
@@ -77,7 +79,7 @@ def _reads_of(section: str, *names: str) -> list[list[str]]:
         assert done.returncode == 0 and not done.stderr, (block, done.stderr)
         for words in given:
             assert run(" ".join(words))[0].returncode != 0, (block, words)
-        commands += [["python3", *words] for words in given]
+        commands += given
     return [words for words in commands if set(names) <= set(_apart(words))]
 
 
