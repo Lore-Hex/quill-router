@@ -128,9 +128,12 @@ def test_the_node_check_refuses_a_bad_value_an_early_node_and_the_decide_path_of
     is reported, and with every cache_wait "" there is nothing to report. No
     node from before 17 is left in the fleet, so the copy gains one for the
     early node's control."""
-    tf, script = TF.read_text(encoding="utf-8"), SCRIPT.read_text(encoding="utf-8")
+    script = SCRIPT.read_text(encoding="utf-8")
+    # Whatever the fleet has now, in the copy the decide path is on and one node waits.
+    tf = re.sub(r'(fastpath-edge-decide\s*=\s*)"false"', r'\1"true"', TF.read_text(encoding="utf-8"))
+    late = next(iter(_node_cache_waits(tf)))
+    tf = _with_wait(tf, late, "100ms")
     waits = _node_cache_waits(tf)
-    late = next(name for name, wait in waits.items() if wait)
     assert _node_wait_problems(_with_wait(tf, late, "300ms"), script) == [
         f"{late}: '300ms' is not 0 or 1ms to 250ms"]
     assert _node_wait_problems(_with_wait(tf, late, "100"), script) == [f"{late}: '100' is not 0 or 1ms to 250ms"]
@@ -384,10 +387,9 @@ def test_a_nodes_own_wait_wins_over_the_fleets() -> None:
     absent. The control: with the node's map first, the fleet's would win."""
     real = TF.read_text(encoding="utf-8")
     waits = _node_cache_waits(real)
-    assert {name: _merged_cache_wait(real, name) for name, wait in waits.items() if wait} == {
-        name: wait for name, wait in waits.items() if wait
-    }
-    assert [name for name, wait in waits.items() if not wait and _merged_cache_wait(real, name) is not None] == []
+    [of_the_fleet] = re.findall(r'^\s*fastpath_edge_decide_cache_wait\s*=\s*"([^"]*)"$', real, flags=re.M)
+    assert {name: _merged_cache_wait(real, name) for name in waits} == {
+        name: wait or of_the_fleet or None for name, wait in waits.items()}
     # The precedence is read on a copy where one node alone carries a wait and
     # another carries none, so the fleet value's reach to a node without one
     # shows. They are two of the map's, whichever it has: no node is named

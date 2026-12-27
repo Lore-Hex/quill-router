@@ -43,7 +43,8 @@ def _fleet(first_region_range: bool = True, *, waits: bool = True, edge: dict[st
     return Infra(each={NODE: fleet}, local={
         "fastpath_first_region_range": first_region_range, "fastpath_fleet_audit": True, "fastpath_edge_decide_cache_wait": "",
         "fastpath_edge_snapshot": {
-            **Infra().local("fastpath_edge_snapshot"), "fastpath-edge-decide-shadow": "true", "fastpath-edge-decide": "true",
+            **Infra().local("fastpath_edge_snapshot"),
+            "fastpath-edge-shadow": "true", "fastpath-edge-decide-shadow": "true", "fastpath-edge-decide": "true",
             "fastpath-edge-snapshot-public-key": "-" + "k" * 42, **(edge or {})},
         **local})
 
@@ -81,7 +82,7 @@ def _flags_of(unit: str) -> tuple[dict[str, str], str]:
     flags: dict[str, str] = {}
     words = iter(command.split())
     for word in words:
-        name, given, value = word.removeprefix("-").partition("=")
+        name, given, value = re.sub(r"^--?", "", word).partition("=")
         assert word.startswith("-") and name in takes_a_word and name not in flags, word
         flags[name] = next(words) if takes_a_word[name] and not given else value
     return flags, unit.replace(command, "")
@@ -98,13 +99,15 @@ def _node(infra: Infra, name: str, tmp_path: Path) -> tuple[dict[str, str], dict
 
 
 @pytest.mark.parametrize(("first", "second"), [("one", "east"), ("leaving", "east-plain")])
-@pytest.mark.parametrize("switch", [False, True])
+@pytest.mark.parametrize(("switch", "off"), [
+    (False, ()), (True, ()), (True, ("edge-shadow",)), (True, ("edge-decide-shadow",)), (True, ("edge-shadow", "edge-decide-shadow"))])
 def test_what_the_two_regions_nodes_run_differs_in_the_regions_facts_alone(
-    tmp_path: Path, switch: bool, first: str, second: str,
+    tmp_path: Path, switch: bool, off: tuple[str, ...], first: str, second: str,
 ) -> None:
     """Both finish the packs of each other's leases, so a setting that one alone
-    had would decide on the other's money."""
-    infra = _fleet(switch)
+    had would decide on the other's money. And what the fleet has turned off is
+    off in both."""
+    infra = _fleet(switch, edge={f"fastpath-{name}": "false" for name in off})
     given, flags, unit, script = _node(infra, first, tmp_path)
     of_second, second_flags, second_unit, second_script = _node(infra, second, tmp_path)
     range_of_first = "10.128.0.0/20" if switch else None
@@ -133,6 +136,7 @@ def test_what_the_two_regions_nodes_run_differs_in_the_regions_facts_alone(
         "compare-records": (None, "false"),
     }
     assert unit == second_unit
+    assert [name for name in ("edge-shadow", "edge-decide-shadow") if name not in flags] == list(off)
     # The money's own settings are there to be compared, and a node's own wait is passed beside its range.
     assert {"required-tier", "allowance", "floor", "allowance-tier2", "allowance-tier1", "write-settles", "edge-decide"} <= set(second_flags)
     assert second_flags.get("edge-decide-cache-wait") == (FLEET[second]["cache_wait"] or None)
