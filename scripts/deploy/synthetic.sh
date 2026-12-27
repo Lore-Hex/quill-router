@@ -519,7 +519,7 @@ redact_addresses --stderr gc run jobs deploy "$image_job_name" \
   --max-retries 0 \
   --task-timeout 1800s \
   --cpu 1 \
-  --memory 512Mi \
+  --memory 1Gi \
   --quiet >/dev/null
 
 upsert_scheduler \

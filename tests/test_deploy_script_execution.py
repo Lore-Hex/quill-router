@@ -3964,9 +3964,15 @@ def test_combined_synthetic_refresh_preserves_security_boundaries(tmp_path: Path
         assert "--network" not in update
         assert "--subnet" not in update
         assert "--vpc-egress" not in update
-        # Only the job that also checks every audio model needs the longer run.
-        limit = update[update.index("--task-timeout") + 1] if "--task-timeout" in update else None
-        assert limit == ("1800s" if "image-generation" in update[6] else None)
+        # Only the job that also checks every audio model needs higher limits.
+        limits = {
+            flag: update[update.index(flag) + 1]
+            for flag in ("--task-timeout", "--memory")
+            if flag in update
+        }
+        assert limits == (
+            {"--task-timeout": "1800s", "--memory": "1Gi"} if "image-generation" in update[6] else {}
+        )
     for update in updates[:2]:
         assert (
             "TR_SYNTHETIC_CONTROL_PLANE_HEALTH_URL=https://trustedrouter.com"

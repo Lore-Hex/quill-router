@@ -30,6 +30,7 @@ DATABRICKS_INKLING_RETIREMENT_AT = datetime(2026, 10, 30, 0, 0, tzinfo=UTC)
 TOGETHER_MINIMAX_M27_RETIREMENT_AT = datetime(2026, 7, 27, 0, 0, tzinfo=UTC)
 TOGETHER_SEPTEMBER_2026_RETIREMENT_AT = datetime(2026, 9, 14, 0, 0, tzinfo=UTC)
 TOGETHER_OCTOBER_22_RETIREMENT_AT = datetime(2026, 10, 22, 0, 0, tzinfo=UTC)
+OPENAI_SORA_RETIREMENT_AT = datetime(2026, 9, 24, 0, 0, tzinfo=UTC)
 OPENAI_SEPTEMBER_28_RETIREMENT_AT = datetime(2026, 9, 28, 0, 0, tzinfo=UTC)
 OPENAI_OCTOBER_23_RETIREMENT_AT = datetime(2026, 10, 23, 0, 0, tzinfo=UTC)
 GOOGLE_AI_STUDIO_VEO_PREVIEW_RETIREMENT_AT = datetime(2026, 10, 22, 0, 0, tzinfo=UTC)
@@ -877,6 +878,18 @@ _RETIREMENTS = (
             "o1-2024-12-17", "o1-pro-2025-03-19", "o3-mini-2025-01-31", "o4-mini-2025-04-16",
         }),
         effective_at=OPENAI_OCTOBER_23_RETIREMENT_AT,
+    ),
+    # OpenAI's March 24 notice, read late on December 27: the Sora 2 models and
+    # the whole Videos API shut down on September 24, with no replacement.
+    # https://developers.openai.com/api/docs/deprecations
+    _Retirement(
+        provider="openai",
+        model_ids=frozenset({"openai/sora-2", "openai/sora-2-pro"}),
+        upstream_ids=frozenset({
+            "sora-2", "sora-2-pro",
+            "sora-2-2025-10-06", "sora-2-2025-12-08", "sora-2-pro-2025-10-06",
+        }),
+        effective_at=OPENAI_SORA_RETIREMENT_AT,
     ),
     # Google AI Studio's October 8 notice deprecates the Veo 3.1 and Gemini
     # Omni previews in the Gemini API on 2026-10-22 (date only, so 00:00 UTC).

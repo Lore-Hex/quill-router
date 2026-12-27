@@ -10,10 +10,7 @@ from tests.provider_holds import committed_route_taken_down
 from tests.video_vehicles import archived_video_routes  # noqa: F401 - fixture
 from trusted_router.catalog import (
     MODELS,
-    PRIVACY_TIER_STANDARD,
     endpoint_for_id,
-    endpoint_privacy_tier,
-    endpoint_stores_content,
     endpoints_for_model,
 )
 from trusted_router.catalog_ingest import _PROVIDER_MODELS_DIR
@@ -35,8 +32,6 @@ VIDEO_MODELS = {
     "bytedance/seedance-2.0-fast",
     "google/veo-3.1",
     "google/veo-3.1-fast",
-    "openai/sora-2",
-    "openai/sora-2-pro",
     "runway/gen-4.5",
     "kling/v3-pro",
     "kling/o3-pro",
@@ -66,8 +61,6 @@ NATIVE_VIDEO_PROVIDERS = {
     "alibaba/wan-2.7": ("alibaba",),
     "x-ai/grok-imagine-video": ("grok",),
     "runway/gen-4.5": ("runway",),
-    "openai/sora-2": ("openai",),
-    "openai/sora-2-pro": ("openai",),
     "kling/v3-pro": ("kling",),
     "kling/o3-pro": ("kling",),
     "decart/lucy-2.5": ("decart",),
@@ -175,11 +168,10 @@ def test_launch_video_catalog_is_explicit_and_credits_only() -> None:
 
 @pytest.mark.catalog_as_built
 def test_closed_video_models_route_only_through_their_makers() -> None:
+    # OpenAI, Sora's only maker, shut it down on 2026-09-24.
     for model_id in ("openai/sora-2", "openai/sora-2-pro"):
-        direct = endpoint_for_id(f"{model_id}@openai/prepaid")
-        assert direct is not None
-        assert endpoint_privacy_tier(direct) == PRIVACY_TIER_STANDARD
-        assert endpoint_stores_content(direct) is True
+        assert not endpoints_for_model(model_id)
+        assert MODELS[model_id].prepaid_available is False
     for model_id in ("openai/sora-2", "openai/sora-2-pro", "google/veo-3.1", "google/veo-3.1-fast"):
         assert endpoint_for_id(f"{model_id}@venice/prepaid") is None
     # Venice was Gemini Omni Flash's only host, so it no longer claims availability.

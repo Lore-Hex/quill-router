@@ -2044,7 +2044,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         template="public/video.html",
         title="Video Generation API",
         description=(
-            "Generate Seedance, Veo, Sora, Runway, Kling, Wan, Vidu, PixVerse, "
+            "Generate Seedance, Veo, Runway, Kling, Wan, Vidu, PixVerse, "
             "LTX, Gemini Omni, and Hailuo 3 video through the attested "
             "TrustedRouter API with exact quoted billing."
         ),
