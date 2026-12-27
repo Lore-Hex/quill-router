@@ -26,8 +26,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,6 +42,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edgeheartbeat"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/heartbeatend"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
@@ -715,9 +714,10 @@ func newHeartbeatHarness(t *testing.T, opts hbOpts) *hbHarness {
 	e.poller.current.Store(hold(snap, snapClaims))
 	if e.heartbeats != nil {
 		words := heartbeatWords(t)
-		e.heartbeats.ended = func(number int64, authID string, seq int64, end, diffClass string) {
-			if !slices.Contains(words.Totals, end) {
-				t.Errorf("%s ended as %q, which the readers of the counts do not know", authID, end)
+		e.heartbeats.ended = func(r *heartbeatReq, authID string, seq int64, of heartbeatend.End, diffClass string) {
+			end := of.String()
+			if !slices.Contains(words.Totals, end) || r.heldBack && !slices.Contains(words.HeldBack, end) {
+				t.Errorf("%s ended as %q (held back: %t), which the readers of the counts do not know", authID, end, r.heldBack)
 			}
 			// A class is what pages, so an end has one if, and only if, it is a difference.
 			_, notTheRules := words.OwnerDiffClasses[end]
@@ -726,7 +726,7 @@ func newHeartbeatHarness(t *testing.T, opts hbOpts) *hbHarness {
 			} else if differs {
 				h.classes.Add(1)
 			}
-			h.endedCh <- hbEndEvent{number: number, authID: authID, seq: seq, end: end, diffClass: diffClass}
+			h.endedCh <- hbEndEvent{number: r.number, authID: authID, seq: seq, end: end, diffClass: diffClass}
 		}
 	}
 	h.edge = e
@@ -9974,10 +9974,6 @@ type checkedGo struct {
 	files map[string]*ast.File
 	pkg   *types.Package
 	info  *types.Info
-	// Which argument of a function is a heartbeat's end, and which result.
-	takesEnd, givesEnd map[types.Object]int
-	// The function that a variable or a field is another name for, if it is one's alone.
-	standsFor map[types.Object]types.Object
 }
 
 // goModule reads this module's packages, each once, for the ones that import
@@ -10027,66 +10023,7 @@ func checkGo(t *testing.T, dir string, from goModule) checkedGo {
 	if got.pkg == nil {
 		t.Fatalf("%s is no package", dir)
 	}
-	got.standsFor = map[types.Object]types.Object{}
-	got.inspect(func(n ast.Node) bool {
-		got.gave(n, func(name ast.Expr, value ast.Expr, _ int) {
-			of := got.named(name)
-			if of == nil || value == nil {
-				return
-			}
-			if _, isFunc := of.Type().Underlying().(*types.Signature); !isFunc {
-				return
-			}
-			// What has two, or one that has no name, stands for none.
-			it := got.named(value)
-			if was, ok := got.standsFor[of]; ok && was != it {
-				it = nil
-			}
-			got.standsFor[of] = it
-		})
-		return true
-	})
 	return got
-}
-
-// gave tells of each name that a statement, a declaration or a struct gives a
-// value: with the value, and which of its results it is.
-func (c checkedGo) gave(n ast.Node, tell func(name, value ast.Expr, result int)) {
-	several := func(names, values []ast.Expr) {
-		for i, name := range names {
-			switch len(values) {
-			case len(names):
-				tell(name, values[i], 0)
-			case 1:
-				tell(name, values[0], i)
-			}
-		}
-	}
-	switch x := n.(type) {
-	case *ast.AssignStmt:
-		several(x.Lhs, x.Rhs)
-	case *ast.ValueSpec:
-		names := make([]ast.Expr, len(x.Names))
-		for i, name := range x.Names {
-			names[i] = name
-		}
-		several(names, x.Values)
-	case *ast.KeyValueExpr:
-		if field, ok := x.Key.(*ast.Ident); ok {
-			tell(field, x.Value, 0)
-		}
-	}
-}
-
-// named gives what a name, or a field or method of something, is of.
-func (c checkedGo) named(expr ast.Expr) types.Object {
-	switch x := ast.Unparen(expr).(type) {
-	case *ast.SelectorExpr:
-		return c.info.ObjectOf(x.Sel)
-	case *ast.Ident:
-		return c.info.ObjectOf(x)
-	}
-	return nil
 }
 
 // inspect goes through every file of the package, in one order.
@@ -10096,46 +10033,6 @@ func (c checkedGo) inspect(each func(ast.Node) bool) {
 	}
 }
 
-// reached gives a function of the package, by the name that the runtime has for
-// it, and every one that is called from there on.
-func (c checkedGo) reached(t *testing.T, first any) []*ast.FuncDecl {
-	t.Helper()
-	declared := map[types.Object]*ast.FuncDecl{}
-	c.inspect(func(n ast.Node) bool {
-		if fn, ok := n.(*ast.FuncDecl); ok && fn.Body != nil {
-			declared[c.info.Defs[fn.Name]] = fn
-		}
-		return true
-	})
-	var out []*ast.FuncDecl
-	seen := map[types.Object]bool{}
-	var from func(of types.Object)
-	from = func(of types.Object) {
-		fn := declared[of]
-		if fn == nil || seen[of] {
-			return
-		}
-		seen[of] = true
-		out = append(out, fn)
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if call, ok := n.(*ast.CallExpr); ok {
-				from(c.called(call))
-			}
-			return true
-		})
-	}
-	name := runtime.FuncForPC(reflect.ValueOf(first).Pointer()).Name()
-	for of := range declared {
-		if strings.HasSuffix(name, "."+strings.ReplaceAll(of.(*types.Func).FullName(), c.pkg.Path()+".", "")) {
-			from(of)
-		}
-	}
-	if len(out) == 0 {
-		t.Fatalf("%s is not declared here", name)
-	}
-	return out
-}
-
 // text gives what a string expression is worth, if that is known before it runs.
 func (c checkedGo) text(expr ast.Expr) (string, bool) {
 	value := c.info.Types[expr].Value
@@ -10143,316 +10040,6 @@ func (c checkedGo) text(expr ast.Expr) (string, bool) {
 		return "", false
 	}
 	return constant.StringVal(value), true
-}
-
-// followEnds fills in takesEnd and givesEnd: back from the hook that tells this
-// file's tests of each heartbeat's end, whose fourth argument it is, over every
-// function that passes on a parameter of its own or what another one gave it.
-func (c *checkedGo) followEnds(t *testing.T) {
-	t.Helper()
-	const hooksEnd = 3
-	var hook types.Object
-	of := c.pkg.Scope().Lookup("heartbeats").Type().Underlying().(*types.Struct)
-	for i := range of.NumFields() {
-		if of.Field(i).Name() == "ended" {
-			hook = of.Field(i)
-		}
-	}
-	c.takesEnd, c.givesEnd = map[types.Object]int{hook: hooksEnd}, map[types.Object]int{}
-	set := func(places map[types.Object]int, of types.Object, at int) bool {
-		if was, ok := places[of]; ok && was != at {
-			t.Fatalf("%s has an end in two places, %d and %d", of.Name(), was, at)
-		} else if ok {
-			return false
-		}
-		places[of] = at
-		return true
-	}
-	for more := true; more; {
-		more = false
-		c.functions(func(of types.Object, typ *ast.FuncType, body *ast.BlockStmt) {
-			params := map[types.Object]int{}
-			for _, field := range typ.Params.List {
-				for _, name := range field.Names {
-					params[c.info.Defs[name]] = len(params)
-				}
-			}
-			ends := map[types.Object]bool{}
-			ast.Inspect(body, func(n ast.Node) bool {
-				if call, ok := n.(*ast.CallExpr); ok {
-					switch end := ast.Unparen(c.endOf(call)).(type) {
-					case *ast.Ident:
-						ends[c.info.ObjectOf(end)] = true
-					case *ast.CallExpr:
-						if of := c.called(end); of != nil && !c.info.Types[end.Fun].IsType() {
-							more = set(c.givesEnd, of, 0) || more
-						}
-					}
-				}
-				return true
-			})
-			for one := range ends {
-				if at, ok := params[one]; ok {
-					more = set(c.takesEnd, of, at) || more
-				}
-			}
-			ast.Inspect(body, func(n ast.Node) bool {
-				c.gave(n, func(name, value ast.Expr, i int) {
-					call, called := ast.Unparen(value).(*ast.CallExpr)
-					if called && c.called(call) != nil && ends[c.named(name)] {
-						more = set(c.givesEnd, c.called(call), i) || more
-					}
-				})
-				return true
-			})
-		})
-	}
-}
-
-// functions tells of each function of the package that has a name: a declared
-// one, and one that is given to a variable or a field.
-func (c checkedGo) functions(tell func(of types.Object, typ *ast.FuncType, body *ast.BlockStmt)) {
-	c.inspect(func(n ast.Node) bool {
-		if fn, ok := n.(*ast.FuncDecl); ok && fn.Body != nil {
-			tell(c.info.Defs[fn.Name], fn.Type, fn.Body)
-		}
-		c.gave(n, func(name, value ast.Expr, _ int) {
-			if fn, ok := ast.Unparen(value).(*ast.FuncLit); ok && c.named(name) != nil {
-				tell(c.named(name), fn.Type, fn.Body)
-			}
-		})
-		return true
-	})
-}
-
-// called gives the function, method or field that is called, if it has a name:
-// its own, where it is called by another.
-func (c checkedGo) called(call *ast.CallExpr) types.Object {
-	of := c.named(call.Fun)
-	for range len(c.standsFor) {
-		_, takes := c.takesEnd[of]
-		it := c.standsFor[of]
-		if takes || it == nil {
-			break
-		}
-		of = it
-	}
-	return of
-}
-
-// endOf gives the argument of a call that is a heartbeat's end, or nil.
-func (c checkedGo) endOf(call *ast.CallExpr) ast.Expr {
-	at, ok := c.takesEnd[c.called(call)]
-	if !ok || at >= len(call.Args) {
-		return nil
-	}
-	return call.Args[at]
-}
-
-// word is what a string expression can be worth: its text, whole, or what it
-// begins with and whose words come after that.
-type word struct{ text, then string }
-
-// givenElsewhere is what a parameter of takesEnd has, whose values are its
-// callers', and what a function of givesEnd returned: both are read there.
-const givenElsewhere = "given elsewhere"
-
-// words gives everything that a string expression can be worth: of a sum each
-// way to put its parts together, and of a variable each value that the package
-// gives it. What is known only as it runs is named by where it comes from: a
-// type of words of its own, or a struct's field. A word that is made in another
-// way is an error, so that none is missed.
-func (c checkedGo) words(t *testing.T, expr ast.Expr) []word {
-	t.Helper()
-	open := map[types.Object]bool{}
-	named := func(of ast.Expr) string {
-		typ := c.info.Types[of].Type
-		if pointer, ok := typ.(*types.Pointer); ok {
-			typ = pointer.Elem()
-		}
-		if name, ok := typ.(*types.Named); ok {
-			return name.Obj().Name()
-		}
-		return ""
-	}
-	var from func(ast.Expr) []word
-	variable := func(id *ast.Ident) []word {
-		of := c.info.ObjectOf(id)
-		if open[of] {
-			t.Errorf("%s is made of itself, which is not read here", id.Name)
-			return nil
-		}
-		open[of] = true
-		defer delete(open, of)
-		is := func(name ast.Node) bool {
-			id, ok := name.(*ast.Ident)
-			return ok && c.info.ObjectOf(id) == of
-		}
-		var out []word
-		c.functions(func(of types.Object, typ *ast.FuncType, _ *ast.BlockStmt) {
-			i := 0
-			for _, field := range typ.Params.List {
-				for _, name := range field.Names {
-					if at, ok := c.takesEnd[of]; ok && at == i && is(name) {
-						out = append(out, word{then: givenElsewhere})
-					}
-					i++
-				}
-			}
-		})
-		c.inspect(func(n ast.Node) bool {
-			many := false
-			switch x := n.(type) {
-			case *ast.AssignStmt:
-				many = len(x.Lhs) != len(x.Rhs)
-				if x.Tok != gotoken.ASSIGN && x.Tok != gotoken.DEFINE && slices.ContainsFunc(x.Lhs, func(name ast.Expr) bool { return is(name) }) {
-					t.Errorf("%s is changed by %s, which is not read here", id.Name, x.Tok)
-					return true
-				}
-			case *ast.ValueSpec:
-				many = len(x.Names) != len(x.Values)
-			}
-			c.gave(n, func(name, value ast.Expr, i int) {
-				if !is(name) {
-					return
-				}
-				call, called := ast.Unparen(value).(*ast.CallExpr)
-				switch {
-				case called && c.gives(call, i):
-					out = append(out, word{then: givenElsewhere})
-				case !many:
-					out = append(out, from(value)...)
-				case named(id) != "":
-					out = append(out, word{then: named(id)})
-				default:
-					t.Errorf("%s is one of several values that are not read here", id.Name)
-				}
-			})
-			switch x := n.(type) {
-			case *ast.RangeStmt:
-				if x.Key != nil && is(x.Key) || x.Value != nil && is(x.Value) {
-					t.Errorf("%s is one of a range, which is not read here", id.Name)
-				}
-			case *ast.UnaryExpr:
-				if x.Op == gotoken.AND && is(ast.Unparen(x.X)) {
-					t.Errorf("%s can be changed through its address, which is not read here", id.Name)
-				}
-			}
-			return true
-		})
-		if len(out) == 0 {
-			t.Errorf("no value of %s is read here", id.Name)
-		}
-		return out
-	}
-	from = func(expr ast.Expr) []word {
-		expr = ast.Unparen(expr)
-		if text, ok := c.text(expr); ok {
-			return []word{{text: text}}
-		}
-		switch x := expr.(type) {
-		case *ast.BinaryExpr:
-			var out []word
-			for _, first := range from(x.X) {
-				if first.then != "" {
-					t.Errorf("a word goes on after its %s, which is not read here", first.then)
-				}
-				for _, last := range from(x.Y) {
-					out = append(out, word{first.text + last.text, last.then})
-				}
-			}
-			return out
-		case *ast.Ident:
-			return variable(x)
-		case *ast.SelectorExpr:
-			if of := named(x); of != "" {
-				return []word{{then: of}}
-			}
-			if of := named(x.X); of != "" {
-				return []word{{then: of + "." + x.Sel.Name}}
-			}
-		case *ast.CallExpr:
-			if c.info.Types[x.Fun].IsType() && len(x.Args) == 1 {
-				return from(x.Args[0])
-			}
-			if c.gives(x, 0) {
-				return []word{{then: givenElsewhere}}
-			}
-		}
-		t.Errorf("an end's word is made in a way that is not read here: %T", expr)
-		return nil
-	}
-	return from(expr)
-}
-
-// madeBeforeEachBareReturn refuses a bare return that some way through fn comes
-// to with nothing yet given to its named result, which is then empty.
-func (c checkedGo) madeBeforeEachBareReturn(t *testing.T, fn *ast.FuncDecl, result *ast.Ident) {
-	t.Helper()
-	// Each gives whether the result is made at its end, or its end is not come to.
-	var all func(list []ast.Stmt, made bool) bool
-	var one func(stmt ast.Stmt, made bool) bool
-	clauses := func(body *ast.BlockStmt, made, always bool) bool {
-		each := true
-		for _, clause := range body.List {
-			switch x := clause.(type) {
-			case *ast.CaseClause:
-				always = always || x.List == nil
-				each = all(x.Body, made) && each
-			case *ast.CommClause:
-				each = all(x.Body, made) && each
-			}
-		}
-		return made || always && each
-	}
-	one = func(stmt ast.Stmt, made bool) bool {
-		switch x := stmt.(type) {
-		case *ast.AssignStmt:
-			return made || slices.ContainsFunc(x.Lhs, func(name ast.Expr) bool {
-				id, ok := name.(*ast.Ident)
-				return ok && c.info.ObjectOf(id) == c.info.ObjectOf(result)
-			})
-		case *ast.ReturnStmt:
-			if len(x.Results) == 0 && !made {
-				t.Errorf("a bare return comes before anything is given to %s", result.Name)
-			}
-			return true
-		case *ast.BlockStmt:
-			return all(x.List, made)
-		case *ast.LabeledStmt:
-			return one(x.Stmt, made)
-		case *ast.IfStmt:
-			then, otherwise := all(x.Body.List, made), made
-			if x.Else != nil {
-				otherwise = one(x.Else, made)
-			}
-			return then && otherwise
-		case *ast.SwitchStmt:
-			return clauses(x.Body, made, false)
-		case *ast.TypeSwitchStmt:
-			return clauses(x.Body, made, false)
-		case *ast.SelectStmt:
-			return clauses(x.Body, made, true)
-		case *ast.ForStmt:
-			all(x.Body.List, made)
-		case *ast.RangeStmt:
-			all(x.Body.List, made)
-		}
-		return made
-	}
-	all = func(list []ast.Stmt, made bool) bool {
-		for _, stmt := range list {
-			made = one(stmt, made)
-		}
-		return made
-	}
-	all(fn.Body.List, false)
-}
-
-// gives says whether the result of a call that is at i is a heartbeat's end.
-func (c checkedGo) gives(call *ast.CallExpr, i int) bool {
-	at, ok := c.givesEnd[c.called(call)]
-	return ok && at == i
 }
 
 // strings gives the package's string constants whose names begin so, by name;
@@ -10490,6 +10077,7 @@ type edgeHeartbeatWordsFile struct {
 	OwnerDiffLine    string            `json:"owner_diff_line"`
 	Served           []string          `json:"served"`
 	Totals           []string          `json:"totals"`
+	Unlisted         string            `json:"unlisted"`
 }
 
 // heartbeatWords reads the words that Go and Python share.
@@ -10603,20 +10191,15 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				t.Fatalf("end %q, diff %q; want %q, %q", ev.end, ev.diffClass, end, diffClass)
 			}
 		}
-		// The list is of a heartbeat's answers. Each other of a front door's, now or
-		// to come, has the one word that the readers have for it.
+		// Each status of a front door's that is none of a heartbeat's, now or to come,
+		// has the one word that the readers have for it.
 		statuses := []frontdoor.Status{"", "new"}
 		for _, st := range checkGo(t, filepath.Join("..", "frontdoor"), goModule{t: t, read: map[string]*types.Package{}}).strings(t, "", "Status") {
 			statuses = append(statuses, frontdoor.Status(st))
 		}
-		for _, st := range frontdoor.HeartbeatStatuses {
-			if !slices.Contains(statuses, st) {
-				t.Fatalf("%q is no status of a front door's", st)
-			}
-		}
 		for _, st := range statuses {
 			asked, notTheRules := "asked."+string(st), "owner_"+string(st)
-			if !slices.Contains(frontdoor.HeartbeatStatuses, st) {
+			if !slices.Contains(want.Asked, asked) {
 				asked = "asked.unknown"
 			}
 			switch st {
@@ -10745,13 +10328,15 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		}
 	})
 
-	// An owner's refusal is answered if it is by one of these rules, and by no
-	// other: each text that the edge's code names is tried, and what an owner, a
-	// front door or the edge's own verdict calls something else.
-	ownersRules := map[frontdoor.Status][]string{
-		frontdoor.Accepted: {""},
-		frontdoor.Stale:    {"stale_seq"},
-		frontdoor.Rejected: {"endpoint_mismatch", "usage_regression"},
+	// An owner's verdict on the second heartbeat is answered if it is by one of
+	// these rules, after one of these numbers of the last that it had, and by no
+	// other: each text that the edge's code names is tried after each, and what an
+	// owner, a front door or the edge's own verdict calls something else. After the
+	// same number an accepted one is a replay.
+	ownersRules := map[frontdoor.Status]map[int64][]string{
+		frontdoor.Accepted: {1: {""}, 2: {""}},
+		frontdoor.Stale:    {2: {"stale_seq"}, 3: {"stale_seq"}},
+		frontdoor.Rejected: {0: {"endpoint_mismatch"}, 1: {"endpoint_mismatch", "usage_regression"}},
 	}
 	t.Run("runtime_rules_of_an_owner", func(t *testing.T) {
 		module := goModule{t: t, read: map[string]*types.Package{}}
@@ -10767,15 +10352,13 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				return true
 			})
 		}
-		for _, rules := range ownersRules {
-			for _, rule := range rules {
-				if !words[rule] {
-					t.Fatalf("%q is named nowhere", rule)
-				}
-				// Nor by one that only begins, or ends, or is written nearly so.
-				for _, near := range []string{rule + "_2", "not_" + rule, strings.ToUpper(rule), " " + rule, rule[:len(rule)/2]} {
-					words[near] = true
-				}
+		for _, rule := range []string{"", "stale_seq", "endpoint_mismatch", "usage_regression"} {
+			if !words[rule] {
+				t.Fatalf("%q is named nowhere", rule)
+			}
+			// Nor by one that only begins, or ends, or is written nearly so.
+			for _, near := range []string{rule + "_2", "not_" + rule, strings.ToUpper(rule), " " + rule, rule[:len(rule)/2]} {
+				words[near] = true
 			}
 		}
 		bubble.Test(t, func(t *testing.T) {
@@ -10792,27 +10375,26 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 			})
 			h.rows.by[baseRow.AuthorizationID] = baseRow
 			for status, rules := range ownersRules {
-				var answered []string
-				for _, rule := range sortedKeys(words) {
-					ans = frontdoor.HeartbeatAnswer{Status: status, Deadline: deadline, Hold: &frontdoor.HeartbeatHold{Before: 1, Rule: rule}}
-					as := "answered.owner_" + rule
-					switch status {
-					case frontdoor.Accepted:
-						as = "answered.accepted"
-					case frontdoor.Stale:
-						ans.Hold.Before = 2
+				for had := range int64(4) {
+					var answered []string
+					for _, rule := range sortedKeys(words) {
+						ans = frontdoor.HeartbeatAnswer{Status: status, Deadline: deadline, Hold: &frontdoor.HeartbeatHold{Before: had, Rule: rule}}
+						as := "answered.owner_" + rule
+						if status == frontdoor.Accepted {
+							as = map[int64]string{1: "answered.accepted", 2: "answered.replay"}[had]
+						}
+						h.sendSigned(seq2Body)
+						switch end := h.waitEnd().end; end {
+						case as:
+							answered = append(answered, rule)
+						case "asked." + string(status):
+						default:
+							t.Fatalf("%s by the rule %q after %d ended as %q", status, rule, had, end)
+						}
 					}
-					h.sendSigned(seq2Body)
-					switch end := h.waitEnd().end; end {
-					case as:
-						answered = append(answered, rule)
-					case "asked." + string(status):
-					default:
-						t.Fatalf("%s by the rule %q ended as %q", status, rule, end)
+					if !slices.Equal(answered, rules[had]) {
+						t.Errorf("%s after %d is answered by the rules %q, want %q alone", status, had, answered, rules[had])
 					}
-				}
-				if !slices.Equal(answered, rules) {
-					t.Errorf("%s is answered by the rules %q, want %q alone", status, answered, rules)
 				}
 			}
 		})
@@ -10821,22 +10403,23 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 	// A process that has had every end there is counts each of them by its name,
 	// also of those held back: the readers know no word for the rest.
 	t.Run("runtime_all_ends_in_one_process", func(t *testing.T) {
-		ends := slices.DeleteFunc(slices.Clone(want.Totals), func(word string) bool { return word == "arrived" })
-		for _, last := range []func([]string){func([]string) {}, slices.Reverse[[]string]} {
+		ends := heartbeatend.All()
+		for _, last := range []func([]heartbeatend.End){func([]heartbeatend.End) {}, slices.Reverse[[]heartbeatend.End]} {
 			last(ends)
 			bubble.Test(t, func(t *testing.T) {
 				h := newHeartbeatHarness(t, hbOpts{})
 				counted := map[string]int64{}
 				for range 2 {
-					for i, end := range ends {
+					for i, of := range ends {
 						for range i + 1 {
+							end := of.String()
 							class := want.OwnerDiffClasses[end]
 							if end == "differs" {
 								class = hbDiffAnswerBody
 							}
 							req := h.edge.heartbeats.beginRequest()
 							req.heldBack = slices.Contains(want.HeldBack, end)
-							req.finish("-", 0, end, class)
+							req.finish("-", 0, of, class)
 							h.edge.heartbeats.inflight.Done()
 							h.waitEnd()
 							counted["arrived"]++
@@ -11243,124 +10826,48 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		}
 	})
 
-	// 3. Read this package and package edgeheartbeat as Go,
-	// to verify that no end word exists outside edge_heartbeat_words_v1.json. What
-	// each word is worth is asked of go/types, so that how it is written, wrapped
-	// or put together from constants makes no difference.
-	t.Run("ast_complete_vocabulary", func(t *testing.T) {
-		module := goModule{t: t, read: map[string]*types.Package{}}
-		verdicts := checkGo(t, filepath.Join("..", "edgeheartbeat"), module)
-		edge := checkGo(t, ".", module)
-		edge.followEnds(t)
-		refused := verdicts.strings(t, "Reason", "")
-		preOwner := verdicts.strings(t, "Pass", "PassCause")
-		delete(preOwner, "PassNone")
-
-		// What is known only as the edge runs: whose words come after which text.
-		const (
-			fromTheRow   = "passed."
-			fromTheRules = "answered."
-			fromTheOwner = "answered.owner_"
-			fromAnAnswer = "asked."
-		)
-		whose := map[word][]string{
-			{fromTheRow, "PassCause"}:            slices.Collect(maps.Values(preOwner)),
-			{fromTheRules, "Verdict.Reason"}:     slices.Collect(maps.Values(refused)),
-			{fromTheOwner, "HeartbeatHold.Rule"}: slices.Concat(ownersRules[frontdoor.Stale], ownersRules[frontdoor.Rejected]),
-			{fromAnAnswer, "Status"}:             nil,
-		}
-		for _, status := range frontdoor.HeartbeatStatuses {
-			whose[word{fromAnAnswer, "Status"}] = append(whose[word{fromAnAnswer, "Status"}], string(status))
-		}
-		// Of a function that gives an end: each that it returns, and if its results
-		// have names, what it makes of that one, which a bare return gives.
-		givenEnds := func(fn *ast.FuncDecl, at int, record func(ast.Expr)) {
-			var names []*ast.Ident
-			for _, field := range fn.Type.Results.List {
-				names = append(names, field.Names...)
+	// 3. The edge can count no end but one of package heartbeatend, whose list is
+	// the readers'. Each word that it goes on with has its end there: every reason
+	// and cause that package edgeheartbeat has, however it is written, and every
+	// rule of an owner.
+	t.Run("the_list_is_the_readers", func(t *testing.T) {
+		wordsOf := func(ends []heartbeatend.End, more ...string) []string {
+			for _, end := range ends {
+				more = append(more, end.String())
 			}
-			if len(names) > 0 {
-				record(names[at])
-				edge.madeBeforeEachBareReturn(t, fn, names[at])
-			}
-			many := edge.info.Defs[fn.Name].Type().(*types.Signature).Results().Len()
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				switch x := n.(type) {
-				case *ast.FuncLit:
-					return false // its returns are its own
-				case *ast.ReturnStmt:
-					switch len(x.Results) {
-					case 0:
-					case many:
-						record(x.Results[at])
-					default:
-						t.Errorf("%s returns what another function gives, which is not read here", fn.Name.Name)
-					}
-				}
-				return true
-			})
+			slices.Sort(more)
+			return more
 		}
-		collectEnds := func(inspect func(func(ast.Node) bool)) map[string]bool {
-			ends := map[string]bool{}
-			recordExpr := func(expr ast.Expr) {
-				for _, w := range edge.words(t, expr) {
-					switch {
-					case w == word{then: givenElsewhere}:
-					case w.then != "":
-						after, ok := whose[w]
-						if !ok {
-							t.Errorf("no words are known for an end %q and then a %s", w.text, w.then)
-						}
-						for _, last := range after {
-							ends[w.text+last] = true
-						}
-					case w.text != "":
-						ends[w.text] = true
-					default:
-						t.Error("an end can be of no word")
-					}
-				}
-			}
-			inspect(func(n ast.Node) bool {
-				switch x := n.(type) {
-				case *ast.CallExpr:
-					if end := edge.endOf(x); end != nil {
-						recordExpr(end)
-					}
-				case *ast.FuncDecl:
-					if at, ok := edge.givesEnd[edge.info.Defs[x.Name]]; ok {
-						givenEnds(x, at, recordExpr)
-					}
-				}
-				return true
-			})
-			return ends
+		if got := wordsOf(heartbeatend.All(), "arrived"); !slices.Equal(got, want.Totals) {
+			t.Errorf("the edge counts %v, and the readers know %v", got, want.Totals)
 		}
-
-		allEnds := collectEnds(edge.inspect)
-		allEnds["arrived"] = true
-		if got := sortedKeys(allEnds); !slices.Equal(got, want.Totals) {
-			t.Fatalf("AST totals = %v, want %v", got, want.Totals)
+		if got := wordsOf(heartbeatend.HeldBack()); !slices.Equal(got, want.HeldBack) {
+			t.Errorf("of its hundredth the edge counts %v, and the readers know %v", got, want.HeldBack)
 		}
-
-		// Held-back ends are the ends that a comparison comes to, in whatever
-		// functions, for an already-read eligible open second-marked row.
-		cmpEnds := collectEnds(func(each func(ast.Node) bool) {
-			for _, fn := range edge.reached(t, (*heartbeats).compare) {
-				ast.Inspect(fn, each)
+		verdicts := checkGo(t, filepath.Join("..", "edgeheartbeat"), goModule{t: t, read: map[string]*types.Package{}})
+		for name, reason := range verdicts.strings(t, "Reason", "") {
+			if got := heartbeatend.Refused(reason).String(); got != "answered."+reason {
+				t.Errorf("%s is counted as %q", name, got)
 			}
-		})
-		for _, preRow := range []string{
-			"gap.body", "passed.body", "passed.row_canceled", "passed.row_unread",
-			"passed.not_marked", "passed.row_unreadable",
-		} {
-			if !cmpEnds[preRow] {
-				t.Fatalf("expected pre-row end %q in compare", preRow)
-			}
-			delete(cmpEnds, preRow)
 		}
-		if got := sortedKeys(cmpEnds); !slices.Equal(got, want.HeldBack) {
-			t.Fatalf("AST held_back = %v, want %v", got, want.HeldBack)
+		for name, cause := range verdicts.strings(t, "", "PassCause") {
+			if got := heartbeatend.Passed(edgeheartbeat.PassCause(cause)).String(); cause != "" && got != "passed."+cause {
+				t.Errorf("%s is counted as %q", name, got)
+			}
+		}
+		for _, rule := range []string{"stale_seq", "endpoint_mismatch", "usage_regression"} {
+			if got := heartbeatend.RefusedByOwner(rule).String(); got != "answered.owner_"+rule {
+				t.Errorf("the rule %s is counted as %q", rule, got)
+			}
+		}
+		// What has no end there is counted by a word that no reader takes.
+		for _, none := range []heartbeatend.End{{}, heartbeatend.Refused("new"), heartbeatend.Passed("new"), heartbeatend.RefusedByOwner("new")} {
+			if none != (heartbeatend.End{}) || none.String() != want.Unlisted {
+				t.Errorf("an end that is not in the list is counted as %q", none)
+			}
+		}
+		if slices.Contains(want.Totals, want.Unlisted) {
+			t.Errorf("the readers take %q", want.Unlisted)
 		}
 	})
 }

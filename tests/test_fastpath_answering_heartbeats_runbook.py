@@ -4,7 +4,6 @@ the nodes and the routers have."""
 
 from __future__ import annotations
 
-import inspect
 import json
 import os
 import re
@@ -30,7 +29,7 @@ from tests.test_fastpath_answering_settles_runbook import (
     _value,
     comparison_day,
 )
-from tests.test_fastpath_lists import env_vars_of
+from tests.test_fastpath_lists import env_vars_of, settings_of_the_heartbeats_answers
 from trusted_router.config import Settings
 from trusted_router.services import edge_policy_publisher
 
@@ -105,11 +104,8 @@ def test_the_look_shows_the_one_region_that_is_not_as_the_others(tmp_path: Path,
 
 def test_the_look_has_each_setting_that_withholds_the_answers() -> None:
     """A router with one of them answers nobody, and only this look tells of it."""
-    withholds = {f"TR_{name.removesuffix('_workspace_ids').upper()}" for name in re.findall(
-        r"settings\.(\w+)", inspect.getsource(edge_policy_publisher.edge_heartbeats))}
-    assert "TR_FASTPATH_EDGE_HEARTBEAT" in withholds
-    withholds = withholds - {"TR_FASTPATH_EDGE_HEARTBEAT"} | {"TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES"}
-    assert withholds == set(re.findall(r'"(TR_\w+)"', _block("TR_READ_ONLY")))
+    shown = re.findall(r'"(TR_\w+)"', _block("TR_READ_ONLY"))
+    assert sorted(shown) == sorted(settings_of_the_heartbeats_answers() | {"TR_FASTPATH_EDGE_HEARTBEATS", "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT"})
 
 
 def _stop_assignment() -> tuple[str, str]:

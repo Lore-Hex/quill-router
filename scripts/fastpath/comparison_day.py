@@ -253,7 +253,7 @@ SETTLE_WORDS = SETTLE_HELD_BACK_WORDS | {
 }
 # The lease's owner names the cause of an answer that is no win.
 SETTLE_ASKED = re.compile(r"asked\.[a-z0-9_-]+")
-# Every end that the edge counts of a heartbeat (heartbeats.recordEnd in heartbeat.go). One that was held
+# Every end that the edge counts of a heartbeat (package heartbeatend). One that was held
 # back had its row, open and marked, so it ends in none of those that come before the row is known.
 EDGE_HEARTBEAT_HELD_BACK_WORDS = frozenset({
     "same", "differs", "same.would_pass", "owner_refused", "owner_retry", "retry", "row_changed", "unanswered",
@@ -263,7 +263,7 @@ EDGE_HEARTBEAT_HELD_BACK_WORDS = frozenset({
 # The owner's verdicts that the edge doesn't answer with, as they are not what the rules have. It writes a
 # line of each as of a difference, and counts it here alone.
 EDGE_HEARTBEAT_NOT_THE_RULES = frozenset({"asked.accepted", "asked.stale", "asked.rejected", "asked.invalid"})
-# The answers that the edge counts by their names (frontdoor.HeartbeatStatuses), and its word for any other.
+# The answers that the edge counts by their names, and its word for any other.
 EDGE_HEARTBEAT_ASKED = EDGE_HEARTBEAT_NOT_THE_RULES | frozenset({
     "asked.retry", "asked.decided", "asked.deadline_passed", "asked.unknown",
 })
@@ -726,7 +726,7 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     None,
                 )
                 if unknown is not None:
-                    # "passed.other" and its like: a node counts 64 words, and what came after is not told apart.
+                    # "passed.other" and its like: a node that counts 64 words does not tell apart what came after.
                     kind = f"more {of} words than it counts," if unknown.endswith(".other") else f"invalid {of} word"
                     faults.add(f"process {process} has {kind} {unknown!r} in totals at {at}")
                     continue

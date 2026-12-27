@@ -12,8 +12,9 @@ import os
 import re
 import runpy
 import subprocess
+import types
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -459,6 +460,35 @@ _STEP14_TEST_OVERRIDES = {
 _STEP14_TEST_DELETED = frozenset({"TR_RATE_LIMIT_CLIENT_IP_MODE"})
 
 
+class _Read:
+    """Settings that keep the name of each variable whose field is read, also by
+    a property or a method of theirs and by a function that is handed them."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.__dict__.update(of=settings, names=set())
+
+    def __getattr__(self, name: str) -> Any:
+        # A list of workspaces is kept, once it is read, beside the field that has its text.
+        field = name.removeprefix("_").replace("_workspace_ids", "_workspaces") if name.startswith("_") else name
+        if field in Settings.model_fields:
+            self.names.add(f"TR_{field.upper()}")
+        else:
+            one = getattr(Settings, name, None)
+            if isinstance(one, property) and one.fget is not None:
+                return one.fget(self)
+            if inspect.isfunction(one):
+                return types.MethodType(one, self)
+        return getattr(self.of, name)
+
+
+def settings_of_the_heartbeats_answers() -> set[str]:
+    """What the publisher reads to say whose heartbeats the edge answers, where
+    nothing withholds them: each setting that could, and whose they are."""
+    read = _Read(Settings.model_construct(fastpath_edge_heartbeats=True, fastpath_edge_heartbeat_percent=100))
+    assert edge_policy_publisher.edge_heartbeats(cast(Settings, read)) == {"fastpath_edge_heartbeats": {"answer_percent": 100}}
+    return read.names - {"TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", "TR_FASTPATH_EDGE_HEARTBEATS"}
+
+
 def _edge_heartbeats_for_rollout(
     rollout_text: str, monkeypatch: pytest.MonkeyPatch, percent: int,
 ) -> dict[str, Any]:
@@ -468,14 +498,7 @@ def _edge_heartbeats_for_rollout(
     for name in list(os.environ):
         if name.upper().startswith("TR_"):
             monkeypatch.delenv(name)
-    looked_at = {
-        f"TR_{field.removesuffix('_workspace_ids').upper()}"
-        if field.endswith("_workspace_ids")
-        else f"TR_{field.upper()}"
-        for field in re.findall(r"settings\.(\w+)", inspect.getsource(edge_policy_publisher.edge_heartbeats))
-    }
-    if "TR_FASTPATH_EDGE_HEARTBEAT" in looked_at:
-        looked_at = looked_at - {"TR_FASTPATH_EDGE_HEARTBEAT"} | {"TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES"}
+    looked_at = settings_of_the_heartbeats_answers()
     assert {"TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS"} < looked_at
     assert looked_at.isdisjoint(set(_STEP14_TEST_OVERRIDES) | _STEP14_TEST_DELETED)
 

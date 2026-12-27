@@ -16,6 +16,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edgeheartbeat"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/heartbeatend"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
@@ -356,7 +357,7 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	defer func() {
 		if recover() != nil {
 			job.abandon()
-			job.req.finish(authID, seq, "failed.panic", "")
+			job.req.finish(authID, seq, heartbeatend.FailedPanic, "")
 		}
 	}()
 
@@ -382,12 +383,12 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 		if !a.missing && a.complete {
 			if pyBody, ok := decodeResponseBody(a.encoding, a.body, maxHeartbeatResponse); ok {
 				if ans := parsePythonHeartbeatAnswer(a.status, a.refusalBy, pyBody); ans.kind == pyHBAccept {
-					job.req.finish("-", 0, "gap.body", "")
+					job.req.finish("-", 0, heartbeatend.GapBody, "")
 					return
 				}
 			}
 		}
-		job.req.finish("-", 0, "passed.body", "")
+		job.req.finish("-", 0, heartbeatend.PassedBody, "")
 		return
 	}
 	authID = parsed.AuthorizationID
@@ -398,7 +399,7 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	if !job.policy.freshAt(h.clock()) || job.pol == nil || job.pol.AsyncSettle == nil {
 		body = nil
 		h.observeAnswerForCache(job, authID)
-		job.req.finish(authID, seq, "passed.no_rules", "")
+		job.req.finish(authID, seq, heartbeatend.PassedNoRules, "")
 		return
 	}
 
@@ -445,11 +446,11 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	if readErr != nil {
 		h.observeAnswerForCache(job, authID)
 		if errors.Is(readErr, errFlightPanic) {
-			job.req.finish(authID, seq, "failed.panic", "")
+			job.req.finish(authID, seq, heartbeatend.FailedPanic, "")
 		} else if job.preRowCanceled || jobCtx.Err() != nil {
-			job.req.finish(authID, seq, "passed.row_canceled", "")
+			job.req.finish(authID, seq, heartbeatend.PassedRowCanceled, "")
 		} else {
-			job.req.finish(authID, seq, "passed.row_unread", "")
+			job.req.finish(authID, seq, heartbeatend.PassedRowUnread, "")
 		}
 		return
 	}
@@ -457,11 +458,11 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 		switch rowStatus {
 		case edgeheartbeat.RowNotMarked:
 			h.observeAnswerForCache(job, authID)
-			job.req.finish(authID, seq, "passed.not_marked", "")
+			job.req.finish(authID, seq, heartbeatend.PassedNotMarked, "")
 			return
 		case edgeheartbeat.RowUnreadable:
 			h.observeAnswerForCache(job, authID)
-			job.req.finish(authID, seq, "passed.row_unreadable", "")
+			job.req.finish(authID, seq, heartbeatend.PassedRowUnreadable, "")
 			return
 		}
 	}
@@ -473,7 +474,7 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	}
 	if found && snap == nil {
 		h.observeAnswerForCache(job, authID)
-		job.req.finish(authID, seq, "passed.no_snapshot", "")
+		job.req.finish(authID, seq, heartbeatend.PassedNoSnapshot, "")
 		return
 	}
 
@@ -496,7 +497,7 @@ func (h *heartbeats) compare(job *heartbeatJob) {
 	verdict, passCause := edgeheartbeat.EvaluatePreOwner(parsed, row, found, bootCheck, env)
 	if passCause != edgeheartbeat.PassNone {
 		h.observeAnswerForCache(job, authID)
-		job.req.finish(authID, seq, "passed."+string(passCause), "")
+		job.req.finish(authID, seq, heartbeatend.Passed(passCause), "")
 		return
 	}
 
@@ -613,13 +614,13 @@ func (h *heartbeats) compareVerdict(
 	a := h.waitAnswer(job)
 	if a.missing || !a.complete {
 		h.cache.forget(authID)
-		job.req.finish(authID, seq, "unanswered", "")
+		job.req.finish(authID, seq, heartbeatend.Unanswered, "")
 		return
 	}
 	pyBody, ok := decodeResponseBody(a.encoding, a.body, maxHeartbeatResponse)
 	if !ok {
 		h.cache.forget(authID)
-		job.req.finish(authID, seq, "unanswered", "")
+		job.req.finish(authID, seq, heartbeatend.Unanswered, "")
 		return
 	}
 	py := parsePythonHeartbeatAnswer(a.status, a.refusalBy, pyBody)
@@ -631,30 +632,30 @@ func (h *heartbeats) compareVerdict(
 	// responses are counted apart, never compared against the edge's pre-owner verdict.
 	switch py.kind {
 	case pyHBOwnerRefusal:
-		job.req.finish(authID, seq, "owner_refused", "")
+		job.req.finish(authID, seq, heartbeatend.OwnerRefused, "")
 		return
 	case pyHBOwnerRetry:
-		job.req.finish(authID, seq, "owner_retry", "")
+		job.req.finish(authID, seq, heartbeatend.OwnerRetry, "")
 		return
 	case pyHBRetry:
-		job.req.finish(authID, seq, "retry", "")
+		job.req.finish(authID, seq, heartbeatend.Retry, "")
 		return
 	case pyHBUnanswered:
-		job.req.finish(authID, seq, "unanswered", "")
+		job.req.finish(authID, seq, heartbeatend.Unanswered, "")
 		return
 	case pyHBMalformed:
 		h.logDiff(authID, seq, hbDiffAnswerBody, verdict, py, job.traceID, false)
-		job.req.finish(authID, seq, "differs", hbDiffAnswerBody)
+		job.req.finish(authID, seq, heartbeatend.Differs, hbDiffAnswerBody)
 		return
 	}
 
 	diffClass := compareVerdictWithPython(verdict, py)
 	if diffClass == "" {
 		if heldBackWouldPass {
-			job.req.finish(authID, seq, "same.would_pass", "")
+			job.req.finish(authID, seq, heartbeatend.SameWouldPass, "")
 			return
 		}
-		job.req.finish(authID, seq, "same", "")
+		job.req.finish(authID, seq, heartbeatend.Same, "")
 		return
 	}
 
@@ -699,7 +700,7 @@ func (h *heartbeats) compareVerdict(
 			if canEval {
 				newVerdict, newPass := edgeheartbeat.EvaluatePreOwner(parsed, freshRow, freshFound, bootCheck, env)
 				if newPass == edgeheartbeat.PassNone && compareVerdictWithPython(newVerdict, py) == "" {
-					job.req.finish(authID, seq, "row_changed", "")
+					job.req.finish(authID, seq, heartbeatend.RowChanged, "")
 					return
 				}
 			}
@@ -708,9 +709,9 @@ func (h *heartbeats) compareVerdict(
 
 	h.logDiff(authID, seq, diffClass, verdict, py, job.traceID, rereadFailed)
 	if rereadPanicked {
-		job.req.finishWithReason(authID, seq, "differs", diffClass, "panic")
+		job.req.finishWithReason(authID, seq, heartbeatend.Differs, diffClass, "panic")
 	} else {
-		job.req.finish(authID, seq, "differs", diffClass)
+		job.req.finish(authID, seq, heartbeatend.Differs, diffClass)
 	}
 }
 

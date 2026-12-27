@@ -20,6 +20,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edgeheartbeat"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/heartbeatend"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -39,7 +40,6 @@ const (
 	maxHeartbeatBody         = 4 << 20
 	heartbeatBodyReadTimeout = 30 * time.Second
 	maxHeartbeatResponse     = 64 << 10
-	maxHeartbeatReasons      = 64
 	heartbeatsTotalPrefix    = "fastpath edge heartbeats total: metric=edge_heartbeats "
 	heartbeatAnswerWait      = 30 * time.Second
 
@@ -359,7 +359,7 @@ type heartbeats struct {
 	heldBack map[string]int64
 
 	// ended, if set, notifies tests of each heartbeat's recorded outcome.
-	ended func(number int64, authID string, seq int64, end, diffClass string)
+	ended func(r *heartbeatReq, authID string, seq int64, end heartbeatend.End, diffClass string)
 	// beforeSlotRelease and compareDone, if set, let tests coordinate with a
 	// comparison goroutine's deferred slot release and exit.
 	beforeSlotRelease func()
@@ -460,18 +460,18 @@ func (h *heartbeats) beginRequest() *heartbeatReq {
 	return &heartbeatReq{h: h, number: number}
 }
 
-func (r *heartbeatReq) finish(authID string, seq int64, end, diffClass string) {
+func (r *heartbeatReq) finish(authID string, seq int64, end heartbeatend.End, diffClass string) {
 	r.finishWithReason(authID, seq, end, diffClass, "")
 }
 
-func (r *heartbeatReq) finishWithReason(authID string, seq int64, end, diffClass, extraReason string) {
+func (r *heartbeatReq) finishWithReason(authID string, seq int64, end heartbeatend.End, diffClass, extraReason string) {
 	r.once.Do(func() {
 		if authID == "" {
 			authID = "-"
 		}
 		r.h.recordEnd(end, diffClass, extraReason, r.heldBack)
 		if r.h.ended != nil {
-			r.h.ended(r.number, authID, seq, end, diffClass)
+			r.h.ended(r, authID, seq, end, diffClass)
 		}
 	})
 }
@@ -544,8 +544,9 @@ func (h *heartbeats) waitLines(ctx context.Context) {
 	}
 }
 
-func (h *heartbeats) recordEnd(end, diffClass, extraReason string, heldBack bool) {
-	head, rest, hasDot := strings.Cut(end, ".")
+func (h *heartbeats) recordEnd(end heartbeatend.End, diffClass, extraReason string, heldBack bool) {
+	word := end.String()
+	head, rest, hasDot := strings.Cut(word, ".")
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.period.ends[head]++
@@ -553,28 +554,13 @@ func (h *heartbeats) recordEnd(end, diffClass, extraReason string, heldBack bool
 		h.period.answered++
 	}
 	if diffClass != "" {
-		if _, exists := h.period.diffs[diffClass]; !exists && len(h.period.diffs) >= maxHeartbeatReasons {
-			h.period.diffs["other"]++
-		} else {
-			h.period.diffs[diffClass]++
-		}
-	}
-	addReason := func(reason string) {
-		if _, exists := h.period.reasons[reason]; !exists && len(h.period.reasons) >= maxHeartbeatReasons {
-			h.period.reasons["other"]++
-		} else {
-			h.period.reasons[reason]++
-		}
+		h.period.diffs[diffClass]++
 	}
 	if hasDot {
-		addReason(rest)
+		h.period.reasons[rest]++
 	}
 	if extraReason != "" {
-		addReason(extraReason)
-	}
-	word := end
-	if _, exists := h.totals[word]; hasDot && !exists && len(h.totals) >= maxHeartbeatReasons {
-		word = head + ".other"
+		h.period.reasons[extraReason]++
 	}
 	h.totals[word]++
 	if heldBack {
@@ -793,7 +779,7 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request, pass *pas
 	hbRules, hasRules := pol.HeartbeatRules()
 	if !hasRules {
 		req := h.beginRequest()
-		req.finish("-", 0, "passed.no_rules", "")
+		req.finish("-", 0, heartbeatend.PassedNoRules, "")
 		h.inflight.Done()
 		return false
 	}
@@ -809,7 +795,7 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request, pass *pas
 	var slot *heartbeatSlot
 	defer func() {
 		if !handedOff {
-			req.finish("-", 0, "failed.panic", "")
+			req.finish("-", 0, heartbeatend.FailedPanic, "")
 		}
 		if slot != nil {
 			slot.release()
@@ -820,20 +806,20 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request, pass *pas
 	}()
 
 	if r.ContentLength > maxBody {
-		defer req.finish("-", 0, "failed.body", "")
+		defer req.finish("-", 0, heartbeatend.FailedBody, "")
 		e.forward(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, proxyVerdict)), pass)
 		return true
 	}
 
 	if !fastapiParsesJSON(r.Header) {
-		defer req.finish("-", 0, "passed.content_type", "")
+		defer req.finish("-", 0, heartbeatend.PassedContentType, "")
 		e.forward(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, proxyVerdict)), pass)
 		return true
 	}
 
 	slot = h.acquireSlot()
 	if slot == nil {
-		defer req.finish("-", 0, "failed.busy", "")
+		defer req.finish("-", 0, heartbeatend.FailedBusy, "")
 		busy := &heartbeatBusy{}
 		ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
 		ctx = context.WithValue(ctx, heartbeatBusyKey{}, busy)
@@ -926,9 +912,9 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request, pass *pas
 		cancelJob()
 		job.abandon()
 		if over || failed {
-			req.finish("-", 0, "failed.body", "")
+			req.finish("-", 0, heartbeatend.FailedBody, "")
 		} else {
-			req.finish("-", 0, "unanswered", "")
+			req.finish("-", 0, heartbeatend.Unanswered, "")
 		}
 	}()
 	e.forward(w, out, pass)
@@ -1074,7 +1060,7 @@ func (e *Edge) passObservedHeartbeat(
 	seq int64,
 	verdict Verdict,
 	diffClass string,
-	end string,
+	end heartbeatend.End,
 ) bool {
 	h := e.heartbeats
 	h.cache.forget(authID)
@@ -1187,7 +1173,7 @@ func (e *Edge) handleHeartbeatAnswer(
 	if r.ContentLength > maxHeartbeatBody {
 		(*slot).release()
 		*slot = nil
-		defer req.finish("-", 0, "failed.body", "")
+		defer req.finish("-", 0, heartbeatend.FailedBody, "")
 		busy := &heartbeatBusy{}
 		ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
 		ctx = context.WithValue(ctx, heartbeatBusyKey{}, busy)
@@ -1207,7 +1193,7 @@ func (e *Edge) handleHeartbeatAnswer(
 			); rerr == nil {
 				writeHeartbeatAnswer(w, r.Header, rep)
 			}
-			req.finish("-", 0, "failed.body", "")
+			req.finish("-", 0, heartbeatend.FailedBody, "")
 			return true
 		}
 		if rep, rerr := edgeheartbeat.ErrorReply(
@@ -1215,13 +1201,13 @@ func (e *Edge) handleHeartbeatAnswer(
 		); rerr == nil {
 			writeHeartbeatAnswer(w, r.Header, rep)
 		}
-		req.finish("-", 0, "failed.body", "")
+		req.finish("-", 0, heartbeatend.FailedBody, "")
 		return true
 	}
 	if len(body) > maxHeartbeatBody {
 		(*slot).release()
 		*slot = nil
-		defer req.finish("-", 0, "failed.body", "")
+		defer req.finish("-", 0, heartbeatend.FailedBody, "")
 		busy := &heartbeatBusy{}
 		ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
 		ctx = context.WithValue(ctx, heartbeatBusyKey{}, busy)
@@ -1249,7 +1235,7 @@ func (e *Edge) handleHeartbeatAnswer(
 
 	parsed, panicked := safeHeartbeatParse(body)
 	if panicked {
-		defer req.finish("-", 0, "failed.panic", "")
+		defer req.finish("-", 0, heartbeatend.FailedPanic, "")
 		busy := &heartbeatBusy{}
 		ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
 		ctx = context.WithValue(ctx, heartbeatBusyKey{}, busy)
@@ -1274,12 +1260,12 @@ func (e *Edge) handleHeartbeatAnswer(
 		seq = parsed.Seq.Int64()
 	}
 	if !hp.freshAt(at) || pol.AsyncSettle == nil {
-		return e.passObservedHeartbeat(w, r, body, pass, req, authID, seq, proxyVerdict, "", "passed.no_rules")
+		return e.passObservedHeartbeat(w, r, body, pass, req, authID, seq, proxyVerdict, "", heartbeatend.PassedNoRules)
 	}
 
 	row, rawRow, found, rowStatus, fromCache, readErr := h.loadRow(r.Context(), authID, pol.AnswersHeartbeats)
 	if !hp.freshAt(e.cfg.Clock()) {
-		return e.passObservedHeartbeat(w, r, body, pass, req, authID, seq, proxyVerdict, "", "passed.no_rules")
+		return e.passObservedHeartbeat(w, r, body, pass, req, authID, seq, proxyVerdict, "", heartbeatend.PassedNoRules)
 	}
 	if found && rowStatus == edgeheartbeat.RowOK && row.Settled {
 		h.cache.forget(authID)
@@ -1289,7 +1275,7 @@ func (e *Edge) handleHeartbeatAnswer(
 		if row.Admission == "" {
 			upgraded, st := edgeheartbeat.ParseRowForAnswer(rawRow)
 			if st != edgeheartbeat.RowOK || upgraded == nil {
-				return e.passObservedHeartbeat(w, r, body, pass, req, authID, seq, proxyVerdict, "", "passed.row_unreadable")
+				return e.passObservedHeartbeat(w, r, body, pass, req, authID, seq, proxyVerdict, "", heartbeatend.PassedRowUnreadable)
 			}
 			h.cache.upgrade(authID, row, upgraded)
 			row = upgraded
@@ -1305,7 +1291,7 @@ func (e *Edge) handleHeartbeatAnswer(
 			*slot = nil
 			if !writeHeartbeatAnswer(w, r.Header, reply) {
 				h.cache.forget(authID)
-				req.finish(authID, seq, "unwritten", "")
+				req.finish(authID, seq, heartbeatend.Unwritten, "")
 				return true
 			}
 			req.finish(authID, seq, end, "")
@@ -1357,26 +1343,26 @@ func (h *heartbeats) answer(
 	pol *routingsnapshot.EdgePolicy,
 	hs *held,
 	admitter Admitter,
-) (reply edgeheartbeat.Reply, answered bool, seenVerdict Verdict, end, diffClass string) {
+) (reply edgeheartbeat.Reply, answered bool, seenVerdict Verdict, end heartbeatend.End, diffClass string) {
 	seenVerdict = Absent
 	if hasBoot {
 		seenVerdict = Unchecked
 	}
 	defer func() {
 		if recover() != nil {
-			reply, answered, end, diffClass = edgeheartbeat.Reply{}, false, "failed.panic", ""
+			reply, answered, end, diffClass = edgeheartbeat.Reply{}, false, heartbeatend.FailedPanic, ""
 		}
 	}()
 
 	if !pol.StageD.HeartbeatEnabled {
 		if !e.mayAnswerHeartbeat(e.cfg.Clock(), row.WorkspaceID, false, pol.AsyncSettle.TypedRecords) {
-			return edgeheartbeat.Reply{}, false, seenVerdict, "passed.no_rules", ""
+			return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.PassedNoRules, ""
 		}
 		rep, err := edgeheartbeat.RefusalReply(http.StatusServiceUnavailable, edgeheartbeat.ReasonHeartbeatsDisabled, "")
 		if err != nil {
-			return edgeheartbeat.Reply{}, false, seenVerdict, "failed.panic", ""
+			return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.FailedPanic, ""
 		}
-		return rep, true, seenVerdict, "answered." + edgeheartbeat.ReasonHeartbeatsDisabled, ""
+		return rep, true, seenVerdict, heartbeatend.Refused(edgeheartbeat.ReasonHeartbeatsDisabled), ""
 	}
 
 	seen := BootSeen{Verdict: Absent}
@@ -1391,12 +1377,12 @@ func (h *heartbeats) answer(
 
 	now := e.cfg.Clock()
 	if !hp.freshAt(now) {
-		return edgeheartbeat.Reply{}, false, seenVerdict, "passed.no_rules", ""
+		return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.PassedNoRules, ""
 	}
 	// A missing boot may be a cached negative lookup from before registration;
 	// Python reads the boot table afresh, so never answer 401 locally.
 	if hasBoot && seen.Verdict == Invalid && seen.Kid != "" && !seen.Found {
-		return edgeheartbeat.Reply{}, false, seenVerdict, "passed.boot_missing", ""
+		return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.PassedBootMissing, ""
 	}
 
 	var snap *routingsnapshot.Snapshot
@@ -1404,7 +1390,7 @@ func (h *heartbeats) answer(
 		snap = hs.snapshot
 	}
 	if snap == nil {
-		return edgeheartbeat.Reply{}, false, seenVerdict, "passed.no_snapshot", ""
+		return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.PassedNoSnapshot, ""
 	}
 
 	lookup := func(endpointID string) (string, string, bool) {
@@ -1421,32 +1407,32 @@ func (h *heartbeats) answer(
 	}
 	verdict, passCause := edgeheartbeat.EvaluatePreOwner(parsed, row, true, bootCheckOf(seen), env)
 	if passCause != edgeheartbeat.PassNone {
-		return edgeheartbeat.Reply{}, false, seenVerdict, "passed." + string(passCause), ""
+		return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.Passed(passCause), ""
 	}
 	if !verdict.Accepted {
 		if fromCache && verdict.NeedsOpenRow {
-			return edgeheartbeat.Reply{}, false, seenVerdict, "passed.cached_refusal", ""
+			return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.PassedCachedRefusal, ""
 		}
 		now = e.cfg.Clock()
 		if !e.mayAnswerHeartbeat(now, row.WorkspaceID, env.HeartbeatEnabled, env.TypedRecords) {
-			return edgeheartbeat.Reply{}, false, seenVerdict, "passed.no_rules", ""
+			return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.PassedNoRules, ""
 		}
 		rep, err := edgeheartbeat.RefusalReply(verdict.Status, verdict.Reason, "python")
 		if err != nil {
-			return edgeheartbeat.Reply{}, false, seenVerdict, "failed.panic", ""
+			return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.FailedPanic, ""
 		}
-		return rep, true, seenVerdict, "answered." + verdict.Reason, ""
+		return rep, true, seenVerdict, heartbeatend.Refused(verdict.Reason), ""
 	}
 
 	hbReq, err := edgeheartbeat.OwnerHeartbeat(parsed, row, verdict)
 	if err != nil {
-		return edgeheartbeat.Reply{}, false, seenVerdict, "failed.panic", ""
+		return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.FailedPanic, ""
 	}
 	now = e.cfg.Clock()
 	// Check the policy installed now so a withdrawal of answering permission or
 	// a switch change takes effect before the edge asks the owner.
 	if !e.mayAnswerHeartbeat(now, row.WorkspaceID, env.HeartbeatEnabled, env.TypedRecords) {
-		return edgeheartbeat.Reply{}, false, seenVerdict, "passed.no_rules", ""
+		return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.PassedNoRules, ""
 	}
 	ans := admitter.Heartbeat(ctx, hbReq)
 	// Apply Python's owner-hold consistency checks (gateway.py and
@@ -1468,16 +1454,16 @@ func (h *heartbeats) answer(
 			*ans.Hold.Counts != *hbReq.Counts ||
 			ans.Hold.Endpoint != hbReq.Endpoint {
 			h.logOwnerDiff(parsed.AuthorizationID, verdict.Seq, verdict, ans, traceID)
-			return edgeheartbeat.Reply{}, false, seenVerdict, "asked.accepted", hbDiffOwnerAccepted
+			return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.Asked(ans.Status), hbDiffOwnerAccepted
 		}
 		rep, err := edgeheartbeat.AcceptReply(verdict.Seq, ans.Deadline.UnixMilli(), verdict.CapMicro, verdict.RunningMicro)
 		if err != nil {
-			return edgeheartbeat.Reply{}, false, seenVerdict, "failed.panic", ""
+			return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.FailedPanic, ""
 		}
 		if ans.Hold.Before == verdict.Seq {
-			return rep, true, seenVerdict, "answered.replay", ""
+			return rep, true, seenVerdict, heartbeatend.AnsweredReplay, ""
 		}
-		return rep, true, seenVerdict, "answered.accepted", ""
+		return rep, true, seenVerdict, heartbeatend.AnsweredAccepted, ""
 	case frontdoor.Stale:
 		if ans.Hold == nil ||
 			ans.Hold.Counts != nil ||
@@ -1485,13 +1471,13 @@ func (h *heartbeats) answer(
 			ans.Hold.Rule != ownerRuleStaleSeq ||
 			ans.Hold.Before < max(int64(1), verdict.Seq) {
 			h.logOwnerDiff(parsed.AuthorizationID, verdict.Seq, verdict, ans, traceID)
-			return edgeheartbeat.Reply{}, false, seenVerdict, "asked.stale", hbDiffOwnerStale
+			return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.Asked(ans.Status), hbDiffOwnerStale
 		}
 		rep, err := edgeheartbeat.RefusalReply(http.StatusConflict, ownerRuleStaleSeq, "owner")
 		if err != nil {
-			return edgeheartbeat.Reply{}, false, seenVerdict, "failed.panic", ""
+			return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.FailedPanic, ""
 		}
-		return rep, true, seenVerdict, "answered.owner_" + ownerRuleStaleSeq, ""
+		return rep, true, seenVerdict, heartbeatend.RefusedByOwner(ownerRuleStaleSeq), ""
 	case frontdoor.Rejected:
 		validEndpointMismatch := ans.Hold != nil &&
 			ans.Hold.Rule == ownerRuleEndpointMismatch &&
@@ -1507,23 +1493,17 @@ func (h *heartbeats) answer(
 			ans.Hold.Endpoint != "" ||
 			(!validEndpointMismatch && !validUsageRegression) {
 			h.logOwnerDiff(parsed.AuthorizationID, verdict.Seq, verdict, ans, traceID)
-			return edgeheartbeat.Reply{}, false, seenVerdict, "asked.rejected", hbDiffOwnerRejected
+			return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.Asked(ans.Status), hbDiffOwnerRejected
 		}
 		rep, err := edgeheartbeat.RefusalReply(http.StatusConflict, ans.Hold.Rule, "owner")
 		if err != nil {
-			return edgeheartbeat.Reply{}, false, seenVerdict, "failed.panic", ""
+			return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.FailedPanic, ""
 		}
-		return rep, true, seenVerdict, "answered.owner_" + ans.Hold.Rule, ""
+		return rep, true, seenVerdict, heartbeatend.RefusedByOwner(ans.Hold.Rule), ""
 	case frontdoor.Invalid:
 		h.logOwnerDiff(parsed.AuthorizationID, verdict.Seq, verdict, ans, traceID)
-		return edgeheartbeat.Reply{}, false, seenVerdict, "asked.invalid", hbDiffOwnerInvalid
+		return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.Asked(ans.Status), hbDiffOwnerInvalid
 	default:
-		// One that the list does not name yet is counted, by the word that the
-		// readers of the counts have for it.
-		why := "unknown"
-		if slices.Contains(frontdoor.HeartbeatStatuses, ans.Status) {
-			why = string(ans.Status)
-		}
-		return edgeheartbeat.Reply{}, false, seenVerdict, "asked." + why, ""
+		return edgeheartbeat.Reply{}, false, seenVerdict, heartbeatend.Asked(ans.Status), ""
 	}
 }

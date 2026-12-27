@@ -118,6 +118,13 @@ def test_each_heartbeat_difference_pages() -> None:
             f'diffs={{}} reasons={{"{status}":1}}'
         )
         assert not matches(query, normal_asked), status
+    # Nor does any other end that is no difference, by itself or beside others.
+    quiet = {word.partition(".")[0] for word in words["totals"]} - {"arrived", "differs"}
+    assert {"answered", "asked", "same", "row_changed", "owner_refused", "owner_retry", "retry"} < quiet
+    for end in quiet:
+        for ends in ({end: 4}, {end: 1, "same": 2}, {"passed": 42, end: 3}, dict.fromkeys(sorted(quiet), 5)):
+            for counts in COUNTS:
+                assert not matches(query, journal(_minute("heartbeats", ends, counts))), (ends, counts)
     # Nor does it beside heartbeats that an owner's answer decided, which have that
     # answer's word among the reasons too: a minute says of neither which end it is of.
     for served in words["served"]:
@@ -161,7 +168,9 @@ def test_a_minute_in_which_one_was_compared_is_counted(kind: str, what: str) -> 
     query = " AND ".join(parts).replace("${each.value.line}", what)
     for ends, counted in (({"passed": 42, "same": 1}, True), ({"differs": 2}, True), ({"same": 120}, True), ({"same": 30, "x": 1}, True),
                           ({"differs": 9}, True), ({"same": 47, "differs": 5}, True),
-                          ({"passed": 42}, False), ({}, False), ({"same": 0, "undecided": 1, "failed": 2}, False)):
+                          ({"passed": 42}, False), ({}, False), ({"same": 0, "undecided": 1, "failed": 2}, False),
+                          # The ends of one that Python alone, or its owner, decided.
+                          ({"owner_refused": 2, "owner_retry": 3, "retry": 4, "row_changed": 5, "asked": 6, "gap": 7}, False)):
         for counts in COUNTS:
             assert matches(query, journal(_minute(what, ends, counts))) is counted, (ends, counts)
     other = next(word for word in KINDS.values() if word != what)
