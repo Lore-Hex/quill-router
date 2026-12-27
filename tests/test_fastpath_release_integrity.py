@@ -623,31 +623,42 @@ def test_the_build_steps_sums_are_the_same_for_the_same_files(tmp_path: Path) ->
     files = _release()
     # The runner's own folder is not the checkout, and the step runs where the workflow says.
     runner, checkout = tmp_path / "runner", tmp_path / "checkout"
+    tree = {"README.md": b"one\n", "fastpath/go.mod": b"module example\n", "fastpath/testdata/load-mix.json": files["load-mix.json"]}
     runner.mkdir()
-    module = checkout / "fastpath"
-    (module / "testdata").mkdir(parents=True)
-    (module / "go.mod").write_text("module example\n")
-    (module / "testdata" / "load-mix.json").write_bytes(files["load-mix.json"])
+    for name, data in tree.items():
+        (checkout / name).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / name).write_bytes(data)
+    workflow = yaml.safe_load(_read(WORKFLOW))
     step = _steps()["Build the node's binaries"]
-    of_the_job = yaml.safe_load(_read(WORKFLOW))["jobs"]["release"].get("defaults", {}).get("run", {})
-    where = step.get("working-directory", of_the_job.get("working-directory", "."))
-    stub = '''go() {
-        [ -f go.mod ] || return 2
+    [where, *_] = [str(of["working-directory"]) for of in (
+        step, *(one.get("defaults", {}).get("run", {}) for one in (workflow["jobs"]["release"], workflow)))
+        if "working-directory" in of] or ["."]
+    # As go: it builds in the module, by the tree as it is then, and says of a binary that is there how it was built.
+    stub = '''tree() { (cd "$CHECKOUT" && find . -type f -exec cksum {} + | sort); }
+    clean="$(tree)"
+    go() {
         case "$1" in
-            build) while [ "$1" != "-o" ]; do shift; done; printf '%s of %s\\n' "${2##*/}" "$COMMIT" > "$2" ;;
-            version) printf '\\tbuild\\tvcs.revision=%s\\n\\tbuild\\tvcs.modified=false\\n' "$COMMIT" ;;
+            build)
+                [ -f go.mod ] || return 2
+                while [ "$1" != "-o" ]; do shift; done
+                printf '%s of %s\\n' "${2##*/}" "$COMMIT" > "$2.made"
+                [ "$(tree)" = "$clean" ] || echo modified >> "$2.made"
+                mv "$2.made" "$2" ;;
+            version)
+                [ "$2" = -m ] && [ -f "$3" ] || return 2
+                modified=false; ! grep -q modified "$3" || modified=true
+                printf '\\tbuild\\tvcs.revision=%s\\n\\tbuild\\tvcs.modified=%s\\n' "$COMMIT" "$modified" ;;
             *) return 2 ;;
         esac
     }
     '''
     ran = subprocess.run(  # noqa: S603 - bash on the repository's own workflow step
-        [_bash(), "-c", "set -eo pipefail\n" + stub + str(step["run"])], capture_output=True, text=True,
-        cwd=checkout / str(where), env=_env(tmp_path, RUNNER_TEMP=str(runner), COMMIT=RELEASE), check=False)
+        [_bash(), "-c", "set -eo pipefail\n" + stub + str(step["run"])], capture_output=True, text=True, cwd=checkout / where,
+        env=_env(tmp_path, RUNNER_TEMP=str(runner), CHECKOUT=str(checkout), COMMIT=RELEASE), check=False)
     assert ran.returncode == 0, ran.stdout + ran.stderr
     made = {path.name: path.read_bytes() for path in (runner / "release").iterdir()}
     assert made == {**files, "SHA256SUMS": _sums(files)}
-    # Nothing in the checkout, by which each later binary would say that it was modified.
-    assert {path.name for path in checkout.rglob("*") if path.is_file()} == {"go.mod", "load-mix.json"}
+    assert {str(path.relative_to(checkout)): path.read_bytes() for path in checkout.rglob("*") if path.is_file()} == tree
 
 
 def _run_vcs_check(tmp: Path, infos: dict[str, str]) -> subprocess.CompletedProcess[str]:
