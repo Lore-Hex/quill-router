@@ -47,8 +47,7 @@ def spread_by_provider(routes: Iterable[MediaRoute]) -> list[MediaRoute]:
     """Order routes so each provider's models are spaced over the whole list.
 
     A rotation then reaches every provider early instead of testing one
-    provider's twenty models in a row, and a batch run a few at a time does not
-    send a provider all of its requests at once.
+    provider's twenty models in a row.
     """
     by_provider: dict[str, list[MediaRoute]] = {}
     for route in sorted(routes, key=lambda item: (item.provider, item.model)):
@@ -61,15 +60,6 @@ def spread_by_provider(routes: Iterable[MediaRoute]) -> list[MediaRoute]:
     return [route for _, _, route in sorted(placed, key=lambda item: item[:2])]
 
 
-def rotation_batch(routes: list[MediaRoute], *, slot: int, size: int) -> list[MediaRoute]:
-    """The ``size`` routes whose turn it is in this time slot. Consecutive
-    slots continue where the last one stopped, so every route gets its turn."""
-    if not routes or size <= 0:
-        return []
-    start = slot * size
-    return [routes[(start + offset) % len(routes)] for offset in range(min(size, len(routes)))]
-
-
 def image_routes() -> list[MediaRoute]:
     """Image models on sale that draw from text alone. A model that only edits
     a picture would need one sent with the request; none is on sale today."""
@@ -80,9 +70,6 @@ def image_routes() -> list[MediaRoute]:
     )
 
 
-def speech_routes() -> list[MediaRoute]:
-    return prepaid_media_routes(SPEECH_MODELS)
-
-
-def transcription_routes() -> list[MediaRoute]:
-    return prepaid_media_routes(TRANSCRIPTION_MODELS)
+def audio_routes() -> list[MediaRoute]:
+    """Speech and transcription models on sale, in one list of turns."""
+    return prepaid_media_routes([*SPEECH_MODELS, *TRANSCRIPTION_MODELS])

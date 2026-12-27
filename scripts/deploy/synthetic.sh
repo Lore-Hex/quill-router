@@ -485,11 +485,10 @@ done
 remove_retired_spend_lease_soak
 
 # Paid media checks (synthetic/image_generation.py, media_rotation.py), every six
-# hours: the fixed image model behind the public status row, plus the next four
-# image models in turn. Every second run also tries every speech and
-# transcription model once. About $0.09 + $0.20 a run and $0.06 per audio pass:
-# some $38 per 30 days at our own prices. TR_SYNTHETIC_IMAGE_ROUTES_PER_RUN
-# changes how many image models take a turn; 0 stops them.
+# hours: the fixed image model behind the public status row, plus the next image
+# model in turn. Every second run also tries the next speech or transcription
+# model. About $0.09 + $0.04 a run, audio under a cent: some $16 per 30 days at
+# our own prices, $11 of it for the fixed model.
 image_region="us-central1"
 image_ingest_base="$(synthetic_ingest_base_for_region "$image_region")"
 image_job_name="trusted-router-image-generation-${image_region}"
@@ -517,7 +516,7 @@ redact_addresses --stderr gc run jobs deploy "$image_job_name" \
   --set-env-vars "$image_set_env_vars" \
   "$JOB_SECRET_FLAG" "$JOB_SECRETS" \
   --max-retries 0 \
-  --task-timeout 1800s \
+  --task-timeout 600s \
   --cpu 1 \
   --memory 1Gi \
   --quiet >/dev/null

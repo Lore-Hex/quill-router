@@ -44,8 +44,7 @@ def _on_sale(model_ids: Any) -> set[str]:
 def test_every_media_model_on_sale_is_in_a_rotation() -> None:
     for routes, model_ids in (
         (media_routes.image_routes(), IMAGE_MODEL_ID_SET),
-        (media_routes.speech_routes(), SPEECH_MODELS),
-        (media_routes.transcription_routes(), TRANSCRIPTION_MODELS),
+        (media_routes.audio_routes(), {*SPEECH_MODELS, *TRANSCRIPTION_MODELS}),
     ):
         models = [route.model for route in routes]
         assert set(models) == _on_sale(model_ids)
@@ -79,41 +78,31 @@ def test_a_big_provider_is_spread_over_the_whole_rotation() -> None:
     )
 
 
-@pytest.mark.parametrize("count", [1, 3, 4, 60, 61])
-def test_the_rotation_reaches_every_route_before_repeating(count: int) -> None:
-    routes = [MediaRoute(str(n), "p") for n in range(count)]
-    runs = -(-count // 4)
-    for first in (0, 7, 82_000):
-        seen = [
-            route
-            for slot in range(first, first + runs)
-            for route in media_routes.rotation_batch(routes, slot=slot, size=4)
-        ]
-        assert set(seen) == set(routes)
-        assert len(seen) < count + 4
-    assert media_routes.rotation_batch(routes, slot=5, size=0) == []
-    assert media_routes.rotation_batch([], slot=5, size=4) == []
+def test_one_image_a_run_and_one_audio_model_every_second_run() -> None:
+    images = {route.model for route in media_routes.image_routes()} - {IMAGE_GENERATION_MODEL}
+    audio = {route.model for route in media_routes.audio_routes()}
 
+    def due(run: int, late: timedelta = timedelta(0)) -> dict[str, MediaRoute]:
+        now = MIDNIGHT_RUN + timedelta(hours=6 * run) + late
+        return media_rotation.routes_due(now, fixed_image_model=IMAGE_GENERATION_MODEL)
 
-def test_images_take_turns_every_run_and_audio_every_second_one(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runs = [MIDNIGHT_RUN + timedelta(hours=6 * n) for n in range(16)]
-    assert [media_rotation.audio_due(run) for run in runs[:4]] == [True, False, True, False]
+    assert [len(due(run)) for run in range(4)] == [2, 1, 2, 1]
     # The time a run really starts does not matter, only its six-hour slot.
-    assert media_rotation.audio_due(MIDNIGHT_RUN + timedelta(hours=5))
+    assert due(0, late=timedelta(hours=5)) == due(0)
 
-    batches = [
-        media_rotation.image_routes_due(run, fixed_image_model=IMAGE_GENERATION_MODEL)
-        for run in runs
-    ]
-    assert {len(batch) for batch in batches} == {4}
-    drawn = {route.model for batch in batches for route in batch}
-    expected = {route.model for route in media_routes.image_routes()} - {IMAGE_GENERATION_MODEL}
-    assert drawn == expected, "four days of runs reach every other image model"
+    # Every model has had its turn before any has a second one.
+    drawn = [due(run)["image"].model for run in range(len(images))]
+    assert sorted(drawn) == sorted(images)
+    heard = [(kind, route.model) for run in range(0, 2 * len(audio), 2)
+             for kind, route in due(run).items() if kind != "image"]
+    assert sorted(model for _, model in heard) == sorted(audio)
+    assert all((kind == "speech") == (model in SPEECH_MODELS) for kind, model in heard)
 
-    monkeypatch.setenv("TR_SYNTHETIC_IMAGE_ROUTES_PER_RUN", "0")
-    assert media_rotation.image_routes_due(runs[0], fixed_image_model="") == []
+
+def test_nothing_on_sale_is_nothing_due(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(media_rotation, "image_routes", list)
+    monkeypatch.setattr(media_rotation, "audio_routes", list)
+    assert media_rotation.routes_due(MIDNIGHT_RUN, fixed_image_model="") == {}
 
 
 # --- One request --------------------------------------------------------------
@@ -339,37 +328,21 @@ def _sample(
 
 
 @pytest.mark.asyncio
-async def test_only_a_failed_route_is_tried_a_second_time() -> None:
-    good, flaky, broken = (MediaRoute(name, name) for name in ("good", "flaky", "broken"))
-    tries: list[str] = []
-
-    async def probe(route: MediaRoute, **_: Any) -> SyntheticProbeSample:
-        tries.append(route.model)
-        up = route is good or (route is flaky and tries.count("flaky") == 2)
-        return _sample(route, "up" if up else "down")
-
-    samples = await media_rotation.check_routes(
-        probe, [good, flaky, broken], concurrency=1, retry_delay_seconds=0
-    )
-    assert [(sample.model, sample.status) for sample in samples] == [
-        ("good", "up"), ("flaky", "down"), ("flaky", "up"), ("broken", "down"), ("broken", "down"),
-    ]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("ingest_status", [200, 500])
-async def test_a_run_stores_images_and_audio_apart(
+async def test_a_run_tries_a_failed_route_twice_and_stores_one_batch(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ingest_status: int
 ) -> None:
-    probed: dict[str, list[str]] = {}
+    good, flaky, broken = (MediaRoute(name, name) for name in ("good", "flaky", "broken"))
+    tries: list[tuple[str, str]] = []
     stored: list[list[SyntheticProbeSample]] = []
 
     def fake(kind: str) -> Any:
-        async def probe(route: MediaRoute, **args: Any) -> SyntheticProbeSample:
+        async def probe(*, route: MediaRoute, **args: Any) -> SyntheticProbeSample:
             assert args["target"] is TARGET
             assert args["timeout_seconds"] > 0
-            probed.setdefault(kind, []).append(route.model)
-            return _sample(route, "down" if route.provider == "fish-audio" else "up", kind=kind)
+            tries.append((kind, route.model))
+            up = route is good or (route is flaky and tries.count((kind, "flaky")) == 2)
+            return _sample(route, "up" if up else "down", kind=kind)
         return probe
 
     for kind in ("image", "speech", "transcription"):
@@ -379,33 +352,33 @@ async def test_a_run_stores_images_and_audio_apart(
         stored.append(samples)
         return ingest_status
 
-    async def run(now: datetime) -> bool:
+    async def run(due: dict[str, MediaRoute]) -> bool:
+        tries.clear()
+        stored.clear()
+        monkeypatch.setattr(media_rotation, "routes_due", lambda now, *, fixed_image_model: due)
         async with httpx.AsyncClient() as client:
             return await media_rotation.run_media_rotation(
-                client, TARGET, now=now, fixed_image_model=IMAGE_GENERATION_MODEL,
+                client, TARGET, now=MIDNIGHT_RUN, fixed_image_model=IMAGE_GENERATION_MODEL,
                 monitor_region="us-central1", api_key="sk-test",  # noqa: S106 - test placeholder.
                 ingest=ingest, retry_delay_seconds=0,
             )
 
     # A broken route does not fail the run; a result that was not stored does.
-    assert await run(MIDNIGHT_RUN) is (ingest_status == 200)
-    assert len(probed["image"]) == 4
-    assert set(probed["speech"]) == {route.model for route in media_routes.speech_routes()}
-    assert set(probed["transcription"]) == {
-        route.model for route in media_routes.transcription_routes()
-    }
-    assert sorted({sample.probe_type for sample in batch} == {"image_route"} for batch in stored) == [
-        False, True,
+    assert await run({"image": broken, "speech": flaky}) is (ingest_status == 200)
+    assert sorted(tries) == [("image", "broken")] * 2 + [("speech", "flaky")] * 2
+    [batch] = stored
+    assert [(sample.model, sample.status) for sample in batch] == [
+        ("broken", "down"), ("broken", "down"), ("flaky", "down"), ("flaky", "up"),
     ]
-    printed = {line["rotation"]: line for line in map(json.loads, capsys.readouterr().out.splitlines())}
-    assert printed["image"]["failed"] == []
-    assert any("fish-audio/" in failure for failure in printed["audio"]["failed"])
+    printed = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(line["rotation"], line["model"], line["status"], line["attempts"]) for line in printed] == [
+        ("image", "broken", "down", 2), ("speech", "flaky", "up", 2),
+    ]
 
-    probed.clear()
-    stored.clear()
-    await run(MIDNIGHT_RUN + timedelta(hours=6))
-    assert set(probed) == {"image"}
-    assert len(stored) == 1
+    await run({"transcription": good})
+    assert tries == [("transcription", "good")]
+    assert await run({}) is True
+    assert stored == []
 
 
 # --- What a result may change -------------------------------------------------
@@ -421,47 +394,25 @@ def alerts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, list[str]]]:
     return seen
 
 
-A1, A2, B1, B2, C1 = (
-    MediaRoute(f"{name}/{n}", name)
-    for name, n in (("a", 1), ("a", 2), ("b", 1), ("b", 2), ("c", 1))
-)
+A, B, C = (MediaRoute(f"{name}/1", name) for name in "abc")
 
 
-def test_one_broken_route_is_one_alert(alerts: list[tuple[str, list[str]]]) -> None:
+def test_a_route_that_failed_both_tries_is_one_alert(alerts: list[tuple[str, list[str]]]) -> None:
     report_media_route_failures([
-        _sample(A1), _sample(A2, "down"), _sample(A2, "up"),
-        _sample(B1), _sample(B2, "down"),
-        _sample(B2, "down", error_type="speech_http_502", http_status=502),
+        _sample(A, kind="image"),
+        _sample(B, "down"), _sample(B, "up"),
+        _sample(C, "down"), _sample(C, "down", error_type="speech_http_502", http_status=502),
     ])
     assert alerts == [(
-        "media-route-check: b speech_route failed twice: b/2 (speech_http_502, HTTP 502)",
-        ["media-route-check", "b", "speech_route", "b/2"],
+        "media-route-check: c speech_route failed twice: c/1 (speech_http_502, HTTP 502)",
+        ["media-route-check", "c", "speech_route", "c/1"],
     )]
 
 
-def test_a_provider_that_is_down_is_one_alert(alerts: list[tuple[str, list[str]]]) -> None:
-    # Speech and transcription both: one provider, one cause.
-    report_media_route_failures([
-        _sample(A1), _sample(A2),
-        _sample(B1, "down"), _sample(B2, "down", kind="transcription"),
-        _sample(C1, "down"),
-    ])
-    assert [fingerprint for _, fingerprint in alerts] == [
-        ["media-route-check", "b"],
-        ["media-route-check", "c", "speech_route", "c/1"],
-    ]
-    assert "all 2 b routes checked failed twice" in alerts[0][0]
-
-
-def test_everything_down_is_one_alert(alerts: list[tuple[str, list[str]]]) -> None:
-    report_media_route_failures([_sample(route, "down") for route in (A1, A2, B1, B2, C1)])
-    assert [fingerprint for _, fingerprint in alerts] == [["media-route-check", "all"]]
-
-
 def test_other_samples_never_raise_a_media_alert(alerts: list[tuple[str, list[str]]]) -> None:
-    other = _sample(A1, "down")
+    other = _sample(A, "down")
     other.probe_type = "video_generation"
-    report_media_route_failures([other, _sample(B1)])
+    report_media_route_failures([other, _sample(B)])
     assert alerts == []
 
 
@@ -478,7 +429,7 @@ def test_a_route_result_changes_nothing_public(kind: str) -> None:
     )
     from trusted_router.synthetic.status import status_snapshot
 
-    sample = _sample(A1, "down", kind=kind)
+    sample = _sample(A, "down", kind=kind)
     assert sample.probe_type in OPS_PROBE_TYPES
     assert sample_component_ids(sample) == []
     assert sample_slo_class_ids(sample) == []

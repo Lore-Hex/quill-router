@@ -97,11 +97,11 @@ for entry in "${jobs[@]}"; do
     env_removals="${env_removals},TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS"
   fi
 
-  # The image job also tries every audio model on every second run, which can
-  # take it past the old five minutes, and holds five pictures at a time.
+  # The image job tries a second model too, so it holds two pictures at a time,
+  # and a slow model tried twice can take it past the old five minutes.
   limit_args=()
   if [ "$job_name" = "trusted-router-image-generation-us-central1" ]; then
-    limit_args=(--task-timeout 1800s --memory 1Gi)
+    limit_args=(--task-timeout 600s --memory 1Gi)
   fi
 
   plain_operator_identities="$(jq -r '

@@ -3492,7 +3492,7 @@ def test_synthetic_deploy_targets_public_api_and_private_internal_ingest() -> No
     # That job also takes the media rotations, whose slow run needs the time.
     image_job = body.split('gc run jobs deploy "$image_job_name"', 1)[1]
     image_job = image_job.split("upsert_scheduler", 1)[0]
-    assert "--task-timeout 1800s" in image_job
+    assert "--task-timeout 600s" in image_job
     assert "--memory 1Gi" in image_job
 
 

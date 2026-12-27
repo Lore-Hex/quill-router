@@ -1625,12 +1625,7 @@ def report_image_generation_failures(samples: list[SyntheticProbeSample]) -> Non
 
 
 def report_media_route_failures(samples: list[SyntheticProbeSample]) -> None:
-    """Alert on image, speech and transcription routes that failed both tries.
-
-    One batch holds many routes, so one cause must not open thirty issues: one
-    alert when every route in the batch is down (ours to look at first), else
-    one per provider whose routes are all down, else one per route.
-    """
+    """Alert on each image, speech or transcription route that failed both tries."""
     from trusted_router.synthetic.alerts import ops_alert
     from trusted_router.synthetic.components import MEDIA_ROUTE_PROBE_TYPES
 
@@ -1639,39 +1634,15 @@ def report_media_route_failures(samples: list[SyntheticProbeSample]) -> None:
         if sample.probe_type in MEDIA_ROUTE_PROBE_TYPES:
             key = (sample.provider or "unknown", sample.probe_type, sample.model or "unknown")
             by_route.setdefault(key, []).append(sample)
-    down = {
-        key: tries[-1]
-        for key, tries in by_route.items()
-        if all(sample.status != "up" for sample in tries)
-    }
-    if not down:
-        return
-
-    def alert(subject: str, fingerprint: list[str], keys: list[tuple[str, str, str]]) -> None:
-        details = "; ".join(
-            f"{model} ({down[provider, probe_type, model].error_type or 'unknown'}, "
-            f"HTTP {down[provider, probe_type, model].http_status or 'none'})"
-            for provider, probe_type, model in keys
-        )
-        providers = {provider for provider, _, _ in keys}
-        ops_alert(
-            f"media-route-check: {subject} failed twice: {details}",
-            fingerprint=["media-route-check", *fingerprint],
-            tags={"route_provider": providers.pop()} if len(providers) == 1 else None,
-        )
-
-    providers = sorted({provider for provider, _, _ in by_route})
-    if len(down) == len(by_route) and len(providers) > 1:
-        alert(f"all {len(down)} routes checked", ["all"], sorted(down))
-        return
-    for provider in providers:
-        tested = [key for key in by_route if key[0] == provider]
-        failed = sorted(key for key in down if key[0] == provider)
-        if len(failed) > 1 and len(failed) == len(tested):
-            alert(f"all {len(failed)} {provider} routes checked", [provider], failed)
+    for (provider, probe_type, model), tries in by_route.items():
+        if any(sample.status == "up" for sample in tries):
             continue
-        for key in failed:
-            alert(f"{provider} {key[1]}", list(key), [key])
+        ops_alert(
+            f"media-route-check: {provider} {probe_type} failed twice: {model} "
+            f"({tries[-1].error_type or 'unknown'}, HTTP {tries[-1].http_status or 'none'})",
+            fingerprint=["media-route-check", provider, probe_type, model],
+            tags={"route_provider": provider},
+        )
 
 
 def report_video_generation_failures(samples: list[SyntheticProbeSample]) -> None:
