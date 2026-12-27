@@ -146,6 +146,8 @@ from trusted_router.listed_retirements import PROVIDER as LISTED_RETIREMENT_PROV
 from trusted_router.listed_retirements import listed_retirements
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
 from trusted_router.measured import (
+    SPEED_MODEL_LABELS,
+    SPEED_VARIANTS,
     measured_for_model,
     measured_for_provider,
     performance_snapshot,
@@ -252,33 +254,11 @@ MODEL_SEO_SECTION_LABELS: dict[str, str] = {
 }
 MODEL_PERFORMANCE_INDEX_MIN_SAMPLES = 20
 PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES = 20
-# Exact catalog relationships, not prefix matches: different releases and
-# models with "fast" in their names must not silently join a comparison.
-_SPEED_TIERS = {
-    DEEPSEEK_FLASH_1214: ("fast", "ultrafast", "ultra", "ultra-chat", "us"),
-    "deepseek/deepseek-v4.1-flash": ("fast",),
-    "deepseek/deepseek-v4.1-flash-1017": ("fast",),
-    "deepseek/deepseek-v4-flash-0731": ("fast",),
-    "google/gemma-4-31b-it": ("turbo", "ultra"),
-    "meta-llama/llama-3.3-70b-instruct": ("turbo", "fp8-fast"),
-    "moonshotai/kimi-k3": ("fast",),
-    "moonshotai/kimi-k3.1-pro": ("ultra", "ultrafast", "us"),
-    "openai/gpt-oss-120b": ("ultra",),
-    "z-ai/glm-5.2": ("fast",),
-    "z-ai/glm-5.3": ("fast", "ultra-chat"),
-    "z-ai/glm-5.3-flash": ("ultra", "ultra-chat"),
-}
-_TIER_NAMES = {"us": "US", "fp8-fast": "FP8 Fast", "ultra-chat": "Ultra Chat"}
-_SPEED_VARIANTS = {
-    f"{base}-{tier}": (base, _TIER_NAMES.get(tier, tier.title()))
-    for base, tiers in _SPEED_TIERS.items() for tier in tiers
-}
-_SPEED_VARIANTS["deepseek/deepseek-v4-1-flash-1017-ultrafast"] = ("deepseek/deepseek-v4.1-flash-1017", "Ultrafast")
 _RELATED_TUNES = {
     MAPLE_UNCENSORED_1214_MODEL_ID: (DEEPSEEK_FLASH_1214, "Uncensored"),
     "lyber/deepseek-v4.1-flash-1214-abliterated": (DEEPSEEK_FLASH_1214, "Abliterated"),
 }
-_COMPARISON_PARENT = {key: parent for key, (parent, _) in (_SPEED_VARIANTS | _RELATED_TUNES).items()}
+_COMPARISON_PARENT = {key: parent for key, (parent, _) in (SPEED_VARIANTS | _RELATED_TUNES).items()}
 # Keep these search-visible comparisons linked as the catalog's route counts
 # change. Only include pairs whose two public listings still exist.
 SEARCH_COMPARISONS = (
@@ -4358,7 +4338,10 @@ def public_page_html(
             else {"quote": _digitalocean_chat_quote()} if page_key == "digitalocean-vs-openrouter"
             else _latency_ranking(settings) if page_key == "ultra-low-latency-llm-api"
             else {"performance_hrefs": _performance_hrefs(settings)}
-            if page_key in {"uncensored-ai-models", "llm-provider-latency-benchmarks", "kimi-k2-api", "gemini-flash-alternative"}
+            if page_key in {
+                "choose", "uncensored-ai-models", "llm-provider-latency-benchmarks",
+                "kimi-k2-api", "gemini-flash-alternative",
+            }
             else token_index_context() if page_key == "index"
             else company_signin_context(page_key) if page_key in COMPANY_SIGNIN_PAGES
             else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test"),
@@ -5915,20 +5898,10 @@ def public_ultrafast_html(settings: Settings, *, metric: str = "generation") -> 
                 trial = pair not in ROUTES and len(row["samples"]) < fast_routes.TRIAL_SAMPLES
                 row["inactive"] = "Trial in progress" if trial else "Outside rotation"
                 row["stream_median"] = None
-    # Some historical catalog labels omit the size or revision being compared.
-    labels = {
-        "cerebras/gpt-oss-120b": "GPT-OSS 120B",
-        "openai/gpt-oss-120b-ultra": "GPT-OSS 120B Ultra",
-        "google/gemma-4-31b-it-ultra": "Gemma 4 31B IT Ultra",
-        "deepseek/deepseek-v4.1-flash-1214-ultra-chat": "DeepSeek V4.1 Flash 1214 Ultra Chat",
-        "deepseek/deepseek-v4.1-flash-1214-ultra": "DeepSeek V4.1 Flash 1214 Ultra",
-        "deepseek/deepseek-v4.1-flash-1214-ultrafast": "DeepSeek V4.1 Flash 1214 Ultra-fast",
-        "nvidia/nemotron-3.5-super-vl-120b-a12b": "Nemotron 3.5 Super VL 120B A12B",
-    }
     for row in rows:
         model = MODELS.get(row["model"])
         name = _hero_model_name(model).removesuffix(" on Fireworks") if model else row["model"]
-        row["display_name"] = labels.get(row["model"], name)
+        row["display_name"] = SPEED_MODEL_LABELS.get(row["model"], name)
         # Historical measurements can outlive the exact Credits endpoint.
         if model and row["href"]:
             endpoint = next((
@@ -6893,7 +6866,7 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             if child in _RELATED_TUNES:
                 tunes.extend(dict(row, tier=_RELATED_TUNES[child][1]) for row in rows)
             else:
-                measured.extend(dict(row, tier=_SPEED_VARIANTS[child][1]) for row in rows)
+                measured.extend(dict(row, tier=SPEED_VARIANTS[child][1]) for row in rows)
         measured_hosts = len({
             row["provider"] for row in measured
             if _sample_count(row) > 0 or int(row.get("throughput_sample_count") or 0) > 0
