@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from trusted_router import catalog, choose_catalog, routing_candidates
+from trusted_router import catalog, choose_catalog, dashboard, routing_candidates
 from trusted_router.authorize_candidates import available_from_gateway
 from trusted_router.catalog import (
     MODEL_ENDPOINTS,
@@ -42,11 +42,12 @@ def _routes(model_id: str) -> list[ModelEndpoint]:
     return [endpoint for endpoint in endpoints_for_model(model_id) if endpoint.usage_type == "Credits"]
 
 
-def _price(model_id: str) -> int:
+def _price(model_id: str, *, window: int = 0) -> int:
     return min(
         endpoint.prompt_price_microdollars_per_million_tokens
         + endpoint.completion_price_microdollars_per_million_tokens
         for endpoint in _routes(model_id)
+        if not window or endpoint.effective_context_length(MODELS[model_id]) >= window
     )
 
 
@@ -72,11 +73,12 @@ def test_cheap_is_eight_graded_models_of_eight_labs_by_price() -> None:
     assert set(ids) <= GRADED
     labs = [model_id.split("/", 1)[0] for model_id in ids]
     assert len(set(labs)) == len(labs), "one provider's trouble must not empty the pool"
-    prices = [_price(model_id) for model_id in ids]
+    window = MODELS[CHEAP_MODEL_ID].context_length
+    prices = [_price(model_id, window=window) for model_id in ids]
     assert prices == sorted(prices)
     assert prices[0] > 0
     # The alias advertises one window, whichever member answers.
-    assert min(MODELS[model_id].context_length for model_id in ids) >= MODELS[CHEAP_MODEL_ID].context_length
+    assert min(MODELS[model_id].context_length for model_id in ids) >= window
     advertised = model_to_openrouter_shape(MODELS[CHEAP_MODEL_ID])
     assert advertised["trustedrouter"]["auto_candidates"] == ids
     # The credit of a new account holds 4,000 tokens in and 8,192 out at any host.
@@ -176,9 +178,12 @@ def test_cheap_takes_no_host_for_a_lab(two_labs: Callable[..., None]) -> None:
 def test_cheap_publishes_the_prices_of_its_dearest_and_cheapest_host() -> None:
     routes = [route for model in cheap_candidate_models() for route in _routes(model.id)]
     prices = [route.completion_price_microdollars_per_million_tokens for route in routes]
+    lowest, highest = min(price for price in prices if price), max(prices)
     assert catalog._meta_price_range(
         CHEAP_MODEL_ID, attr="completion_price_microdollars_per_million_tokens"
-    ) == (min(price for price in prices if price), max(prices))
+    ) == (lowest, highest)
+    shown = dashboard._model_view(MODELS[CHEAP_MODEL_ID])["completion_price"]
+    assert shown == dashboard._price_values_range([lowest, highest])
 
 
 def test_cheap_leaves_out_free_and_ungraded_models(two_labs: Callable[..., None]) -> None:

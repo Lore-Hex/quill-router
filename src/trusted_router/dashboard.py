@@ -92,6 +92,7 @@ from trusted_router.catalog_aliases import (
 from trusted_router.catalog_data import (
     ADVANCED_MODEL_ID,
     AUTHORS_NAMING_NO_MAKER,
+    CHEAP_MODEL_ID,
     PROFESSIONAL_MODEL_ID,
     maker_provider_slug,
     model_origin_for_model_id,
@@ -8163,6 +8164,9 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
         candidates = billed_member_models(model.id)
         prompt = _price_range(candidates, "prompt_price_microdollars_per_million_tokens")
         completion = _price_range(candidates, "completion_price_microdollars_per_million_tokens")
+        if model.id == CHEAP_MODEL_ID and route_endpoints:
+            prompt = _endpoint_price_range(route_endpoints, "prompt_price_microdollars_per_million_tokens")
+            completion = _endpoint_price_range(route_endpoints, "completion_price_microdollars_per_million_tokens")
         if model.id in VARIABLE_PRICE_META_MODEL_IDS:
             prompt = completion = "varies by panel"
     elif endpoints:
