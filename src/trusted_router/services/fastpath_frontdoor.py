@@ -841,7 +841,7 @@ class FrontDoorClient:
             if _is_unpublished(path, answer):
                 unpublished.append(answer)
                 self._failed(breaker, deadline)
-                logger.warning("fastpath %s via %s: not published", path, address)
+                logger.warning("fastpath %s via %s: publish not acknowledged", path, address)
                 continue
             breaker.record_success()
             return answer

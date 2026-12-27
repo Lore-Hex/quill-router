@@ -3,7 +3,6 @@ section 5 rule 7), and that it is another setting than which regions admit."""
 
 from __future__ import annotations
 
-import contextlib
 import functools
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -12,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.terminal_corpus.async_v1_answers import _SyncFrontDoorClient
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
@@ -75,17 +75,25 @@ def test_a_pilot_in_two_regions_needs_the_list() -> None:
         _settings(**both, fastpath_pilot_enabled=True)
 
 
-@pytest.mark.parametrize("region", ["us-central1", "us-east4", "europe-west4"])
+@pytest.mark.parametrize(("cells", "region", "doors"), [
+    *((HERE, region, ["10.128.0.2"]) for region in ("us-central1", "us-east4", "europe-west4")),
+    # Its own cell first, also where the list has it last, and then the other's.
+    *((cells, "us-central1", ["10.128.0.2", "10.150.0.2"]) for cells in (f"{HERE},{THERE}", f"{THERE},{HERE}")),
+    *((cells, "us-east4", ["10.150.0.2", "10.128.0.2"]) for cells in (f"{HERE},{THERE}", f"{THERE},{HERE}")),
+    (f"{HERE},{THERE}", "europe-west4", ["10.128.0.2", "10.150.0.2"]),
+    (f"{THERE},{HERE}", "europe-west4", ["10.150.0.2", "10.128.0.2"]),
+])
 @pytest.mark.parametrize(("client_of", "ask"), [
     (gateway._fastpath_front_door, lambda client: client.settle(envelope="sealed", charge=1, full=b"{}", money={})),
     (gateway._fastpath_checks, lambda client: client.check_heartbeat(envelope="sealed", seq=1, digest=bytes(32), usage=0)),
 ], ids=["the calls", "the checks"])
 def test_the_front_doors_clients_ask_the_settings_cells(
     monkeypatch: pytest.MonkeyPatch, client_of: Callable[[Settings], fd.FrontDoorClient | None],
-    ask: Callable[[fd.FrontDoorClient], object], region: str,
+    ask: Callable[[fd.FrontDoorClient], object], cells: str, region: str, doors: list[str],
 ) -> None:
     """Both of a process's clients, also where the process's own region has no
-    cell in the list. The cell on trial is the first among the members."""
+    cell in the list, and each goes on to the other cell when its own fails. The
+    members have the two in the order that is not the one asked."""
     asked: list[str] = []
 
     def refuses(request: httpx.Request) -> httpx.Response:
@@ -95,14 +103,17 @@ def test_the_front_doors_clients_ask_the_settings_cells(
     monkeypatch.setattr(gateway, "STORE", SimpleNamespace(_database=object()))
     monkeypatch.setattr(gateway, "_fastpath_client", None)
     monkeypatch.setattr(gateway, "_fastpath_check_client", None)
-    monkeypatch.setattr(fd, "SpannerFrontDoors", lambda _database: lambda _budget: ("10.150.0.2:8080", "10.128.0.2:8080"))
-    monkeypatch.setattr(fd, "FrontDoorClient", functools.partial(fd.FrontDoorClient, transport=httpx.MockTransport(refuses)))
-    client = client_of(_settings(fastpath_cells=HERE, serving_region=region))
+    monkeypatch.setattr(fd, "SpannerFrontDoors", lambda _database: lambda _budget: tuple(
+        f"{host}:8080" for host in sorted({"10.128.0.2", "10.150.0.2"}, key=lambda host: host == doors[0])))
+    # Its calls run in the test's own thread, by a clock that stands still.
+    monkeypatch.setattr(fd, "FrontDoorClient", functools.partial(
+        _SyncFrontDoorClient, clock=lambda: 0.0, transport=httpx.MockTransport(refuses)))
+    client = client_of(_settings(fastpath_cells=cells, serving_region=region))
     assert client is not None
     try:
-        with contextlib.suppress(fd.FrontDoorUnavailable):
+        with pytest.raises(fd.FrontDoorUnavailable):
             ask(client)
-        assert set(asked) == {"10.128.0.2"}
+        assert asked == doors
     finally:
         client.close()
 
