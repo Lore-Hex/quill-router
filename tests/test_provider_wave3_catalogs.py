@@ -406,7 +406,7 @@ def _sail_rates(prompt: object, cached: object, completion: object) -> dict[str,
 
 _SAIL_RATES = _sail_rates(0.09, 0.02, 0.18)
 # The default tier is neither the first, nor the last, nor the cheapest, nor the dearest.
-_SAIL_FLEX, _SAIL_BALANCED = _sail_rates(0.01, 0.001, 0.02), _sail_rates(5, 1, 9)
+_SAIL_FLEX, _SAIL_BALANCED, _SAIL_STANDARD = _sail_rates(0.01, 0.001, 0.02), _sail_rates(5, 1, 9), _sail_rates(4, 3, 6)
 
 
 # What says a price too, and is none that we may charge by.
@@ -418,7 +418,7 @@ _SAIL_OTHERS: dict[str, object] = {
 
 def _sail_row(native_id: object, asap: object, **more: object) -> dict[str, object]:
     return {"id": native_id, **_SAIL_OTHERS, "pricing_usd_per_million_tokens": {
-        "flex": _SAIL_FLEX, "asap": asap, "balanced": _SAIL_BALANCED, "standard": _sail_rates(4, 3, 6)}, **more}
+        "flex": _SAIL_FLEX, "asap": asap, "balanced": _SAIL_BALANCED, "standard": _SAIL_STANDARD}, **more}
 
 
 _SAIL_GONE = _sail_row("zai-org/GLM-5.2", _SAIL_RATES)
@@ -530,15 +530,15 @@ def sail(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Sail:
     return _Sail(monkeypatch, tmp_path / "sail-research.json")
 
 
-@pytest.mark.parametrize("order", range(6))
+@pytest.mark.parametrize("order", range(24))
 def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int) -> None:
     """By their names, in whatever order the tiers and their rates stand."""
     def ordered(row: dict[str, object]) -> dict[str, object]:
         tiers = row["pricing_usd_per_million_tokens"]
         assert isinstance(tiers, dict)
-        if len(tiers) == 3:
-            tiers = {tier: tiers[tier] for tier in list(itertools.permutations(tiers))[order]}
-        axes = list(itertools.permutations(_SAIL_RATES))[order]
+        orders = list(itertools.permutations(tiers))
+        tiers = {tier: tiers[tier] for tier in orders[order % len(orders)]}
+        axes = list(itertools.permutations(_SAIL_RATES))[order % 6]
         return {**row, "pricing_usd_per_million_tokens": {
             tier: rates and {axis: rates[axis] for axis in axes} for tier, rates in tiers.items()}}
 
@@ -726,6 +726,9 @@ def test_sail_offers_keep_their_own_limits_and_kinds(sail: _Sail) -> None:
                 for model_id, (model, one) in routes.items()}
 
     sail.manifest.write_text('{"models": []}', encoding="utf-8")
+    # A limit as text, and kinds that it leaves open, which are text.
+    assert published({"context_window": "64000", "max_output_length": "4000", "input_modalities": None, "output_modalities": None}) == {
+        "z-ai/glm-97.0": (64_000, 4_000, ["text"], ["text"], ("text",))}
     film = {"input_modalities": ["text", "image", "video"], "output_modalities": ["text", "audio"]}
     text = {"input_modalities": ["text"], "output_modalities": ["text"]}
     assert published(
@@ -888,8 +891,8 @@ def test_sail_offer_without_the_default_tier_is_not_sold(sail: _Sail, without: d
     # A rate above any that is sold.
     {"asap": _sail_rates("1000.000001", 0.02, 0.18)}, {"asap": _sail_rates(0.09, 0.02, 1000.000001)},
     # No tiers, or none that we know the meaning of.
-    _SAIL_RATES, {"default": _SAIL_RATES}, {"default": _SAIL_RATES, "flex": _SAIL_FLEX}, {"balanced": _SAIL_RATES, "flex": _SAIL_FLEX},
-    {"asap": None, "balanced": _SAIL_RATES}, {"asap": 0.09}, {"asap": []}, {"asap": ""},
+    _SAIL_RATES, *({name: _SAIL_RATES, **more} for name in ("default", "balanced", "standard") for more in ({}, {"flex": _SAIL_FLEX}, {"asap": None})),
+    {"asap": 0.09}, {"asap": []}, {"asap": ""},
     # Nor is the slowest one's a price, alone or not, if it cannot be read.
     *({**asap, "flex": flex} for asap in ({}, {"asap": _SAIL_RATES}) for flex in (
         0.09, {}, {"input": "bad"}, *({name: rate for name, rate in _SAIL_FLEX.items() if name != axis} for axis in _SAIL_FLEX),
@@ -898,14 +901,14 @@ def test_sail_offer_without_the_default_tier_is_not_sold(sail: _Sail, without: d
     {"flex": _SAIL_FLEX, "more": {}},
     [_SAIL_RATES], [], 0.09, 0, "", False,
 ])
-@pytest.mark.parametrize("others", [{}, {"flex": _SAIL_FLEX, "balanced": _SAIL_BALANCED}])
+@pytest.mark.parametrize("others", [{}, {"flex": _SAIL_FLEX, "balanced": _SAIL_BALANCED, "standard": _SAIL_STANDARD}])
 def test_sail_malformed_prices_hold_the_whole_list(sail: _Sail, prices: object, others: dict[str, object]) -> None:
     """Whatever stands beside them, in the row and in the list, before them or
     after: also an offer of the same model that can be read."""
     if isinstance(prices, dict) and "asap" in prices:
         prices = {**others, **prices}
     malformed = "zai-org/GLM-5.2-FP8"
-    bad = {"id": malformed, "pricing_usd_per_million_tokens": prices}
+    bad = {"id": malformed, **_SAIL_OTHERS, "pricing_usd_per_million_tokens": prices}
     for model_id, other in (("z-ai/glm-5.3", "zai-org/GLM-5.3"), ("z-ai/glm-5.2", "zai-org/GLM-5.2")):
         good = _sail_row(other, _SAIL_RATES)
         for rows in ([good, bad], [bad, good]):
@@ -926,6 +929,8 @@ def test_sail_malformed_prices_hold_the_whole_list(sail: _Sail, prices: object, 
     # Or that says something else of one that is there already, whatever it is.
     *({**_sail_row("zai-org/GLM-5.4", _SAIL_RATES), **other} for other in (
         {"context_window": 64_000}, {"input_modalities": ["text", "image"]}, {"pricing_usd_per_million_tokens": None}, {"note": "new"})),
+    # Of which Python has these two for the same.
+    *({**_sail_row("zai-org/GLM-5.4", _SAIL_RATES), "max_output_tokens": said} for said in (True, 1.0)),
     {"id": "zai-org/GLM-5.4"},
 ])
 @pytest.mark.parametrize("at", [0, 1, 2])
@@ -934,7 +939,7 @@ def test_sail_entry_that_is_no_model_holds_the_whole_list(sail: _Sail, entry: ob
     sail.manifest.write_text('{"models": []}', encoding="utf-8")
     sail.publish([_SAIL_GONE, _sail_row("zai-org/GLM-5.3", _SAIL_RATES), _sail_row("zai-org/GLM-5.4", _SAIL_RATES)])
     before = sail.manifest.read_bytes()
-    rows: list[object] = [_sail_row("zai-org/GLM-5.3", _sail_rates(0.1, 0.02, 0.18)), _sail_row("zai-org/GLM-5.4", _SAIL_RATES)]
+    rows: list[object] = [_sail_row("zai-org/GLM-5.3", _sail_rates(0.1, 0.02, 0.18)), _sail_row("zai-org/GLM-5.4", _SAIL_RATES, max_output_tokens=1)]
     rows.insert(at, entry)
     for _refresh in range(2):
         with pytest.raises(RuntimeError, match="malformed model list"):
@@ -949,15 +954,28 @@ def test_sail_answer_that_is_no_list_holds_what_was_published(sail: _Sail, paylo
         sail.fetch([], ("z-ai/glm-5.2", "zai-org/GLM-5.2"))
 
 
+_SAIL_NEXT = "/v1/models?page=2"
+
+
 @pytest.mark.parametrize("next_page", [
-    *({"link": f"<{at}>; {rel}"} for at in ("https://api.sailresearch.com/v1/models?page=2", "/v1/models?page=2")
-      for rel in ('rel="next"', 'REL="next"', "Rel=NEXT", 'title="more"; rel="last next"')),
-    {"next": "/v1/models?page=2"}, {"next": {"href": "/v1/models?page=2"}}, {"next": {"url": "/v1/models?page=2"}}, {"next_cursor": "2"},
+    *({"link": f"<{at}>; {rel}"} for at in (f"https://api.sailresearch.com{_SAIL_NEXT}", _SAIL_NEXT)
+      for rel in ('rel="next"', 'REL="next"', "Rel=NEXT", 'title="more"; rel="last next"', 'title="page=2"; rel="next"',
+                  'title="a; rel=last, <b>"; rel="next"', '\trel="next"', "rel = next", 'crossorigin; rel="next"', 'title="a \\"b"; rel="next"')),
+    # Behind another link, and before one, in the same header.
+    {"link": f'</logo>; rel="icon"; title="=,;", <{_SAIL_NEXT}>; rel="next"'}, {"link": f'<{_SAIL_NEXT}>; rel=next , </v1/models>; rel="first"'},
+    {"next": _SAIL_NEXT}, {"next": {"href": _SAIL_NEXT}}, {"next": {"url": _SAIL_NEXT}}, {"next_cursor": "2"},
+    # Beside a field of the same meaning that is empty, or that says it too.
+    *({"next": {**{name: none for name in ("href", "url")}, name: _SAIL_NEXT}} for name in ("href", "url") for none in (None, "", _SAIL_NEXT)),
+    *({"next": none, name: _SAIL_NEXT} for name in ("next_url", "next_page_url", "NextPageLink") for none in (None, "", {"href": None}, _SAIL_NEXT)),
+    *({"next_cursor": none, "nextCursor": "2"} for none in (None, "", "2")),
+    *({"page": 1, "current_page": none, "total_pages": none, "last_page": 2} for none in (None, "")),
+    *({"page": none, "current_page": 1, "total_pages": 2, "last_page": none} for none in (None, "")),
 ])
 def test_sail_list_in_pages_is_read_whole(sail: _Sail, next_page: dict[str, Any]) -> None:
     """What the second has is sold at what it costs there, and is not gone."""
     def pages(*second: object) -> list[object]:
-        sail.serve = lambda request: sail.answer(second) if request.url.query else sail.answer(sail.rows, **next_page)
+        numbers = {name: number and 2 for name, number in next_page.items() if "page" in name and number in (1, 2, None, "")}
+        sail.serve = lambda request: sail.answer(second, **numbers) if request.url.query else sail.answer(sail.rows, **next_page)
         sail.asked = []
         return [_SAIL_GONE]
 
@@ -974,28 +992,62 @@ def test_sail_list_in_pages_is_read_whole(sail: _Sail, next_page: dict[str, Any]
             sail.refresh(pages(*second))
 
 
-@pytest.mark.parametrize("part", [
-    {"status": 206}, {"total": 5}, {"total_count": 5}, {"has_more": True}, {"next_cursor": 7}, {"next": "https://example.com/v1/models?page=2"},
+@pytest.mark.parametrize(("part", "why"), [
+    ({"status": 206}, "only part of the list"), ({"next": f"https://example.com{_SAIL_NEXT}"}, "changed origin"),
+    *(({name: 5}, "ended before its declared row count") for name in ("total", "total_count")),
+    *(({name: True}, "more rows without a supported cursor") for name in ("has_more", "hasMore")),
+    *(({"has_more": none, "hasMore": True}, "more rows without a supported cursor") for none in (None, "")),
+    ({"next_cursor": 7}, "invalid catalog cursor"),
+    *(({"next": link}, "unsupported catalog next link") for link in ({"page": 2}, {"href": 2}, {"href": None, "url": 2}, 2)),
     # A count that says nothing for certain, also the right one.
-    *({name: count} for name in ("total", "total_count", "total_items") for count in ("2", "1", 1.0, 2.5, True, "", [1], {})),
-    *({block: {"total_count": "1"}} for block in ("pagination", "meta", "result_info")),
-    # A last page that has another after it, and one that says so in words of its own.
-    *({"page": 1, "total_pages": 1, **more} for more in ({"has_more": True}, {"hasMore": True}, {"next_page": 2})),
-    {"pagination": {"page": 1, "total_pages": 1}, "meta": {"has_more": True}}, {"next": {"page": 2}}, {"next": {"href": 2}},
+    *(({name: count}, "row count cannot be read") for name in ("total", "total_count", "total_items") for count in ("2", "1", 1.0, 2.5, True, "", [1], {})),
+    *(({block: {"total_count": "1"}}, "row count cannot be read") for block in ("pagination", "meta", "result_info")),
+    # Two next pages, or a header that may tell of one.
+    *((part, "contradicts itself") for part in (
+        {"next": {"href": _SAIL_NEXT, "url": "/v1/models?page=3"}}, {"next": _SAIL_NEXT, "next_url": "/v1/models?page=3"},
+        {"next_cursor": "2", "nextCursor": "3"}, {"has_more": False, "hasMore": True})),
+    ({"link": f'<{_SAIL_NEXT}>; rel="next", </v1/models?page=3>; rel="next"'}, "two next pages"),
+    *(({"link": link}, "Link header cannot be read") for link in (
+        f'{_SAIL_NEXT}; rel="next"', f'<{_SAIL_NEXT}; rel="next"', f'<{_SAIL_NEXT}>; title="more; rel=next', f'<{_SAIL_NEXT}> rel="next"')),
 ])
 @pytest.mark.parametrize("page", [1, 2])
-def test_sail_part_of_a_list_holds_what_was_published(sail: _Sail, part: dict[str, Any], page: int) -> None:
+def test_sail_part_of_a_list_holds_what_was_published(sail: _Sail, part: dict[str, Any], why: str, page: int) -> None:
     """Also of a list that is whole until its second page."""
     last = [_sail_row("zai-org/GLM-5.4", _SAIL_RATES)] if page == 2 else []
     sail.serve = lambda request: sail.answer(last, **part) if last and request.url.query else sail.answer(
-        sail.rows, **({"next_cursor": "2"} if last else part))
-    with pytest.raises(ValueError, match="catalog"):
+        sail.rows, **({"next_cursor": "first"} if last else part))
+    with pytest.raises(ValueError, match=why):
         sail.fetch([_sail_row("zai-org/GLM-5.3", _SAIL_RATES)], ("z-ai/glm-5.2", "zai-org/GLM-5.2"))
+    assert len(sail.asked) == page
+
+
+@pytest.mark.parametrize("block", ["", "pagination", "meta"])
+@pytest.mark.parametrize(("page", "last_page"), itertools.product(("page", "current_page"), ("total_pages", "last_page")))
+@pytest.mark.parametrize(("more", "why"), [
+    ({"has_more": True}, "more rows without a supported cursor"), ({"hasMore": True}, "more rows without a supported cursor"),
+    ({"next_page": 7}, "invalid next catalog page"), ({"next_page": "3"}, "invalid next catalog page"),
+])
+@pytest.mark.parametrize("pages", [1, 2])
+def test_sail_last_page_that_has_another_after_it_holds_what_was_published(
+    sail: _Sail, block: str, page: str, last_page: str, more: dict[str, object], why: str, pages: int,
+) -> None:
+    """Of pages that are numbered alike until the last, which says more than its number does."""
+    def serve(request: httpx.Request) -> httpx.Response:
+        n = int(request.url.params.get("page", 1))
+        said = {page: n, last_page: pages, **(more if n == pages else {})}
+        return sail.answer([_sail_row(f"zai-org/GLM-97.{n}", _SAIL_RATES)], **({block: said} if block else said))
+
+    sail.serve = serve
+    with pytest.raises(ValueError, match=why):
+        sail.fetch([], ("z-ai/glm-5.2", "zai-org/GLM-5.2"))
+    assert len(sail.asked) == pages
 
 
 @pytest.mark.parametrize("said", [
     {"total_count": 1}, {"total": None, "pagination": None}, {"meta": {"total_items": 1}},
     {"page": 1, "total_pages": 1, "has_more": False, "next_page": None, "next": {}, "next_cursor": ""}, {"next": {"href": None}},
+    # Links that are no next page, one of them in a header that we cannot read.
+    *({"link": link} for link in ('</v1/models>; rel="first"', '</logo>; title="rel=next"; rel=icon', '</next>; rel="last"', "nonsense", ", ,")),
 ])
 def test_sail_whole_list_that_says_so_is_read(sail: _Sail, said: dict[str, Any]) -> None:
     sail.serve = lambda _request: sail.answer(sail.rows, **said)

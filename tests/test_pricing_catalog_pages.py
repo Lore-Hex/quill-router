@@ -79,6 +79,17 @@ def test_inconsistent_inventory_is_not_published(second: dict[str, Any]) -> None
         catalog_get(client, URL)
 
 
+@pytest.mark.parametrize("none", [{}, {"total_pages": None}])
+def test_last_page_that_changes_between_pages_is_not_published(none: dict[str, Any]) -> None:
+    """Also beside another name of it that says nothing."""
+    def serve(req: httpx.Request) -> httpx.Response:
+        page = int(req.url.params.get("page", 1))
+        return httpx.Response(200, json={"page": page, **none, "last_page": 4 - page, "data": [{"id": str(page)}]})
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client, pytest.raises(ValueError, match="contract changed between pages"):
+        catalog_get(client, URL)
+
+
 def test_second_page_http_failure_never_returns_page_one() -> None:
     def serve(req: httpx.Request) -> httpx.Response:
         if "cursor" in req.url.params:

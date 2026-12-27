@@ -57,6 +57,14 @@ def _link(url: str, href: str, *, numbered_document: bool = False) -> str:
     return dest.geturl()
 
 
+def _one(block: dict[str, Any], *names: str) -> Any:
+    """What the block says by these names of one thing. One that is empty says nothing."""
+    said = [block[name] for name in names if block.get(name) is not None and block[name] != ""]
+    if any(other != said[0] for other in said):
+        raise ValueError("catalog contradicts itself about its pages")
+    return said[0] if said else None
+
+
 def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | None:
     if http_next:
         return _link(url, http_next)
@@ -67,22 +75,26 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
                 links.get("pages") if isinstance(links, dict) else None):
         if not isinstance(obj, dict):
             continue
+        targets = set()
         for name in ("next", "next_page_url", "next_url", "NextPageLink"):
             link = obj.get(name)
-            if isinstance(link, dict):
-                link = link.get("href", link.get("url", link or None))
+            if isinstance(link, dict) and (link.keys() & {"href", "url"} or not link):
+                link = _one(link, "href", "url")
             if link is not None and link != "":
                 if not isinstance(link, str):
                     raise ValueError("unsupported catalog next link")
-                return _link(url, link)
-        for name, param in _CURSORS.items():
-            token = obj.get(name)
-            if token is not None and token != "":
-                if not isinstance(token, str):
-                    raise ValueError("invalid catalog cursor")
-                return _replace_param(url, param, token)
-        n = obj.get("current_page", obj.get("page"))
-        total = obj.get("total_pages", obj.get("last_page"))
+                targets.add(_link(url, link))
+        if len(targets) > 1:
+            raise ValueError("catalog contradicts itself about its pages")
+        if targets:
+            return targets.pop()
+        token = _one(obj, *_CURSORS)
+        if token is not None:
+            if not isinstance(token, str):
+                raise ValueError("invalid catalog cursor")
+            return _replace_param(url, next(param for name, param in _CURSORS.items() if obj.get(name) == token), token)
+        n = _one(obj, "current_page", "page")
+        total = _one(obj, "total_pages", "last_page")
         if total is None and "total_count" in obj and n is not None:
             count, size = obj["total_count"], obj.get("per_page")
             if type(count) is not int or type(size) is not int or size < 1 or count < 0:
@@ -98,7 +110,7 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
             if type(numbered) is not int or numbered != page + 1:
                 raise ValueError("invalid next catalog page")
             return _replace_param(url, "page", str(numbered))
-        more = obj.get("has_more", obj.get("hasMore"))
+        more = _one(obj, "has_more", "hasMore")
         if more is True and isinstance(obj.get("last_id"), str) and obj["last_id"]:
             return _replace_param(url, "after_id", obj["last_id"])
         if more is not None and more is not False:
@@ -106,13 +118,30 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
     return None
 
 
+# RFC 8288: <target>; name=token; name="quoted, with any of ;,= in it"
+_LINK_PARAM = r"""\s*;\s*([^\s=;,"]*)(?:\s*=\s*("(?:[^"\\]|\\.)*"|[^\s;,"]*))?"""
+_LINK_VALUE = re.compile(rf"[\s,]*<([^<>]*)>((?:{_LINK_PARAM})*)\s*(?=,|$)")
+
+
 def _http_next(response: object) -> str | None:
-    links = getattr(response, "links", None)
-    for given in links.values() if isinstance(links, dict) else ():
-        link = {name.lower(): value for name, value in given.items()}
-        if "next" in link.get("rel", "").lower().split():  # RFC 8288: in any case, and one of several.
-            return link.get("url")
-    return None
+    """The target of the Link header's rel=next. httpx's own reading of the
+    header loses a rel that stands behind another parameter with a "=" in it."""
+    headers = getattr(response, "headers", None)
+    header = (headers.get("link") or "") if headers is not None else ""
+    targets, at = set(), 0
+    while header[at:].strip(" \t,"):
+        link = _LINK_VALUE.match(header, at)
+        if link is None:
+            if "next" in header[at:].lower():
+                raise ValueError("catalog Link header cannot be read")
+            break
+        for name, value in re.findall(_LINK_PARAM, link[2]):
+            if name.lower() == "rel" and "next" in value.strip('"').lower().split():  # One of several, in any case.
+                targets.add(link[1])
+        at = link.end()
+    if len(targets) > 1:
+        raise ValueError("catalog Link header has two next pages")
+    return next(iter(targets), None)
 
 
 class TextResponse(Protocol):
@@ -172,7 +201,7 @@ def _page_contract(payload: Any) -> tuple[str, Any, Any] | None:
             block = payload.get(key) if key else payload
             if isinstance(block, dict) and ("page" in block or "current_page" in block):
                 for total in ("total_pages", "last_page", "total_count"):
-                    if total in block:
+                    if block.get(total) is not None:
                         return key, block[total], block.get("per_page")
     return None
 

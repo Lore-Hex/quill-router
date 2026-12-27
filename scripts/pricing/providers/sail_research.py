@@ -55,7 +55,7 @@ def _model_list(api_key: str) -> list[dict[str, Any]]:
     rows = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
         raise RuntimeError("sail-research: malformed model list")
-    named: dict[str, dict[str, Any]] = {}
+    named: dict[str, str] = {}
     for row in rows:
         native_id = row.get("id") if isinstance(row, dict) else None
         if not isinstance(native_id, str) or not native_id.strip():
@@ -64,7 +64,8 @@ def _model_list(api_key: str) -> list[dict[str, Any]]:
             if kinds is not None and not (isinstance(kinds, list) and kinds and all(
                     isinstance(kind, str) and _KIND.fullmatch(kind) for kind in kinds)):
                 raise RuntimeError(f"sail-research: malformed model list (the kinds of {native_id!r})")
-        if named.setdefault(native_id, row) != row:
+        said = json.dumps(row, sort_keys=True)  # In which true is not 1.
+        if named.setdefault(native_id, said) != said:
             raise RuntimeError(f"sail-research: malformed model list (two entries for {native_id!r})")
     return rows
 
