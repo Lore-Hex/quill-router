@@ -3526,9 +3526,11 @@ US_FOCUSED_PROVIDER_ORDER: tuple[str, ...] = (
 #      serving providers and are followed by independent model families.
 #
 # Order: the newest DeepSeek Flash, which many hosts serve at a low price, then
-# the current low-priced models of other labs, then the dearer ones. Replace a
-# member when its lab releases a better one: provider-catalog-health.yml reports
-# it (tests/test_routing_pool_models.py).
+# the current low-priced models of other labs. No dear model belongs here: the
+# dearest route sets the credit hold of every request (authorize_candidates.py),
+# so one would turn small balances away. Replace a member when its lab releases
+# a better one: provider-catalog-health.yml reports it
+# (tests/test_routing_pool_models.py).
 #
 # Anthropic sits at the BOTTOM deliberately. Its own endpoints are
 # PRIVACY_TIER_STANDARD (not zero-retention), so they are filtered out of any
@@ -3541,11 +3543,8 @@ DEFAULT_AUTO_MODEL_ORDER = [
     DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,
     "minimax/minimax-m3.1-flash",
     "openai/gpt-6-luna",
-    "google/gemini-3.8-flash",
-    "z-ai/glm-5.4",
-    "moonshotai/kimi-k3.1-pro",
+    "google/gemini-3.5-flash-lite",
     "anthropic/claude-haiku-5.5",
-    "anthropic/claude-sonnet-5.6",
 ]
 
 # Released orchestration presets are immutable. Never change the component

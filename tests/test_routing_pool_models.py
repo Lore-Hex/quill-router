@@ -133,6 +133,20 @@ def test_auto_routes_and_advertises_its_order(floor: str | None) -> None:
     assert advertised["trustedrouter"]["auto_candidates"][:2] == expected
 
 
+@pytest.mark.provider_health
+def test_no_dear_route_sets_the_hold_of_every_auto_request() -> None:
+    """Live prices: at most $5 per million output tokens, so that 4,096 tokens
+    hold two cents and not nine."""
+    dear = {
+        endpoint.id: endpoint.completion_price_microdollars_per_million_tokens
+        for _model, endpoint in chat_route_endpoint_candidates(
+            {"model": "trustedrouter/auto", "messages": []}, Settings()
+        )
+        if endpoint.completion_price_microdollars_per_million_tokens > 5_000_000
+    }
+    assert not dear
+
+
 def _replacements(member: str) -> list[str]:
     """Models of the member's lab that came out later, in the same grade or a
     better one, for no more money, and are not ahead of it in the ladder."""

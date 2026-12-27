@@ -199,13 +199,12 @@ def cheap_candidate_models(limit: int = 8) -> list[Model]:
 
 
 # Fastest first, by the median of our own requests for 200 tokens or more
-# (14 days to 2026-12-26, tokens per second): 1221, 450, 386 and 341. The first
-# host of each keeps no prompts. A short window sends a long request on.
+# (14 days to 2026-12-26, tokens per second): 1221, 450 and 386. The first host
+# of each keeps no prompts. A request too long for one goes to the next.
 FAST_MODEL_ORDER = (
     "cerebras/qwen-3.8-27b",
     "cerebras/gpt-oss-120b",
     "deepseek/deepseek-v4.1-flash-1214-fast",
-    "deepseek/deepseek-v4.1-flash-1017-fast",
 )
 
 
