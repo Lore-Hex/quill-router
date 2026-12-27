@@ -21,7 +21,7 @@ from trusted_router.money import (
     TOKENS_PER_MILLION,
     dollars_to_microdollars,
 )
-from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
+from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS, TENCENT_KIMI_CACHE_MODELS
 
 
 @dataclass(frozen=True)
@@ -284,13 +284,15 @@ CACHE_WRITE_1H_MULTIPLIER = 2
 
 
 def cache_token_prices_microdollars(
-    provider: str, prompt_price_microdollars: int
+    provider: str, prompt_price_microdollars: int, *, model_id: str | None = None,
 ) -> tuple[int, int]:
     """(cache-read, cache-write) customer price in microdollars per million
     tokens for one endpoint's prompt price."""
     prompt = Decimal(prompt_price_microdollars)
     read = _CACHE_READ_PRICE_MULTIPLIER.get(provider, _DEFAULT_CACHE_READ_MULTIPLIER)
     write = _CACHE_WRITE_PRICE_MULTIPLIER.get(provider, _DEFAULT_CACHE_WRITE_MULTIPLIER)
+    if provider == "tencent" and model_id in TENCENT_KIMI_CACHE_MODELS.values():
+        write = Decimal(1)
     return (
         int((prompt * read).to_integral_value()),
         int((prompt * write).to_integral_value()),

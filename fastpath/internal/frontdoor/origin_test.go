@@ -693,7 +693,7 @@ func TestSettleEndpointNeverAppendsToDrainLog(t *testing.T) {
 			f.owners.unreachable["node-b"] = true
 			sWith := settle(sealed)
 			sWith.Endpoint = "ep-b"
-			if got := f.door.Settle(ctx, sWith); got.Status != Failed {
+			if got := f.door.Settle(ctx, sWith); got.Status != Failed || got.Unpublished {
 				t.Fatalf("unreachable owner with Endpoint: %+v, want Failed", got)
 			}
 			if len(f.store.appended) != 0 {
@@ -702,7 +702,7 @@ func TestSettleEndpointNeverAppendsToDrainLog(t *testing.T) {
 			if tl := f.door.TakeTally(); tl.Failed.Owner != 1 {
 				t.Fatalf("unreachable owner with Endpoint tally: %+v, want Failed.Owner=1", tl)
 			}
-			if got, cause := f.door.SettleByOwner(ctx, sWith); got.Status != Failed || cause != "unreachable" || len(f.store.appended) != 0 {
+			if got, cause := f.door.SettleByOwner(ctx, sWith); got.Status != Failed || got.Unpublished || cause != "unreachable" || len(f.store.appended) != 0 {
 				t.Fatalf("SettleByOwner unreachable with Endpoint: %+v cause=%q appended=%d", got, cause, len(f.store.appended))
 			}
 
@@ -735,7 +735,7 @@ func TestSettleEndpointNeverAppendsToDrainLog(t *testing.T) {
 			sealed := sealedAt(t, "old-a.internal:8080", "lease-1", "gwa-1")
 			sWith := settle(sealed)
 			sWith.Endpoint = "ep-b"
-			if got := door.Settle(ctx, sWith); got.Status != Failed {
+			if got := door.Settle(ctx, sWith); got.Status != Failed || got.Unpublished {
 				t.Fatalf("old owner with Endpoint: %+v, want Failed", got)
 			}
 			if len(st.appended) != 0 {
@@ -756,13 +756,13 @@ func TestSettleEndpointNeverAppendsToDrainLog(t *testing.T) {
 			f.owners.terminal = OwnerTerminalAnswer{Status: PastCutoff}
 			sWith := settle(sealed)
 			sWith.Endpoint = "ep-b"
-			if got := f.door.Settle(ctx, sWith); got.Status != Failed {
+			if got := f.door.Settle(ctx, sWith); got.Status != Failed || got.Unpublished {
 				t.Fatalf("PastCutoff with Endpoint: %+v, want Failed", got)
 			}
 			if len(f.store.appended) != 0 {
 				t.Fatalf("PastCutoff with Endpoint appended: %+v", f.store.appended)
 			}
-			if got, cause := f.door.SettleByOwner(ctx, sWith); got.Status != Failed || cause != "past_cutoff" || len(f.store.appended) != 0 {
+			if got, cause := f.door.SettleByOwner(ctx, sWith); got.Status != Failed || got.Unpublished || cause != "past_cutoff" || len(f.store.appended) != 0 {
 				t.Fatalf("SettleByOwner PastCutoff with Endpoint: %+v cause=%q appended=%d", got, cause, len(f.store.appended))
 			}
 
@@ -780,7 +780,7 @@ func TestSettleEndpointNeverAppendsToDrainLog(t *testing.T) {
 				Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: 55,
 				Digest: testDigestSettle, Endpoint: "ep-b",
 			}
-			if got := f.door.appendTerminal(ctx, env, req, "settle-direct", []byte(`{"cost":55}`), "past_cutoff"); got.Status != Failed {
+			if got := f.door.appendTerminal(ctx, env, req, "settle-direct", []byte(`{"cost":55}`), "past_cutoff"); got.Status != Failed || got.Unpublished {
 				t.Fatalf("direct appendTerminal with Endpoint: %+v, want Failed", got)
 			}
 			if len(f.store.appended) != 0 {

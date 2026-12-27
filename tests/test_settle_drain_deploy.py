@@ -5,6 +5,7 @@ import copy
 import io
 import itertools
 import json
+import os
 import runpy
 import shutil
 from pathlib import Path
@@ -42,7 +43,7 @@ def test_worker_plan_validates_with_only_sentry_and_does_not_mutate_router():
     original = router_revision()
     before = copy.deepcopy(original)
     plan = worker_plan(original)
-    cfg = Settings(sentry_dsn="https://public@example.com/1", **{name.removeprefix("TR_").lower(): value for name, value in plan["env"].items()})
+    cfg = Settings(_env_file=None, sentry_dsn="https://public@example.com/1", **{name.removeprefix("TR_").lower(): value for name, value in plan["env"].items()})
     assert cfg.service_surface == "settle-drain" and cfg.settle_outbox_fast_drain_enabled
     assert cfg.async_settle_handoff_mode == "outbox"
     assert "TR_ASYNC_SETTLE_HANDOFF_MODE" not in plan["env"]
@@ -100,6 +101,7 @@ def test_worker_plan_copies_each_optional_switch(name, raw_value, expected):
     assert {switch: plan["env"][switch] for switch in COPIED_SWITCHES} == {
         **dict.fromkeys(COPIED_SWITCHES, "false"), **others, name: expected}
     cfg = Settings(
+        _env_file=None,
         sentry_dsn="https://public@example.com/1",
         **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
     )
@@ -114,6 +116,7 @@ def test_the_worker_has_all_three_on_as_the_routers_have_them_for_a_mark():
     plan = worker_plan(revision)
     assert {switch: plan["env"][switch] for switch in COPIED_SWITCHES} == dict.fromkeys(COPIED_SWITCHES, "true")
     cfg = Settings(
+        _env_file=None,
         sentry_dsn="https://public@example.com/1",
         **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
     )
@@ -131,6 +134,46 @@ ALL_ON = [{"name": name, "value": "true"} for name in COPIED_SWITCHES]
 
 def test_the_worker_copies_these_marks_alone():
     assert tuple(CONFIG["OPTIONAL_COPIED_MARKS"]) == (MARK_LIST, MARK_PERCENT, NOT_STREAMING_PERCENT)
+
+
+CELLS = "TR_FASTPATH_CELLS"
+TWO_CELLS = "us-east4=10.150.0.0/20,us-central1=10.128.0.0/20"
+
+
+def test_the_worker_asks_the_cells_that_the_routers_ask(monkeypatch):
+    """Its own region's first, whichever way the router's own go. No setting of
+    the plan names that region: the worker runs where routers are first made.
+    It reads them as it does there, from its environment."""
+    assert tuple(CONFIG["OPTIONAL_COPIED_CELLS"]) == (CELLS,)
+    both = ["10.128.0.0/20", "10.150.0.0/20"]
+    many = [f"region-{i}=10.{i}.0.0/20" for i in range(1, 12)]
+    for listed, asked in ((None, []), ("", []), (" , ", []), (TWO_CELLS, both), (TWO_CELLS.replace(",", " , ") + ",", both),
+                          (",".join(many), [cell.partition("=")[2] for cell in many])):
+        revision = router_revision()
+        if listed is not None:
+            revision["spec"]["containers"][0]["env"].append({"name": CELLS, "value": listed})
+        plan = worker_plan(revision)
+        assert plan["env"][CELLS] == (listed or "")
+        assert "TR_SERVING_REGION" not in plan["env"]
+        with monkeypatch.context() as patch:
+            for name in [name for name in os.environ if name.upper().startswith("TR_")]:
+                patch.delenv(name)
+            for name, value in {**plan["env"], "TR_SENTRY_DSN": "https://public@example.com/1"}.items():
+                patch.setenv(name, value)
+            assert [str(cell) for cell in Settings(_env_file=None).fastpath_cells_to_ask] == asked
+
+
+@pytest.mark.parametrize("entries", [
+    [{"name": CELLS, "value": TWO_CELLS + "|TR_ENVIRONMENT=test"}],
+    [{"name": CELLS, "value": TWO_CELLS + "\n"}],
+    [{"name": CELLS, "valueFrom": {"secretKeyRef": {"name": "cells", "key": "1"}}}],
+    [{"name": CELLS, "value": TWO_CELLS}, {"name": CELLS.lower(), "value": ""}],
+], ids=["separator", "line", "secret", "twice"])
+def test_the_worker_refuses_a_list_of_cells_that_it_cannot_copy(entries):
+    revision = router_revision()
+    revision["spec"]["containers"][0]["env"] += entries
+    with pytest.raises(ValueError, match=CELLS):
+        worker_plan(revision)
 
 
 def test_the_worker_does_not_copy_step_12_heartbeat_mark_settings():
@@ -155,6 +198,7 @@ def test_the_worker_does_not_copy_step_12_heartbeat_mark_settings():
     ):
         assert name not in plan["env"], name
     cfg = Settings(
+        _env_file=None,
         sentry_dsn="https://public@example.com/1",
         **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
     )
@@ -179,6 +223,7 @@ def test_worker_plan_copies_whose_settles_are_marked(given, expected):
     plan = worker_plan(revision)
     assert (plan["env"][MARK_LIST], plan["env"][MARK_PERCENT], plan["env"][NOT_STREAMING_PERCENT]) == expected
     cfg = Settings(
+        _env_file=None,
         sentry_dsn="https://public@example.com/1",
         **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
     )

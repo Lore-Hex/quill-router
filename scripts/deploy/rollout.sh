@@ -1023,7 +1023,7 @@ ENV_VARS=(
   # region; should the edge's own 5xx roll that deploy back, the settle route goes
   # to weight 0 first (docs/runbooks/fastpath-deploy.md, "Answering settles", "To
   # stop").
-  "TR_FASTPATH_EDGE_SETTLE_PERCENT=50"
+  "TR_FASTPATH_EDGE_SETTLE_PERCENT=100"
   # Step 17 (docs/design/fast-admission-not-streaming.md): when true, the edge
   # answers marked non-streaming settles where step 11 answers streams (requires
   # TR_FASTPATH_EDGE_SETTLES=true and TR_FASTPATH_EDGE_SETTLE_PERCENT=100). Off

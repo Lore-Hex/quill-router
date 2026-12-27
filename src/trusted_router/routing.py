@@ -451,7 +451,7 @@ def catalog_endpoint_candidates(
 
 def routing_pool_routes(
     model_id: str,
-    settings: Settings,
+    settings: Settings | None = None,
 ) -> list[tuple[Model, ModelEndpoint]]:
     """Every (model, route) a chat request naming `model_id` can reach when the
     caller sets no preferences of its own.
@@ -463,7 +463,7 @@ def routing_pool_routes(
     An empty pool has no routes.
     """
     try:
-        return list(chat_route_endpoint_candidates({"model": model_id}, settings))
+        return list(chat_route_endpoint_candidates({"model": model_id}, settings or _app_settings()))
     except HTTPException:
         return []
 
@@ -508,7 +508,7 @@ def routing_pool_discovery(
     routes_by_model: dict[str, list[ModelEndpoint]] = {}
     named: set[str] = set()
     modalities: dict[str, None] = {}
-    pool_routes = routing_pool_routes(model_id, settings or _app_settings())
+    pool_routes = routing_pool_routes(model_id, settings)
     # As _requested_model_ids sets it: the models routing chose, not the one named.
     pool_models = frozenset(model.id for model, _endpoint in pool_routes) - {model_id}
     declared_by_model: dict[str, frozenset[str]] = {}
@@ -606,9 +606,7 @@ def routing_pool_context_length(model_id: str, settings: Settings | None = None)
     (candidates_fitting_context), so a request up to this size has a model in
     the pool and a larger one has none."""
     return max(
-        (endpoint.effective_context_length(model) for model, endpoint in routing_pool_routes(
-            model_id, settings or _app_settings(),
-        )),
+        (endpoint.effective_context_length(model) for model, endpoint in routing_pool_routes(model_id, settings)),
         default=0,
     )
 

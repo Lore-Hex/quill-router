@@ -298,6 +298,17 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(
     }
 )
 
+# TokenHub Singapore: five-minute cache writes at input price, one hour at 2x.
+# Only the signed, exact native IDs with both rates verified may use this contract.
+TENCENT_KIMI_CACHE_MODELS = {
+    "kimi-k3.1-pro": "moonshotai/kimi-k3.1-pro",
+    "kimi-k3.1-pro-highspeed": "moonshotai/kimi-k3.1-pro-highspeed",
+}
+
+TENCENT_KINFRA_TEXT = {"kinfra-text-embedding-0.6b": 1024, "kinfra-text-embedding-4b": 2560}
+TENCENT_KINFRA_VL = {"kinfra-vl-embedding-2b": 2048, "kinfra-vl-embedding-8b": 4096}
+TENCENT_KINFRA_DIMENSIONS = TENCENT_KINFRA_TEXT | TENCENT_KINFRA_VL
+
 # Native task meters include provider-side preprocessing. Preserve the exact
 # reported input count, and do not apply the generic output-token price floor.
 INPUT_ONLY_PROVIDER_MODELS = frozenset(
@@ -614,6 +625,10 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in OPENAI_IMAGE_26},
     ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("tencent", "tencent/hy-image-v3.5"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    # QCP #1400 validates text-only usage and handles OpenAI base64 requests.
+    **{("tencent", f"tencent/{native}"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for native in TENCENT_KINFRA_DIMENSIONS},
     **{("alibaba", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro", "qwen/qwen-image-2.1-turbo")},
     ("google-ai-studio", "google/gemini-nano-banana-3"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
