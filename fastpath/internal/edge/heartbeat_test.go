@@ -10361,43 +10361,47 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				words[near] = true
 			}
 		}
-		bubble.Test(t, func(t *testing.T) {
-			var ans frontdoor.HeartbeatAnswer
-			h := newHeartbeatHarness(t, hbOpts{
-				answerWorkspaces: []string{baseRow.WorkspaceID},
-				admitter: &hbFakeAdmitter{fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
-					if ans.Status == frontdoor.Accepted {
-						ans.Hold.Counts, ans.Hold.Endpoint = hb.Counts.Clone(), hb.Endpoint
-					}
-					return ans
-				}},
-				logDiff: func(string) {},
-			})
-			h.rows.by[baseRow.AuthorizationID] = baseRow
-			for status, rules := range ownersRules {
-				for had := range int64(4) {
-					var answered []string
-					for _, rule := range sortedKeys(words) {
-						ans = frontdoor.HeartbeatAnswer{Status: status, Deadline: deadline, Hold: &frontdoor.HeartbeatHold{Before: had, Rule: rule}}
-						as := "answered.owner_" + rule
-						if status == frontdoor.Accepted {
-							as = map[int64]string{1: "answered.accepted", 2: "answered.replay"}[had]
+		// A bubble for each status and each earlier number: its limit on a hang is
+		// then of some hundreds of heartbeats, and not of all of them.
+		for status, rules := range ownersRules {
+			for had := range int64(4) {
+				t.Run(fmt.Sprintf("%s_after_%d", status, had), func(t *testing.T) {
+					bubble.Test(t, func(t *testing.T) {
+						var ans frontdoor.HeartbeatAnswer
+						h := newHeartbeatHarness(t, hbOpts{
+							answerWorkspaces: []string{baseRow.WorkspaceID},
+							admitter: &hbFakeAdmitter{fn: func(_ context.Context, hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+								if ans.Status == frontdoor.Accepted {
+									ans.Hold.Counts, ans.Hold.Endpoint = hb.Counts.Clone(), hb.Endpoint
+								}
+								return ans
+							}},
+							logDiff: func(string) {},
+						})
+						h.rows.by[baseRow.AuthorizationID] = baseRow
+						var answered []string
+						for _, rule := range sortedKeys(words) {
+							ans = frontdoor.HeartbeatAnswer{Status: status, Deadline: deadline, Hold: &frontdoor.HeartbeatHold{Before: had, Rule: rule}}
+							as := "answered.owner_" + rule
+							if status == frontdoor.Accepted {
+								as = map[int64]string{1: "answered.accepted", 2: "answered.replay"}[had]
+							}
+							h.sendSigned(seq2Body)
+							switch end := h.waitEnd().end; end {
+							case as:
+								answered = append(answered, rule)
+							case "asked." + string(status):
+							default:
+								t.Fatalf("%s by the rule %q after %d ended as %q", status, rule, had, end)
+							}
 						}
-						h.sendSigned(seq2Body)
-						switch end := h.waitEnd().end; end {
-						case as:
-							answered = append(answered, rule)
-						case "asked." + string(status):
-						default:
-							t.Fatalf("%s by the rule %q after %d ended as %q", status, rule, had, end)
+						if !slices.Equal(answered, rules[had]) {
+							t.Errorf("%s after %d is answered by the rules %q, want %q alone", status, had, answered, rules[had])
 						}
-					}
-					if !slices.Equal(answered, rules[had]) {
-						t.Errorf("%s after %d is answered by the rules %q, want %q alone", status, had, answered, rules[had])
-					}
-				}
+					})
+				})
 			}
-		})
+		}
 	})
 
 	// A process that has had every end there is counts each of them by its name,

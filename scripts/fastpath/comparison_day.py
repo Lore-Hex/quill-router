@@ -306,7 +306,7 @@ WRONG_WORDS = {
     "heartbeat": frozenset({"differs", "answered", "heartbeat_marked"}),
     "settle": frozenset({"differs", "passed.no_rules", "answered"}),
     # All but the first two are of an edge that answers, as "answered.<reason>" is.
-    "edge_heartbeat": EDGE_HEARTBEAT_NOT_THE_RULES | {"differs", "passed.no_rules", "same.would_pass", "unwritten"},
+    "edge_heartbeat": EDGE_HEARTBEAT_NOT_THE_RULES | {"differs", "passed.no_rules", "same.would_pass", "unwritten", "unlisted"},
 }
 WRONG_PREFIXES = {
     "heartbeat": frozenset({"failed", "asked"}),
