@@ -14,7 +14,7 @@ import (
 // TickStore is what the ticker reads and writes in Spanner; *store.Store has
 // it.
 type TickStore interface {
-	ScanExpired(ctx context.Context, now time.Time, limit int) ([]store.Expired, time.Time, error)
+	ScanExpired(ctx context.Context, region string, now time.Time, limit int) ([]store.Expired, time.Time, error)
 	AuditorMarkDraining(ctx context.Context, ref store.LeaseRef, readExpiry time.Time) (bool, time.Time, error)
 	ScanDraining(ctx context.Context, region string, after store.LeaseRef, limit int) ([]store.LeaseRef, error)
 }
@@ -43,7 +43,7 @@ func (l leaseLog) Resume(lease string)                      { l.l.Resume(lease) 
 type TickerConfig struct {
 	Store TickStore
 	Log   LeaseLog
-	// Region is the settle log's region: its draining leases are ticked.
+	// Region is the settle log's region: its leases alone are drained and ticked.
 	Region string
 	// Every is how often the ticker drains expired leases and ticks.
 	Every time.Duration
@@ -62,9 +62,10 @@ type TickerConfig struct {
 }
 
 // Ticker drains a region's expired leases and ticks its draining ones
-// (§4.8). Every Every it marks draining each open lease whose expiry plus
-// the skew allowance has passed, conditional on the expiry it read, and
-// publishes a tick under each draining lease of its region, carrying its
+// (§4.8). Every Every it marks draining the open leases of its region
+// whose expiry plus the skew allowance has passed, the earliest first and
+// at most Limit of them, each conditional on the expiry it read. Then it
+// publishes a tick under every draining lease of its region, carrying its
 // clock's time. A member that applies a tick past a lease's fence F plus
 // the skew allowance stores S; later ticks drive the drain log, reaps and
 // the close (Runtime). Ticks are numbered by their time, so a later one
@@ -101,11 +102,11 @@ func (t *Ticker) Run(ctx context.Context) error {
 	}
 }
 
-// round drains the expired leases one read finds, then ticks every draining
+// round drains the region's expired leases one read finds, then ticks every draining
 // lease of the region, a page at a time. What fails is tried at the next
 // round.
 func (t *Ticker) round(ctx context.Context) {
-	if expired, _, err := t.cfg.Store.ScanExpired(ctx, t.cfg.Clock(), t.cfg.Limit); err == nil {
+	if expired, _, err := t.cfg.Store.ScanExpired(ctx, t.cfg.Region, t.cfg.Clock(), t.cfg.Limit); err == nil {
 		for _, e := range expired {
 			_, _, _ = t.cfg.Store.AuditorMarkDraining(ctx, e.Ref, e.Expiry)
 		}

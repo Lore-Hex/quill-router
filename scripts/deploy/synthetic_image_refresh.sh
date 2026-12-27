@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Refresh code on existing pre-split synthetic jobs without changing their
-# identity, network, scheduler, or secret bindings, except converting an
-# existing plain TR_OPERATOR_IDENTITIES entry into its Secret Manager reference.
+# identity, network, or secret bindings, except converting an existing plain
+# TR_OPERATOR_IDENTITIES entry into its Secret Manager reference. The only
+# schedule it sets is the media job's.
 # The full synthetic.sh path remains reserved for the isolated observer/billing
 # service deployment.
 
@@ -97,6 +98,13 @@ for entry in "${jobs[@]}"; do
     env_removals="${env_removals},TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS"
   fi
 
+  # A slow image model tried twice, then another provider's tried twice, takes
+  # longer than the old five minutes.
+  limit_args=()
+  if [ "$job_name" = "trusted-router-image-generation-us-central1" ]; then
+    limit_args=(--task-timeout 900s)
+  fi
+
   plain_operator_identities="$(jq -r '
     [.spec.template.spec.template.spec.containers[0].env[]?
       | select(.name == "TR_OPERATOR_IDENTITIES" and .valueFrom == null)]
@@ -133,6 +141,7 @@ for entry in "${jobs[@]}"; do
     --update-env-vars "$env_updates" \
     --remove-env-vars "$env_removals" \
     ${secret_update_args[@]+"${secret_update_args[@]}"} \
+    ${limit_args[@]+"${limit_args[@]}"} \
     --quiet >/dev/null
 
   describe_status=0
@@ -165,6 +174,16 @@ for entry in "${jobs[@]}"; do
   fi
 done
 
+# The one schedule this path sets: the media job's hours belong to its code.
+media_scheduler="trusted-router-image-generation-us-central1-every-six-hours"
+if ! gc scheduler jobs update http "$media_scheduler" \
+  --location us-central1 \
+  --schedule "$MEDIA_CHECK_SCHEDULE" \
+  --quiet >/dev/null; then
+  echo "ERROR: ${media_scheduler} keeps its old hours, at which most speech and transcription models are never checked" >&2
+  exit 1
+fi
+
 # The deploy takes this path for every release until the split billing
 # service exists, so the retired soak schedule and job are removed here too;
 # they are pilot residue, not a refreshed job.
@@ -175,14 +194,3 @@ if [ "$migrated_operator_identities" -eq 1 ]; then
 else
   log "synthetic image refresh complete; identities, networks, and secrets unchanged"
 fi
-
-# Opt-in cohort: refresh image only when already provisioned. No creation,
-# configuration reconciliation, or absence warning on the release path.
-IFS=',' read -ra shadow_regions <<<"${TR_SYNTHETIC_MONITOR_REGIONS:-us-central1,europe-west4}"
-for shadow_region in "${shadow_regions[@]}"; do
-  [ -n "$shadow_region" ] || continue
-  shadow_job="trusted-router-async-settle-shadow-probe-${shadow_region}"
-  if gc run jobs describe "$shadow_job" --region "$shadow_region" >/dev/null 2>&1; then
-    redact_addresses --stderr gc run jobs update "$shadow_job" --region "$shadow_region" --image "$IMAGE" --quiet >/dev/null
-  fi
-done

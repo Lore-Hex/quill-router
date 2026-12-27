@@ -12,11 +12,10 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import date, datetime
-from pathlib import Path
+from datetime import UTC, date, datetime
 from typing import Any
 
-from trusted_router import provider_contracts
+from trusted_router import provider_contracts, refreshed_data
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
     union_supported_parameters,
@@ -69,6 +68,7 @@ from trusted_router.provider_contract import (
 from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_PREFIX,
     COHERE_COMMAND_NATIVE,
+    DECISION_MODELS_PROVIDERS,
     DEEPINFRA_DECISIONS,
     FIREWORKS_NATIVE_PROTOCOLS,
     INPUT_ONLY_PROVIDER_MODELS,
@@ -79,6 +79,7 @@ from trusted_router.provider_contracts import (
     STEALTH_RED_DOLPHIN,
     SYSTEM_ONE_ROUTES,
     baseten_systemone_model_reviewed,
+    decision_models_id,
     provider_model_operator_held,
     provider_model_uses_passthrough_retail_price,
 )
@@ -124,6 +125,16 @@ def _modalities(value: object, *, default: tuple[str, ...]) -> tuple[str, ...]:
         )
     )
     return normalized or default
+
+
+def _merged_output_modalities(existing: Model, model: Model) -> tuple[str, ...]:
+    """What a model outputs once a second catalog row for the same id is merged in.
+
+    The merge keeps the first row's capability flags, so an embedding row must
+    not add "embeddings" to a chat model that shares its id, or the reverse."""
+    if existing.supports_embeddings != model.supports_embeddings:
+        return existing.output_modalities
+    return tuple(dict.fromkeys((*existing.output_modalities, *model.output_modalities)))
 
 
 def _model_documentation(value: object) -> ModelDocumentation | None:
@@ -203,9 +214,9 @@ def _build_endpoints(models: dict[str, Model]) -> dict[str, ModelEndpoint]:
     return endpoints
 
 
-_INGEST_PATH = Path(__file__).parent / "data" / "openrouter_snapshot.json"
+_INGEST_PATH = refreshed_data.DIRECTORY / "openrouter_snapshot.json"
 
-_PROVIDER_MODELS_DIR = Path(__file__).parent / "data" / "provider_models"
+_PROVIDER_MODELS_DIR = refreshed_data.PROVIDER_MODELS
 
 logger = logging.getLogger(__name__)
 
@@ -281,6 +292,39 @@ def provider_manifest_deadlines() -> dict[str, datetime]:
             _provider_manifest_valid_until(provider_slug, raw) or _EXPIRED_PROVIDER_MANIFEST
         )
     return deadlines
+
+
+# Where a provider's prices are not in the one file named after it.
+_PRICE_LIST_FILES = {"scaledown": ("scaledown", "scaledown_toolcall"), "stealth": ("onton",)}
+
+
+def price_list_time(value: object) -> datetime | None:
+    """The moment a price list gives for its last refresh, or None if it gives none."""
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return at.astimezone(UTC) if at.tzinfo is not None else None
+    except (ValueError, OverflowError):  # OverflowError: year 1 or 9999, and not in UTC
+        return None
+
+
+def provider_manifest_refreshed_at(provider_slug: str) -> datetime | None:
+    """When a live refresh last renewed this provider's bundled price list, if known.
+
+    The oldest of its files counts: each one is refreshed by itself. A file
+    without a usable time says nothing.
+    """
+    renewed = []
+    for name in _PRICE_LIST_FILES.get(provider_slug, (provider_slug,)):
+        try:
+            raw = json.loads((_PROVIDER_MODELS_DIR / f"{name}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        at = price_list_time(raw.get("generated_at")) if isinstance(raw, dict) else None
+        if at is not None:
+            renewed.append(at)
+    return min(renewed, default=None)
 
 
 def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:
@@ -400,6 +444,8 @@ _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS = frozenset(
         "doubleword",
         "hetzner",
         "lithosai",
+        "river",
+        "subquadratic",
         "abliteration",
         "coralbricks",
         "boundless",
@@ -1387,6 +1433,8 @@ def _supplemental_provider_models_and_endpoints(
         "doubleword",
         "hetzner",
         "lithosai",
+        "river",
+        "subquadratic",
         "coralbricks",
         "boundless",
         "zro",
@@ -1543,9 +1591,12 @@ def _supplemental_provider_models_and_endpoints(
                 model_id.startswith(BASETEN_SYSTEMONE_PREFIX) or upstream_id.startswith(BASETEN_SYSTEMONE_PREFIX)
             ):
                 continue
+            # Decision Models serves nothing else.
+            if provider_slug in DECISION_MODELS_PROVIDERS and not decision:
+                continue
             if decision and (
                 not (
-                    (provider_slug in {"decisionmodelsio", "decisionmodelsio-eu"} and model_id.startswith(provider_slug + "/s1-"))
+                    (provider_slug in DECISION_MODELS_PROVIDERS and model_id == decision_models_id(provider_slug, upstream_id))
                     or (provider_slug == "regolo" and model_id == "cloudflare/clef-flash" and upstream_id == "clef-flash")
                     or (provider_slug == "google-ai-studio" and model_id == "google/gemini-decision-1" and upstream_id == "gemini-decision-1")
                     or (provider_slug == "baseten" and baseten_systemone_model_reviewed(model_id, upstream_id))
@@ -1720,7 +1771,7 @@ def _supplemental_provider_models_and_endpoints(
                     raw_model.get("input_modalities"),
                     default=("text",),
                 ),
-                output_modalities=("decision",) if decision else _modalities(
+                output_modalities=("decision",) if decision else ("embeddings",) if embedding else _modalities(
                     raw_model.get("output_modalities"),
                     default=("text",),
                 ),
@@ -1787,9 +1838,7 @@ def _supplemental_provider_models_and_endpoints(
                     input_modalities=tuple(
                         dict.fromkeys((*existing.input_modalities, *model.input_modalities))
                     ),
-                    output_modalities=tuple(
-                        dict.fromkeys((*existing.output_modalities, *model.output_modalities))
-                    ),
+                    output_modalities=_merged_output_modalities(existing, model),
                     documentation=existing.documentation or model.documentation,
                 )
             if (provider.supports_byok and model_id not in {"google/gemini-decision-1", *GOOGLE_SQUARE_IMAGES}
@@ -1938,6 +1987,7 @@ def _embedding_models() -> dict[str, Model]:
             supported_parameters=manifest_supported_parameters(
                 {}, supports_chat=False, supports_embeddings=True
             ),
+            output_modalities=("embeddings",),
             prepaid_available=True,
             byok_available=True,
             prompt_price_microdollars_per_million_tokens=prompt_price,

@@ -25,7 +25,6 @@ import logging
 import os
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -43,6 +42,7 @@ from scripts.pricing.deepinfra_native import EMBED_NATIVE, RERANK_NATIVE, decisi
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import positive_int
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import DEEPINFRA_DECISIONS
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.transcription import DEEPINFRA_AUDIO, TRANSCRIPTION_MODELS
@@ -51,14 +51,7 @@ SLUG = "deepinfra"
 URL = "https://api.deepinfra.com/v1/openai/models"
 MODELS_LIST_URL = "https://api.deepinfra.com/models/list"
 logger = logging.getLogger(__name__)
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "deepinfra.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "deepinfra.json"
 
 EXPECTED_MODELS = [
     "google/gemma-4-31b-it",

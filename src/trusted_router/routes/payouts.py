@@ -383,16 +383,19 @@ async def _submit_or_reconcile(
 ) -> EarningsCashout:
     if cashout.balance_status in {"paid", "released"}:
         return cashout
+    attempt: EarningsCashout | None = None
     try:
         payable = await client.find_payable(cashout.external_id)
         if payable is None:
-            await run_in_threadpool(
+            attempt = await run_in_threadpool(
                 STORE.mark_earnings_cashout,
                 cashout.user_id,
                 cashout.id,
                 state="submitting",
                 increment_attempts=True,
             )
+            if attempt is None or not attempt.can_submit_payable():
+                return attempt or cashout
             payable = await client.create_payable(
                 amount_microdollars=cashout.amount_microdollars,
                 external_id=cashout.external_id,
@@ -402,7 +405,13 @@ async def _submit_or_reconcile(
                 send_on=routable_send_date(cashout.created_at),
             )
     except RoutableAPIError as exc:
-        if routable_error_is_definitive_no_effect(exc.status_code):
+        # A lookup failure never proves the payable was not created. Recheck
+        # the first-attempt condition inside the store against concurrent retries.
+        if (
+            attempt is not None
+            and attempt.can_release_rejected_create()
+            and routable_error_is_definitive_no_effect(exc.status_code)
+        ):
             _, updated = await run_in_threadpool(
                 STORE.release_earnings_cashout,
                 cashout.user_id,

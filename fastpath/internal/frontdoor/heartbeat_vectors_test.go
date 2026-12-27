@@ -273,6 +273,9 @@ func buildPublicAnswerVectors() answerVectorFile {
 	addMarshalTerm("terminal_non_reap_failed",
 		TerminalAnswer{Status: Failed},
 		"Failed terminal answer.")
+	addMarshalTerm("terminal_failed_unpublished",
+		TerminalAnswer{Status: Failed, Unpublished: true},
+		"A settle whose full record no one acknowledged.")
 	addMarshalTerm("terminal_non_reap_invalid",
 		TerminalAnswer{Status: Invalid},
 		"Invalid terminal answer.")
@@ -517,6 +520,20 @@ func buildPublicAnswerVectors() answerVectorFile {
 		addRawTerm("terminal_reject_uncharged_won_"+end.kind, jsonObj{{"Status", `"won"`}, {"Kind", `"` + end.kind + `"`}, {"Charge", "7"}}.bytes(),
 			false, false, nil, "Won "+end.kind+" with a Charge is rejected.")
 	}
+	for _, status := range []Status{Won, Settled, Recorded, Invalid, PastCutoff} {
+		addRawTerm("terminal_reject_unpublished_"+string(status),
+			jsonObj{{"Status", `"` + string(status) + `"`}, {"Charge", "0"}, {"Unpublished", "true"}}.bytes(),
+			false, false, nil, "Only a Failed answer is unpublished.")
+	}
+	for _, v := range []struct{ name, raw string }{{"null", "null"}, {"number", "1"}, {"string", `"true"`}} {
+		addRawTerm("terminal_reject_unpublished_"+v.name,
+			jsonObj{{"Status", `"failed"`}, {"Unpublished", v.raw}}.bytes(),
+			false, false, nil, "Unpublished is a boolean.")
+	}
+	addRawTerm("terminal_unpublished_false", jsonObj{{"Status", `"failed"`}, {"Unpublished", "false"}}.bytes(),
+		false, true, &TerminalAnswer{Status: Failed}, "Unpublished false is Unpublished left out.")
+	addRawTerm("terminal_won_unpublished_false", jsonObj{{"Status", `"won"`}, {"Kind", `"settle"`}, {"Charge", "55"}, {"Unpublished", "false"}}.bytes(),
+		false, true, &TerminalAnswer{Status: Won, Kind: "settle", Charge: 55}, "Unpublished false is Unpublished left out, of any answer.")
 	addRawTerm("terminal_reject_non_reap_with_seq", jsonObj{{"Status", `"won"`}, {"Kind", `"settle"`}, {"Charge", "55"}, {"SnapshotSeq", "1"}}.bytes(), false, false, nil, "Non-reap TerminalAnswer carrying SnapshotSeq is rejected.")
 	addRawTerm("terminal_reject_snapshot_extra_key", termWonBase.set("Snapshot", string(snap31.add("extra", "1").bytes())).bytes(), false, false, nil, "Extra key inside Snapshot object is rejected.")
 	addRawTerm("terminal_reject_snapshot_missing_key", termWonBase.set("Snapshot", string(snap31.del("charge").bytes())).bytes(), false, false, nil, "Missing key inside Snapshot object is rejected.")
@@ -524,6 +541,12 @@ func buildPublicAnswerVectors() answerVectorFile {
 	addRawTerm("terminal_reject_counts_extra_key", termWonBase.set("Snapshot", string(snap31.set("counts", string(sampleCountsObj().add("extra", "0").bytes())).bytes())).bytes(), false, false, nil, "Extra key inside Snapshot.counts is rejected.")
 
 	addRawDisp("disposition_reject_missing_status", dispSettledBase.del("Status").bytes(), false, false, nil, "Missing Status is rejected.")
+	for _, v := range []string{"true", "false"} {
+		addRawDisp("disposition_reject_unpublished_"+v, dispSettledBase.set("Unpublished", v).bytes(),
+			false, false, nil, "A disposition has no Unpublished, "+v+" or not.")
+		addRawDisp("disposition_reject_pending_unpublished_"+v, jsonObj{{"Status", `"pending"`}, {"Unpublished", v}}.bytes(),
+			false, false, nil, "A disposition has no Unpublished, "+v+" or not.")
+	}
 	addRawDisp("disposition_reject_status_won", jsonObj{{"Status", `"won"`}}.bytes(), false, false, nil, "DispositionAnswer rejects status won.")
 	addRawDisp("disposition_reject_pending_with_outcome", jsonObj{{"Status", `"pending"`}, {"Outcome", `"pending"`}}.bytes(), false, false, nil, "Non-settled disposition carrying Outcome is rejected.")
 	addRawDisp("disposition_reject_pending_with_cost_known", jsonObj{{"Status", `"pending"`}, {"CostKnown", "true"}}.bytes(), false, false, nil, "Non-settled disposition carrying CostKnown is rejected.")
@@ -717,6 +740,10 @@ func TestTheSharedAnswerVectors(t *testing.T) {
 			var a TerminalAnswer
 			if err = readOne(bytes.NewReader(raw), &a); err == nil {
 				got, err = termExpect(a), a.Validate()
+				var said struct{ Unpublished bool }
+				if err := json.Unmarshal(raw, &said); err != nil || a.Unpublished != said.Unpublished {
+					t.Errorf("%s: read as unpublished %t: %v", tc.Name, a.Unpublished, err)
+				}
 			}
 		} else {
 			var a DispositionAnswer

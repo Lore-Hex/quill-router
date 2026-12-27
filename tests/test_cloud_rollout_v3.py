@@ -505,10 +505,7 @@ def test_api_service_answers_with_its_own_limiters_429_and_no_other(monkeypatch,
 
 
 def test_the_limiters_429_is_never_the_api_service_on_gcp(monkeypatch):
-    """gcp's control backend runs with the limiter off (TR_RATE_LIMIT_ENABLED=false
-    in scripts/deploy/rollout.sh), and every other app surface sends the same
-    bytes once its own bucket is spent. So on gcp they came from a service
-    that is not the API service: retried, then refused, as before #2581."""
+    """A GCP per-source 429 is ambiguous across surfaces: retry then refuse."""
     assert rollout.SHARED_LIMITER_PLANES == {"https://aws.trustedrouter.com", "https://azure.trustedrouter.com"}
     opener = real_api_probe(monkeypatch, [(429, RATE_LIMITED, LIMITER_HEADERS)] * 3)
     with pytest.raises(rollout.Refused, match="HTTP 429 without its own error"):

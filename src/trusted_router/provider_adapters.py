@@ -17,6 +17,7 @@ from trusted_router.provider_payloads import (
     upstream_model_id,
 )
 from trusted_router.provider_streaming import (
+    anthropic_cache_creation_1h_tokens,
     gemini_finish_reason,
     openai_stream_chunk,
     record_anthropic_stream_payload,
@@ -60,24 +61,6 @@ def _openai_compatible_passthrough(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _openai_cached_input_tokens(usage: dict[str, Any]) -> int:
-    details = usage.get("prompt_tokens_details")
-    if isinstance(details, dict) and details.get("cached_tokens") is not None:
-        return int(details["cached_tokens"])
-    if usage.get("cached_tokens") is not None:
-        return int(usage["cached_tokens"])
-    return 0
-
-
-def _openai_reasoning_tokens(usage: dict[str, Any]) -> int:
-    details = usage.get("completion_tokens_details")
-    if isinstance(details, dict) and details.get("reasoning_tokens") is not None:
-        return int(details["reasoning_tokens"])
-    if usage.get("reasoning_tokens") is not None:
-        return int(usage["reasoning_tokens"])
-    return 0
-
-
 def _openai_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]] | None:
     tool_calls = message.get("tool_calls")
     if not isinstance(tool_calls, list):
@@ -117,22 +100,51 @@ async def openai_compatible_chat(
     data = resp.json()
     choice = data.get("choices", [{}])[0]
     message = choice.get("message") or {}
-    usage = data.get("usage") or {}
+    raw_usage = data.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
     text = str(message.get("content") or "")
     tool_calls = _openai_tool_calls(message)
+    details = usage.get("prompt_tokens_details")
+    cached_raw = (
+        details.get("cached_tokens")
+        if isinstance(details, dict) and details.get("cached_tokens") is not None
+        else usage.get("cached_tokens")
+    )
+    completion_details = usage.get("completion_tokens_details")
+    reasoning_raw = (
+        completion_details.get("reasoning_tokens")
+        if isinstance(completion_details, dict)
+        and completion_details.get("reasoning_tokens") is not None
+        else usage.get("reasoning_tokens")
+    )
+    has_usage = (
+        usage.get("prompt_tokens") is not None
+        or usage.get("completion_tokens") is not None
+        or cached_raw is not None
+        or reasoning_raw is not None
+    )
+    if usage.get("prompt_tokens") is not None:
+        input_tokens = max(int(usage["prompt_tokens"]), 0)
+    elif has_usage:
+        input_tokens = 0
+    else:
+        input_tokens = estimate_tokens_from_messages(messages(request))
+    output_tokens = (
+        max(int(usage["completion_tokens"]), 0)
+        if usage.get("completion_tokens") is not None
+        else estimate_tokens_from_text(text)
+    )
     return ProviderResult(
         text=text,
-        input_tokens=int(
-            usage.get("prompt_tokens") or estimate_tokens_from_messages(messages(request))
-        ),
-        output_tokens=int(usage.get("completion_tokens") or estimate_tokens_from_text(text)),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
         finish_reason=str(choice.get("finish_reason") or "stop"),
         provider_name=PROVIDERS[model.provider].name,
         request_id=str(data.get("id") or f"req-{uuid.uuid4()}"),
-        usage_estimated=not bool(usage),
+        usage_estimated=not has_usage,
         elapsed_seconds=max(time.monotonic() - started, 0.001),
-        cached_input_tokens=_openai_cached_input_tokens(usage),
-        reasoning_tokens=_openai_reasoning_tokens(usage),
+        cached_input_tokens=max(int(cached_raw), 0) if cached_raw is not None else 0,
+        reasoning_tokens=max(int(reasoning_raw), 0) if reasoning_raw is not None else 0,
         tool_calls=tool_calls,
     )
 
@@ -355,18 +367,54 @@ async def anthropic_chat(
     text = "".join(
         part.get("text", "") for part in data.get("content", []) if part.get("type") == "text"
     )
-    usage = data.get("usage") or {}
+    raw_usage = data.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+    raw_cache_creation_1h = anthropic_cache_creation_1h_tokens(usage)
+    has_usage = (
+        usage.get("input_tokens") is not None
+        or usage.get("output_tokens") is not None
+        or usage.get("cache_read_input_tokens") is not None
+        or usage.get("cache_creation_input_tokens") is not None
+        or raw_cache_creation_1h is not None
+    )
+    if usage.get("input_tokens") is not None:
+        input_tokens = max(int(usage["input_tokens"]), 0)
+    elif has_usage:
+        # Match gateway settle when usage omits input tokens rather than estimating the whole prompt.
+        input_tokens = 0
+    else:
+        input_tokens = estimate_tokens_from_messages(messages(request))
+    output_tokens = (
+        max(int(usage["output_tokens"]), 0)
+        if usage.get("output_tokens") is not None
+        else estimate_tokens_from_text(text)
+    )
+    cache_read_tokens = (
+        max(int(usage["cache_read_input_tokens"]), 0)
+        if usage.get("cache_read_input_tokens") is not None
+        else 0
+    )
+    cache_creation_tokens = (
+        max(int(usage["cache_creation_input_tokens"]), 0)
+        if usage.get("cache_creation_input_tokens") is not None
+        else 0
+    )
+    cache_creation_1h_tokens = min(
+        raw_cache_creation_1h or 0,
+        cache_creation_tokens,
+    )
     return ProviderResult(
         text=text,
-        input_tokens=int(
-            usage.get("input_tokens") or estimate_tokens_from_messages(messages(request))
-        ),
-        output_tokens=int(usage.get("output_tokens") or estimate_tokens_from_text(text)),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
         finish_reason=str(data.get("stop_reason") or "stop"),
         provider_name="Anthropic",
         request_id=str(data.get("id") or f"req-{uuid.uuid4()}"),
-        usage_estimated=not bool(usage),
+        usage_estimated=not has_usage,
         elapsed_seconds=max(time.monotonic() - started, 0.001),
+        cached_input_tokens=cache_read_tokens,
+        cache_creation_input_tokens=cache_creation_tokens,
+        cache_creation_1h_input_tokens=cache_creation_1h_tokens,
     )
 
 
@@ -479,26 +527,45 @@ async def gemini_chat(model: Model, request: dict[str, Any], *, api_key: str) ->
     candidate = (data.get("candidates") or [{}])[0]
     parts = (candidate.get("content") or {}).get("parts") or []
     text = _gemini_parts_to_openai_content(parts)
-    usage = data.get("usageMetadata") or {}
+    raw_usage = data.get("usageMetadata")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
     candidates_tokens = usage.get("candidatesTokenCount")
-    thoughts_tokens = int(usage.get("thoughtsTokenCount") or 0)
+    thoughts_tokens = (
+        max(int(usage["thoughtsTokenCount"]), 0)
+        if usage.get("thoughtsTokenCount") is not None
+        else 0
+    )
+    has_usage = (
+        usage.get("promptTokenCount") is not None
+        or candidates_tokens is not None
+        or usage.get("thoughtsTokenCount") is not None
+        or usage.get("cachedContentTokenCount") is not None
+    )
+    if usage.get("promptTokenCount") is not None:
+        input_tokens = max(int(usage["promptTokenCount"]), 0)
+    elif has_usage:
+        input_tokens = 0
+    else:
+        input_tokens = estimate_tokens_from_messages(messages(request))
     output_tokens = (
-        int(candidates_tokens) + thoughts_tokens
+        max(int(candidates_tokens), 0) + thoughts_tokens
         if candidates_tokens is not None
         else estimate_tokens_from_text(text) + thoughts_tokens
     )
     return ProviderResult(
         text=text,
-        input_tokens=int(
-            usage.get("promptTokenCount") or estimate_tokens_from_messages(messages(request))
-        ),
+        input_tokens=input_tokens,
         output_tokens=output_tokens,
         finish_reason=gemini_finish_reason(str(candidate.get("finishReason") or "stop")),
         provider_name="Google AI Studio",
         request_id=f"req-{uuid.uuid4()}",
-        usage_estimated=not bool(usage),
+        usage_estimated=not has_usage,
         elapsed_seconds=max(time.monotonic() - started, 0.001),
-        cached_input_tokens=int(usage.get("cachedContentTokenCount") or 0),
+        cached_input_tokens=(
+            max(int(usage["cachedContentTokenCount"]), 0)
+            if usage.get("cachedContentTokenCount") is not None
+            else 0
+        ),
         reasoning_tokens=thoughts_tokens,
     )
 

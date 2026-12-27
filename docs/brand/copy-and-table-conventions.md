@@ -35,6 +35,7 @@ whole site in one change.
 | 3 | Home | `/` | In review |
 | 4 | SEO pages | `/abliterated-deepseek` and `/uncensored-ai-models` | In review |
 | 5 | App and model usage rankings | `/encrypted-ai`, `/app-rankings` | In review |
+| 6 | Long-output leaderboard | `/leaderboard/ultrafast` | In review |
 
 Skipped, by phone traffic (Axiom, 3 to 21 Dec 2026): provider pages, the models
 list, docs, other guide and blog pages, and the model and provider performance
@@ -201,7 +202,7 @@ sign-off from a person.
 
 Leave existing pages as they are on these points until a decision is recorded here.
 
-- **Quality tiers** (AAA · Frontier, A · Advanced, B · Professional,
+- **Quality tiers** (AAA · SOTA, A · Advanced, B · Professional,
   C · Efficient). They may be dropped. Do not build new UI on them.
 - **Performance tables.** Which speed figures stay in the row on phones, and what
   the expanded row holds. The other table rules apply now.

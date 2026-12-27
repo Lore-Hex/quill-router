@@ -181,6 +181,7 @@ def test_console_refuses_local_destinations_outside_local_and_test(
     def save(name: str, value: str) -> str:
         response = client.post(
             "/console/broadcast",
+            headers={"Origin": "http://testserver"},
             data={"name": name, "destination_type": "webhook", "endpoint": value},
             follow_redirects=False,
         )
@@ -553,6 +554,7 @@ def test_console_broadcast_page_creates_destination(client: TestClient) -> None:
 
     created = client.post(
         "/console/broadcast",
+        headers={"Origin": "http://testserver"},
         data={
             "name": "Console webhook",
             "destination_type": "webhook",

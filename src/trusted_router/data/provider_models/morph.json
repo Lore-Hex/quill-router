@@ -246,8 +246,9 @@
       "input_token_price_per_m": 643000,
       "output_token_price_per_m": 1978000,
       "pricing_source": "https://www.morphllm.com/api/models/json",
-      "routable": true,
-      "cached_input_token_price_per_m": 217000
+      "routable": false,
+      "cached_input_token_price_per_m": 217000,
+      "routable_reason": "awaiting-canary"
     },
     {
       "display_name": "morph-dsv41flash-1017",
@@ -293,11 +294,11 @@
       "context_length": 1048576,
       "pricing_source": "https://www.morphllm.com/api/models/json",
       "routable": true,
-      "input_token_price_per_m": 47000,
-      "output_token_price_per_m": 176000,
-      "cached_input_token_price_per_m": 2000
+      "input_token_price_per_m": 31000,
+      "output_token_price_per_m": 185000,
+      "cached_input_token_price_per_m": 1000
     }
   ],
-  "generated_at": "2026-12-23T22:45:35Z",
+  "generated_at": "2026-12-27T16:46:45Z",
   "model_count": 12
 }

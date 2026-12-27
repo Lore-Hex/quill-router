@@ -91,8 +91,27 @@ def test_ccu_plan_is_read_only_and_host_specific(model: str, host: str) -> None:
             properties[key] = original
 
 
-def test_ccu_stream_requires_exact_model_usage_and_native_stop() -> None:
-    candidate = _candidate("anthropic/claude-sonnet-5.6")
+@pytest.mark.parametrize("model", sorted(azure.CLAUDE_CCU))
+def test_ccu_native_tool_choice_and_usage(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    candidate = _candidate(model)
+
+    def fake_post(url: str, **kwargs: object) -> dict[str, object]:
+        body = kwargs["request"]
+        assert isinstance(body, dict)
+        assert url == sync.ANTHROPIC_BASE_URL + "/messages"
+        assert body["tool_choice"] == {"type": "auto"}
+        assert body["model"] == candidate.native_name
+        return {"model": body["model"], "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "call", "name": "pong", "input": {}}],
+                "usage": {"input_tokens": 15, "output_tokens": 20}}
+
+    monkeypatch.setattr(sync, "_post_json", fake_post)
+    sync._tool_canary(candidate, account_key="test")
+
+
+@pytest.mark.parametrize("model", sorted(azure.CLAUDE_CCU))
+def test_ccu_stream_requires_exact_model_usage_and_native_stop(model: str) -> None:
+    candidate = _candidate(model)
     events = [
         {"type": "message_start", "message": {"model": candidate.native_name, "usage": {"input_tokens": 18}}},
         {"type": "content_block_delta", "delta": {"text": "PONG"}},

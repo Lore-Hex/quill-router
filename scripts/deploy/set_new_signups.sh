@@ -85,17 +85,25 @@ is_signup_authority() {
 # holds that deploy's image and config (rollout.sh notes the same), and this
 # switch promotes straight to 100% with no canary. So the template, and then
 # every candidate, must serve exactly what is serving now apart from the two
-# fields this switch sets: the signup gate and the liveness probe.
+# fields this switch sets: the signup gate and the liveness probe. That covers
+# the network and its tags: a revision without the router's tag reaches no fast
+# path node (docs/runbooks/fastpath-deploy.md, "The nodes' internal port").
 config_fingerprint() {
   python3 -c '
 import json, sys
 doc = json.load(sys.stdin)
-spec = doc["spec"] if sys.argv[1] == "revision" else doc["spec"]["template"]["spec"]
+part = doc if sys.argv[1] == "revision" else doc["spec"]["template"]
+spec = part["spec"]
+notes = part.get("metadata", {}).get("annotations") or {}
+# The service and its revisions space this JSON differently.
+network = json.loads(notes.get("run.googleapis.com/network-interfaces") or "[]")
+egress = notes.get("run.googleapis.com/vpc-access-egress")
 container = dict(spec["containers"][0])
 container.pop("livenessProbe", None)
 container.pop("name", None)
 container["env"] = [e for e in container.get("env", []) if e.get("name") != "TR_NEW_SIGNUPS_ENABLED"]
-print(json.dumps({"container": container, "volumes": spec.get("volumes", [])}, sort_keys=True))
+print(json.dumps({"container": container, "volumes": spec.get("volumes", []),
+                  "network": network, "egress": egress}, sort_keys=True))
 ' "$1"
 }
 

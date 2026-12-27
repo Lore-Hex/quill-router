@@ -6,7 +6,6 @@ import json
 import re
 from dataclasses import replace
 from decimal import Decimal
-from pathlib import Path
 
 from bs4 import BeautifulSoup
 
@@ -19,6 +18,7 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.manifest import write_embedding_provider_manifest
 from scripts.pricing.parsers import cohere as parser
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import COHERE_COMMAND_NATIVE
 
 SLUG = "cohere"
@@ -57,14 +57,7 @@ EMBED5_UPSTREAM_IDS = {
     "cohere/embed-5-fast": "embed-v5.0-fast",
     "cohere/embed-5-pro": "embed-v5.0-pro",
 }
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "cohere.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "cohere.json"
 
 # Since 2026-11 cohere.com/pricing prices only Embed 5 Fast and Embed 5 Pro.
 # Embed 4 keeps a model card with no rate, while docs.cohere.com still lists

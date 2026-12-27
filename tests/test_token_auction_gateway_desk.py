@@ -9,6 +9,7 @@ import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from typing import Any
@@ -19,6 +20,7 @@ import pytest
 from psycopg import sql
 
 import trusted_router.token_auction.service as service_mod
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.storage import InMemoryStore
 from trusted_router.token_auction import pricing
@@ -61,6 +63,16 @@ from trusted_router.typed_balance import live_credit_summary
 
 # Pool's money path with made-up sellers: see pool_sells_any_model in tests/conftest.py.
 pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
+
+
+@pytest.fixture(autouse=True)
+def _plain_holds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests follow the book's money with made-up API key ids, which a
+    key hold would refuse as unknown keys. They run with key holds off
+    (TR_AUCTION_KEY_BUDGETS=false, the setting's way back). Key holds are
+    covered in tests/test_pool_key_budget_worker.py,
+    tests/conformance/test_pool_key_budgets.py and the routes tests."""
+    monkeypatch.setenv("TR_AUCTION_KEY_BUDGETS", "false")
 
 
 @pytest.fixture(autouse=True)
@@ -1441,7 +1453,7 @@ def test_apply_ledger_now_logs_error_type_without_exception_text(
     )
 
     with caplog.at_level(logging.DEBUG):
-        result = desk.cancel_order(order_id="ord-log-1", owner="ws-b")
+        result = desk.cancel_order(order_id="ord-log-1", owner="ws-b", api_key_hash="k-log")
 
     assert result == canceled
     error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
@@ -1478,12 +1490,18 @@ def test_order_status_and_cancel_order_raise_order_not_found_and_propagate_book_
         updated_at=now,
     )
 
+    ended = replace(
+        owned,
+        order_id="ord-ended",
+        state=OrderState(OrderStatus.CANCELED, quantity=2, open=0, granted=0, done=0),
+    )
+
     class _OwnedBook:
         def __init__(self) -> None:
             self.cancel_calls: list[str] = []
 
         def get_order(self, order_id: str) -> Order | None:
-            return owned if order_id == "ord-owned" else None
+            return {"ord-owned": owned, "ord-ended": ended}.get(order_id)
 
         def cancel_order(self, order_id: str) -> Order:
             self.cancel_calls.append(order_id)
@@ -1499,7 +1517,10 @@ def test_order_status_and_cancel_order_raise_order_not_found_and_propagate_book_
         fee_bps=550,
     )
 
-    for method in (desk.order_status, desk.cancel_order):
+    def cancel_order(*, order_id: str, owner: str) -> Order:
+        return desk.cancel_order(order_id=order_id, owner=owner, api_key_hash="key-owner")
+
+    for method in (desk.order_status, cancel_order):
         with pytest.raises(OrderNotFound) as missing_exc:
             method(order_id="ord-missing", owner="ws-owner")
         assert isinstance(missing_exc.value, NotFoundError)
@@ -1513,6 +1534,16 @@ def test_order_status_and_cancel_order_raise_order_not_found_and_propagate_book_
         assert str(missing_exc.value).replace("ord-missing", "<ID>") == str(
             other_exc.value
         ).replace("ord-owned", "<ID>")
+
+    # A cancellation is for the key that placed the order. For another key of
+    # the same workspace, or for none, the order looks like one that is not
+    # there, whether it is open or has ended.
+    for order_id in ("ord-owned", "ord-ended"):
+        for other_key in ("key-other", "", "key-owner "):
+            with pytest.raises(OrderNotFound) as other_key_exc:
+                desk.cancel_order(order_id=order_id, owner="ws-owner", api_key_hash=other_key)
+            assert str(other_key_exc.value) == f"order {order_id!r} does not exist"
+    assert cancel_order(order_id="ord-ended", owner="ws-owner") is ended
 
     assert book.cancel_calls == []
 
@@ -1556,9 +1587,14 @@ def test_order_status_and_cancel_order_raise_order_not_found_and_propagate_book_
             grades=("advanced",),
             fee_bps=550,
         )
-        for method in (raising_desk.order_status, raising_desk.cancel_order):
+        for ask in (
+            lambda d=raising_desk: d.order_status(order_id="ord-owned", owner="ws-owner"),
+            lambda d=raising_desk: d.cancel_order(
+                order_id="ord-owned", owner="ws-owner", api_key_hash="key-owner"
+            ),
+        ):
             with pytest.raises(type(raised)) as exc_info:
-                method(order_id="ord-owned", owner="ws-owner")
+                ask()
             assert exc_info.value is raised
             assert not isinstance(exc_info.value, OrderNotFound)
 
@@ -1904,7 +1940,7 @@ def test_pg_register_order_created_flag_sequential_concurrent_and_direct_book(
             def get_order(self, order_id: str) -> Order | None:
                 found = self._inner.get_order(order_id)
                 if order_id == race_order_id and found is None:
-                    barrier.wait(timeout=10.0)
+                    barrier.wait(timeout=HANG)
                 return found
 
         raced_desk = GatewayDesk(
@@ -1942,8 +1978,8 @@ def test_pg_register_order_created_flag_sequential_concurrent_and_direct_book(
         t2 = threading.Thread(target=_worker)
         t1.start()
         t2.start()
-        t1.join(timeout=15.0)
-        t2.join(timeout=15.0)
+        t1.join(timeout=HANG)
+        t2.join(timeout=HANG)
         assert not t1.is_alive() and not t2.is_alive()
         assert errors == []
         assert len(results) == 2
@@ -2194,27 +2230,43 @@ def test_pg_cancel_order_ownership_idempotency_and_status(
         assert str(truly_missing_exc.value) == "order 'ord-absent' does not exist"
 
         with pytest.raises(OrderNotFound) as wrong_owner_cancel:
-            desk.cancel_order(order_id="ord-cancel-1", owner=seller_id)
+            desk.cancel_order(order_id="ord-cancel-1", owner=seller_id, api_key_hash="k-c")
         with pytest.raises(OrderNotFound) as missing_cancel_exc:
-            desk.cancel_order(order_id="ord-absent", owner=buyer_id)
+            desk.cancel_order(order_id="ord-absent", owner=buyer_id, api_key_hash="k-c")
+        with pytest.raises(OrderNotFound) as wrong_key_cancel:
+            desk.cancel_order(order_id="ord-cancel-1", owner=buyer_id, api_key_hash="k-other")
         assert isinstance(wrong_owner_cancel.value, NotFoundError)
         assert isinstance(missing_cancel_exc.value, NotFoundError)
         assert str(wrong_owner_cancel.value) == "order 'ord-cancel-1' does not exist"
         assert str(missing_cancel_exc.value) == "order 'ord-absent' does not exist"
+        assert str(wrong_key_cancel.value) == "order 'ord-cancel-1' does not exist"
 
+        # None of the refused cancellations changed the order or gave anything back.
         status = desk.order_status(order_id="ord-cancel-1", owner=buyer_id)
-        assert status.order_id == "ord-cancel-1"
-        assert status.state.status is OrderStatus.NEW
+        assert status.state == reg.order.state
+        assert status.hold_microdollars == reg.order.hold_microdollars
+        assert status.api_key_hash == "k-c"
+        buyer_before = live_credit_summary(buyer_id, store=store)
+        assert buyer_before is not None
+        assert buyer_before["available"] == initial_credits - reg.order.hold_microdollars
 
         # First cancel releases the hold immediately; second cancel is idempotent.
-        canceled_once = desk.cancel_order(order_id="ord-cancel-1", owner=buyer_id)
+        canceled_once = desk.cancel_order(
+            order_id="ord-cancel-1", owner=buyer_id, api_key_hash="k-c"
+        )
         assert canceled_once.state.status is OrderStatus.CANCELED
         assert service.book.pending_ledger_instructions(order_id="ord-cancel-1") == ()
         buyer_after = live_credit_summary(buyer_id, store=store)
         assert buyer_after is not None and buyer_after["available"] == initial_credits
 
-        canceled_twice = desk.cancel_order(order_id="ord-cancel-1", owner=buyer_id)
+        canceled_twice = desk.cancel_order(
+            order_id="ord-cancel-1", owner=buyer_id, api_key_hash="k-c"
+        )
         assert canceled_twice.state.status is OrderStatus.CANCELED
+
+        # The answer to another key's cancel does not say that the order has ended.
+        with pytest.raises(OrderNotFound):
+            desk.cancel_order(order_id="ord-cancel-1", owner=buyer_id, api_key_hash="k-other")
     finally:
         service.close()
 
@@ -2363,7 +2415,7 @@ def test_pg_claim_grants_concurrent_same_gateway_respects_limit_and_different_ga
 
             def claim_grants(self, *args: Any, admit: Any = None, **kwargs: Any) -> Any:
                 def _synced_admit(conn: psycopg.Connection[Any]) -> int:
-                    self._barrier.wait(timeout=10.0)
+                    self._barrier.wait(timeout=HANG)
                     assert admit is not None
                     return int(admit(conn))
 
@@ -2399,8 +2451,8 @@ def test_pg_claim_grants_concurrent_same_gateway_respects_limit_and_different_ga
         t2 = threading.Thread(target=_claim_same)
         t1.start()
         t2.start()
-        t1.join(timeout=15.0)
-        t2.join(timeout=15.0)
+        t1.join(timeout=HANG)
+        t2.join(timeout=HANG)
         assert not t1.is_alive() and not t2.is_alive()
         assert same_errors == []
         assert len(same_results) == 2
@@ -2456,8 +2508,8 @@ def test_pg_claim_grants_concurrent_same_gateway_respects_limit_and_different_ga
         t4 = threading.Thread(target=_claim_diff, args=("pool:gw-b",))
         t3.start()
         t4.start()
-        t3.join(timeout=15.0)
-        t4.join(timeout=15.0)
+        t3.join(timeout=HANG)
+        t4.join(timeout=HANG)
         assert not t3.is_alive() and not t4.is_alive()
         assert len(diff_wins) == 1
         assert len(diff_refusals) == 1
@@ -2950,7 +3002,7 @@ def test_pg_zero_token_settlement_positive_and_zero_delivered_through_real_book_
             order_id="ord-zero-hb", gateway_id="pool:hb", limit=1, lease_seconds=300
         )[0].grant
         # Cancel while granted so handing back the grant makes the order final.
-        desk.cancel_order(order_id="ord-zero-hb", owner=buyer_id)
+        desk.cancel_order(order_id="ord-zero-hb", owner=buyer_id, api_key_hash="k-z")
 
         settled_hb = desk.settle_grant(
             grant_id=g_hb.grant_id,
@@ -3245,9 +3297,14 @@ def test_pg_order_status_and_cancel_order_propagate_book_read_errors(
                     raise _exc
 
                 mp.setattr(service.book, "get_order", _fail_read)
-                for method in (desk.order_status, desk.cancel_order):
+                for ask in (
+                    lambda: desk.order_status(order_id="ord-book-err", owner=buyer_id),
+                    lambda: desk.cancel_order(
+                        order_id="ord-book-err", owner=buyer_id, api_key_hash="k-err"
+                    ),
+                ):
                     with pytest.raises(type(raised)) as exc_info:
-                        method(order_id="ord-book-err", owner=buyer_id)
+                        ask()
                     assert exc_info.value is raised
                     assert not isinstance(exc_info.value, OrderNotFound)
 

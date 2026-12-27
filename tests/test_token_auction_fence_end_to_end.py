@@ -19,6 +19,7 @@ from psycopg_pool import ConnectionPool
 import trusted_router.token_auction.book as book_mod
 import trusted_router.token_auction.fence_cli as fence_cli
 import trusted_router.token_auction.service as service_mod
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.storage import InMemoryStore
 from trusted_router.token_auction.book import BookStopped
@@ -55,6 +56,16 @@ _IDENTITY_COLUMNS: dict[str, str] = {
     "auction_overload_reports": "report_id",
     "auction_overload_pauses": "pause_id",
 }
+
+
+@pytest.fixture(autouse=True)
+def _plain_holds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests follow the book's money with made-up API key ids, which a
+    key hold would refuse as unknown keys. They run with key holds off
+    (TR_AUCTION_KEY_BUDGETS=false, the setting's way back). Key holds are
+    covered in tests/test_pool_key_budget_worker.py,
+    tests/conformance/test_pool_key_budgets.py and the routes tests."""
+    monkeypatch.setenv("TR_AUCTION_KEY_BUDGETS", "false")
 
 
 @pytest.fixture(scope="module")
@@ -500,7 +511,7 @@ def test_e2e_restore_stops_book_prevents_double_payment_and_recovers_after_clear
             )
 
         with pytest.raises(BookStopped) as cancel_err:
-            desk.cancel_order(order_id="ord-main", owner=buyer_id)
+            desk.cancel_order(order_id="ord-main", owner=buyer_id, api_key_hash="k-buyer")
         assert cancel_err.value.reason == "stopped"
 
         with pytest.raises(BookStopped) as claim_err:
@@ -832,7 +843,7 @@ def test_e2e_two_services_ticking_concurrently_from_two_threads_never_stop(
 
         def _worker(svc: AuctionService) -> None:
             try:
-                barrier.wait(timeout=10.0)
+                barrier.wait(timeout=HANG)
                 for _ in range(ticks_per_thread):
                     rep = svc.tick(budget_seconds=40.0)
                     with lock:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -26,20 +25,14 @@ from scripts.pricing.manifest import (
 )
 from scripts.pricing.model_ids import remember_upstream_id
 from scripts.pricing.openai_catalog import openai_model_price, probe_openai_chat
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 
 SLUG = "morph"
 MODELS_URL = "https://api.morphllm.com/v1/models"
 RATES_URL = "https://www.morphllm.com/api/models/json"
 _FLASH_NATIVE = "morph-dsv41flash-1214"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "morph.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "morph.json"
 _NATIVE_TO_MODEL_ID = {
     "morph-qwen4-35b-a3b": "qwen/qwen4-35b-a3b",
     "morph-ergo": "amazon/ergo",

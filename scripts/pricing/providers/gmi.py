@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import (
@@ -32,19 +31,13 @@ from scripts.pricing.base import (
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import positive_int, probe_openai_chat
+from trusted_router import refreshed_data
 
 SLUG = "gmi"
 URL = "https://api.gmi-serving.com/v1/models"
 BASE_URL = "https://api.gmi-serving.com/v1"
 PRICE_URL = "https://console.gmicloud.ai/api/v1/billing/model_prices"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "gmi.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "gmi.json"
 
 EXPECTED_MODELS = [
     "google/gemma-4-31b-it",
@@ -64,6 +57,7 @@ _VERIFIED_PREPAID_MODELS = frozenset(
         "z-ai/glm-5",
         "z-ai/glm-5.1",
         "z-ai/glm-5.2",
+        "z-ai/glm-5.4",
     }
 )
 
@@ -82,6 +76,7 @@ _NATIVE_TO_OR_ID = {
     "zai-org/GLM-5-FP8": "z-ai/glm-5",
     "zai-org/GLM-5.1-FP8": "z-ai/glm-5.1",
     "zai-org/GLM-5.2-FP8": "z-ai/glm-5.2",
+    "zai-org/GLM-5.4": "z-ai/glm-5.4",
     "anthropic/claude-opus-4.7": "anthropic/claude-opus-4.7",
     "openai/gpt-5.4-nano": "openai/gpt-5.4-nano",
     "openai/gpt-5.5": "openai/gpt-5.5",

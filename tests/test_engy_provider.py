@@ -10,6 +10,7 @@ import pytest
 from scripts.check_price_coverage import _DISCOVERABLE_MANIFEST_PROVIDERS
 from scripts.pricing.providers import engy
 from tests import catalog_vehicles
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS
 from trusted_router.pricing import _customer_price
 from trusted_router.providers import OPENAI_COMPATIBLE_PROVIDERS
@@ -219,6 +220,7 @@ def test_engy_is_not_zdr_without_verified_worker_restriction() -> None:
     assert default_provider_secret_ref("engy") == "env://ENGY_API_KEY"
 
 
+@pytest.mark.live_catalog
 def test_engy_manifest_routes_use_exact_upstream_ids_and_customer_prices() -> None:
     endpoints = [
         endpoint
@@ -252,10 +254,10 @@ def test_engy_manifest_routes_use_exact_upstream_ids_and_customer_prices() -> No
 def test_engy_serves_its_launch_models() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    upstream_ids = {
-        endpoint.upstream_id for endpoint in MODEL_ENDPOINTS.values() if endpoint.provider == "engy"
-    }
-    assert {"glm-5.2", "glm-5.3-flash", "qwen3.6-35b-a3b"} <= upstream_ids
+    for model_id in ("z-ai/glm-5.2", "z-ai/glm-5.3-flash", "qwen/qwen3.6-35b-a3b"):
+        route = f"{model_id}@engy/prepaid"
+        if assert_still_served(route):
+            assert MODEL_ENDPOINTS[route].upstream_id == model_id.partition("/")[2]
 
 
 def test_engy_hourly_refresh_and_secret_wiring_are_complete() -> None:

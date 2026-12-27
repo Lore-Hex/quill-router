@@ -11,6 +11,7 @@ import datetime as dt
 from dataclasses import dataclass, field
 from typing import Any
 
+from trusted_router.pool_budget import POOL_OPEN_KIND
 from trusted_router.spend_windows import utcnow, window_floors
 from trusted_router.storage_gcp_codec import json_body
 from trusted_router.storage_gcp_counters import (
@@ -29,6 +30,23 @@ from trusted_router.storage_models import (
     iso_now,
     workspace_billing_paused,
 )
+
+_POOL_OPEN_REASON = "Pool orders booked to this key are still open; reshard after they end"
+
+
+def _pool_orders_open(record: Any) -> bool:
+    """Whether a ``pool_budget.POOL_OPEN_KIND`` record counts open orders.
+
+    Pool holds a key only while it has one counter shard, and each order's
+    close takes its refund back off that shard: spreading the usage over the
+    shards anew would leave a close taking another order's or request's
+    usage, and even a split that keeps every row's usage where it is would
+    give the key shares that a limit set or cut can leave larger than the
+    room the whole key has (``pool_budget.holdable``). So no reshard runs
+    while any are open.
+    """
+    return record is not None and int(record.get("open") or 0) > 0
+
 
 _KEY_RESHARD_COLUMNS = (
     "key_hash",
@@ -207,6 +225,8 @@ def inspect_key_usage_reshard(
             result.reasons.append(f"typed key has reserved={reserved}; wait for drain")
         if typed_open != 0:
             result.reasons.append(f"{typed_open} open typed reservations; wait for drain")
+    if _pool_orders_open(store._read_entity(POOL_OPEN_KIND, key_hash, dict)):
+        result.reasons.append(_POOL_OPEN_REASON)
     if result.legacy_open_reservations != 0:
         result.reasons.append(
             f"{result.legacy_open_reservations} open legacy reservations; wait for drain"
@@ -293,6 +313,9 @@ def reshard_key_usage(
             )
             if open_typed != 0 or reserved != 0:
                 return None
+        if _pool_orders_open(store._read_entity_tx(transaction, POOL_OPEN_KIND, key_hash, dict)):
+            refused = _POOL_OPEN_REASON
+            return None
 
         # Each row follows the latest start below. One that no clock wrote, further
         # ahead than clocks are apart or not where a window begins, would cost the

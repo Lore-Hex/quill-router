@@ -740,6 +740,8 @@ def test_cooldown_expiry_permits_one_guarded_repair(monkeypatch: pytest.MonkeyPa
 
 def test_reject_path_refresh_dedupes_loader(monkeypatch: pytest.MonkeyPatch) -> None:
     store, _database, key = _seed([100, 100], usage=[70, 70])
+    # Both rejections come within the shortest time between two refreshes.
+    monkeypatch.setattr(store._credit_shard_counts, "_clock", lambda: 100.0)
     original_factory = store._credit_shard_count_loader
     loads = {"count": 0}
 

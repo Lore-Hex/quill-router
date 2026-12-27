@@ -12,6 +12,7 @@ import pytest
 from tests.fakes import lock_order
 from tests.fakes.postgres import SqlitePostgresConn, postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import FakeSpannerDatabase, _FakeTransaction, _KeySet
+from tests.patience import HANG
 
 CREDIT = "UPDATE tr_credit_balance SET reserved = reserved + 1 WHERE workspace_id = 'w'"
 KEY = "UPDATE tr_key_limit SET reserved = reserved + 1 WHERE key_hash = 'k'"
@@ -241,25 +242,25 @@ def test_overlapping_connections_keep_complete_separate_traces():
         def work(conn):
             _execute(conn, CREDIT)
             first_started.set()
-            assert second_started.wait(5)
+            assert second_started.wait(HANG)
             _execute(conn, KEY)
         first._run_transaction(work)
         first_finished.set()
 
     def run_second():
-        assert first_started.wait(5)
+        assert first_started.wait(HANG)
 
         def work(conn):
             _execute(conn, CREDIT)
             second_started.set()
-            assert first_finished.wait(5)
+            assert first_finished.wait(HANG)
             _execute(conn, KEY)
         second._run_transaction(work)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(run_first), pool.submit(run_second)]
         for future in futures:
-            future.result(timeout=10)
+            future.result(timeout=HANG)
     traces = list(lock_order.recorder._tx.values())
     assert len(traces) == 2
     assert [[kinds for kinds, _ in steps] for steps in traces] == [

@@ -134,6 +134,7 @@ DEFAULT_STAGES = {
 UNREADABLE = "unreadable"
 URL_MAP_NAME = "trusted-router-control-map"
 SURFACE_MATCHER = "trusted-router-service-surfaces"
+SPLIT_BACKENDS = ("tr-fastpath-edge-backend", "trusted-router-control-terminal-c1-backend")
 CONTROL_LB_URL_MAP_TF = REPO_ROOT / "infra" / "control_lb_url_map.tf"
 FASTPATH_EDGE_BACKEND_TF = REPO_ROOT / "infra" / "fastpath_edge_backend.tf"
 FASTPATH_TF = REPO_ROOT / "infra" / "fastpath.tf"
@@ -194,7 +195,10 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
                      capture_output=True, text=True, timeout=60, check=False)
         if result.returncode != 0:
             raise RuntimeError(f"gcloud compute {args[0]} describe failed: {result.stderr.strip()[:200]}")
-        return json.loads(result.stdout)
+        described = json.loads(result.stdout)
+        if not isinstance(described, dict):
+            raise ValueError(f"gcloud compute {args[0]} describe gave no object")
+        return described
 
     backend_cache: dict[str, set[str] | None] = {}
 
@@ -219,25 +223,31 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
             weighted = action.get("weightedBackendServices")
             if not isinstance(weighted, list) or not weighted:
                 return UNREADABLE
-            total_weight = 0
-            split_regions: set[str] = set()
+            weights: dict[str, int] = {}
             for entry in weighted:
-                if not isinstance(entry, dict):
+                # The API leaves a weight of 0 out of what it answers.
+                if not isinstance(entry, dict) or set(entry) | {"weight"} != {"backendService", "weight"}:
                     return UNREADABLE
-                link = entry.get("backendService")
-                weight = entry.get("weight")
-                if not isinstance(link, str) or not link or type(weight) is not int or weight < 0:
+                link = entry["backendService"]
+                weight = entry.get("weight", 0)
+                if not isinstance(link, str) or type(weight) is not int or weight < 0:
                     return UNREADABLE
-                total_weight += weight
+                weights[re.sub(r"^https://(www|compute)\.googleapis\.com/compute/v1/", "", link)] = weight
+            # Both of these, once each and in this project, and no other. No
+            # backend is looked up for a split that is not whole.
+            wanted = {f"projects/{project}/global/backendServices/{name}" for name in SPLIT_BACKENDS}
+            if set(weights) != wanted or len(weighted) != len(wanted) or sum(weights.values()) != 100:
+                return UNREADABLE
+            found: set[str] = set()
+            for link, weight in weights.items():
                 if weight == 0:
                     continue
+                # The first that is wrong is enough: the next is not asked for.
                 regions = describe_regions(link)
-                if regions is None or len(regions) != 1:
+                if regions is None or len(regions) != 1 or (found and regions != found):
                     return UNREADABLE
-                split_regions.update(regions)
-            if total_weight <= 0 or len(split_regions) != 1:
-                return UNREADABLE
-            return next(iter(split_regions))
+                found = regions
+            return next(iter(found))
         return UNREADABLE
 
     url_map = describe("url-maps", "describe", URL_MAP_NAME)

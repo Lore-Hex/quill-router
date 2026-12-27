@@ -23,10 +23,12 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG
 from trusted_router.byok_crypto import encrypt_control_secret
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.services import broadcast as broadcast_service
+from trusted_router.services import broadcast_adapters
 from trusted_router.services.broadcast_adapters import (
     _validate_http_endpoint,
     adapter_for,
@@ -83,7 +85,7 @@ class _Listener:
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
-        self._thread.join(timeout=5)
+        self._thread.join(timeout=HANG)
 
 
 @pytest.fixture
@@ -166,11 +168,11 @@ def test_name_resolving_to_an_internal_address_is_refused(
     url = f"http://collector.example:{listener.port}/v1/traces"
 
     # Control: an ordinary client follows the name to the listener.
-    with httpx.Client(trust_env=False, timeout=5) as plain:
+    with httpx.Client(trust_env=False, timeout=HANG) as plain:
         assert plain.post(url, json={}).status_code == 200
     assert listener.seen == ["POST /v1/traces"]
 
-    with public_egress_client(timeout=5) as client, pytest.raises(httpx.ConnectError):
+    with public_egress_client(timeout=HANG) as client, pytest.raises(httpx.ConnectError):
         client.post(url, json={})
     assert listener.seen == ["POST /v1/traces"], "the refused request reached the listener"
     assert asked.count("collector.example") == 2
@@ -183,11 +185,11 @@ async def test_async_name_resolving_to_an_internal_address_is_refused(
     _resolve_names_to(monkeypatch, _internal)
     url = f"http://collector.example:{listener.port}/v1/traces"
 
-    async with httpx.AsyncClient(trust_env=False, timeout=5) as plain:
+    async with httpx.AsyncClient(trust_env=False, timeout=HANG) as plain:
         assert (await plain.post(url, json={})).status_code == 200
     assert listener.seen == ["POST /v1/traces"]
 
-    async with public_egress_async_client(timeout=5) as client:
+    async with public_egress_async_client(timeout=HANG) as client:
         with pytest.raises(httpx.ConnectError):
             await client.post(url, json={})
     assert listener.seen == ["POST /v1/traces"]
@@ -261,7 +263,7 @@ def test_sync_client_dials_the_checked_address_not_the_name(
     listener: _Listener, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     asked = _resolve_names_to(monkeypatch, _internal)
-    with public_egress_client(timeout=5, allow_loopback=True) as client:
+    with public_egress_client(timeout=HANG, allow_loopback=True) as client:
         assert client.get(f"http://once.example:{listener.port}/").status_code == 200
     # One lookup: a second one, at connect, is where a changed answer gets in.
     assert asked == ["once.example"]
@@ -273,7 +275,7 @@ async def test_async_client_dials_the_checked_address_not_the_name(
     listener: _Listener, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     asked = _resolve_names_to(monkeypatch, _internal)
-    async with public_egress_async_client(timeout=5, allow_loopback=True) as client:
+    async with public_egress_async_client(timeout=HANG, allow_loopback=True) as client:
         response = await client.get(f"http://once.example:{listener.port}/")
     assert response.status_code == 200
     assert asked == ["once.example"]
@@ -282,12 +284,12 @@ async def test_async_client_dials_the_checked_address_not_the_name(
 
 def test_address_written_in_the_url_is_refused(listener: _Listener) -> None:
     url = f"http://127.0.0.1:{listener.port}/"
-    with public_egress_client(timeout=5) as client, pytest.raises(httpx.ConnectError):
+    with public_egress_client(timeout=HANG) as client, pytest.raises(httpx.ConnectError):
         client.get(url)
     assert listener.seen == []
     # Control, and the development allowance: the same URL connects when
     # loopback is allowed.
-    with public_egress_client(timeout=5, allow_loopback=True) as client:
+    with public_egress_client(timeout=HANG, allow_loopback=True) as client:
         assert client.get(url).status_code == 200
     assert listener.seen == ["GET /"]
 
@@ -308,11 +310,11 @@ def test_redirect_is_returned_not_followed(listener: _Listener) -> None:
     try:
         url = f"http://127.0.0.1:{hop.port}/outer"
         # Control: a client told to follow redirects lands on the listener.
-        with httpx.Client(trust_env=False, follow_redirects=True, timeout=5) as plain:
+        with httpx.Client(trust_env=False, follow_redirects=True, timeout=HANG) as plain:
             assert plain.post(url, json={}).status_code == 200
         assert listener.seen == ["POST /inner"]
 
-        with public_egress_client(timeout=5, allow_loopback=True) as client:
+        with public_egress_client(timeout=HANG, allow_loopback=True) as client:
             response = client.post(url, json={})
         assert response.status_code == 307
         assert listener.seen == ["POST /inner"], "the redirect was followed"
@@ -442,6 +444,17 @@ async def test_connection_test_cannot_reach_an_internal_listener_in_production(
     adapter = adapter_for(kind)
     assert adapter is not None
 
+    # The adapter's own clients, with more time for the server of this process.
+    def patient(build: Callable[..., Any]) -> Callable[..., Any]:
+        def client(*, timeout: float, **options: Any) -> Any:
+            assert timeout == 5
+            return build(timeout=HANG, **options)
+
+        return client
+
+    for name in ("public_egress_client", "public_egress_async_client"):
+        monkeypatch.setattr(broadcast_adapters, name, patient(getattr(broadcast_adapters, name)))
+
     # Control: in the test environment the loopback collector answers.
     ok, message = await broadcast_service.test_destination(destination, local)
     assert (ok, message) == (True, "ok")
@@ -529,7 +542,7 @@ def test_image_fetch_refuses_a_name_that_changes_its_answer(
     url = f"http://image.example:{listener.port}/pixel.png"
 
     # Control: the second answer does lead to the listener.
-    with httpx.Client(trust_env=False, timeout=5) as plain:
+    with httpx.Client(trust_env=False, timeout=HANG) as plain:
         lookups["count"] = 1
         assert plain.get(url).status_code == 200
     assert listener.seen == ["GET /pixel.png"]

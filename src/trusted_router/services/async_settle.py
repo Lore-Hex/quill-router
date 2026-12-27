@@ -31,7 +31,7 @@ from trusted_router.billing_snapshot import (
     require_eligible,
 )
 from trusted_router.catalog_data import PARASAIL_LIBERTY_2_0_MODEL_ID, ModelEndpoint
-from trusted_router.config import Settings, in_v2_cohort
+from trusted_router.config import Settings
 from trusted_router.design_billing import MODEL as DESIGN_MODEL
 from trusted_router.detached_jws import TrustedKey, b64encode
 from trusted_router.model_aliases import (
@@ -614,17 +614,22 @@ def requested_facts(*, body: Any, authorization: GatewayAuthorization, endpoints
     )
 
 
-def has_authorize_feature_extras(body: Any, *, shadow_v2: bool = False) -> bool:
-    """Separate the enclave's advisory lease echo from inference features.
+def has_authorize_feature_extras(body: Any) -> bool:
+    """Any member the authorize schema does not name makes the request unsupported."""
+    return bool(body.model_extra)
 
-    spend_lease.go adds this observation after chatAuthorizeBody. It supplies
-    no billing authority or eligibility facts here. Consequential admission
-    and every other unknown member remain unsupported. Keep v1 unchanged.
-    """
-    extras = body.model_extra
-    if shadow_v2 and extras:
-        return bool(extras.keys() - {"spend_lease_echo"})
-    return bool(extras)
+
+def modalities_keep_a_ticket(body: Any, settings: Settings) -> bool:
+    """Whether the request's input_modalities keep a ticket from it. Any that
+    is there does, null too, unless async_settle_image_input is on and a chat or
+    responses request names nothing but text and images: those routes charge the
+    tokens that the provider reports, an image's among them, at the endpoint's
+    rates, and no settle reads the list."""
+    if "input_modalities" not in body.model_fields_set:
+        return False
+    named = set(body.input_modalities or ())
+    return not (settings.async_settle_image_input and body.route_type in {"chat.completions", "responses"}
+                and named and named <= {"text", "image"})
 
 
 def authorize_additions(*, request: Any, body: Any, authorization: GatewayAuthorization,
@@ -638,19 +643,12 @@ def authorize_additions(*, request: Any, body: Any, authorization: GatewayAuthor
 
         # Replays lack a persisted async snapshot in PR B. Never re-freeze a
         # newer catalog against an older authorization. PR C owns retry storage.
-        shadow_v2 = (
-            in_v2_cohort(settings.effective_async_settle_shadow_policy(), authorization.workspace_id,
-                         settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids)
-            and request.headers.getlist("X-TR-Settlement-Shadow-Policy") == ["shadow-v2"]
-        )
         supported_route = body.route_type in {"chat.completions", "responses"} or (
             body.route_type == "decide" and settings.async_settle_decide_route
         )
-        if replay or has_authorize_feature_extras(body, shadow_v2=shadow_v2) or not supported_route:
+        if replay or has_authorize_feature_extras(body) or not supported_route:
             return {"async_eligible": False}
-        # Recognizing the enclave's modality field must not expand the
-        # text-only settlement optimization's previous eligibility boundary.
-        if "input_modalities" in body.model_fields_set:
+        if modalities_keep_a_ticket(body, settings):
             return {"async_eligible": False}
         # Unknown adapter features must not silently acquire an exact total.
         if set(body.requested_parameters or ()) - ORDINARY_PARAMETERS:

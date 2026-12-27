@@ -250,4 +250,13 @@ func TestParseCountsLine(t *testing.T) {
 		!maps.Equal(hline.ByName["reasons"], map[string]int64{"no_rules": 1, "not_marked": 1}) {
 		t.Fatalf("heartbeats line: %+v %v %v", hline, ok, err)
 	}
+	hlineAns, ok, err := ParseCountsLine(`2026/10/24 12:00:00 fastpath edge heartbeats: arrived=5 answered=2 ` +
+		`ends={"answered":2,"asked":1,"same":2} diffs={} ` +
+		`reasons={"accepted":1,"owner_stale_seq":1,"retry":1}`)
+	if !ok || err != nil || hlineAns.Of != CountsHeartbeats || hlineAns.Digest != "" ||
+		hlineAns.Counts["arrived"] != 5 || hlineAns.Counts["answered"] != 2 ||
+		!maps.Equal(hlineAns.ByName["ends"], map[string]int64{"answered": 2, "asked": 1, "same": 2}) ||
+		!maps.Equal(hlineAns.ByName["reasons"], map[string]int64{"accepted": 1, "owner_stale_seq": 1, "retry": 1}) {
+		t.Fatalf("answered heartbeats line: %+v %v %v", hlineAns, ok, err)
+	}
 }

@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from trusted_router import storage_rate_limits
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.schemas import CheckoutRequest
@@ -69,6 +70,13 @@ def _account(email: str = "owner@example.com") -> tuple[str, str]:
     assert result is not None
     _ready(result.user.id)
     return result.workspace.id, result.user.id
+
+
+@pytest.fixture(autouse=True)
+def _rate_limit_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Midday, so a daily capture limit cannot roll over between the captures.
+    now = dt.datetime.now(dt.UTC).replace(hour=12, minute=5, second=30)
+    monkeypatch.setattr(storage_rate_limits, "utcnow", lambda: now)
 
 
 @pytest.fixture(autouse=True)
@@ -519,6 +527,7 @@ def test_console_checkout_over_cap_redirects_with_the_cap_line() -> None:
     client, _, _ = _console_client()
     response = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "250", "payment_method": "paypal"},
         follow_redirects=False,
     )
@@ -978,6 +987,7 @@ def test_console_card_checkout_for_latched_workspace_shows_the_paused_line() -> 
     _latch(workspace.id)
     response = client.post(
         "/console/credits/checkout",
+        headers={"Origin": "http://testserver"},
         data={"amount": "25", "payment_method": "auto"},
         follow_redirects=False,
     )
@@ -1040,6 +1050,7 @@ def test_stripe_checkout_landing_on_latched_workspace_is_alerted(
     workspace_id = _latched_api_workspace(client, user_headers)
     session = {
         "id": "cs_held",
+        "currency": "usd",
         "mode": "payment",
         "payment_intent": "pi_held",
         "payment_status": "paid",

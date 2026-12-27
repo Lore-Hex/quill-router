@@ -298,6 +298,27 @@ def test_snapshot_includes_retirements_without_a_named_date_constant(monkeypatch
     assert result["rows"] == []
 
 
+def test_snapshot_at_a_peak_hour_publishes_independent_off_peak_rates(monkeypatch):
+    from dataclasses import asdict
+
+    from scripts.model_change_snapshot import snapshot
+    from trusted_router import catalog, catalog_data, provider_lifecycle
+
+    monkeypatch.setattr(provider_lifecycle, "_utc_now", provider_lifecycle._utc_now)
+    monkeypatch.setattr(catalog_data, "_utc_now", catalog_data._utc_now)
+    flash = provider_lifecycle.DEEPSEEK_FLASH_1214
+    monkeypatch.setattr(catalog, "MODELS", {flash: catalog.MODELS[flash]})
+    # Friday 09:00 Beijing time: Alibaba's peak tariff, which is not a multiple of
+    # its off-peak one, so the published off-peak rate must be read directly.
+    at = datetime(2026, 12, 25, 1, 0, tzinfo=UTC)
+    assert provider_lifecycle.provider_pricing_schedule("alibaba", flash, at=at)["current_period"] == "peak"
+    (row,) = snapshot(at, at)["rows"]
+    published = row["trustedrouter"]["pricing_schedules"]["alibaba"]
+    assert published["off_peak_microdollars_per_million_tokens"] == asdict(
+        provider_lifecycle.ALIBABA_FLASH_1214_PRICES["off_peak"]
+    )
+
+
 def test_real_control_plane_feed_is_public_and_openapi_documents_it(client):
     response = client.get("/v1/models/changes", params={
         "model": "deepseek/deepseek-v4-flash", "type": "confidential_route_lost",
@@ -333,10 +354,11 @@ def test_same_second_reinstatement_has_a_new_active_id(tmp_path, monkeypatch):
     assert len({e["recorded_at"] for e in rows}) == 1
 
 
-def test_grade_pool_ids_are_the_catalog_grade_routing_pools():
-    from trusted_router.catalog_data import GRADE_MEMBERS, TIER_MODEL_ORDERS
+def test_grade_pool_ids_are_the_routing_pools_that_follow_the_grades():
+    from trusted_router.catalog_data import CHEAP_MODEL_ID, GRADE_MEMBERS, TIER_MODEL_ORDERS
 
-    assert history.GRADE_POOL_IDS == set(GRADE_MEMBERS) == set(TIER_MODEL_ORDERS)
+    assert set(GRADE_MEMBERS) == set(TIER_MODEL_ORDERS)
+    assert history.GRADE_POOL_IDS == {*GRADE_MEMBERS, CHEAP_MODEL_ID}
 
 
 def test_check_leaves_grade_pools_to_the_hourly_refresh(tmp_path, monkeypatch, capsys):

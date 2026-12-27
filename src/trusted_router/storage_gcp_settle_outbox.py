@@ -803,6 +803,7 @@ class SpannerSettleOutbox:
         force_dead: bool = False,
         expected_intent_inputs: tuple[Any, ...] | None = None,
         guard_zero_reap: bool = False,
+        park_seconds: int | None = None,
     ) -> str | None:
         """Resolve a drained row in ONE lease-fenced conditional-DML transaction.
 
@@ -810,7 +811,9 @@ class SpannerSettleOutbox:
         'pending' with the next attempt time, or 'dead' at max_attempts (which
         FREEZES the hold for a human -- see GUARD_STATUSES). With
         `done=False, force_dead=True`, the row goes straight to `dead` while
-        still incrementing attempts for the audit trail. When
+        still incrementing attempts for the audit trail. With `done=False,
+        park_seconds=N` the row stays 'pending' with its attempts as they were,
+        its claim released, and is due again in N seconds. When
         `expected_intent_inputs` is supplied (across all six failed-resolution
         paths: activity-repair expiry, lost charge, reservation missing,
         invalid row, ordinary apply error, and unknown outcome) and the live
@@ -828,6 +831,8 @@ class SpannerSettleOutbox:
         lost its lease cannot resolve the row; the winner (or next claimant)
         re-runs the idempotent apply to re-derive the outcome. Only 'pending'
         rows are marked."""
+        if park_seconds is not None and (done or force_dead):
+            raise ValueError("a row that is parked is neither done nor dead")
         now = _iso_now()
 
         def txn(transaction: Any) -> str | None:
@@ -912,6 +917,12 @@ class SpannerSettleOutbox:
                     else "zero-reap reconciliation pending"
                 )
                 terminal_at: str | None = None
+            elif park_seconds is not None:
+                new_status = "pending"
+                next_attempts = attempts
+                next_at = _iso_after_seconds(park_seconds)
+                err = (error or "drain failed")[:1000]
+                terminal_at = None
             else:
                 next_attempts = attempts + 1
                 if force_dead:

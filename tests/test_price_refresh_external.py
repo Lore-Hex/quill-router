@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 import pytest
 
 from scripts import price_refresh_alerts as alerts
+from tests.patience import HANG
 
 
 def test_public_reader_has_no_credentials_or_redirects(monkeypatch):
@@ -407,7 +408,7 @@ def test_cli_never_echoes_the_token(tmp_path):
             [sys.executable, str(root / "scripts/price_refresh_alerts.py"), "--state-file",
              str(tmp_path / "state.json"), "--github-token-file", str(token_file),
              "--dispatch-stalled", "--no-heartbeat"],
-            capture_output=True, text=True, env=env, timeout=30, check=False,
+            capture_output=True, text=True, env=env, timeout=HANG, check=False,
         )
         assert result.returncode == 1
         assert "Price refresh monitoring failed (ValueError)" in result.stderr
@@ -421,7 +422,7 @@ def test_installed_blob_sha_is_the_git_blob_id():
     # A fixed git command on this repository's own file.
     expected = subprocess.run(  # noqa: S603
         ["git", "hash-object", str(script)],  # noqa: S607
-        capture_output=True, text=True, check=True, timeout=30,
+        capture_output=True, text=True, check=True, timeout=HANG,
     ).stdout.strip()
     assert alerts.installed_blob_sha() == expected
 

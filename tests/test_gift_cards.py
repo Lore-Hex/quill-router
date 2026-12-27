@@ -19,6 +19,8 @@ from trusted_router.routes.internal.webhook import _handle_stripe_event
 from trusted_router.services import gift_cards as gifts
 from trusted_router.storage import STORE
 from trusted_router.storage_models import CreditProvenance
+from trusted_router.stripe_trust_history import gift_recipients, scan_stripe_responses
+from trusted_router.trust_reconciliation import canonical_mapping, canonical_records_from_events
 from trusted_router.trust_tiers import compute_trust_tier
 from trusted_router.typed_balance import live_credit_summary
 
@@ -151,6 +153,43 @@ def test_checkout_send_redeem_refund(shop):
     for _ in range(2):
         _handle_stripe_event(refund, settings, BackgroundTasks())
     assert balance(recipient) == balance(ws) == 0
+
+
+def test_a_redemption_and_its_refund_are_the_facts_that_the_stripe_scan_derives(shop):
+    """The reconciler compares the ledger with Stripe and stops at a payment
+    that only one of them has. The first gift ever redeemed stopped it."""
+    client, settings, _, ws, _, payments, _ = shop
+    code = buy(client, ws)
+    user, recipient = identity(client, "friend")
+
+    def scanned(refunds=()):
+        return scan_stripe_responses(
+            payment_intents=[payments[PI]], refunds=refunds, disputes=(), recorded_at=datetime.now(UTC),
+            recipients=gift_recipients(STORE.target.trust_events.values()),
+        )
+
+    def records(events):
+        return canonical_mapping(canonical_records_from_events(
+            event for event in events if event.kind != "grant"
+        ))
+
+    # Bought and not redeemed: the ledger has no payment, so the scan has none.
+    assert scanned().source_events == () and records(STORE.target.trust_events.values()) == {}
+    assert gifts.redeem(settings, user, recipient, code) == 25
+    ledger = records(STORE.target.trust_events.values())
+    assert set(ledger) == {("stripe", "payment", PI)}
+    assert records(scanned().source_events) == ledger
+    refund = {"id": "re_gift", "payment_intent": PI, "status": "succeeded",
+              "amount": payments[PI]["amount"], "created": 1795000300}
+    _handle_stripe_event(
+        {"id": "evt_gift_refund", "type": "refund.created", "created": 1795000300, "data": {"object": refund}},
+        settings, BackgroundTasks(),
+    )
+    ledger = records(STORE.target.trust_events.values())
+    assert len(ledger) == 2
+    stamped = {**refund, "_trust_event_created": 1795000300, "_trust_event_type": "refund.created",
+               "_trust_ordering_watermark": f"{1795000300:020d}:evt_gift_refund"}
+    assert records(scanned([stamped]).source_events) == ledger
 
 
 def test_dispute_and_reinstatement_follow_recipient_without_reissuing_code(shop):

@@ -96,6 +96,7 @@ def test_reviewed_estimated_routes_require_successful_canary(monkeypatch, tmp_pa
     assert all(check["require_usage"] is False for check in checked)
 
 
+@pytest.mark.live_catalog
 def test_registration_privacy_secret_and_reviewed_live_routes():
     from scripts.check_price_coverage import _DISCOVERABLE_MANIFEST_PROVIDERS
     from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS

@@ -57,6 +57,9 @@ from trusted_router.services.checkout_fees import (
     rail_processing_fee,
     stripe_max_credit_cents,
 )
+from trusted_router.services.checkout_returns import (
+    default_checkout_returns,
+)
 from trusted_router.services.paused_topup import (
     BILLING_PAUSED_MESSAGE,
     CHECKOUT_GUARD_BILLING_PAUSED,
@@ -132,6 +135,11 @@ _CHECKOUT_ERROR_COPY: dict[str, str] = {
     "stablecoin_only": "This account adds credits with USDC only.",
     "paypal_missing_order": "PayPal sent you back without an order to confirm.",
     "paypal_capture_failed": "The PayPal payment failed to complete.",
+    "paypal_other_workspace": (
+        "This PayPal payment was started for a workspace this account can't manage, "
+        "so it was not finished here. Sign in as the person who started it, and start "
+        "the payment again if the credit is not there."
+    ),
     "checkout_unavailable": "Checkout is temporarily unavailable.",
     # The amount depends on settings, so the line is filled in at render time.
     GUARD_CODE_AMOUNT_CAP: "",
@@ -197,9 +205,24 @@ def register(app: FastAPI) -> None:
         purpose: str = "",
         checkout: str = "",
         error: str = "",
+        credited_to: str = "",
     ) -> Response:
         summary = live_credit_summary(ctx.workspace.id)
+        # A PayPal return can end here for a member of the selected workspace, so
+        # its outcome is shown to everyone, unlike the billing controls.
         balance: dict[str, Any] = {
+            "paypal_pending": checkout == "paypal_pending",
+            # Compared when the page is shown: the buyer may have switched since.
+            "credited_to_other_workspace": (
+                checkout == "success"
+                and credited_to in ctx.manageable_workspace_ids
+                and credited_to != ctx.workspace.id
+            ),
+            "checkout_error_message": (
+                paypal_amount_cap_message(settings.paypal_new_workspace_max_topup_cents)
+                if error == GUARD_CODE_AMOUNT_CAP
+                else _CHECKOUT_ERROR_COPY.get(error)
+            ),
             "gift_cards_enabled": gift_cards.enabled(settings),
             "credits_balance": money(
                 summary["total_credits"] - summary["total_usage"] if summary else 0
@@ -281,11 +304,6 @@ def register(app: FastAPI) -> None:
                     "fee": money(default_fee_microdollars),
                     "total": money(selected_microdollars + default_fee_microdollars),
                 },
-                checkout_error_message=(
-                    paypal_amount_cap_message(settings.paypal_new_workspace_max_topup_cents)
-                    if error == GUARD_CODE_AMOUNT_CAP
-                    else _CHECKOUT_ERROR_COPY.get(error)
-                ),
                 topup_failure_notice=(
                     get_active_topup_failure_notice(
                         ctx.workspace.id,
@@ -348,7 +366,6 @@ def register(app: FastAPI) -> None:
                 saved_payment_method=saved_payment_method,
                 api_base_url=ctx.api_base_url,
                 identity_verification_checkout=purpose == "identity_verification",
-                paypal_pending=checkout == "paypal_pending",
                 **verification_nudge,
             ),
             headers=_PRIVATE_CREDITS_HEADERS,
@@ -427,12 +444,9 @@ def register(app: FastAPI) -> None:
         ):
             return _wallet_only_redirect()
         origin = request_control_origin(request, settings)
-        if payment_method == "paypal":
-            success_url = f"{origin}/console/credits/paypal/capture"
-        elif payment_method == "adyen":
-            success_url = f"{origin}/console/credits?checkout=processing"
-        else:
-            success_url = f"{origin}/console/credits?checkout=success"
+        success_url, cancel_url = default_checkout_returns(
+            origin, payment_method=payment_method, workspace_id=ctx.workspace.id
+        )
         try:
             # CheckoutRequest validates payment_method against the Literal
             # set; the cast just tells mypy that the form value will be
@@ -443,7 +457,7 @@ def register(app: FastAPI) -> None:
                 payment_method=cast(Any, payment_method),
                 purpose=cast(Any, purpose or None),
                 success_url=success_url,
-                cancel_url=f"{origin}/console/credits?checkout=cancel",
+                cancel_url=cancel_url,
             )
         except ValidationError as exc:
             raise api_error(400, exc.errors()[0]["msg"], ErrorType.BAD_REQUEST) from exc
@@ -508,7 +522,7 @@ def register(app: FastAPI) -> None:
                 "environment": data["environment"],
                 "session": {"id": data["id"], "sessionData": data["session_data"]},
                 "successUrl": success_url,
-                "cancelUrl": f"{origin}/console/credits?checkout=cancel",
+                "cancelUrl": cancel_url,
             }
             return HTMLResponse(
                 render(
@@ -535,18 +549,27 @@ def register(app: FastAPI) -> None:
 
     @app.get("/console/credits/paypal/capture")
     def console_paypal_capture(
+        request: Request,
         ctx: ConsoleDep,
         settings: SettingsDep,
         token: str = "",
+        workspace: str = "",
     ) -> Response:
         if is_wallet_only_user(ctx.user):
             return _wallet_only_redirect()
         if not token:
             return RedirectResponse(url="/console/credits?error=paypal_missing_order", status_code=303)
+        # The order belongs to the workspace that started the checkout, whichever
+        # one the console has selected. Starting a checkout needs the manager role,
+        # so finishing one does too. Never try another workspace instead: a refused
+        # attempt still counts against that workspace's daily PayPal limits.
+        workspace_id = workspace or ctx.workspace.id
+        if workspace_id not in ctx.manageable_workspace_ids:
+            return RedirectResponse(url="/console/credits?error=paypal_other_workspace", status_code=303)
         try:
             result = capture_paypal_order_for_workspace(
                 order_id=token,
-                workspace_id=ctx.workspace.id,
+                workspace_id=workspace_id,
                 settings=settings,
             )
         except HTTPException as exc:
@@ -561,6 +584,10 @@ def register(app: FastAPI) -> None:
                 url=f"/console/credits?error={CHECKOUT_GUARD_BILLING_PAUSED}", status_code=303
             )
         suffix = "paypal=credited" if result.credited else "paypal=duplicate"
+        # The page names the case where another workspace is selected. It is not
+        # selected here: the session is shared by every open tab, and a form in one
+        # of them would then act on it.
+        suffix += f"&credited_to={workspace_id}"
         return RedirectResponse(url=f"/console/credits?checkout=success&{suffix}", status_code=303)
 
     @app.post("/console/credits/payment-methods/add")

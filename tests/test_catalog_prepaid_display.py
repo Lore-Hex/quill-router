@@ -8,6 +8,7 @@ import pytest
 
 from tests import catalog_vehicles
 from tests.pinned_manifests import CEREBRAS_GPT_OSS_120B
+from tests.provider_holds import assert_still_served
 from trusted_router import catalog_ingest
 from trusted_router.catalog import (
     _PROVIDER_DEPRECATED_UPSTREAM_MODELS,
@@ -185,6 +186,7 @@ def test_together_credits_follow_started_serverless_manifest() -> None:
     assert "meta-llama/llama-3.1-70b-instruct" not in together_credits
 
 
+@pytest.mark.live_catalog
 def test_dark_authoritative_manifest_rows_cannot_return_through_shared_snapshot() -> None:
     endpoint_pairs = {
         (endpoint.provider, endpoint.model_id)
@@ -213,6 +215,7 @@ def test_dark_authoritative_manifest_rows_cannot_return_through_shared_snapshot(
         }
 
 
+@pytest.mark.live_catalog
 def test_dark_manifest_rows_cannot_return_as_prepaid_snapshot_routes() -> None:
     dark = _provider_manifest_dark_model_ids()
     endpoint_pairs = {
@@ -253,7 +256,7 @@ def test_gmi_only_credits_serves_allowlisted_models() -> None:
 
 @pytest.mark.parametrize("reseller", ["gmi", "lightning", "cloudflare-workers-ai"])
 def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None:
-    # Anthropic-direct, verified Vertex and exact Bedrock Runtime profiles
+    # Anthropic-direct, verified Vertex, exact Foundry and Bedrock Runtime profiles
     # are approved for Credits;
     # resellers are blocked for Credits and BYOK alike.
     built = catalog_vehicles.registry_endpoints()
@@ -262,7 +265,16 @@ def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None
         for e in built.values()
         if e.model_id.startswith("anthropic/") and e.usage_type == "Credits"
     }
-    assert credits_providers <= {"anthropic", "google-vertex", "amazon-bedrock"}
+    assert credits_providers <= {"anthropic", "google-vertex", "amazon-bedrock", "azure"}
+    assert {
+        e.model_id: e.upstream_id for e in built.values()
+        if e.model_id.startswith("anthropic/") and e.provider == "azure" and e.usage_type == "Credits"
+    } == {
+        model: native for model, native in {
+            "anthropic/claude-opus-5.6": "claude-opus-5-6",
+            "anthropic/claude-sonnet-5.6": "claude-sonnet-5-6",
+        }.items() if _listed_row("azure", model) is not None
+    }
     bedrock = {
         e.model_id: e.upstream_id for e in built.values()
         if e.model_id.startswith("anthropic/")
@@ -295,6 +307,7 @@ def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None
     assert set(_filter_unserved_provider_endpoints(routes)) == set()
 
 
+@pytest.mark.live_catalog
 def test_cerebras_native_routes_use_verified_upstream_ids() -> None:
     raw = json.loads((_PROVIDER_MODELS_DIR / "cerebras.json").read_text(encoding="utf-8"))
     live_rows = [
@@ -446,6 +459,7 @@ def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_53() -> None:
         assert endpoint_id in built or _delisted(endpoint_id), endpoint_id
 
 
+@pytest.mark.live_catalog
 def test_route_health_first_sweep_dead_routes_are_not_routable() -> None:
     flagged_routes = {
         ("openai/gpt-5.6-sol", "lightning"),
@@ -654,7 +668,7 @@ def test_the_routes_these_rules_were_written_against_are_still_served(endpoint_i
     if kind == "prepaid" and provider in PREPAID_PROVIDER_HOLD_REASONS:
         assert endpoint_id not in MODEL_ENDPOINTS
         return
-    assert endpoint_id in MODEL_ENDPOINTS, f"{endpoint_id} is no longer served"
+    assert_still_served(endpoint_id)
 
 
 @pytest.mark.provider_health

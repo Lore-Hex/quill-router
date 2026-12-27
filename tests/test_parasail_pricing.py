@@ -119,6 +119,33 @@ def test_1214_and_unpriced_speed_tiers_are_distinct(tmp_path, monkeypatch):
         assert "input_token_price_per_m" not in rows[tier]
 
 
+def test_glm_54_requires_matching_offer_and_separate_tariff(tmp_path, monkeypatch):
+    monkeypatch.setattr(parasail, "_LIVE_MODEL_IDS", set())
+    monkeypatch.setattr(parasail, "UPSTREAM_ID_MAP", dict(parasail.UPSTREAM_ID_MAP))
+    path = tmp_path / "parasail.json"
+    path.write_text('{"models":[]}')
+    monkeypatch.setattr(parasail, "MANIFEST_PATH", path)
+    native, model = "zai-org/GLM-5.4", "z-ai/glm-5.4"
+    old = ("GLM-5.3", "1.40", "4.40", "0.26")
+    new = ("GLM-5.4", "1.50", "4.50", "0.25")
+    live = {"data": [{"id": native}, {"id": "parasail-glm-53"}]}
+    _fake_clients(monkeypatch, _table_page(old), live)
+    result = parasail.fetch()
+    assert model not in result.prices
+    parasail.write_provider_manifest(result)
+    row = next(r for r in json.loads(path.read_text())["models"] if r["id"] == model)
+    assert row["routable"] is False and row["routable_reason"] == "awaiting-price"
+    _fake_clients(monkeypatch, _table_page(old, new), live)
+    parasail.write_provider_manifest(parasail.fetch())
+    row = next(r for r in json.loads(path.read_text())["models"] if r["id"] == model)
+    assert row["upstream_id"] == native and row.get("routable") is not False
+    assert row["input_token_price_per_m"] == 1_500_000
+    assert row["output_token_price_per_m"] == 4_500_000
+    assert row["cached_input_token_price_per_m"] == 250_000
+    _fake_clients(monkeypatch, _table_page(old, new), {"data": [{"id": "parasail-glm-53"}]})
+    assert model not in parasail.fetch().prices
+
+
 def test_live_prices_cannot_invent_routes_when_the_api_fails(monkeypatch):
     monkeypatch.setattr(parasail, "_LIVE_MODEL_IDS", set())
     _fake_clients(monkeypatch, _table_page(("DeepSeek V4.1 Flash 1214", "0.15", "0.60", "0.003")), {})

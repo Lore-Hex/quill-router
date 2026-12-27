@@ -1,8 +1,17 @@
 """Pinned provider contract identifiers shared by runtime and refresh code."""
 
+import re
+
 PEANUT_ID = "hixtube/peanut"
 PEANUT_NATIVE = "vertex-0.6-15m-instruct-q4-0"
 PEANUT_ENDPOINT = f"{PEANUT_ID}@trustedrouter/prepaid"
+WALNUT_ID = "hixtube/walnut"
+WALNUT_NATIVE = "nkthebass/tinybrainbot-53m-a9m-hybrid-instruct-pure-q4-0"
+WALNUT_ENDPOINT = f"{WALNUT_ID}@trustedrouter/prepaid"
+LOCAL_GATEWAY_MODELS = {
+    PEANUT_ID: (PEANUT_NATIVE, PEANUT_ENDPOINT),
+    WALNUT_ID: (WALNUT_NATIVE, WALNUT_ENDPOINT),
+}
 
 DEEPSEEK_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
 TINFOIL_FLASH_1214_NATIVE = "deepseek-v4-1-flash-1214"
@@ -181,6 +190,12 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # lifted on December 18. Require a successful canary on this exact ID.
         # Other hosts serve the model, and Nebius's other models work.
         ("nebius", "minimax/minimax-m3.1-flash"),
+        # QUILL-ROUTER-R6: Fireworks lists GLM 5.3 Spot, with a price, but has
+        # answered every request for it with HTTP 404 "Model not found" since
+        # December 21, 2026, under its router and its model name. It worked
+        # until December 20. Require a successful canary on this exact ID. No
+        # other host has this half-price tier; Fireworks's own GLM 5.3 works.
+        ("fireworks", "z-ai/glm-5.3-spot"),
         # QUILL-ROUTER-PD: Atlas still lists this ID but rejects minimal JSON
         # and streaming chat with HTTP 400, even without temperature. Require
         # both canaries on this exact ID before restoring it. Other hosts and
@@ -289,6 +304,17 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(
     }
 )
 
+# TokenHub Singapore: five-minute cache writes at input price, one hour at 2x.
+# Only the signed, exact native IDs with both rates verified may use this contract.
+TENCENT_KIMI_CACHE_MODELS = {
+    "kimi-k3.1-pro": "moonshotai/kimi-k3.1-pro",
+    "kimi-k3.1-pro-highspeed": "moonshotai/kimi-k3.1-pro-highspeed",
+}
+
+TENCENT_KINFRA_TEXT = {"kinfra-text-embedding-0.6b": 1024, "kinfra-text-embedding-4b": 2560}
+TENCENT_KINFRA_VL = {"kinfra-vl-embedding-2b": 2048, "kinfra-vl-embedding-8b": 4096}
+TENCENT_KINFRA_DIMENSIONS = TENCENT_KINFRA_TEXT | TENCENT_KINFRA_VL
+
 # Native task meters include provider-side preprocessing. Preserve the exact
 # reported input count, and do not apply the generic output-token price floor.
 INPUT_ONLY_PROVIDER_MODELS = frozenset(
@@ -373,8 +399,41 @@ NEMOTRON_DECISION = "nvidia/nemotron-3.5-decision-8b"
 NEMOTRON_DECISION_NATIVE = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
 DEEPINFRA_DECISIONS = {**{mid: mid for mid in DREX_DECISIONS}, NEMOTRON_DECISION: NEMOTRON_DECISION_NATIVE}
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
+TINFOIL_DECISIONS = {
+    "tinfoil/decision-small": "vllm-sr/d3-mini",
+    "tinfoil/decision-medium": "vllm-sr/d3-flash",
+    "tinfoil/decision-large": "vllm-sr/d3",
+}
+DECISION_MODELS_PROVIDERS = frozenset({"decisionmodelsio", "decisionmodelsio-eu"})
+# QCP #1385 takes everything in this provider's namespace as a decision model.
+# An older gateway knows only its s1- names and fails the others, and only the
+# GCP fleet runs the newer one.
+DECISION_MODELS_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
+NEAR_SAGE2 = "levanto/sage2"
+# QCP #1335 (5979cd74): NEAR System One is deployed only on the GCP fleet.
+NEAR_SAGE2_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+SUBQ_SNAP_NATIVE = "subq-snap-1.3"
+SUBQ_SNAP_1_3 = f"subquadratic/{SUBQ_SNAP_NATIVE}"
+SUBQ_MODELS = {
+    "subq-savant-1.4": "subquadratic/subq-savant-1.4",
+    "subq-savant-1.5": "subquadratic/subq-savant-1.5",
+    SUBQ_SNAP_NATIVE: SUBQ_SNAP_1_3,
+}
+RIVER_MODELS = {
+    "GLM-5.3": "z-ai/glm-5.3",
+    "zai-org/GLM-5.3-Flash": "z-ai/glm-5.3-flash",
+    "zai-org/GLM-5.4": "z-ai/glm-5.4",
+    "Qwen/Qwen3.8-27B-FP8": "qwen/qwen3.8-27b",
+    "Qwen/Qwen4-35B-A3B-FP8": "qwen/qwen4-35b-a3b",
+    "deepseek-ai/DeepSeek-V4.1-Flash": "deepseek/deepseek-v4.1-flash",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": DEEPSEEK_FLASH_1214,
+    "moonshotai/Kimi-K3": "moonshotai/kimi-k3",
+    "moonshotai/Kimi-K3.1-Pro": "moonshotai/kimi-k3.1-pro",
+    "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4": "nvidia/nemotron-3.5-super-vl",
+}
 FIREWORKS_NATIVE_PROTOCOLS = {
     "qwen/qwen3-embedding-8b": ("accounts/fireworks/models/qwen3-embedding-8b", "embeddings"),
     "fireworks/qwen3-reranker-8b": ("accounts/fireworks/models/qwen3-reranker-8b", "rerank"),
@@ -388,7 +447,11 @@ SYSTEM_ONE_ROUTES = {
     "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
     **{mid: ("deepinfra", native) for mid, native in DEEPINFRA_DECISIONS.items()},
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
+    # Same single prepaid route contract. The gateway uses Tinfoil's native /decisions wire.
+    **{mid: ("tinfoil", mid.removeprefix("tinfoil/")) for mid in TINFOIL_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
+    NEAR_SAGE2: ("near-ai", NEAR_SAGE2),
+    SUBQ_SNAP_1_3: ("subquadratic", SUBQ_SNAP_NATIVE),
 }
 COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "command-r-plus-08-2024"})
 DEEPINFRA_TTS_NATIVE = {
@@ -518,7 +581,8 @@ _PHALA_GLM_DISPATCH = frozenset({
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
     for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research",
-                 "hetzner", "lithosai", "onton", "stealth", "general-reasoning")
+                 "hetzner", "lithosai", "onton", "stealth", "general-reasoning",
+                 "river", "subquadratic")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
@@ -526,11 +590,12 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
 # keys do not use the operator's team, so this is not a provider-wide rule.
 # Phala's replacement key (December 17) is also GCP-only: the sealed AWS and
 # Azure bundles still hold the rejected one. The same goes for Inceptron's
-# (December 19) and W&B's (December 21). Drop each entry once those bundles
-# are rebuilt and serving.
+# (December 19), W&B's (December 21), Thinking Machines' (December 24), and
+# Chutes' (December 25; the old key's account is out of funds).
+# Drop each entry once those bundles are rebuilt and serving.
 CREDENTIAL_GATEWAY_REGIONS = {
     (slug, "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("friendli", "phala", "inceptron", "wandb")
+    for slug in ("friendli", "phala", "inceptron", "wandb", "thinkingmachines", "chutes")
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
@@ -546,6 +611,7 @@ USAGE_TRAILER_ROUTES = frozenset(
 )
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     ("trustedrouter", PEANUT_ID): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("trustedrouter", WALNUT_ID): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("atlas-cloud", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ATLAS_IMAGES},
     ("confidential-ai", CONFIDENTIAL_AI_MODEL): qualified_gateway_origin_names(frozenset({
@@ -566,6 +632,12 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("openai", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in OPENAI_IMAGE_26},
     ("tencent", "tencent/hy-image-v3.5-preview"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("tencent", "tencent/hy-image-v3.5"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("tencent", "tencent/seedream-image-v5.0-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("tencent", "tencent/seedream-image-v5.5"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    # QCP #1400 validates text-only usage and handles OpenAI base64 requests.
+    **{("tencent", f"tencent/{native}"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for native in TENCENT_KINFRA_DIMENSIONS},
     **{("alibaba", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ("qwen/qwen-image-3", "qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-pro", "qwen/qwen-image-2.1-turbo")},
     ("google-ai-studio", "google/gemini-nano-banana-3"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
@@ -591,6 +663,11 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     ("google-ai-studio", "google/gemini-decision-1"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
     ("near-ai", NEAR_AI_GATEWAY_MODEL): NEAR_AI_GATEWAY_REGIONS,
+    ("near-ai", NEAR_SAGE2): NEAR_SAGE2_REGIONS,
+    # QCP #1305 reports these two without their cached tokens, as the settle rule
+    # below expects. An older AWS gateway includes them, which would bill them twice.
+    **{("azure", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for mid in ("anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6")},
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}) for route in USAGE_TRAILER_ROUTES},
 }
 
@@ -621,12 +698,17 @@ def provider_model_operator_held(
     # Maple now maps the old ID to a different checkpoint. Never substitute it.
     if provider_slug == "maple" and (model_id == MAPLE_MODEL_ID or native_id == MAPLE_NATIVE_ID):
         return True
-    if provider_slug == "near-ai" and (
-        model_id != NEAR_AI_GATEWAY_MODEL or native_id != NEAR_AI_GATEWAY_MODEL
-    ):
-        return True
+    if provider_slug == "near-ai":
+        if model_id == NEAR_SAGE2 and native_id == NEAR_SAGE2:
+            return not NEAR_SAGE2_REGIONS
+        if model_id != NEAR_AI_GATEWAY_MODEL or native_id != NEAR_AI_GATEWAY_MODEL:
+            return True
     if provider_slug == "general-reasoning":
         return model_id != RELIC_MODEL or native_id != RELIC_NATIVE
+    if provider_slug == "river":
+        return RIVER_MODELS.get(native_id) != model_id
+    if provider_slug == "subquadratic":
+        return SUBQ_MODELS.get(native_id) != model_id
     if provider_slug == "stealth":
         return model_id != STEALTH_ELIZA_QUARK or native_id != STEALTH_ELIZA_QUARK
     if provider_slug == "onton":
@@ -770,6 +852,48 @@ def bedrock_gateway_regions(model_id: str) -> frozenset[str]:
     return qualified_gateway_origin_names(regions)
 
 
+def decision_models_id(provider_slug: str, native_id: object) -> str | None:
+    """Our id for a model in Decision Models' catalog, or None if we cannot name it.
+
+    Models of other authors go by their Hugging Face name there. Every page
+    address and API path here has one slash in a model id, after the provider, so
+    "Author/Model-7B" is listed as "<provider>/author-model-7b". The request still
+    names the model exactly as the provider does.
+    """
+    if (
+        provider_slug not in DECISION_MODELS_PROVIDERS
+        or not isinstance(native_id, str)
+        or len(native_id) > 128
+        or native_id.count("/") > 1
+    ):
+        return None
+    name = re.sub(r"[/_]", "-", native_id.lower()) if native_id.isascii() else ""
+    return f"{provider_slug}/{name}" if re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", name) else None
+
+
+def decision_models_sells_text_alone(native_id: str) -> bool:
+    """Whether we may sell this model of Decision Models, without its images.
+
+    A request with an image costs several times more there, and we do not bill
+    for that. The gateway refuses an image for every model but s1-vision, and a
+    vision model without images is not worth its price.
+    """
+    return "vision" not in native_id.lower()
+
+
+def explicit_gateway_regions(provider_slug: str, model_id: str) -> frozenset[str] | None:
+    """The gateway regions this route is limited to, or None if it has no such limit."""
+    regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
+        (provider_slug, model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug),
+    )
+    if (
+        regions is None and provider_slug in DECISION_MODELS_PROVIDERS
+        and not model_id.startswith(f"{provider_slug}/s1-")
+    ):
+        return DECISION_MODELS_GATEWAY_REGIONS
+    return regions
+
+
 def provider_model_available_from_gateway_region(
     provider_slug: str,
     model_id: str,
@@ -779,9 +903,7 @@ def provider_model_available_from_gateway_region(
         return gateway_region in qualified_gateway_origin_names(maple_gateway_regions(model_id))
     if provider_slug == "amazon-bedrock":
         return gateway_region in bedrock_gateway_regions(model_id)
-    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
-        (provider_slug, model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug),
-    )
+    required_regions = explicit_gateway_regions(provider_slug, model_id)
     if required_regions is not None:
         return gateway_region in required_regions
     unsupported = UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(

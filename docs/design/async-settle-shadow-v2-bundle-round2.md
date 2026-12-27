@@ -1,5 +1,9 @@
 # A3-C2 round 2: captured originals and measurements
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 This addition describes the new round-2 modules. The original bundle document
 and all contracts, fixtures, gates, exporters, collectors and runtime files are
 unchanged. These tools read supplied local files. They do not start trials,

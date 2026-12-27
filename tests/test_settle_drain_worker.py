@@ -40,7 +40,7 @@ PINS = dict(settle_outbox_poll_interval_seconds=1, settle_outbox_pass_budget_sec
 
 
 @pytest.fixture(autouse=True)
-def leases_and_reads_stand_still(monkeypatch, shadow_deadline_clock):
+def leases_and_reads_stand_still(monkeypatch, deadline_clock):
     """A row's lease is written and checked by the UTC clock, and a health read
     has 500 ms of the store's clock. In this file only a test moves either: a
     slow runner ends neither. The test's own monkeypatch, so that what a test
@@ -129,6 +129,12 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(gift) == int(private)
         if private:
             routes.remove(gift)
+    for path in ("/digitalocean-vs-openrouter", "/digitalocean-vs-openrouter/"):
+        comparison = [path, ["GET", "HEAD"], "register_public_routes.<locals>.seo_digitalocean_vs_openrouter"]
+        published = evidence_surface in {"combined", "public", "observer"}
+        assert routes.count(comparison) == int(published)
+        if published:
+            routes.remove(comparison)
     # Pin both latency ranking paths to the public surfaces only.
     for path in ("/ultra-low-latency-llm-api", "/ultra-low-latency-llm-api/"):
         ranking = [path, ["GET", "HEAD"], "register_public_routes.<locals>.seo_ultra_low_latency"]
@@ -144,8 +150,12 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(directory) == int(published)
         if published:
             routes.remove(directory)
-    for path in ("/leaderboard/ultrafast", "/leaderboard/ultrafast/"):
-        benchmark = [path, ["GET", "HEAD"], "register_public_routes.<locals>.ultrafast_page"]
+    for path, methods, handler in (
+        ("/leaderboard/ultrafast", ["GET", "HEAD"], "ultrafast_page"),
+        ("/leaderboard/ultrafast/", ["GET", "HEAD"], "ultrafast_page"),
+        ("/leaderboard/ultrafast/nominees.json", ["GET"], "ultrafast_nominees"),
+    ):
+        benchmark = [path, methods, f"register_public_routes.<locals>.{handler}"]
         published = evidence_surface in {"combined", "public", "observer"}
         assert routes.count(benchmark) == int(published)
         if published:
@@ -200,10 +210,14 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
             routes.remove(gateway_route)
             routes.append([f"{prefix}/rerank", ["POST"], "register_compat_stub_routes.<locals>.rerank"])
     routes.sort()
-    # Only the reviewed billing-lookup and Pool orders API aliases may extend
-    # this inventory; keep the frozen lifecycle and all other route identities
-    # unchanged.
+    # Pin each new control-plane API alias and its absence elsewhere. Keep
+    # the frozen lifecycle and all other route identities unchanged.
     for prefix in ("", "/v1"):
+        disable_route = [f"{prefix}/keys/self/disable", ["POST"],
+                         "register_key_routes.<locals>.disable_current_key"]
+        assert routes.count(disable_route) == int(management_key)
+        if management_key:
+            routes.remove(disable_route)
         billing_route = [f"{prefix}/requests/{{gateway_request_id}}/billing", ["GET"],
                          "register_activity_routes.<locals>.request_billing"]
         assert routes.count(billing_route) == int(request_billing)
@@ -313,6 +327,18 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                     old = "wallet_email_form" if method == "GET" else "wallet_email_submit"
                     routes.append([prefix + path, [method], f"register_wallet_oauth_routes.<locals>.{old}"])
     routes.sort()
+    # Account for exactly the sign-in pages for a coding agent's key (on the
+    # sign-in surfaces) and the page that tells agents about them.
+    for prefix in ("", "/v1"):
+        for path, handler in (("/auth/agent", "agent_authorize_page"), ("/auth/agent/done", "agent_authorize_done")):
+            agent_route = [prefix + path, ["GET"], f"register_oauth_key_routes.<locals>.{handler}"]
+            assert routes.count(agent_route) == int(wallet_email_verify)
+            if wallet_email_verify:
+                routes.remove(agent_route)
+    agent_guide = ["/auth.md", ["GET", "HEAD"], "register_public_routes.<locals>.agent_auth_markdown"]
+    assert routes.count(agent_guide) == int(byok_docs)
+    if byok_docs:
+        routes.remove(agent_guide)
     # Account for exactly the new guarded console POST, only on console surfaces.
     # All other routes, lifecycle hooks and state remain pinned to the baseline.
     management_route = ["/console/api-keys/management", ["POST"],
@@ -389,6 +415,10 @@ def test_existing_surfaces_match_main_inventory(surface, enabled):
     delta = json.loads((Path(__file__).parent / "fixtures/retired_creator_route_delta.json").read_text())
     assert delta["base_revision"] == "43f8cf6e73c999bc2140147e854f2ff96b2f124b"
     app = create_app(inventory_settings(surface, enabled), configure_store_arg=False, init_observability=False)
+    # The settlement shadow's startup latch was removed with it (2026-12-25).
+    pinned = frozen[f"{surface}/{enabled}"]
+    for name in ("async_settle_shadow_startup", "async_settle_shadow_startup_begin"):
+        pinned["state"].remove(name)
     # The public feed is retired; compare the actual routes without substituting a stub.
     assert frozen["removed_public_routes"] == ["/ai-iq/models.json"]
     assert all(path not in frozen["removed_public_routes"] for path, _ in effective_routes(app))
@@ -405,7 +435,7 @@ def test_existing_surfaces_match_main_inventory(surface, enabled):
                      activity_tags=surface in {"combined", "control"},
                      request_billing=surface in {"combined", "control"},
                      pool_orders=surface in {"combined", "control"},
-                     wallet_email_verify=surface in {"combined", "control"}) == frozen[f"{surface}/{enabled}"]
+                     wallet_email_verify=surface in {"combined", "control"}) == pinned
 
 
 def test_worker_surface_excludes_every_other_starter(monkeypatch):
@@ -413,9 +443,7 @@ def test_worker_surface_excludes_every_other_starter(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("unrelated worker initialization")
     for module in ["speculation_shadow", "routing_snapshot_publisher", "edge_policy_publisher",
-                   "async_settle_admission_refresh", "async_settle_memory",
-                   "async_settle_shadow", "async_settle_shadow_cohort_runtime",
-                   "async_settle_shadow_health", "async_settle_shadow_startup_harness"]:
+                   "async_settle_admission_refresh", "async_settle_memory"]:
         monkeypatch.setattr(f"trusted_router.services.{module}.install", forbidden)
     for name in ["init_sentry", "init_axiom", "create_analytics_sink", "report_refused_manifest_rows",
                  "validate_auto_model_order", "register_http_middleware", "StageDPolicyResolver"]:
@@ -459,7 +487,7 @@ def test_the_worker_writes_its_held_back_totals_from_its_start():
     start, = [n for n in ast.walk(source) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_start_settle_drain"]
     said = [ast.unparse(statement) for statement in start.body]
     at = said.index("shape_counts.start()")
-    assert said[at - 1] == "shape_counts.HELD_BACK.on = settings.fastpath_marked_settles"
+    assert said[at - 1] == "shape_counts.start_held_back(settings)"
     # After the idle worker has returned: one that drains nothing counts nothing.
     assert any("settle_outbox_fast_drain_enabled" in statement for statement in said[:at - 1])
 
@@ -791,10 +819,23 @@ def test_claim_past_the_pass_budget_is_released_and_reclaimable_at_once(fake_sto
     assert reclaimed.authorization_id == "fast-0"
 
 
+REMOVED_SHADOW_INSTALLS = '''
+if settings.effective_async_settle_shadow_policy() == "shadow-v2" and settings.async_settle_shadow_workspace_ids and not settings.async_settle_enabled:
+    from trusted_router.services.async_settle_shadow_health import install as install_shadow_health
+    install_shadow_health(app, settings, typed_billing_store(STORE))
+    _v2_install_hook(app, settings, typed_billing_store(STORE), next(iter(settings.async_settle_shadow_workspace_ids)))
+elif settings.async_settle_shadow_workspace_ids and not settings.async_settle_shadow_policy:
+    from trusted_router.services.async_settle_shadow import install as install_settle_shadow
+    install_settle_shadow(app, settings, typed_billing_store(STORE))
+from trusted_router.services.async_settle_shadow_startup_harness import install as install_startup_harness
+install_startup_harness(app, settings)
+'''
+
+
 def test_existing_factory_code_matches_frozen_main_below_worker_branch():
-    # Covers every combination of shadow v1/v2 and other gated installers,
-    # beyond the concrete on/off inventories. Only the early worker branch
-    # differs from the pinned main factory; no existing surface code moved.
+    # Covers every combination of gated installers, beyond the concrete on/off
+    # inventories. Only the early worker branch differs from the pinned main
+    # factory; no existing surface code moved.
     frozen = json.loads((Path(__file__).parent / "fixtures/settle_drain_surface_inventory.json").read_text())
     node = ast.parse(inspect.getsource(create_app)).body[0]
     node.body = [statement for statement in node.body if not (
@@ -871,7 +912,7 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
         "    async def _start_shape_counts() -> None:\n"
         "        from trusted_router.services import shape_counts\n"
         "        shape_counts.HEARTBEAT_RULES.on = settings.fastpath_heartbeat_rules\n"
-        "        shape_counts.HELD_BACK.on = settings.fastpath_marked_settles\n"
+        "        shape_counts.start_held_back(settings)\n"
         "        shape_counts.start()\n").body[0])
     node.body.remove(shape_counts_start)
     # And New York Token Exchange's 404 relay, on the public surfaces only.
@@ -926,6 +967,15 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     noted, = [s for s in validation.body if ast.unparse(s)
               == "note_refusal(request, 400, ErrorType.BAD_REQUEST, lambda: schema_site(first))"]
     validation.body.remove(noted)
+    # And the settlement shadow's installs, removed on 2026-12-25: put back where
+    # they were, they give the pinned factory, so nothing else went with them.
+    serving, = [s for s in node.body if isinstance(s, ast.If)
+                and any("install_admission_refresh(app, settings)" in ast.unparse(b) for b in s.body)]
+    assert ast.unparse(serving.body[-1]) == "install_admission_refresh(app, settings)"
+    observers, latch, install_latch = ast.parse(REMOVED_SHADOW_INSTALLS).body
+    serving.body.append(observers)
+    after = node.body.index(serving) + 1
+    node.body[after:after] = [latch, install_latch]
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 

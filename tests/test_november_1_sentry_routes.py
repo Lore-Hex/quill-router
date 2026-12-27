@@ -20,6 +20,7 @@ def test_databricks_inkling_retirement_is_exact_and_effective_dated():
     assert not provider_model_retired("databricks", "openai/gpt-oss-120b", "databricks-gpt-oss-120b")
 
 
+@pytest.mark.live_catalog
 def test_retired_databricks_inkling_is_not_offered_or_probed():
     model = "thinkingmachines/inkling"
     assert not any(endpoint.provider == "databricks" for endpoint in catalog.endpoints_for_model(model))

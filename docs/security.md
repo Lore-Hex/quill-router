@@ -13,7 +13,9 @@ callback, scopes, state, and PKCE values come from the record. Stripe URLs
 carry only the consent id and checkout result—never callback or PKCE material.
 
 `/v1/oauth/token` and legacy `/v1/auth/keys` share a dedicated process-local
-per-IP 30/minute bucket. A limited request returns 429 with `Retry-After`.
+per-IP 30/minute bucket. A `/v1/auth/keys` request without `code` (an agent's
+program asking with its `code_verifier`) counts in a second bucket of the same
+size. A limited request returns 429 with `Retry-After`.
 Conformant token errors use RFC 6749 envelopes and no-store headers; the legacy
 endpoint preserves its historical envelope and statuses.
 
@@ -111,6 +113,13 @@ access has been closed. This is the GCP external Application Load Balancer
 contract. AWS App Runner and direct Azure Container Apps cannot provide the
 same overwrite and must remain in `untrusted` mode unless their topology is
 changed.
+
+The production GCP combined service uses `ingress_edge_header`. Deployment
+checks the normal and terminal backends' client-IP overwrite and Cloud Armor
+policy before staging, and checks restricted Cloud Run ingress before traffic.
+Only the in-process ingress limiter uses the header in this mode. Other
+consumers still see the untrusted identity. A missing, duplicate, or invalid
+header shares the conservative fallback bucket; forwarded-for is never used.
 
 The application always ignores `X-Forwarded-For`, `CF-Connecting-IP`,
 `X-TrustedRouter-User`, and Host when deriving limiter identity. In

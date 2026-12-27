@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -12,13 +11,14 @@ from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_json
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from scripts.pricing.providers._direct_openai import DirectOpenAIProviderSpec
 from scripts.pricing.providers._reviewed_catalog import ReviewedCatalog, chat_price, usd_per_million
+from trusted_router import refreshed_data
 
 SLUG = "hetzner"
 MANIFEST_STALE_FALLBACK = True
 BASE_URL = "https://inference.hetzner.com/v1"
 URL = BASE_URL + "/models"
 PRICING_URL = "https://www.hetzner.com/_resources/app/data/app/live_data_inference.json"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/hetzner.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "hetzner.json"
 EMBEDDING = "BAAI/bge-m3"
 MODELS = {
     "Aleph-Alpha/Bienenelfe-1": "aleph-alpha/bienenelfe-1",

@@ -471,6 +471,16 @@ KillSignal=SIGTERM
 TimeoutStopSec=60
 Restart=on-failure
 RestartSec=5
+# The node reads its binary, the metadata server and the network, and writes
+# no file: it runs as a user made for the unit, with no capability and the
+# file system read-only (DynamicUser also gives it a /tmp of its own and
+# takes away any new privilege).
+DynamicUser=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
 
 [Install]
 WantedBy=multi-user.target

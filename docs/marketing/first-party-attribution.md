@@ -56,6 +56,8 @@ Structured metadata-only events are shipped through the existing Axiom logger:
 
 For per-page views and engagement, group by `page_path`, the same-site page
 that sent the event. `landing_path` remains the original campaign landing;
+a signed-out visitor who opens `/console` or `/console/api-keys` from an app or
+another site lands there, not on the home page it redirects to, even without campaign tags;
 `signup_path` is the page where sign-up started. Missing page referrers and
 historical events without `page_path` export as `(unknown)`, never as the
 campaign landing. Page paths use the exporter's existing privacy filters.

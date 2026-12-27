@@ -225,7 +225,10 @@
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.6 Coding",
@@ -274,7 +277,10 @@
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.7 Coding",
@@ -348,7 +354,10 @@
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 4 20250514",
@@ -514,7 +523,10 @@
       "output_token_price_per_m": 15000000,
       "cached_input_token_price_per_m": 300000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 4.6 Coding",
@@ -3163,7 +3175,10 @@
       ],
       "input_token_price_per_m": 225000,
       "output_token_price_per_m": 1800000,
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-27",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.5 397BA17B",
@@ -4220,7 +4235,10 @@
       "output_token_price_per_m": 10000000,
       "cached_input_token_price_per_m": 200000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 5.6 Sol",
@@ -4413,7 +4431,10 @@
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.7 AWS",
@@ -4437,7 +4458,10 @@
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.8 AWS",
@@ -4486,7 +4510,10 @@
       "output_token_price_per_m": 15000000,
       "cached_input_token_price_per_m": 300000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Dots 3 Note Preview",
@@ -4664,7 +4691,10 @@
       "output_token_price_per_m": 25000000,
       "cached_input_token_price_per_m": 500000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 5 AWS",
@@ -4689,7 +4719,10 @@
       "output_token_price_per_m": 10000000,
       "cached_input_token_price_per_m": 200000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V4 Flash Vision Exp",
@@ -4978,7 +5011,10 @@
       "output_token_price_per_m": 20000000,
       "cached_input_token_price_per_m": 200000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 6 Sol Codex",
@@ -5146,7 +5182,10 @@
       "output_token_price_per_m": 50000000,
       "cached_input_token_price_per_m": 1000000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5.1",
@@ -5197,7 +5236,10 @@
       "output_token_price_per_m": 50000000,
       "cached_input_token_price_per_m": 250000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5.1 Z",
@@ -5248,7 +5290,10 @@
       "output_token_price_per_m": 40000000,
       "cached_input_token_price_per_m": 200000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Haiku 5.5 CC Max",
@@ -5286,7 +5331,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 4.5 20250929 CC Max",
@@ -5350,7 +5398,10 @@
       "output_token_price_per_m": 10000000,
       "cached_input_token_price_per_m": 100000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 5.5 CC Max",
@@ -5375,7 +5426,10 @@
       "output_token_price_per_m": 10000000,
       "cached_input_token_price_per_m": 100000,
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-24",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1017",
@@ -6925,10 +6979,11 @@
       "supported_sampling_parameters": [],
       "pricing_source": "https://api.atlascloud.ai/v1/models",
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "delisted-upstream",
       "input_token_price_per_m": 8000000,
       "output_token_price_per_m": 40000000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "missing_since": "2026-12-24"
     },
     {
       "display_name": "Claude Haiku 5.5 AWS",
@@ -6952,7 +7007,7 @@
       "supported_sampling_parameters": [],
       "pricing_source": "https://api.atlascloud.ai/v1/models",
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "delisted-upstream",
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 500000,
       "cached_input_token_price_per_m": 10000,
@@ -6969,7 +7024,8 @@
           "output_token_price_per_m": 2500000,
           "cached_input_token_price_per_m": 50000
         }
-      ]
+      ],
+      "missing_since": "2026-12-24"
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1214",
@@ -7320,6 +7376,6 @@
       ]
     }
   ],
-  "generated_at": "2026-12-23T22:45:35Z",
+  "generated_at": "2026-12-27T16:46:45Z",
   "model_count": 219
 }

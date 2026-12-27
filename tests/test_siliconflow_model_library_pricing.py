@@ -254,3 +254,61 @@ def test_refresh_publishes_library_priced_rows_and_keeps_non_chat_dark(
         row = rows[canonicalize_native_model_id(native)]
         assert row["routable"] is False, native
         assert "input_token_price_per_m" not in row, native
+
+
+def test_windows_come_from_the_cards() -> None:
+    windows = siliconflow.stated_windows(_FIXTURE.read_text(encoding="utf-8"))
+
+    assert windows["qwen3.8-2.4t-a95b"] == 1_048_576
+    assert windows["deepseek-r1"] == 163_840
+    assert windows["qwen2.5-7b-instruct"] == 32_768
+    assert len(windows) > 50
+
+
+@pytest.mark.parametrize(("label", "tokens"), [
+    ("1049K", 1_048_576), ("262K", 262_144), ("205K", 204_800), ("33K", 32_768), ("8K", 8_192),
+    # No multiple of 8,192 rounds to these: they are what they say.
+    ("1000K", 1_000_000), ("256K", 256_000), ("128K", 128_000),
+    ("", None), ("nan", None), ("0K", None), ("1M", None), ("262", None),
+])
+def test_a_rounded_window_is_the_size_it_stands_for(label: str, tokens: int | None) -> None:
+    assert siliconflow._tokens(label) == tokens
+
+
+def test_two_cards_of_one_name_count_with_the_smaller_window() -> None:
+    def card(size: str) -> str:
+        return f'<a><p data-framer-name="model_name">M-1</p><p data-framer-name="context_length">{size}</p></a>'
+
+    assert siliconflow.stated_windows(card("1049K") + card("262k")) == {"m-1": 262_144}
+    assert siliconflow.stated_windows(card("262K") + card("1049K")) == {"m-1": 262_144}
+    assert siliconflow.stated_windows(card("")) == {}
+
+
+@pytest.mark.parametrize("stated", [True, False])
+def test_refresh_records_the_stated_window_and_keeps_it_when_none_is_stated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stated: bool,
+) -> None:
+    fixture = _FIXTURE.read_text(encoding="utf-8")
+    if not stated:
+        fixture = fixture.replace('"context_length"', '"another_name"')
+    manifest = tmp_path / "siliconflow.json"
+    manifest.write_text(json.dumps({"provider": "siliconflow", "models": [
+        {"id": "deepseek/deepseek-r1", "upstream_id": "deepseek-ai/DeepSeek-R1", "context_length": 65_536},
+    ]}))
+
+    monkeypatch.setenv("SILICON_FLOW_API_KEY", "test-key")
+    monkeypatch.setattr(siliconflow, "UPSTREAM_ID_MAP", {})
+    monkeypatch.setattr(siliconflow, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(siliconflow, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(base, "fetch_html", lambda *_args, **_kwargs: fixture)
+    monkeypatch.setattr(base, "self_heal_parser", _unexpected_self_heal)
+    monkeypatch.setattr(siliconflow, "fetch_json", lambda *_args, **_kwargs: {"data": [{"id": "deepseek-ai/DeepSeek-R1"}]})
+    configure_runtime_required_models({})
+
+    result = siliconflow.fetch()
+    siliconflow.write_provider_manifest(result)
+
+    [row] = json.loads(manifest.read_text())["models"]
+    assert row["context_length"] == (163_840 if stated else 65_536)
+    assert row["input_token_price_per_m"] == 500_000
+    assert any("no context window" in note for note in result.notes) is not stated

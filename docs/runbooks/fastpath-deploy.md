@@ -126,13 +126,13 @@ auditor drains and closes it, reaping holds no terminal reached once their
 life and the grace have passed. A stream cut off is charged its last
 snapshot rather than its settle.
 
-That recovery is the auditor's, and it has a limit: a lease stopped at a
-gap in its settle log, a record the auditor never received, or one whose
-log it cannot read, it does not close (`fastpath-turn-off.md`): the lease
-stays open, its holds held against the workspace's allowance, until the
-gap is filled from the log's archive, work item W2b, which is not built
-yet. So after a forced exit, once the process is gone, fence its row and
-check that its leases do close:
+That recovery is the auditor's, and it has a limit: it does not close a lease
+stopped at a gap in its settle log, which is a record that the auditor never
+received (`fastpath-turn-off.md`). The lease stays, its holds held against the
+workspace's allowance, until a person refills it from the log's archive
+(`fastpath-alerts.md`, "Refilling a lease that stopped at a gap"). So after a
+forced exit, once the process is gone, fence its row and check that its leases
+do close:
 
 ```bash
 fastpathctl -database projects/P/instances/I/databases/D leave OLD_ADDRESS
@@ -147,9 +147,8 @@ exits 0 once the node owns no lease open or draining, whatever else its
 row says. Until then it exits 3 and lists each lease left, its workspace,
 ID and state, and `"Gap": true` for one stopped at a gap. `node` is not this check: a draining lease stopped at
 a gap is not open, so `node` says done while the lease is held. One left
-past the bound above is stopped at a gap or unreadable: it is a page to a
-person, and the lease is noted with its workspace and ID for the archive
-rebuild.
+past the bound above is a page to a person: it is refilled if `"Gap"` is true,
+and otherwise the auditor's alerts say why it waits.
 
 ## A record field the auditors must read first
 
@@ -398,7 +397,15 @@ NODE --format='value(metadata.startup-script)'`, against the template),
 so the script that reads the attributes reaches the fleet as every
 change does: a node added under a new name, which starts
 first, then the old one marked leaving, drained and removed, as "For
-each node replaced" says, one at a time, the other serving throughout. A
+each node replaced" says, one at a time, the other serving throughout. When a
+node is replaced or added under a new name during a settle-weight step
+("Raising the settle route weight", step 5), once the old node has drained and
+is removed, restart a serving node once more by "Taking a pinned release"'s
+leave and restart (the other node serving, the balancer saying `HEALTHY` of it
+before and after) only once the retired node has written its last line, then
+read the fresh `--start` pool at the first hour boundary at least five minutes
+after that start, with `--nodes` naming only the nodes that serve, as for any
+prescribed restart. A
 same-name replacement of both nodes in one apply would leave admitted
 requests no serving front door to settle through. The pilot's watches
 and its audit loop run from a node's disk (`fastpath-p1.md`,
@@ -674,14 +681,20 @@ Raise `fastpath_edge_settle_weight` (`infra/fastpath_edge_backend.tf`) one
 step at a time: `0 -> 1 -> 5 -> 50 -> 100`. Each step is a one-line change
 merged and applied through `.github/workflows/infra-apply.yml`, whose plan is
 `0 to add, 1 to change, 0 to destroy` on `google_compute_url_map.control`
-with the 24 s route timeout untouched.
+with the 24 s route timeout untouched. A step to 100, or away from it, changes
+one more thing in place: it switches the policy **TR Fast path: no settle
+compared** on or off (`infra/fastpath_alerts.tf`). After a step to 100, confirm
+that `logging.googleapis.com/user/fastpath_settle_compared` has a point later
+than the apply: until then the policy watches nothing.
 
 Before each step:
 
 - Confirm every node is `HEALTHY` in `tr-fastpath-edge-backend`.
-- Confirm no `"TR Gateway: billing path 5xx"`,
-  `"TR Gateway: settle 503 not marked retryable"`, or `"TR Fast path"` alert
-  is open.
+- Confirm no incident is open (and at every read below, none is open or opened
+  during the span) for any policy whose name begins `TR Fast path`, plus
+  `TR Gateway: settle unavailable surge`,
+  `TR Gateway: billing path 5xx`, and
+  `TR Gateway: settle 503 not marked retryable`.
 - Confirm that the step leaves room under the edge's request ceiling. Cloud
   Armor throttles one source past 12,000 requests a minute on
   `tr-fastpath-edge-backend` (rule 1150 in `infra/cloud_armor.tf`), and at
@@ -717,7 +730,7 @@ Before each step:
         --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
         --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
         ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
-      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object") and (.[0] | ((has("executionErrors") | not) or .executionErrors == []) and ((has("unreachable") | not) or .unreachable == []) and ((has("nextPageToken") | not) or (.nextPageToken | type == "string")) and ((has("timeSeries") | not) or (.timeSeries | type == "array")))' "$work/page.json" >/dev/null) || exit 1
       (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/ceiling_pages.jsonl") || exit 1
       page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
       [ -n "$page_token" ] || break
@@ -727,194 +740,1001 @@ Before each step:
   ```
 
   A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
-  one JSON object (an empty body or any other JSON value fails the read before
-  any page is added). It prints one number, under 6,000. At or above 6,000,
+  one JSON object whose `executionErrors` and `unreachable`, where there,
+  are empty lists, whose `timeSeries`, where there, is a list, and whose
+  `nextPageToken`, where there, is a string (an empty body, any other JSON
+  value, a partial answer, or any of those fields of another kind fails the
+  read before any page is added). It
+  prints one number, under 6,000. At or above 6,000,
   the ramp stops: do not raise the weight.
 
-Hold weight `0` for an hour (at weight `0`, zero settles go through the edge,
-so neither a count of settles nor the latency gate is read at weight `0`),
-and hold each positive step for an hour and a count of settles through the
-edge that grows with the share the step gives it: 10 at `1`, 100 at `5`, and
-1,000 at each of `50` and `100`. The count is a sum over the nodes'
-processes (`process=` in their `fastpath edge settles total:` lines): for
-each, its `arrived` in its last such line before the end of the last hour
-read (the line's `at_ms` less than the hour's end, which the request logs
-also leave out) less its `arrived` in its first such line
-at or after the step was applied (its `Apply complete` in the infra apply), so
-the count holds no settle of an hour whose gates were not read yet. A
-totals object with no `arrived` counts zero, as `scripts/fastpath/comparison_day.py`
-reads it: a process with no settle yet writes `totals={}`. A settle of the
-minute before that first line goes uncounted, which only lengthens the hold. A low weight sends the edge few settles, so its step
-finds a failure that most settles meet; the 1,000 at `50` find a rarer one
-before every settle goes through the edge. Read the gates of each hour of
-the step once that hour has ended, the hours counted from the apply, whatever
-the count is by then (the latency and traffic gates at `1` and `5` as below),
-and no sooner than 44 s after its end: a settle that starts just before the
-end can run for the route's 24 s, and the log takes up to 20 s more, as
-`scripts/deploy/assert_no_billing_5xx.sh` waits. A
-step goes on to the next weight only once it has held for an hour, its count
-is met, and its gates hold. The balancer's metrics are of a whole backend, and the edge's
-backend has the authorizes too, so each gate is read from the two backends'
-request logs, by the path. Both logs keep every answer of 400 or more, every
-call of a second or longer and every answer that the backend did not send, and
-a tenth of the quick successes (`infra/logging_sampling.tf`). With `BACKEND`
-each of `tr-fastpath-edge-backend` and
-`trusted-router-control-terminal-c1-backend`, and the hour's start in place of
-the time:
+Materiality: the gateway waits at most 2 s for a settle before it gives up,
+finishes the answer, and retries the settle in the background
+(`quill-cloud-proxy` `enclave-go/cmd/enclave/stage_d.go`,
+`defaultSettleBeforeTerminal`), so a settle's latency is seen by the caller
+only as a later end of an answer that has usually taken seconds, and a caller
+that disconnects is not by itself the edge's failure. A settle is counted in
+the span in which it ends. What the edge can do to a settle is counted whole,
+by the edge's own totals (added, cut, unanswered, aborted, and Python's
+status) and by the load balancer's failures to reach the edge, which the 10%
+sample never drops, so no gate estimates a rate from samples. Python's answers
+and time are its own on either path, since the edge passes the request through
+(step 11, when the edge answers, has its own gates). Time before the edge's
+handler is the load balancer's connection to a node, which the change does not
+alter, and the gateway's 2 s wait bounds it for callers. At 100, nothing runs
+beside the edge, and the gateway alerts named below read its failures. What
+the gates must catch: any settle the edge itself fails, cuts, throttles or
+leaves unanswered (stops the step); added time of more than 25 ms on more than
+one settle in ten, more than 100 ms on more than one in a hundred, more than
+250 ms on more than one in 500, or more than a second on more than one; the
+load balancer's configured settle route weights matching the step's weight (no
+measured traffic share); and any difference in the comparison. Money is held
+by the comparison (`differs` 0) and the hard gate. Smaller differences are not
+what the gates are for.
 
-```bash
-(set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
-  AND resource.labels.backend_service_name="BACKEND"
-  AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
-  AND timestamp>="2026-12-22T10:00:00Z" AND timestamp<"2026-12-22T11:00:00Z"' \
-  --project=quill-cloud-proxy --limit=100000 --format=json > hour.json) || exit 1
-(set -o pipefail; jq '[.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
-  | length as $rows
-  | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
-  | {rows: $rows,
-     truncated: ($rows >= 100000),
-     failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
-     throttled: ([.[] | select(.s == 429)] | length),
-     slow: ([.[] | select(.l >= 1)] | length),
-     all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
-     quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}
-  | if .truncated then ((. | tojson) + "\n" | halt_error(1)) else . end' hour.json) || exit 1
-```
+Hold weight `0` for an hour (at weight `0`, only `hard`, configured weight,
+node health, and alerts are read). Read `hard` and `comparison` (`--scope
+hour`, with `--compare` at every positive weight) for every hour without a gap
+from the first step's start through weight `100`, the hour that holds an apply
+included, no sooner than five minutes after the hour's end once every
+process's closing comparison line at or after `E + 5 minutes` has landed (a
+settle starting just before `E` can run for the 24 s route timeout plus log
+ingestion, and a comparison retry can wait four minutes before writing its
+difference). Wait at least five minutes after the read's end (the wide end on a
+pool or closing read) before fetching load balancer logs for any read; each load
+balancer file records `fetched` when its fetch began, and the script refuses any
+file without `fetched` or fetched earlier than five minutes after the earlier of
+the file's end and the read's end. One account on one machine runs the rollout from the repository root (`cd` to
+the repository root and invoke `scripts/fastpath/settle_weight_gate.py` by its
+repository path), while `$HOME/.tr-settle-weight` holds only state, keeping
+every state file of steps 5 and 6 (`ramp.txt`, `way_back.txt`, `handoff.txt`,
+`last_hour_end.txt`, `last_pool_end.txt`, `restart_journal.json`,
+`configured_weight.txt`, and the hourly `edge_lb_${tag}.json` and
+`other_lb_${tag}.json` files) under one fixed full path in
+`$HOME/.tr-settle-weight` (made with `mkdir -p` by the first command that
+writes there), so which checkout of the repository you run from does not
+matter.
+Record the end of each completed hour read in
+`$HOME/.tr-settle-weight/last_hour_end.txt` and pass it as `--previous-end` to
+the next hour read (omit `--previous-end` only on the first hour of the first
+step, on the first hour after a way back, and on the first hour after a
+prescribed restart). At every positive
+weight (`1`, `5`, `50`, `100`), record the start (`A0`) and completion (`A1`)
+of the weight's apply and read the step's pool (`--scope pool --applied A0,A1
+--end E`, from the apply through the latest completed hour's end `E`, once `E`
+is past `A1 + 5 minutes`). A weight's latency is read by the times of its own
+apply (`A0`, `A1`) and of the next weight's apply (`B0`, `B1`), not by hour
+boundaries, with a five-minute margin `P` for the load balancer to take up a
+weight: overages (passes over 25 ms, 100 ms, 250 ms, and 1 s, the wide,
+conservative count) are read over every pass that could have gone at the
+weight, from `A0` to `B1 + 5 minutes` for a closing read and from `A0` to `E`
+for any other pool read; the minimum count and proportional allowances (the
+narrow count) are read over the passes certainly at the weight, from
+`A1 + 5 minutes` to `B0` for a closing read and from `A1 + 5 minutes` to `E`
+otherwise. So the minutes after an apply count in both pools' overages and in
+neither pool's count, and a first positive weight after weight `0` is covered
+from its own apply. When raising from a positive weight (`1`, `5`, or `50`),
+read the step before it once more as a closing pool read (`--scope pool
+--closing --applied A0,A1 --next-applied B0,B1`, or `--start S
+--restart-journal "$HOME/.tr-settle-weight/restart_journal.json" --release
+COMMIT` in place of `--applied A0,A1` after a prescribed restart, where
+`COMMIT` is the 40-hex release the roll took, read from `fastpath_release` in
+`infra/fastpath.tf` on the commit that pinned it, with `--weight` set to the
+step it closes and `--configured-weight` read live at the next weight now
+held): its `added` must still be met (its `count` already is), and when
+`--compare` is omitted its `--journal` read is run no earlier than `E + 7
+minutes` (where `E` is `B1 + 5 minutes`) and covers through `E + 7 minutes` so
+every active process's closing settles line at or after `E + 5 minutes` has
+landed. A missed closing read is a
+failed read of the step it closes, with the same way back from the weight now
+held as any missed pool read (section 6); an undecided closing read (neither
+met nor missed) exits `5` at once for a person to decide. Record the closing
+report's `end` (`B1 + 5 minutes`) in `$HOME/.tr-settle-weight/last_pool_end.txt`
+and its `next_weight` and `next_applied` (`next_weight,B0,B1`) in
+`$HOME/.tr-settle-weight/handoff.txt` beside
+`$HOME/.tr-settle-weight/last_hour_end.txt`, and pass them as `--previous-end`
+and `--handoff` on every apply pool read of the next weight (both are required
+on apply pools at weights `5`, `50`, and `100`, closing reads included; on a
+fresh `--start` pool after a prescribed restart at weights `5`, `50`, and
+`100`, closing reads included, pass `--handoff` without `--previous-end` so the
+restart line is verified to fall at or after `B1 + 5 minutes` when the weight
+was surely held and passes from an earlier weight cannot count toward the pool;
+both are refused on the first step's pool and on weight `1`'s pool after weight
+`0`, whether `--applied` or `--start`, because weight `0` sends the edge no
+settles). When applying weight `1` after weight `0`, record its apply start and
+completion (`R0,R1`, the same two times as weight `1`'s `--applied`) to
+`$HOME/.tr-settle-weight/ramp.txt`, and pass
+`--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"` on every positive-weight
+`--scope pool` and closing read so evidence from before a way back cannot count
+toward a later ramp. Pass `--way-back "$HOME/.tr-settle-weight/way_back.txt"`
+on every `--scope pool` read (weight `0` and closing reads included) and every
+`--scope hour` read at every weight as well so no pool or hour from before a
+way back can be read after it. For example, if weight `5` applied from
+`10:20:00Z` to `10:20:30Z` and weight `50` applied from `11:20:00Z` to
+`11:20:30Z`, weight `5`'s closing read takes overages over `[10:20:00Z,
+11:25:30Z)` and counts and proportional allowances over `[10:25:30Z,
+11:20:00Z)`, while weight `50`'s pool read to `13:00:00Z` takes overages over
+`[11:20:00Z, 13:00:00Z)` and counts and proportional allowances over
+`[11:25:30Z, 13:00:00Z)`; passes in `[11:20:00Z, 11:25:30Z)` count in both
+pools' overages and in neither pool's count, passes from `11:25:30Z` onward
+(such as one at `11:40` and another at `12:20`) belong only to weight `50`,
+and fast passes after `11:20:00Z` do not raise weight `5`'s allowances. At the
+step's apply and at every read, read the live settle route weights from
+`trusted-router-control-map`, each backend's load balancer request logs
+(`tr-fastpath-edge-backend` and
+`trusted-router-control-terminal-c1-backend`), the nodes' journal totals and
+systemd start lines, and the comparison journal with the gcloud blocks below,
+and run `scripts/fastpath/settle_weight_gate.py`. A nonzero exit of any read
+is a failed read.
 
-A nonzero exit of the read is a failed read. Check that `rows` is strictly
-under 100,000 (`truncated: false`): an hour that returns its limit of 100,000
-entries fails and is incomplete. When an hour is truncated, read that hour
-again in smaller disjoint windows in a fresh directory made for that backend
-and hour (`mktemp -d`), so window files from one backend or hour never mix
-with another's. Set `BACKEND` to that backend and `WINDOWS` to its disjoint
-`START,END` spans, repeating with smaller spans until no window reaches
-100,000 rows, and compute the hour's `quick_median_ms`, `slow`, `all`,
-`failed`, and `throttled` from the underlying entries of that directory's
-windows only, not from the windows' individual medians:
+Configured settle route weight read (run at apply and at every read; describes
+`trusted-router-control-map`, confirms every gateway host in `hostRules` maps
+to `trusted-router-service-surfaces`, confirms the `/internal/gateway/settle`
+rule in `trusted-router-service-surfaces` keeps the 24 s timeout and splits
+100 total weight between the exact global backend services
+`projects/quill-cloud-proxy/global/backendServices/tr-fastpath-edge-backend`
+and
+`projects/quill-cloud-proxy/global/backendServices/trusted-router-control-terminal-c1-backend`
+in this project, refusing any other project or regional backend, removing any
+previous `$HOME/.tr-settle-weight/configured_weight.txt` first and writing the
+edge's configured weight there only when the read succeeds):
 
 ```bash
 (
-  win_dir="$(mktemp -d)" || exit 1
-  trap 'rm -rf "$win_dir"' EXIT
-  i=0
-  for span in ${WINDOWS:-2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z}; do
-    i=$((i + 1))
-    w_start="${span%,*}"
-    w_end="${span#*,}"
-    [ -n "$w_start" ] && [ -n "$w_end" ] && [ "$w_start" != "$span" ] || exit 1
-    (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
-      AND resource.labels.backend_service_name=\"${BACKEND:-BACKEND}\"
-      AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
-      AND timestamp>=\"${w_start}\" AND timestamp<\"${w_end}\"" \
-      --project=quill-cloud-proxy --limit=100000 --format=json > "${win_dir}/window-${i}.json") || exit 1
-    (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "array")' "${win_dir}/window-${i}.json" >/dev/null) || exit 1
-  done
-  (set -o pipefail; jq -s '
-    if length == 0 or any(.[]; length >= 100000) then ("truncated window\n" | halt_error(1)) else add end
-    | [.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
-    | length as $rows
-    | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
-    | {rows: $rows,
-       failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
-       throttled: ([.[] | select(.s == 429)] | length),
-       slow: ([.[] | select(.l >= 1)] | length),
-       all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
-       quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}' "${win_dir}"/window-*.json) || exit 1
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  rm -f "$HOME/.tr-settle-weight/configured_weight.txt" || exit 1
+  work="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$work"' EXIT
+  (set -o pipefail; gcloud compute url-maps describe trusted-router-control-map \
+    --global --project=quill-cloud-proxy --format=json > "$work/url_map.json") || exit 1
+  python3 - "$work/url_map.json" "$HOME/.tr-settle-weight/configured_weight.txt" <<'PY' || exit 1
+import json, os, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+matcher_name = "trusted-router-service-surfaces"
+gateway_domains = ("trustedrouter.com", "allyrouter.com", "uptimerouter.com")
+gateway_hosts = {
+    "trustedrouter.com", "eu.trustedrouter.com", "allyrouter.com", "uptimerouter.com",
+    "www.trustedrouter.com", "www.allyrouter.com", "www.uptimerouter.com",
+    "status.trustedrouter.com", "status-us.trustedrouter.com", "status-eu.trustedrouter.com",
+    "status.allyrouter.com", "status.uptimerouter.com",
+    "trust.trustedrouter.com", "trust.allyrouter.com", "trust.uptimerouter.com",
+}
+host_rules = data.get("hostRules")
+if not isinstance(host_rules, list) or not host_rules:
+    raise SystemExit("hostRules missing or empty")
+host_matchers = {}
+for rule in host_rules:
+    if not isinstance(rule, dict):
+        raise SystemExit(f"invalid hostRule: {rule!r}")
+    pm = rule.get("pathMatcher")
+    hosts = rule.get("hosts")
+    if not isinstance(pm, str) or not pm or not isinstance(hosts, list) or not hosts:
+        raise SystemExit(f"invalid hostRule: {rule!r}")
+    for raw_host in hosts:
+        if not isinstance(raw_host, str) or not raw_host:
+            raise SystemExit(f"invalid host in hostRule: {raw_host!r}")
+        host = raw_host.strip().lower().rstrip(".")
+        if not host or host in host_matchers:
+            raise SystemExit(f"empty or duplicate hostRule host: {raw_host!r}")
+        host_matchers[host] = pm
+for host in sorted(gateway_hosts):
+    if host_matchers.get(host) != matcher_name:
+        raise SystemExit(f"gateway host {host!r} maps to {host_matchers.get(host)!r}, not {matcher_name!r}")
+for host, pm in host_matchers.items():
+    base = host.split(":", 1)[0].rstrip(".")
+    if pm != matcher_name and (
+        base == "*"
+        or base in gateway_hosts
+        or any(base == f"*.{d}" or base.endswith(f".{d}") for d in gateway_domains)
+    ):
+        raise SystemExit(f"gateway host rule {host!r} maps to {pm!r}, not {matcher_name!r}")
+matchers = [m for m in data.get("pathMatchers", []) if m.get("name") == matcher_name]
+if len(matchers) != 1:
+    raise SystemExit("trusted-router-service-surfaces pathMatcher missing or duplicated")
+rules = [r for r in matchers[0].get("pathRules", []) if "/internal/gateway/settle" in r.get("paths", [])]
+if len(rules) != 1 or rules[0].get("paths") != ["/internal/gateway/settle"] or "service" in rules[0]:
+    raise SystemExit("/internal/gateway/settle weighted rule missing or ambiguous")
+action = rules[0].get("routeAction")
+if not isinstance(action, dict):
+    raise SystemExit("settle routeAction missing")
+timeout = action.get("timeout") or {}
+nanos = timeout.get("nanos", 0)
+if str(timeout.get("seconds")) != "24" or type(nanos) is not int or nanos != 0:
+    raise SystemExit(f"unexpected settle route timeout: {timeout!r}")
+weighted = action.get("weightedBackendServices")
+if not isinstance(weighted, list) or len(weighted) != 2:
+    raise SystemExit("settle weightedBackendServices must have two entries")
+project = "quill-cloud-proxy"
+edge_path = f"projects/{project}/global/backendServices/tr-fastpath-edge-backend"
+terminal_path = f"projects/{project}/global/backendServices/trusted-router-control-terminal-c1-backend"
+allowed_prefixes = (
+    "",
+    "https://www.googleapis.com/compute/v1/",
+    "https://compute.googleapis.com/compute/v1/",
+)
+by_backend = {}
+for item in weighted:
+    # The API leaves a weight of 0 out of what it answers.
+    if not isinstance(item, dict) or set(item) | {"weight"} != {"backendService", "weight"}:
+        raise SystemExit(f"invalid weightedBackendServices entry: {item!r}")
+    raw_backend = item["backendService"]
+    weight = item.get("weight", 0)
+    canonical = None
+    if isinstance(raw_backend, str):
+        for prefix in allowed_prefixes:
+            if raw_backend.startswith(prefix):
+                candidate = raw_backend[len(prefix):]
+                if candidate in (edge_path, terminal_path):
+                    canonical = candidate
+                    break
+    if canonical is None or canonical in by_backend or type(weight) is not int or not 0 <= weight <= 100:
+        raise SystemExit(f"invalid weightedBackendServices entry: {item!r}")
+    by_backend[canonical] = weight
+if set(by_backend) != {edge_path, terminal_path} or sum(by_backend.values()) != 100:
+    raise SystemExit(f"unexpected settle weighted backends: {by_backend!r}")
+out_path = sys.argv[2]
+tmp_path = out_path + ".tmp"
+with open(tmp_path, "w", encoding="utf-8") as handle:
+    handle.write(f"{by_backend[edge_path]}\n")
+os.replace(tmp_path, out_path)
+PY
 ) || exit 1
 ```
 
-Only once no window reaches the limit are `failed`, `throttled`, and `slow`
-exact. `all` is an estimate, ten for each quick success that the log kept, and
-`quick_median_ms` is the median of all those quick-success latencies across
-the hour.
+Ramp record (run once when applying weight `1` after weight `0`, writing that
+apply's start and completion `R0,R1` atomically to
+`$HOME/.tr-settle-weight/ramp.txt`; refuses without writing if
+`$HOME/.tr-settle-weight/way_back.txt` exists and `R0` is not after its
+recorded UTC time `W0`; evidence from before a way back must not count toward
+a later ramp). A ramp whose weight `1` was applied before this record existed
+is recorded once, before its first pool read, by running this same ramp record
+with `RAMP` set to that weight-1 apply's start and completion (`R0,R1`), taken
+the same way as any apply's `A0,A1` (the start and completion of the infra
+apply that set the weight):
 
-- Hard: on the edge's backend `failed` has nothing but 503s with
-  `response_sent_by_backend` (Python's own, which the 503 alerts read), and
-  `throttled` is 0; on the other backend `failed` has nothing that the
-  backend did not send (a 504 `backend_timeout` there is the route's 24 s).
-- Latency: at weight `0` no settle goes through the edge, so the latency gate
-  is not read at weight `0`; like the count of settles, it is read from the
-  first positive weight (`1`, `5`, `50`, `100`). From weight `1` on, the
-  edge's `quick_median_ms` is within 1.2 times the other backend's, and its
-  `slow` over its `all` within 1.5 times the other's (with none slow on the
-  other side, at most one in a thousand). At `100` the other backend carries
-  no unversioned settle, so compare with the pool of every hour held at `50`.
-- Traffic and health: the edge's `all` over both backends' is about the
-  weight; every node stays `HEALTHY`; and no `TR Fast path` alert fires.
-- At `1` and `5` the edge's log keeps few quick settles, often none in an
-  hour, so the latency gate and the traffic share are read once for the step
-  as a whole and not each hour: pool each backend's entries of all of the
-  step's hours, each backend apart, by running the window form above for that
-  backend with `WINDOWS` set to the step's hours, one window an hour, which
-  computes `quick_median_ms`, `slow` and `all` from the windows' entries
-  together; no file of an earlier read is needed. The pool of every hour
-  held at `50`, which `100` compares with, is read the same way. Neither gate
-  passes on an empty pool: while the edge's pool has no quick success, or
-  either gate misses, the step holds and the two are read again with its
-  next hour added. The step fails if they still miss, or the pool still has
-  no quick success, once 1,000 settles (`arrived`, as above) have gone
-  through the edge since the step was applied. At `50` and `100` both gates
-  are read each hour.
-- The comparison: no `fastpath.settle_differs` line on either node, and no
-  process's `differs` in its `fastpath edge settles total:` lines grew from
-  its last line before the apply (zero for a process with no line before
-  it) to its first line at least five minutes after the hour's end, or to
-  its `last=1` line if it stopped before then. A difference is counted when
-  its comparison ends, but its own line can wait four minutes for its
-  retries (`fastpath/internal/edge/settle_compare.go`), so this gate is read
-  no sooner than five minutes after the hour's end. A process that stopped
-  within the step without a `last=1` line, or for anything but a roll or
-  replacement made by hand, leaves differences that cannot be read: once why
-  it stopped is known, the step starts again, read as if it had been applied
-  at the start of the next hour, its hours, count and baselines included.
+```bash
+(
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  ramp="${RAMP:?set RAMP to R0,R1, the start and completion of the weight 1 apply}"
+  python3 - "$ramp" "$HOME/.tr-settle-weight/ramp.txt" "$HOME/.tr-settle-weight/way_back.txt" <<'PY' || exit 1
+import datetime as d, os, re, sys
+raw, out_path, way_back_path = sys.argv[1], sys.argv[2], sys.argv[3]
+parts = raw.split(",")
+if len(parts) != 2:
+    raise SystemExit("RAMP must have the form R0,R1")
+ts_re = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,3}))?(?:Z|\+00:00)$")
+epoch = d.datetime(1970, 1, 1, tzinfo=d.timezone.utc)
+def parse_utc_ms(item, label):
+    m = ts_re.fullmatch(item)
+    if not m:
+        raise SystemExit(f"{label} is not a UTC ISO time: {item!r}")
+    try:
+        base = d.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00")
+    except ValueError as exc:
+        raise SystemExit(f"{label} is not a valid UTC ISO time: {item!r}") from exc
+    delta = base - epoch
+    return (delta.days * 86_400 + delta.seconds) * 1000 + int((m.group(3) or "").ljust(3, "0"))
+parsed = [parse_utc_ms(item, "RAMP") for item in parts]
+if parsed[1] < parsed[0]:
+    raise SystemExit(f"RAMP end {parts[1]!r} is before start {parts[0]!r}")
+if os.path.lexists(way_back_path):
+    try:
+        with open(way_back_path, encoding="utf-8") as handle:
+            way_back_raw = handle.read().rstrip("\r\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SystemExit(f"cannot read {way_back_path}: {exc}") from exc
+    way_back_ms = parse_utc_ms(way_back_raw, way_back_path)
+    if parsed[0] <= way_back_ms:
+        raise SystemExit(
+            f"RAMP start {parts[0]!r} is not after way-back time {way_back_raw!r} in {way_back_path}"
+        )
+tmp = out_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    handle.write(f"{raw}\n")
+os.replace(tmp, out_path)
+PY
+) || exit 1
+```
+
+Single-hour load balancer read (one hour per run; `HOUR` must have the form
+`YYYY-MM-DDTHH:00:00Z`, and any other value exits `2` before reading the logs;
+derives the query interval `[HOUR - 30 s, HOUR + 1 h)` exclusively from `HOUR`
+so every request completing in `[HOUR, HOUR + 1 h)` within the 24 s route
+timeout is fetched, records `fetched` as the UTC time when the fetch began
+before reading the logs, and writes distinct JSON object files per hour and
+backend, `$HOME/.tr-settle-weight/edge_lb_${tag}.json` and
+`$HOME/.tr-settle-weight/other_lb_${tag}.json` (where `tag` is `HOUR` with its
+colons removed), recording `backend`, `start`, `end`, `fetched`, and `entries`
+even when `entries` is empty `[]`; any file holding 100,000 entries, missing
+`fetched`, fetched too early or in the future, or with a mismatched recorded
+backend or interval fails the read inside the script):
+
+```bash
+(
+  hour="${HOUR-2026-12-22T10:00:00Z}"
+  python3 -c 'import datetime as d, re, sys
+h = sys.argv[1]
+if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:00:00Z", h):
+    sys.stderr.write(f"HOUR must have the form YYYY-MM-DDTHH:00:00Z, got {h!r}\n")
+    sys.exit(2)
+try:
+    d.datetime.fromisoformat(h[:-1] + "+00:00")
+except ValueError:
+    sys.stderr.write(f"HOUR is not a valid UTC hour: {h!r}\n")
+    sys.exit(2)' "$hour" || exit $?
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  tag="${hour//:/}"
+  work="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$work"' EXIT
+  lb_start="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) - d.timedelta(seconds=30); print(t.strftime("%Y-%m-%dT%H:%M:%SZ"))' "$hour")" || exit 1
+  lb_end="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) + d.timedelta(hours=1); print(t.strftime("%Y-%m-%dT%H:%M:%SZ"))' "$hour")" || exit 1
+  fetched="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+  (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
+    AND resource.labels.backend_service_name=\"tr-fastpath-edge-backend\"
+    AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
+    AND timestamp>=\"${lb_start}\" AND timestamp<\"${lb_end}\"" \
+    --project=quill-cloud-proxy --limit=100000 --format=json > "$work/edge.json") || exit 1
+  (set -o pipefail; jq -s --arg backend "tr-fastpath-edge-backend" --arg start "$lb_start" --arg end "$lb_end" --arg fetched "$fetched" \
+    'if length == 1 and (.[0] | type == "array") then {backend: $backend, start: $start, end: $end, fetched: $fetched, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
+    "$work/edge.json" > "$work/edge_out.json") || exit 1
+  mv "$work/edge_out.json" "$HOME/.tr-settle-weight/edge_lb_${tag}.json" || exit 1
+  (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
+    AND resource.labels.backend_service_name=\"trusted-router-control-terminal-c1-backend\"
+    AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
+    AND timestamp>=\"${lb_start}\" AND timestamp<\"${lb_end}\"" \
+    --project=quill-cloud-proxy --limit=100000 --format=json > "$work/other.json") || exit 1
+  (set -o pipefail; jq -s --arg backend "trusted-router-control-terminal-c1-backend" --arg start "$lb_start" --arg end "$lb_end" --arg fetched "$fetched" \
+    'if length == 1 and (.[0] | type == "array") then {backend: $backend, start: $start, end: $end, fetched: $fetched, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
+    "$work/other.json" > "$work/other_out.json") || exit 1
+  mv "$work/other_out.json" "$HOME/.tr-settle-weight/other_lb_${tag}.json" || exit 1
+) || exit $?
+```
+
+The three reads of the journal below take us-central1's nodes alone, by their
+zone. Those are the nodes that the balancer sends to and that `--nodes` names.
+In the span that it judges the gate refuses a line of any other node.
+
+Journal read covering `S - 5 minutes` through `E + 3 minutes` (or through
+`E + 7 minutes`, run no earlier than `E + 7 minutes`, on a closing pool read
+without `--compare`), where `S` is
+the earliest time read (`A0` on an apply pool, or `--start` on an hour or
+restarted pool) and `E` is the overage end (`B1 + 5 minutes` on a closing
+read, or `--end` otherwise) (includes `fastpath.service` pass totals, settle
+totals, and `fastpath.settle_differs` lines together with systemd's
+`Started fastpath.service` lines for `jsonPayload.UNIT="fastpath.service"`,
+writes `${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}`; read
+in disjoint windows and pass all files to `--journal` if a long pool approaches
+100,000 entries):
+
+```bash
+(
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND resource.labels.zone:\"us-central1-\"
+    AND ((labels.\"unit\"=\"fastpath.service\" AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE=~\"^fastpath[.]settle_differs \")) OR (jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"))
+    AND timestamp>=\"${J_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${J_END:-2026-12-22T11:03:00Z}\"" \
+    --project=quill-cloud-proxy --limit=100000 --format=json > "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}") || exit 1
+) || exit 1
+```
+
+Restart journal read for a fresh `--start S` pool after a prescribed restart,
+covering `[S - 65 minutes, S - 5 minutes]` (selects systemd's
+`Started fastpath.service` lines for `jsonPayload.UNIT="fastpath.service"` in
+`fastpath_journal` so the script can verify
+that `S` is the first hour boundary at least five minutes after a restart
+naming `--release COMMIT` (read from `fastpath_release` in `infra/fastpath.tf`
+on the commit that pinned the release the roll took), and at weights `5`,
+`50`, and `100` that the restart came at or after `B1 + 5 minutes` from
+`--handoff`, writes `$HOME/.tr-settle-weight/restart_journal.json`):
+
+```bash
+(
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND resource.labels.zone:\"us-central1-\"
+    AND jsonPayload.UNIT=\"fastpath.service\" AND jsonPayload.MESSAGE:\"Started fastpath.service\"
+    AND timestamp>=\"${RESTART_START:-2026-12-22T08:55:00Z}\" AND timestamp<=\"${RESTART_END:-2026-12-22T09:55:00Z}\"" \
+    --project=quill-cloud-proxy --limit=100000 --format=json > "$HOME/.tr-settle-weight/restart_journal.json") || exit 1
+) || exit 1
+```
+
+Comparison read covering `S - 5 minutes` through `E + 7 minutes` (past
+`E + 5 minutes`, with `S` the earliest time read and `E` the overage end,
+writes `${COMPARE_OUT:-$HOME/.tr-settle-weight/compare_journal.json}`; read in
+disjoint windows and pass all files to `--compare` if a long pool approaches
+100,000 entries):
+
+```bash
+(
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND resource.labels.zone:\"us-central1-\"
+    AND labels.\"unit\"=\"fastpath.service\"
+    AND (jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE=~\"^fastpath[.]settle_differs \")
+    AND timestamp>=\"${CMP_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${CMP_END:-2026-12-22T11:07:00Z}\"" \
+    --project=quill-cloud-proxy --limit=100000 --format=json > "${COMPARE_OUT:-$HOME/.tr-settle-weight/compare_journal.json}") || exit 1
+) || exit 1
+```
+
+Evaluate the hour (`--scope hour`, reading `hard` and `comparison`), reading
+the configured weight from `$HOME/.tr-settle-weight/configured_weight.txt`
+written above, passing `--previous-end` from
+`$HOME/.tr-settle-weight/last_hour_end.txt` (omit `prev_end` and
+`--previous-end` only on the first hour of the first step, on the first hour
+after a way back, and on the first hour after a prescribed restart, which also
+takes `--restart-journal "$HOME/.tr-settle-weight/restart_journal.json"`; omit
+`--compare` at weight `0`) and
+`--way-back "$HOME/.tr-settle-weight/way_back.txt"`, and recording
+the hour's end to `$HOME/.tr-settle-weight/last_hour_end.txt` once it exits `0`.
+At every positive weight, also evaluate the step's pool (`--scope pool
+--applied A0,A1 --end E`, or `--start S --restart-journal
+"$HOME/.tr-settle-weight/restart_journal.json" --release COMMIT --end E` after
+a prescribed restart, where `COMMIT` is the 40-hex release the roll took, read
+from `fastpath_release` in `infra/fastpath.tf` on the commit that pinned it,
+passing `--previous-end` from `$HOME/.tr-settle-weight/last_pool_end.txt` and
+`--handoff` from `$HOME/.tr-settle-weight/handoff.txt`, where both are required
+on apply pools at weights `5`, `50`, and `100`, closing reads included,
+`--handoff` alone without `--previous-end` is required on fresh `--start` pools
+at weights `5`, `50`, and `100`, closing reads included, so the restart is
+verified to fall at or after `B1 + 5 minutes` when the weight was surely held,
+and both are refused on the first step's pool and on weight `1`'s pool after
+weight `0`, whether `--applied` or `--start`, with contiguous `HOUR=FILE`
+entries covering the whole overage span to `--edge-lb` and `--other-lb`,
+together with `--configured-weight`,
+`--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"`,
+`--way-back "$HOME/.tr-settle-weight/way_back.txt"`, the pool's `--journal`
+starting at `A0 - 5 minutes` or `S - 5 minutes`, and optional `--compare`;
+after applying the next weight `B0,B1`, run the step's closing pool read no
+earlier than `E + 7 minutes` (with `E = B1 + 5 minutes` and `--journal`
+covering `S - 5 minutes` through `E + 7 minutes` when `--compare` is omitted)
+with `--scope
+pool --closing --applied A0,A1 --next-applied B0,B1`, or `--start S
+--restart-journal "$HOME/.tr-settle-weight/restart_journal.json" --release
+COMMIT` after a prescribed restart, `--weight` set to the step it closes, and
+`--configured-weight` at the next weight now held, recording its `end`
+(`B1 + 5 minutes`) to `$HOME/.tr-settle-weight/last_pool_end.txt` and its
+`next_weight` and `next_applied` (`next_weight,B0,B1`) to
+`$HOME/.tr-settle-weight/handoff.txt` beside
+`$HOME/.tr-settle-weight/last_hour_end.txt` once it exits `0`). In each command
+below `NODES` names the nodes that served in the time read; without it that is
+the pair that serves now:
+
+```bash
+(
+  hour="${HOUR:-2026-12-22T10:00:00Z}"
+  tag="${hour//:/}"
+  hour_end="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) + d.timedelta(hours=1); s = t.strftime("%Y-%m-%dT%H:%M:%S"); print(f"{s}.{t.microsecond // 1000:03d}Z" if t.microsecond else f"{s}Z")' "$hour")" || exit 1
+  weight_val="$(cat "$HOME/.tr-settle-weight/configured_weight.txt")" || exit 1
+  prev_end="$(cat "$HOME/.tr-settle-weight/last_hour_end.txt")" || exit 1
+  python3 scripts/fastpath/settle_weight_gate.py \
+    --weight "${WEIGHT:-50}" --configured-weight "$weight_val" \
+    --start "$hour" --end "$hour_end" \
+    --previous-end "$prev_end" \
+    --way-back "$HOME/.tr-settle-weight/way_back.txt" \
+    --scope hour --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --edge-lb "${hour}=$HOME/.tr-settle-weight/edge_lb_${tag}.json" \
+    --other-lb "${hour}=$HOME/.tr-settle-weight/other_lb_${tag}.json" \
+    --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" \
+    --compare "${COMPARE_OUT:-$HOME/.tr-settle-weight/compare_journal.json}" || exit $?
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  printf '%s\n' "$hour_end" > "$HOME/.tr-settle-weight/last_hour_end.txt.tmp" && mv "$HOME/.tr-settle-weight/last_hour_end.txt.tmp" "$HOME/.tr-settle-weight/last_hour_end.txt"
+) || exit $?
+```
+
+Closing pool read after applying the next weight (when `--compare` is omitted,
+run the journal read above no earlier than `E + 7 minutes` covering
+`S - 5 minutes` through `E + 7 minutes`, where `E` is `B1 + 5 minutes`, so for
+the example below `J_START=2026-12-22T10:15:00Z` and
+`J_END=2026-12-22T11:32:30Z`; always pass
+`--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"` and
+`--way-back "$HOME/.tr-settle-weight/way_back.txt"`;
+omit `prev_end`, `handoff`, `--previous-end`, and
+`--handoff` when closing weight `1`; on a restarted pool, use `--start S
+--restart-journal "$HOME/.tr-settle-weight/restart_journal.json" --release
+COMMIT` (where `COMMIT` is the 40-hex release the roll took, read from
+`fastpath_release` in `infra/fastpath.tf` on the commit that pinned it) in
+place of `--applied` and omit `prev_end` and `--previous-end`, keeping
+`--handoff` at weights `5`, `50`, and `100` so the restart is verified to fall
+at or after `B1 + 5 minutes`; records the closing report's `end` to
+`$HOME/.tr-settle-weight/last_pool_end.txt` and its `next_weight,B0,B1` (from
+`next_weight` and `next_applied`) to `$HOME/.tr-settle-weight/handoff.txt` only
+on exit `0`):
+
+```bash
+(
+  work="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$work"' EXIT
+  applied="${APPLIED:-2026-12-22T10:20:00Z,2026-12-22T10:20:30Z}"
+  weight_val="$(cat "$HOME/.tr-settle-weight/configured_weight.txt")" || exit 1
+  prev_end="$(cat "$HOME/.tr-settle-weight/last_pool_end.txt")" || exit 1
+  handoff="$(cat "$HOME/.tr-settle-weight/handoff.txt")" || exit 1
+  test -f "$HOME/.tr-settle-weight/ramp.txt" && test -r "$HOME/.tr-settle-weight/ramp.txt" || exit 1
+  read -r -a hours_arr <<< "${HOURS:-2026-12-22T10:00:00Z 2026-12-22T11:00:00Z}"
+  [ "${#hours_arr[@]}" -gt 0 ] || exit 1
+  edge_args=()
+  other_args=()
+  for h in "${hours_arr[@]}"; do
+    tag="${h//:/}"
+    edge_args+=("${h}=$HOME/.tr-settle-weight/edge_lb_${tag}.json")
+    other_args+=("${h}=$HOME/.tr-settle-weight/other_lb_${tag}.json")
+  done
+  rc=0
+  python3 scripts/fastpath/settle_weight_gate.py \
+    --weight "${WEIGHT:-5}" --configured-weight "$weight_val" \
+    --applied "$applied" \
+    --closing --next-applied "${NEXT_APPLIED:-2026-12-22T11:20:00Z,2026-12-22T11:20:30Z}" \
+    --previous-end "$prev_end" \
+    --handoff "$handoff" \
+    --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
+    --way-back "$HOME/.tr-settle-weight/way_back.txt" \
+    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --edge-lb "${edge_args[@]}" \
+    --other-lb "${other_args[@]}" \
+    --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" > "$work/report.json" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$work/report.json"
+    exit "$rc"
+  fi
+  mkdir -p "$HOME/.tr-settle-weight" || exit 1
+  python3 - "$work/report.json" "$HOME/.tr-settle-weight/last_pool_end.txt" "$HOME/.tr-settle-weight/handoff.txt" <<'PY' || exit 1
+import json, os, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    report = json.load(handle)
+end = report.get("end")
+next_weight = report.get("next_weight")
+next_applied = report.get("next_applied")
+if not isinstance(end, str) or not end:
+    raise SystemExit("closing report missing end")
+if type(next_weight) is not int or next_weight <= 0:
+    raise SystemExit("closing report missing next_weight")
+if (
+    not isinstance(next_applied, list)
+    or len(next_applied) != 2
+    or not all(isinstance(x, str) and x for x in next_applied)
+):
+    raise SystemExit("closing report missing next_applied")
+for path, line in (
+    (sys.argv[2], end),
+    (sys.argv[3], f"{next_weight},{next_applied[0]},{next_applied[1]}"),
+):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as out:
+        out.write(f"{line}\n")
+    os.replace(tmp, path)
+PY
+  cat "$work/report.json"
+) || exit $?
+```
+
+Pool read of the next weight (reads `--end` from
+`$HOME/.tr-settle-weight/last_hour_end.txt`, which the hourly read writes on
+success and which must be an hour boundary `YYYY-MM-DDTHH:00:00Z`; always
+passes `--way-back "$HOME/.tr-settle-weight/way_back.txt"` at every weight,
+weight `0` included, passes `--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"`
+at every positive weight (omit `ramp.txt` and `--ramp` on a weight-zero pool
+read while keeping `--way-back "$HOME/.tr-settle-weight/way_back.txt"`),
+and passes `--previous-end` from `$HOME/.tr-settle-weight/last_pool_end.txt`
+and `--handoff` from `$HOME/.tr-settle-weight/handoff.txt` on every apply pool
+read of a weight following a closing read; omit `prev_end`, `handoff`,
+`--previous-end`, and `--handoff` on the first step's pool and on weight `1`'s
+pool after weight `0`, and on a fresh pool after a prescribed restart at
+weights `5`, `50`, and `100` omit `prev_end` and `--previous-end` while keeping
+`--handoff` alongside `--start S`,
+`--restart-journal "$HOME/.tr-settle-weight/restart_journal.json"`, and
+`--release COMMIT` (read from `fastpath_release` in `infra/fastpath.tf` on the
+commit that pinned the release the roll took) in place of `--applied`):
+
+```bash
+(
+  applied="${APPLIED:-2026-12-22T11:20:00Z,2026-12-22T11:20:30Z}"
+  weight_val="$(cat "$HOME/.tr-settle-weight/configured_weight.txt")" || exit 1
+  pool_end="$(cat "$HOME/.tr-settle-weight/last_hour_end.txt")" || exit 1
+  prev_end="$(cat "$HOME/.tr-settle-weight/last_pool_end.txt")" || exit 1
+  handoff="$(cat "$HOME/.tr-settle-weight/handoff.txt")" || exit 1
+  test -f "$HOME/.tr-settle-weight/ramp.txt" && test -r "$HOME/.tr-settle-weight/ramp.txt" || exit 1
+  read -r -a hours_arr <<< "${HOURS:-2026-12-22T11:00:00Z 2026-12-22T12:00:00Z}"
+  [ "${#hours_arr[@]}" -gt 0 ] || exit 1
+  edge_args=()
+  other_args=()
+  for h in "${hours_arr[@]}"; do
+    tag="${h//:/}"
+    edge_args+=("${h}=$HOME/.tr-settle-weight/edge_lb_${tag}.json")
+    other_args+=("${h}=$HOME/.tr-settle-weight/other_lb_${tag}.json")
+  done
+  python3 scripts/fastpath/settle_weight_gate.py \
+    --weight "${WEIGHT:-50}" --configured-weight "$weight_val" \
+    --applied "$applied" \
+    --end "$pool_end" \
+    --previous-end "$prev_end" \
+    --handoff "$handoff" \
+    --ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")" \
+    --way-back "$HOME/.tr-settle-weight/way_back.txt" \
+    --scope pool --nodes "${NODES:-tr-fastpath-21,tr-fastpath-22}" \
+    --edge-lb "${edge_args[@]}" \
+    --other-lb "${other_args[@]}" \
+    --journal "${JOURNAL_OUT:-$HOME/.tr-settle-weight/journal.json}" || exit $?
+) || exit $?
+```
+
+The script prints one JSON object naming every gate's state (`met`, `not_met`,
+`missed`, `stop`, or `skipped`) and the numbers behind it, and exits `0` when
+every gate read is met, `3` when any is not met before 72 hours on a
+non-closing pool (or on hour scope) and none missed or stopped, `5` when still
+not met on a positive-weight pool at 72 hours or on a closing pool read (held
+for a person to decide, not a fail), `1` when any is missed and none stopped,
+`4` on any stop, and `2` when the read fails. Every threshold, baseline rule,
+and input check lives in `scripts/fastpath/settle_weight_gate.py`:
+
+- Configured weight (read at apply and at every read): `trusted-router-control-map`
+  must map every gateway host in `hostRules` to
+  `trusted-router-service-surfaces` and configure that matcher's settle route
+  weighted backends to the exact global backend services
+  `projects/quill-cloud-proxy/global/backendServices/tr-fastpath-edge-backend`
+  and
+  `projects/quill-cloud-proxy/global/backendServices/trusted-router-control-terminal-c1-backend`
+  at the step's weight, read from
+  `$HOME/.tr-settle-weight/configured_weight.txt` and passed via
+  `--configured-weight N`. Any read whose configured weight differs from
+  `--weight` is refused (exit `2`), except a closing pool read
+  (`--scope pool --closing` on weight `1`, `5`, or `50`), where
+  `--configured-weight` must equal the next weight now held (`5`, `50`, or
+  `100`) and any other value is refused. No measured traffic share gate is used.
+- `hard` (`stop`, read every hour): edge answer statuses come whole from the
+  edge's `fastpath edge settle pass total:` `status` counts (per process, on
+  the wide bounds): no status below 400 other than 200 or 202, and no 5xx
+  other than 503. Load balancer request logs (`edge_lb` and `other_lb`) are
+  read only for entries the backend did not send (`statusDetails` other than
+  `response_sent_by_backend`) and entries at `WARNING` or above, which no
+  exclusion in `infra/logging_sampling.tf` samples; backend-sent entries below
+  `WARNING` are ignored there. Among those unsampled load balancer entries: no
+  untimed or odd answers on either backend, no edge throttle or
+  non-backend-sent-503 failure, no edge entry whose `statusDetails` is neither
+  `response_sent_by_backend` nor beginning `client_disconnected_`, no edge
+  unanswered entry other than a caller disconnect, and no direct balancer
+  failure or unexpected unanswered call. Also no rise in wide `cut` (a pass
+  the edge broke off, or ended with no status from Python, while its caller
+  was still there). Pass-total lines mixing entries with and without `cut`
+  fail the read; when no line carries `cut` (before the `#3820` timing
+  release), `hard` reads `not_met`. No gate reads sampled entries or estimates
+  a rate from samples.
+- `comparison` (`stop`, read every hour via `--compare`, and also checked
+  against `--journal`): no `fastpath.settle_differs` line in the span on any
+  node in either `--journal` or `--compare`, and no active process's `differs`
+  in its `fastpath edge settles total:` lines grew in either read from its
+  last line strictly before the span's start (`at_ms < S`, zero for a process
+  started after) to its closing line (its first line at or after
+  `E + 5 minutes` or its `last=1` line in `--compare` and in `--journal` on a
+  closing read without `--compare`, or its latest line in `--journal`
+  otherwise). If `--journal` and `--compare` carry a line for the same
+  process at the same `at_ms` with different totals, the read is refused. A
+  process with neither closing line in `--compare`, or in `--journal` on a
+  closing read without `--compare`, fails the read (read again
+  later), and any file at 100,000 entries is refused. Every restart within a
+  pool, planned or not, starts the step again (on a `--scope pool` read,
+  closing reads included, any process of a node in `--nodes` whose `started_ms`
+  or systemd start line is within the read's span, at or after the read's start
+  `S` and before the read's end (`B1 + 5 minutes` on a closing read, `E`
+  otherwise), refuses the read with exit `2`, while a process started at or after the read's end, in
+  the read's tail, does not refuse it; the coverage rules are unchanged, so an
+  old process that stopped before the end still leaves a gap that refuses the
+  read). When a restart within a closing read's span refuses it, take the way
+  back (step 6) and ramp again from weight `1`, since without that closing
+  read's handoff no later weight can be read. A process that stopped within the
+  step without a `last=1` line leaves differences that cannot be read: once why
+  it stopped is known, the step starts again at the first hour boundary at
+  least five minutes after the systemd start line that replaced the stopped
+  process, the same rule as the timing release's, so the stopped process's
+  lines fall before the read's five-minute lookback, its hours, count and
+  baselines included. A closing read that can never complete, because a process
+  ended in the closing tail without a `last=1` line before writing the
+  comparison close at or after `E + 5 minutes`, is recovered as a restart
+  within its span is: once why it stopped is known, take the way back (step 6)
+  and ramp again from weight `1`. When a restart falls before the bound a `--start` pool
+  requires (`R1 + 5 minutes` at weight `1`; the handoff's `B1 + 5 minutes` at
+  weights `5`, `50`, and `100`), restart that node once more by "Taking a
+  pinned release"'s leave and restart (the other node serving, the balancer
+  saying `HEALTHY` of it before and after) at or after the bound, then read the
+  fresh `--start` pool at the first hour boundary at least five minutes after
+  that start, as for any prescribed restart. When a node is replaced or added
+  under a new name during a step, once the old node has drained and is removed,
+  restart a serving node once more by "Taking a pinned release"'s leave and
+  restart (the other node serving, the balancer saying `HEALTHY` of it before
+  and after) only once the retired node has written its last line, then read
+  the fresh `--start` pool at the first hour boundary at least five minutes
+  after that start, with `--nodes` naming only the nodes that serve, as for
+  any prescribed restart. That prescribed restart starts
+  both continuity chains afresh: read the fresh pool (`--start` at that hour
+  boundary) without `--previous-end`, and read its first hourly read likewise
+  without `--previous-end` and with the pool's `--restart-journal`. Pass
+  `--restart-journal
+  "$HOME/.tr-settle-weight/restart_journal.json"` and `--release COMMIT` (the
+  40-hex release the roll took, read from `fastpath_release` in
+  `infra/fastpath.tf` on the commit that pinned it) on every `--start` pool
+  read so the script verifies the restart, and at weights `5`, `50`, and `100`
+  (closing reads included) also pass `--handoff` from
+  `$HOME/.tr-settle-weight/handoff.txt` (omitted and refused at weights `0` and
+  `1`, since weight `0` sends the edge no settles) so the restart line is
+  verified to fall at or after `B1 + 5 minutes` when the weight was surely
+  held.
+- `added` (pool scope only): met when the conservative bound holds (wide
+  over-counts within `floor(narrow_passes/10)` over 25 ms,
+  `floor(narrow_passes/100)` over 100 ms, `floor(narrow_passes/500)` over
+  250 ms, and `1` over 1 s, with `narrow_passes > 0`); before `count` is met
+  (`narrow_passes < min_passes`), the proportional parts (over 25 ms, 100 ms,
+  and 250 ms) are never `missed` (only `met` or `not_met`), while the absolute
+  cap (`narrow_over_1s > 1`, more than one pass over 1 s) still misses at once
+  at any count; once `count` is met, `added` is missed when the opposite bound
+  fails against the pool's own passes (narrow over-counts above
+  `floor(wide_passes/10)` over 25 ms, `floor(wide_passes/100)` over 100 ms,
+  `floor(wide_passes/500)` over 250 ms, or `1` over 1 s); `not_met` between.
+- `count` (pool scope only): edge narrow completed `passes` from the settle
+  pass totals (not `arrived`) reach the step's minimum (`100` at `1`, `500` at
+  `5`, `1,000` at `50` and `100`).
+- Coverage and windows: `--edge-lb` and `--other-lb` must give contiguous
+  hourly `HOUR=FILE` entries (with every `HOUR` written as
+  `YYYY-MM-DDTHH:00:00Z`) covering the whole overage span `[S, E)` (exactly
+  one hour for `--scope hour`, a whole number of hours for `--start`/`--end`
+  pools, and every hour touching `[A0, E)` or `[A0, B1 + 5 minutes)` for
+  apply-bounded pools, with `S` the earliest time read and `E` the overage
+  end), with each file recording its queried `backend`
+  (`tr-fastpath-edge-backend` for `--edge-lb`,
+  `trusted-router-control-terminal-c1-backend` for `--other-lb`), exact
+  `[H - 30 s, H + 1 h)` query interval, and `fetched` time (at least five
+  minutes after the earlier of the file's end and the read's end, and not later
+  than the script's own UTC clock) beside
+  `entries` (empty files included)
+  and each entry selected into the hour holding its completion time (start plus
+  latency, or start when untimed) and kept when its completion time lies in
+  `[S, E)`. On `--scope hour`, `--previous-end` must equal `--start` (omitted
+  only on the first hour of the first step, on the first hour after a way back,
+  and on the first hour after a prescribed restart). On `--scope pool`, `--previous-end` and `--handoff` are
+  both required when `--applied` is given at weights `5`, `50`, and `100`
+  (closing reads included) and both refused on weight `1`'s apply pool after
+  weight `0`: `--previous-end` must equal the narrow start
+  (`A1 + 5 minutes`, matching the previous step's closing read end
+  `B1 + 5 minutes`), and `--handoff WEIGHT,B0,B1` (recorded from the previous
+  closing report's `next_weight` and `next_applied`) must match `--weight` and
+  `--applied` exactly. A `--scope pool` read given `--start S` at any weight
+  (closing reads included) refuses `--previous-end` and must pass
+  `--restart-journal FILE` and `--release COMMIT` (a full 40-hex commit, the
+  release the roll took, read from `fastpath_release` in `infra/fastpath.tf` on
+  the commit that pinned it; required on every `--start` pool read, closing
+  reads included, and refused elsewhere; malformed exits `2`). The restart
+  journal holds systemd `Started fastpath.service` lines for nodes in `--nodes`
+  (each carrying a unique 32-hex `INVOCATION_ID`, `UNIT` `fastpath.service`,
+  and `SYSLOG_IDENTIFIER` `systemd`), with at least one naming `--release`
+  (`Started fastpath.service - TrustedRouter fast admission node (COMMIT).`) in
+  `(S - 65 minutes, S - 5 minutes]`; entries outside that interval are ignored
+  for qualification, and `--restart-journal` is refused without `--start`,
+  but for the first `--scope hour` read after a prescribed restart. On any `--start S` pool read (closing reads included),
+  `--journal` must also hold no systemd `Started fastpath.service` line for a
+  node in `--nodes` at a time `T` with `S - 5 minutes < T < S` (a start at
+  exactly `S - 5 minutes` is allowed). On any read, a node not in `--nodes`
+  whose last line is before `S - 5 minutes` does not refuse the read, while one
+  with a line at or after `S - 5 minutes` refuses it. On any non-closing `--scope pool` read, `--end` must be an
+  hour boundary written as `YYYY-MM-DDTHH:00:00Z` (refused otherwise, exit
+  `2`), and the pool command reads it from
+  `$HOME/.tr-settle-weight/last_hour_end.txt`. At weights `5`, `50`, and `100`, a `--start` pool read
+  (closing reads included) must also pass `--handoff WEIGHT,B0,B1` (its
+  `WEIGHT` must equal `--weight`), and the qualifying restart line must be at
+  or after `B1 + 5 minutes` (when the weight was surely held) so passes from an
+  earlier weight cannot count toward the pool; at weights `0` and `1`,
+  `--handoff` is refused with `--start` (weight `0` sends the edge no settles,
+  so no earlier pass can count toward weight `1`). Every positive-weight
+  `--scope pool` read (closing reads included) must also pass
+  `--ramp "$(cat "$HOME/.tr-settle-weight/ramp.txt")"` (`R0,R1`, weight `1`'s
+  apply start and completion after weight `0`, written to
+  `$HOME/.tr-settle-weight/ramp.txt` when weight `1` is applied; refused when
+  missing or malformed, on `--scope hour`, or at weight `0`) so evidence from
+  before a way back cannot count toward a later ramp: at weight `1` with
+  `--applied A0,A1`, `A0,A1` must equal `R0,R1` exactly; at weights `5`, `50`,
+  and `100` with `--applied A0,A1`, `A0` must be at or after `R1`; on any read
+  that takes `--handoff WEIGHT,B0,B1`, `B0` must be at or after `R1`; on any
+  closing read with `--next-applied B0,B1`, `B0` must be at or after `R1`; and
+  with `--start S` at any positive weight, the qualifying restart line must
+  also be at or after `R1 + 5 minutes` (when weight `1` surely held in this
+  ramp). Every `--scope pool` read (weight `0` and closing reads included) and
+  every `--scope hour` read at every weight must also pass
+  `--way-back "$HOME/.tr-settle-weight/way_back.txt"` (refused when missing):
+  if `$HOME/.tr-settle-weight/way_back.txt` does not exist no way back has been
+  taken, and when it exists the script reads its UTC confirmation time `W0`
+  (unreadable or malformed exits `2`) and refuses (exit `2`) any pool read when
+  `--start` (or `A0`) is before `W0` (and at positive weights when `R0` is not
+  after `W0`), and any hour read when `--start` is before `W0`.
+  So `hard` and `comparison` cover every hour without a gap through every apply
+  and weight change, and every pass at a positive weight is covered from its
+  apply. Wide baselines use the last line strictly before the overage start
+  (`at_ms < S`), wide closes use the first line at or after the overage end
+  (`at_ms >= E`), narrow baselines use the first line at or after the narrow
+  start (`at_ms >= A1 + 5 minutes`, or `>= S`), and narrow closes use the last
+  line strictly before the narrow end (`at_ms < B0` on a closing read, or `< E`
+  otherwise). Journal lookbacks are taken from the earliest time read
+  (`S - 5 minutes` through `E + 3 minutes`, or through `E + 7 minutes` for
+  `--journal` on a closing read without `--compare`; `S - 5 minutes` through
+  `E + 7 minutes` for `--compare`). Every node in `--nodes` must cover `[S, E)`
+  in the journal. Each process line carries a 32-hex `_SYSTEMD_INVOCATION_ID`
+  and each systemd `Started fastpath.service` line carries a 32-hex
+  `INVOCATION_ID`; missing or malformed ids, two processes sharing an id, or
+  two starts sharing an id refuse the read. A process matches its systemd start
+  by that id alone, writes its all-zero `last=0` start line within 5 s of
+  `started_ms`, and on a `--start` pool read runs the release its own start
+  line names. A process started at or after `S - 5 minutes` whose start is not
+  in the reads refuses a `--start` pool read; without `--restart-journal`
+  (`--scope hour` or `--applied` pool), a leading process starting before `S`
+  with no earlier process or systemd start on its node may have its start
+  before `S - 5 minutes`. A single trailing systemd start at or after `E` after
+  every other start on its node need not yet have a process in the read; every
+  other systemd start in `--journal` must match a process. A process replaced
+  on its node before `S - 5 minutes` is left out before its shutdown lines are
+  checked. A process without its start line or without a clean stop (`last=1`)
+  that is not still running fails the read; on `--scope pool`
+  (closing reads included), any process of a node in `--nodes` whose
+  `started_ms` or systemd start line is within the read's span, at or after the
+  read's start `S` (`A0` on an apply pool, `--start` on a restarted pool) and before the read's
+  end (`B1 + 5 minutes` on a closing read, `E` otherwise), refuses the read
+  (exit `2`), while a process started at or after the read's end, in the read's
+  tail, does not refuse it (the coverage rules are unchanged: an old process
+  that stopped before the end still leaves a gap that refuses the read), so
+  every restart within a pool, planned or not, starts the step again (and when
+  a restart within a closing read's span refuses it, take the way back in step
+  6 and ramp again from weight `1`, since without that closing read's handoff
+  no later weight can be read); on
+  `--scope hour`, a restart gap after a clean stop (`last=1`) may be at most
+  60 seconds, including a clean stop before `E` followed by a verified start
+  (systemd start line and pass start line) after `E` within 60 seconds; the process
+  sets of settles totals and pass totals are compared over each process's
+  whole life within the read (start to `last=1`), so a clean stop whose two
+  final lines straddle `S` or `E` is one process in both; and a process's
+  `last=1` settles total must have `at_ms` at or before its `last=1` settle
+  pass total's (`fastpath/internal/service/service.go` finishes `WaitSettles`
+  before `FlushPasses`).
+- Alerts and health: before applying a step and at every read, every node in
+  `tr-fastpath-edge-backend` is `HEALTHY`, and no incident is open or opened
+  during the span for any policy whose name begins `TR Fast path`, plus
+  `TR Gateway: settle unavailable surge`,
+  `TR Gateway: billing path 5xx`, and
+  `TR Gateway: settle 503 not marked retryable`.
+- Holding and failing: each hour, `hard` and `comparison` are read without a
+  gap from the first step's start through weight `100` (the hour that holds an
+  apply included), and either failing (`stop`, exit `4`) stops the step at
+  once until why is known. The pool, from the step's apply (or fresh start
+  after a prescribed restart) to the latest hour's end, is read every hour: the
+  step is met when every hour's `hard` and `comparison` is met, `added` is met,
+  and `count` reaches its minimum; it fails at once when a pool gate is missed
+  (exit `1`); and when `count` or `added` is still not met `72` hours after the
+  step's start, it exits `5` and stays held at its weight for a person to
+  decide rather than failing. A closing pool read has a fixed end, so if it is
+  neither met nor missed it exits `5` at once, held for a person to decide.
+  Any pool read whose wide span goes past `72` hours after the step's start
+  first judges the pool at that `72`-hour hold point, exiting `1` if missed or
+  `5` if undecided there and judging the whole span only if it was met there.
+  No rate gate or hourly statistical gate remains.
+- Step start and timing release: whatever weight is held when the timing
+  release reaches the last node of `tr-fastpath-edge-backend` restarts its
+  measurement (hours, pool, count, and 72-hour hold) at the first hour
+  boundary at least five minutes after the last systemd start that came with
+  the release, so the old binary's start lines fall before the read's
+  five-minute lookback. That prescribed restart starts both continuity chains
+  afresh: read the fresh pool (`--start` at that hour boundary) without
+  `--previous-end`, and read its first hourly read likewise without
+  `--previous-end` and with the pool's `--restart-journal`. Pass
+  `--restart-journal
+  "$HOME/.tr-settle-weight/restart_journal.json"` and `--release COMMIT` (the
+  40-hex release the roll took, read from `fastpath_release` in
+  `infra/fastpath.tf` on the commit that pinned it) on every `--start` pool
+  read so the script verifies the restart, and at weights `5`, `50`, and `100`
+  (closing reads included) also pass `--handoff` from
+  `$HOME/.tr-settle-weight/handoff.txt` (omitted and refused at weights `0` and
+  `1`, since weight `0` sends the edge no settles) so the restart line is
+  verified to fall at or after `B1 + 5 minutes` when the weight was surely
+  held. Otherwise, each positive weight's pool is read by its own
+  apply times (`--applied A0,A1`, not an hour boundary), with overages from
+  `A0` to `E` (or to `B1 + 5 minutes` on a closing read) and minimum count and
+  proportional allowances from `A1 + 5 minutes` to `E` (or to `B0` on a closing
+  read), so the five-minute propagation margin after an apply counts in both
+  pools' overages and in neither pool's count, and a first positive weight
+  after weight `0` is covered from its own apply. When raising from a positive
+  weight (`1`, `5`, or `50`), read the step before it once more as a closing
+  pool read (`--scope pool --closing --next-applied B0,B1`, with `--weight` set
+  to the step it closes and `--configured-weight` at the next weight now held),
+  where its `added` must still be met (its `count` already is), a miss is a
+  failed read of the step it closes with the same way back from the weight now
+  held as any missed pool read (section 6), and an undecided closing read exits
+  `5` at once for a person to decide; passing that closing read's end
+  (`B1 + 5 minutes`) as `--previous-end` and its `next_weight` and
+  `next_applied` (`next_weight,B0,B1`) as `--handoff` chains the next step's
+  pool while hourly `hard` and `comparison` reads continue without a gap across
+  the handoff.
 
 The comparison's counted day is a day at `100`, since a settle that does not
-pass the edge is not compared. It is read no sooner than ten minutes after its
-end, from two things, with the day's own times in place of these. A nonzero
-exit of any read below is a failed read and must not be treated as whole.
+pass the edge is not compared. It is read no sooner than a quarter of an hour
+after its end, from three things, with the day's own times in place of these. A
+nonzero exit of any read below is a failed read and must not be treated as whole.
 
-What the nodes said, from ten minutes before the day to ten minutes after it:
-each node's totals since its process started (`fastpath edge settles total:`),
-and the line of each settle that was counted apart or that differs, each line
-carrying its node's name first and its log timestamp second:
+What the nodes said, us-central1's alone, as in the gate's reads above, from
+twelve minutes before the day to twelve after it, since
+a difference within ten minutes of either end is of the day and a node writes its
+totals once a minute: each node's totals since its process started (`fastpath edge
+settles total:`), the line of each end of its routing snapshot, and
+the line of each settle that was counted apart or that differs, each with its
+node's name first and its log timestamp second:
 
 ```bash
 (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
   AND labels."unit"="fastpath.service"
-  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE:"fastpath.settle_differs")
-  AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE=~"(^| )fastpath[.]settle_apart " OR jsonPayload.MESSAGE=~"^fastpath[.]settle_differs " OR jsonPayload.MESSAGE:"fastpath edge snapshot: expired ")
+  AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \
   --project=quill-cloud-proxy --limit=1000000 \
   --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
 ```
 
-And which node served a settle within the day, and when, by the balancer's log
-and by nothing that a node says of itself. That log has the address that a
-request went to, so the nodes' addresses are read first:
+What each of their processes passed, over the same times. One that ended before
+its first totals is in none of the lines above, but wrote the first of these
+before it served anything:
 
 ```bash
-(set -o pipefail; gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \
-  --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt) || exit 1
+(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND resource.labels.zone:"us-central1-"
+  AND labels."unit"="fastpath.service"
+  AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "
+  AND timestamp>="2026-12-22T23:48:00Z" AND timestamp<"2026-12-24T00:12:00Z"' \
+  --project=quill-cloud-proxy --limit=1000000 --format='value(jsonPayload.MESSAGE)' > passes.log) || exit 1
+```
+
+And which node served a settle within the day, and when, by the balancer's log
+and by nothing that a node says of itself. That log has the address that a
+request went to. Which node had it is in the network's flow log, a node that is
+gone too: the second command asks for the first flow and the last that it has to
+the address, from an hour before the day to an hour after it. A name is not used
+twice, so where the two have one name, no other node had the address between
+them, and the third command takes no request from outside that time:
+
+```bash
 (set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
   AND resource.labels.backend_service_name="tr-fastpath-edge-backend"
   AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
   AND httpRequest.serverIp:*
   AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \
   --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' > served_raw.txt) || exit 1
-(set -o pipefail; awk -F'\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
+(set -o pipefail; for ip in $(cut -f1 served_raw.txt | sort -u); do for order in asc desc; do
+    gcloud logging read 'logName="projects/quill-cloud-proxy/logs/compute.googleapis.com%2Fvpc_flows"
+      AND jsonPayload.connection.dest_ip="'"$ip"'" AND jsonPayload.dest_instance.vm_name:*
+      AND timestamp>="2026-12-22T23:00:00Z" AND timestamp<"2026-12-24T01:00:00Z"' \
+      --project=quill-cloud-proxy --order="$order" --limit=1 \
+      --format='value(jsonPayload.connection.dest_ip,jsonPayload.dest_instance.vm_name,jsonPayload.start_time,jsonPayload.end_time)' || exit 1
+  done; done > nodes.txt) || exit 1
+(set -o pipefail; awk -F'\t' '
+    function time(t) { sub(/Z$/, "", t); return substr((t ~ /[.]/ ? t : t ".") "000000000", 1, 29) }
+    FILENAME == ARGV[1] {
+      if (($1 in node) && node[$1] != $2) { print $1 " was of " node[$1] " and of " $2 > "/dev/stderr"; bad = 1 }
+      if ($3 == "" || $4 == "") { print "a flow to " $1 " has no start or no end" > "/dev/stderr"; bad = 1 }
+      node[$1] = $2; known++
+      if (!($1 in from) || time($3) < from[$1]) from[$1] = time($3)
+      if (time($4) > to[$1]) to[$1] = time($4)
+      next }
     !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
+    { at = time($2) }
+    at < from[$1] || at > to[$1] { print "the flow log has " $1 " from " from[$1] " to " to[$1] ", and it served at " at > "/dev/stderr"; bad = 1; next }
     { print node[$1], $2 }
     END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
 ```
 
-The second read keeps a tenth of the quick successes, as the gates above say,
+The first read keeps a tenth of the quick successes, as the gates above say,
 so `served.txt` is a sample of the day's settles and not all of them. An
-address that no node has ends the command with an error, and so does a list
-with no node: a node was made or removed since the day began, and such a day
-is not read by this text, so the gate takes a later day. Each read is whole
-only if its command exited 0 and it ended under its limit:
+address that no node has ends the command with an error, and so do a list with
+no node, an address that was of two, and a request from before the first flow to
+its address or after the last. The flow log is written late, often by a quarter
+of an hour, so where it has no flow yet, or none so late, the second and the
+third of those commands are run again after that time. A day in which an address was of two
+nodes is not read by this text, and the gate takes a later one. The nodes' lines
+and the balancer's are whole only if their commands exited 0 and each read ended
+under its limit:
 
 ```bash
-test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
+log=$(wc -l < settles.log) && passed=$(wc -l < passes.log) && sample=$(wc -l < served.txt) \
+  && test "$log" -lt 1000000 && test "$passed" -lt 1000000 && test "$sample" -lt 1000000 && echo whole
 ```
 
 One that is not is read again in parts of the day, and the parts put together.
@@ -924,515 +1744,54 @@ first counted day when no earlier counted day exists):
 
 ```bash
 python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \
-  --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
+  --served served.txt --passes passes.log --apart apart.txt --earlier 2000 --earlier 2400 settles.log
 ```
 
-It exits 0 only if every settle that arrived has its end, none differs, failed,
-answered, asked, or hit `passed.no_rules`, each that was counted apart has its
-line, every node that served within the day reported within ten minutes of
-serving, and `compared` is at least `least` (the larger of 1,000 and half the
-mean of the `--earlier` days). `apart.txt` has the authorization of each settle
-that was counted apart. It names a process whose totals stop without `last=1`:
-see in the node's journal what ended it, and if that was no settle's doing, say
-so with `--explained PROCESS`.
+It exits 0 only if every settle that arrived has its end, none differs (from
+ten minutes before the day to ten minutes after it), failed, answered, asked,
+or hit `passed.no_rules`, every node that served within the day reported
+within ten minutes of serving, and `compared` is at least `least` (the larger
+of 1,000 and half the mean of the `--earlier` days). It names a process whose
+totals stop without `last=1`: see in the node's journal what ended it, and if
+that was no settle's doing, say so with `--explained PROCESS`.
 
-Before turning answers on in step 11, also reconcile every marked settle the
-lease says won against its winning origin on `tr_gateway_authorization` and the
-edge's pass-through counts (`docs/design/fast-admission-terminals.md`, section 8,
-step 10). Every command below must exit 0 (a nonzero exit is a failed read),
-and every Spanner read uses `--priority=low` on a named index or primary key:
+From step 11's gate on, a window of the standing comparison is read in place of
+a day (section 8.1 of the design): four hours in a row or more at weight `100`,
+that begin once every node and router that can serve has the code compared and
+the cause of the last difference is mended there. The reads are the same, with
+the window's start and end in place of the day's, and `comparison_day.py` gets
+its end as `--end` and no `--earlier`, so `least` is 1,000. A release that
+changes nothing on the path compared, or a node replaced, does not begin it
+again.
 
-1. Confirm no pending winner pack from the day remains and
-   `tr_lease_quarantine` has no quarantined settle. A pack in
-   `tr_lease_winners` does not record when it was won, and every pack of the
-   day that is not done is among those pending after the day's end. Run the
-   first command once after the day's end to page every pending pack's key
-   `(workspace_id, lease_id, commit_version)` through index
-   `tr_lease_winners_by_work` (following each page that returned its limit
-   with the next) and write those keys to `pending_packs.json`:
+Each settle that was counted apart must have its line too, and `apart.txt` has
+the authorization of each. One failure is let through: `failed.no_snapshot`
+within a minute of the end of its own node's routing snapshot, which the node
+tells of (`fastpath edge snapshot: expired`). A snapshot ends when a price or a
+retirement in it takes effect, the router compiles the next one only then, and
+for those seconds the edge has none and leaves each settle to Python, as it
+should. What the tool prints as `between_snapshots` is how many there were. Any
+other is of a node that gets no snapshot: read its `fastpath edge snapshot:`
+lines.
 
-   ```bash
-   python3 - <<'PY' || exit 1
-   import json, os, re, subprocess
+Go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
+`TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`; "Answering
+settles", below) only once:
 
-   ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-   PAGE = 500
-
-   def run_sql(sql: str) -> list[dict[str, object]]:
-       out = subprocess.run(
-           [
-               "gcloud", "spanner", "databases", "execute-sql", "trusted-router",
-               "--instance=trusted-router-nam6", "--project=quill-cloud-proxy",
-               "--priority=low", "--timeout=15s", "--format=json", f"--sql={sql}",
-           ],
-           check=True, capture_output=True, text=True,
-       ).stdout
-       data = json.loads(out) if out.strip() else {}
-       if "rows" not in data:
-           return []
-       cols = [f["name"] for f in data["metadata"]["rowType"]["fields"]]
-       return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
-
-   keys: list[list[object]] = []
-   cursor: tuple[str, str, int] | None = None
-   while True:
-       if cursor is None:
-           where = "work_done_at IS NULL"
-       else:
-           ws, lease, ver = cursor
-           where = (
-               "work_done_at IS NULL "
-               f"AND (workspace_id > '{ws}' OR (workspace_id = '{ws}' "
-               f"AND (lease_id > '{lease}' OR (lease_id = '{lease}' AND commit_version > {ver}))))"
-           )
-       rows = run_sql(
-           "SELECT workspace_id, lease_id, commit_version "
-           "FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} "
-           f"WHERE {where} "
-           "ORDER BY workspace_id, lease_id, commit_version "
-           f"LIMIT {PAGE}"
-       )
-       for row in rows:
-           ws = str(row["workspace_id"])
-           lease = str(row["lease_id"])
-           ver = int(str(row["commit_version"]))
-           if not ID_RE.fullmatch(ws) or not ID_RE.fullmatch(lease):
-               raise SystemExit(f"invalid pending pack key: {(ws, lease, ver)!r}")
-           keys.append([ws, lease, ver])
-       if len(rows) < PAGE:
-           break
-       cursor = (str(keys[-1][0]), str(keys[-1][1]), int(str(keys[-1][2])))
-
-   with open("pending_packs.json.tmp", "w", encoding="utf-8") as handle:
-       json.dump(keys, handle, indent=2)
-   os.replace("pending_packs.json.tmp", "pending_packs.json")
-   print(json.dumps({"pending_snapshot": len(keys)}))
-   PY
-   ```
-
-   Then run the second command until it exits 0: it reads every key in
-   `pending_packs.json` again by primary key `(workspace_id, lease_id, commit_version)`
-   until each has `work_done_at` set, and confirms `tr_lease_quarantine` (via
-   primary key `authorization_id`) is empty. Only then is no pack of the day
-   pending; any quarantined settle holds step 11 until resolved. When the
-   command exits 0, write down `wait_ended_at` as `T` for step 2. It is two
-   minutes after the later of the database's time when the wait ended and the
-   last `work_done_at` it read, in the same format as `DAY_START`:
-   `work_done_at` is written by another machine's clock, and the two minutes
-   are for clocks that differ, so a pack that finished before the wait ended
-   is not left out of step 2:
-
-   ```bash
-   python3 - <<'PY' || exit 1
-   import datetime as dt, json, re, subprocess
-
-   ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-   TS_RE = re.compile(
-       r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z$"
-   )
-   EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
-   CHUNK = 50
-
-   def parse_ts_ns(raw: object) -> int | None:
-       if not isinstance(raw, str):
-           return None
-       m = TS_RE.fullmatch(raw)
-       if not m:
-           return None
-       date_part, time_part, frac = m.groups()
-       try:
-           base = dt.datetime.fromisoformat(f"{date_part}T{time_part}+00:00")
-       except ValueError:
-           return None
-       if base.year < 1970:
-           return None
-       delta = base - EPOCH
-       return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((frac or "").ljust(9, "0"), 10)
-
-   def ceil_utc(ns: int) -> str:
-       secs, rem = divmod(ns, 1_000_000_000)
-       if rem:
-           secs += 1
-       return (EPOCH + dt.timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-   def run_sql(sql: str) -> list[dict[str, object]]:
-       out = subprocess.run(
-           [
-               "gcloud", "spanner", "databases", "execute-sql", "trusted-router",
-               "--instance=trusted-router-nam6", "--project=quill-cloud-proxy",
-               "--priority=low", "--timeout=15s", "--format=json", f"--sql={sql}",
-           ],
-           check=True, capture_output=True, text=True,
-       ).stdout
-       data = json.loads(out) if out.strip() else {}
-       if "rows" not in data:
-           return []
-       cols = [f["name"] for f in data["metadata"]["rowType"]["fields"]]
-       return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
-
-   with open("pending_packs.json", encoding="utf-8") as handle:
-       raw_keys = json.load(handle)
-   keys: list[tuple[str, str, int]] = []
-   for item in raw_keys:
-       ws, lease, ver = str(item[0]), str(item[1]), int(str(item[2]))
-       if not ID_RE.fullmatch(ws) or not ID_RE.fullmatch(lease):
-           raise SystemExit(f"invalid key in pending_packs.json: {item!r}")
-       keys.append((ws, lease, ver))
-
-   done: set[tuple[str, str, int]] = set()
-   max_done_ns = 0
-   for i in range(0, len(keys), CHUNK):
-       batch = keys[i : i + CHUNK]
-       pred = " OR ".join(
-           f"(workspace_id = '{ws}' AND lease_id = '{lease}' AND commit_version = {ver})"
-           for ws, lease, ver in batch
-       )
-       rows = run_sql(
-           "SELECT workspace_id, lease_id, commit_version, work_done_at "
-           f"FROM tr_lease_winners WHERE {pred}"
-       )
-       for row in rows:
-           done_at = row.get("work_done_at")
-           if done_at:
-               done_ns = parse_ts_ns(done_at)
-               if done_ns is None:
-                   raise SystemExit(f"unreadable work_done_at: {done_at!r}")
-               if done_ns > max_done_ns:
-                   max_done_ns = done_ns
-               done.add((str(row["workspace_id"]), str(row["lease_id"]), int(str(row["commit_version"]))))
-
-   still_pending = [list(k) for k in keys if k not in done]
-   quarantined = run_sql(
-       "SELECT authorization_id, reason, quarantined_at "
-       "FROM tr_lease_quarantine ORDER BY authorization_id LIMIT 100"
-   )
-   now_rows = run_sql("SELECT CURRENT_TIMESTAMP() AS now")
-   now_ns = parse_ts_ns(now_rows[0].get("now")) if len(now_rows) == 1 else None
-   if now_ns is None:
-       raise SystemExit("unreadable database time")
-   SKEW_NS = 120 * 1_000_000_000
-   wait_ended_at = None if (still_pending or quarantined) else ceil_utc(max(now_ns, max_done_ns) + SKEW_NS)
-   print(json.dumps({
-       "checked": len(keys),
-       "still_pending": len(still_pending),
-       "pending_sample": still_pending[:10],
-       "quarantined": len(quarantined),
-       "quarantined_sample": quarantined[:10],
-       "wait_ended_at": wait_ended_at,
-   }, indent=2))
-   raise SystemExit(1 if (still_pending or quarantined) else 0)
-   PY
-   ```
-
-2. After step 1's wait finishes and you record `T`, read every finished winner
-   pack with `work_done_at >= DAY_START - 120s AND work_done_at <= T` from
-   `tr_lease_winners` via index `tr_lease_winners_by_work` (in keyset pages
-   ordered by `(work_done_at, workspace_id, lease_id, commit_version)`). `T`
-   bounds the read so the paging loop terminates even while new packs go on
-   finishing, and every one of the day's own winners already finished before
-   `T` (step 1). The read starts two minutes before `DAY_START` so that it has
-   every settle of the early band below: a winner's work is done after its
-   settle was acked, and the second minute is for clocks that differ.
-   Integrity checks run over every winner read up to `T`,
-   including winners from just before or after the day: any second winner for
-   the same authorization in any pack (whatever the two origins are), any
-   settle winner with no readable `work.acked`, any missing row, any wrong
-   mark or unsettled marked row, any `edge` origin, any row origin not
-   matching the pack origin, and any unmarked row carrying `settle_origins`
-   are faults. Counts use only the day's settles, decided by each settle
-   winner's `acked` time (`work.acked` in the pack: when Pub/Sub acknowledged
-   the settle's full record, which comes before the edge compares the settle;
-   every settle winner carries it): the day's settles are those with
-   `DAY_START <= acked < DAY_END`. Settles acked within 60 seconds before
-   `DAY_END` (`DAY_END - 60s <= acked < DAY_END`) may be compared after the
-   day ends, and settles acked within 60 seconds before `DAY_START`
-   (`DAY_START - 60s <= acked < DAY_START`) may be compared within it; both
-   bands are printed apart by origin (`late_band`, `early_band`) and for
-   unmarked settles (`unmarked_late_band`, `unmarked_early_band`). Then read
-   every settle winner's row and every authorization in `apart.txt` by primary
-   key from `tr_gateway_authorization` in bounded batches of 500:
-
-   ```bash
-   DAY_START=2026-12-23T00:00:00Z DAY_END=2026-12-24T00:00:00Z T=2026-12-24T00:15:00Z python3 - <<'PY' || exit 1
-   import datetime as dt, json, os, re, subprocess
-   from collections import Counter
-
-   ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-   TS_RE = re.compile(
-       r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z$"
-   )
-   EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
-   DAY_NS = 86_400 * 1_000_000_000
-   BAND_NS = 60 * 1_000_000_000
-
-   def parse_ts_ns(raw: object) -> int | None:
-       if not isinstance(raw, str):
-           return None
-       m = TS_RE.fullmatch(raw)
-       if not m:
-           return None
-       date_part, time_part, frac = m.groups()
-       try:
-           base = dt.datetime.fromisoformat(f"{date_part}T{time_part}+00:00")
-       except ValueError:
-           return None
-       if base.year < 1970:
-           return None
-       delta = base - EPOCH
-       return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((frac or "").ljust(9, "0"), 10)
-
-   DAY_START = os.environ["DAY_START"]
-   DAY_END = os.environ["DAY_END"]
-   T = os.environ["T"]
-   day_start_ns = parse_ts_ns(DAY_START)
-   day_end_ns = parse_ts_ns(DAY_END)
-   t_ns = parse_ts_ns(T)
-   if day_start_ns is None:
-       raise SystemExit(f"invalid DAY_START: {DAY_START!r}")
-   if day_end_ns is None or day_end_ns - day_start_ns != DAY_NS:
-       raise SystemExit(f"invalid DAY_END (must be DAY_START + 24h): {DAY_END!r}")
-   if t_ns is None or t_ns < day_end_ns:
-       raise SystemExit(f"invalid T (must be UTC at or after DAY_END): {T!r}")
-   early_start_ns = day_start_ns - BAND_NS
-   def fmt_ns(ns: int) -> str:
-       secs, frac = divmod(ns, 1_000_000_000)
-       base = (EPOCH + dt.timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%S")
-       return f"{base}.{frac:09d}Z" if frac else f"{base}Z"
-
-   READ_START = fmt_ns(day_start_ns - 120 * 1_000_000_000)
-   late_start_ns = day_end_ns - BAND_NS
-   PAGE = 200
-   CHUNK = 500
-
-   def run_sql(sql: str) -> list[dict[str, object]]:
-       out = subprocess.run(
-           [
-               "gcloud", "spanner", "databases", "execute-sql", "trusted-router",
-               "--instance=trusted-router-nam6", "--project=quill-cloud-proxy",
-               "--priority=low", "--timeout=15s", "--format=json", f"--sql={sql}",
-           ],
-           check=True, capture_output=True, text=True,
-       ).stdout
-       data = json.loads(out) if out.strip() else {}
-       if "rows" not in data:
-           return []
-       cols = [f["name"] for f in data["metadata"]["rowType"]["fields"]]
-       return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
-
-   seen_winners: dict[str, tuple[str, str]] = {}
-   winners: dict[str, tuple[str, int | None]] = {}
-   problems: list[str] = []
-   cursor: tuple[str, str, str, int] | None = None
-   while True:
-       if cursor is None:
-           where = (
-               f"work_done_at >= TIMESTAMP '{READ_START}' "
-               f"AND work_done_at <= TIMESTAMP '{T}'"
-           )
-       else:
-           at, ws, lease, ver = cursor
-           where = (
-               f"work_done_at >= TIMESTAMP '{at}' "
-               f"AND work_done_at <= TIMESTAMP '{T}' "
-               f"AND (work_done_at > TIMESTAMP '{at}' OR workspace_id > '{ws}' "
-               f"OR (workspace_id = '{ws}' AND (lease_id > '{lease}' "
-               f"OR (lease_id = '{lease}' AND commit_version > {ver}))))"
-           )
-       rows = run_sql(
-           "SELECT workspace_id, lease_id, commit_version, work_done_at, "
-           "SAFE_CONVERT_BYTES_TO_STRING(pack) AS pack_json "
-           "FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} "
-           f"WHERE {where} "
-           "ORDER BY work_done_at, workspace_id, lease_id, commit_version "
-           f"LIMIT {PAGE}"
-       )
-       for row in rows:
-           pack = json.loads(str(row["pack_json"]))
-           for w in pack["winners"]:
-               aid = str(w["a"])
-               if not ID_RE.fullmatch(aid):
-                   raise SystemExit(f"invalid authorization_id in pack: {aid!r}")
-               kind = str(w.get("kind") or "")
-               work = w.get("work") if isinstance(w.get("work"), dict) else {}
-               origin = str(work.get("origin") or "")
-               if aid in seen_winners:
-                   first_kind, first_origin = seen_winners[aid]
-                   problems.append(
-                       f"{aid}: duplicate winner (first {first_kind} origin {first_origin!r}, "
-                       f"second {kind} origin {origin!r})"
-                   )
-                   continue
-               seen_winners[aid] = (kind, origin)
-               if origin == "edge":
-                   problems.append(f"{aid}: unexpected edge origin in its pack during step 10 ({kind})")
-               if kind == "settle":
-                   acked_raw = work.get("acked")
-                   acked_ns = parse_ts_ns(acked_raw)
-                   if acked_ns is None:
-                       problems.append(f"{aid}: settle winner missing or unreadable acked ({acked_raw!r})")
-                   winners[aid] = (origin, acked_ns)
-       if len(rows) < PAGE:
-           break
-       last = rows[-1]
-       at_val = str(last["work_done_at"])
-       ws_val = str(last["workspace_id"])
-       lease_val = str(last["lease_id"])
-       ver_val = int(str(last["commit_version"]))
-       if parse_ts_ns(at_val) is None or not ID_RE.fullmatch(ws_val) or not ID_RE.fullmatch(lease_val):
-           raise SystemExit(f"invalid cursor row: {(at_val, ws_val, lease_val, ver_val)!r}")
-       cursor = (at_val, ws_val, lease_val, ver_val)
-
-   apart_ids: list[str] = []
-   if os.path.exists("apart.txt"):
-       for line in open("apart.txt", encoding="utf-8"):
-           aid = line.strip()
-           if aid and aid != "-":
-               if not ID_RE.fullmatch(aid):
-                   raise SystemExit(f"invalid authorization_id in apart.txt: {aid!r}")
-               apart_ids.append(aid)
-
-   all_ids = sorted(set(winners) | set(apart_ids))
-   auth_rows: dict[str, dict[str, object]] = {}
-   for i in range(0, len(all_ids), CHUNK):
-       batch = ", ".join(f"'{aid}'" for aid in all_ids[i : i + CHUNK])
-       for row in run_sql(
-           "SELECT authorization_id, lease_mark, settled, finalization_outcome, settle_origins "
-           f"FROM tr_gateway_authorization WHERE authorization_id IN ({batch})"
-       ):
-           auth_rows[str(row["authorization_id"])] = row
-
-   marked_by_origin: Counter[str] = Counter()
-   late_band: Counter[str] = Counter()
-   early_band: Counter[str] = Counter()
-   unmarked_winners = 0
-   unmarked_late_band = 0
-   unmarked_early_band = 0
-   out_of_day_winners = 0
-   for aid, (pack_origin, acked_ns) in sorted(winners.items()):
-       row = auth_rows.get(aid)
-       if row is None:
-           problems.append(f"{aid}: missing authorization row")
-           continue
-       mark = row.get("lease_mark")
-       origins = row.get("settle_origins") or []
-       if mark == "settle":
-           if row.get("settled") is not True or row.get("finalization_outcome") != "settled":
-               problems.append(f"{aid}: marked winner not settled ({row.get('settled')}, {row.get('finalization_outcome')})")
-           if not isinstance(origins, list) or not origins:
-               problems.append(f"{aid}: marked winner missing settle_origins")
-               continue
-           if "edge" in origins:
-               problems.append(f"{aid}: unexpected edge origin during step 10 ({origins})")
-           if not pack_origin or origins[0] != pack_origin:
-               problems.append(f"{aid}: row origin {origins[0]!r} != pack origin {pack_origin!r}")
-           if acked_ns is not None:
-               origin_key = str(origins[0])
-               if day_start_ns <= acked_ns < day_end_ns:
-                   marked_by_origin[origin_key] += 1
-                   if acked_ns >= late_start_ns:
-                       late_band[origin_key] += 1
-               else:
-                   out_of_day_winners += 1
-                   if early_start_ns <= acked_ns < day_start_ns:
-                       early_band[origin_key] += 1
-       else:
-           if origins:
-               problems.append(f"{aid}: unmarked row carries settle_origins {origins}")
-           if acked_ns is not None:
-               if day_start_ns <= acked_ns < day_end_ns:
-                   unmarked_winners += 1
-                   if acked_ns >= late_start_ns:
-                       unmarked_late_band += 1
-               else:
-                   out_of_day_winners += 1
-                   if early_start_ns <= acked_ns < day_start_ns:
-                       unmarked_early_band += 1
-
-   apart_summary: Counter[tuple[str, str, str]] = Counter()
-   for aid in apart_ids:
-       row = auth_rows.get(aid)
-       if row is None:
-           apart_summary[("missing", "-", "-")] += 1
-       else:
-           origins = row.get("settle_origins") or []
-           first_origin = str(origins[0]) if isinstance(origins, list) and origins else "-"
-           apart_summary[(str(row.get("lease_mark") or "unmarked"), str(row.get("finalization_outcome") or "open"), first_origin)] += 1
-
-   print(json.dumps({
-       "marked_winners_by_origin": dict(sorted(marked_by_origin.items())),
-       "late_band": dict(sorted(late_band.items())),
-       "early_band": dict(sorted(early_band.items())),
-       "unmarked_winners": unmarked_winners,
-       "unmarked_late_band": unmarked_late_band,
-       "unmarked_early_band": unmarked_early_band,
-       "out_of_day_winners": out_of_day_winners,
-       "apart_rows": {":".join(k): v for k, v in sorted(apart_summary.items())},
-       "problems": problems[:20],
-       "problem_count": len(problems),
-   }, indent=2))
-   raise SystemExit(1 if problems else 0)
-   PY
-   ```
-
-3. Read the edge's per-minute wire counts (`fastpath edge settles:`) for the
-   day from `fastpath_journal` (and confirm it exited 0 and ended under its
-   limit):
-
-   ```bash
-   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
-     AND labels."unit"="fastpath.service"
-     AND jsonPayload.MESSAGE:"fastpath edge settles: arrived="
-     AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \
-     --project=quill-cloud-proxy --limit=1000000 \
-     --format='value(jsonPayload.MESSAGE)' > edge_wires.log) || exit 1
-   test "$(wc -l < edge_wires.log)" -lt 1000000 || exit 1
-   echo whole
-   (set -o pipefail; python3 -c '
-   import collections, json, re, sys
-   wires = collections.Counter()
-   with open(sys.argv[1], encoding="utf-8") as handle:
-       for line in handle:
-           m = re.search(r"\bwires=(\{[^{}]*\})", line)
-           if m:
-               wires.update(json.loads(m.group(1)))
-   print(json.dumps(dict(sorted(wires.items())), indent=2))
-   ' edge_wires.log) || exit 1
-   ```
-
-   Reconcile `marked_winners_by_origin`, `late_band`, `early_band`, and
-   `unmarked_winners` (with `unmarked_late_band` and `unmarked_early_band`)
-   from step 2 against `comparison_day.py`'s `ends`, `apart_rows`, and the
-   edge's `wires`:
-   - `problem_count` must be `0` (no authorization has a second winner in any
-     pack read up to `T`, every settle winner has a readable `work.acked`,
-     every marked winner has a matching winning origin in `settle_origins[0]`,
-     never `edge`, and every unmarked row keeps no origin).
-   - Counts from step 2 include only the day's settles
-     (`DAY_START <= acked < DAY_END`), so next-day settles read before `T` are
-     checked for integrity without entering the day's counts. For each count,
-     the reconciliation holds when the day's count less its late band is at
-     most the edge's count, and the edge's count is at most the day's count
-     plus the early band
-     (`day_count - late_band <= edge_count <= day_count + early_band`).
-   - Marked winners with winning origin `async_v1`
-     (`marked_winners_by_origin["async_v1"]`, bounded by
-     `late_band["async_v1"]` and `early_band["async_v1"]`) must reconcile with
-     `comparison_day.py`'s `same` count plus marked `async_v1` settles the edge
-     passed through (`passed.*`, such as expired tickets) or counted apart
-     (`apart_rows`).
-   - Every other marked winner (`older`, `sync`, `drain`) must reconcile by
-     its winning origin on its row and the edge's pass-through counts
-     (`wires` for `older` and `sync`, and the settle drain for `drain`),
-     bounded by its own `late_band` and `early_band`.
-   - Unmarked winners (`lease_mark IS NULL`, `settle_origins IS NULL`,
-     `unmarked_winners` bounded by `unmarked_late_band` and
-     `unmarked_early_band`) must reconcile with why the edge passed them
-     through (`passed.not_marked` and other `passed.*` or non-`async_v1`
-     wires).
-
-Only once both `comparison_day.py` exits 0 and the marked-winner origin
-reconciliation holds go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
-`TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`).
+- it has exited 0 for the window, or for a day. It holds the edge to every settle that the
+  comparison takes (the edge's `arrived`). Any other settle is answered by
+  Python, before step 11 and after it, so the winners in the lease's books are
+  not held against the edge's counts
+  (`docs/design/fast-admission-terminals.md`, section 8, step 10);
+- every node ran, for the whole of that time, a release that says a differing
+  record's members in a line of their own (`fastpath.settle_record_members`).
+  One from before that, as a9ddb48ee is, writes the difference only after it has
+  looked for the other record, so one that stops meanwhile can leave no trace of
+  it;
+- `tr_lease_quarantine`, read whole as step 7 of "Stopping, and going back"
+  reads it, has no entry but those whose cause is mended and written down. No
+  comparison and no audit sees that a key's usage went unbooked
+  (`usage_unbooked`), and its alert closes by itself.
 
 ### 6. The way back
 
@@ -1440,11 +1799,17 @@ To stop routing settles through the edge at any point:
 
 1. If step 11 has already enabled Go settle answers, clear
    `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and set
-   `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and
-   deploy through `.github/workflows/deploy-production.yml`.
+   `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and in
+   `tests/test_fastpath_lists.py`, both in one change, and deploy through
+   `.github/workflows/deploy-production.yml`. If its billing gate
+   (`scripts/deploy/assert_no_billing_5xx.sh`) rolls it back for a 5xx of the
+   edge's own, do 2 to 4 first and then this: at weight `0` no new settle reaches
+   the edge, and one that it had won is won for Python's retry too.
 2. Set `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`,
    merge, and let `.github/workflows/infra-apply.yml` apply (`0 to add, 1 to
-   change, 0 to destroy` on `google_compute_url_map.control`). Because
+   change, 0 to destroy` on `google_compute_url_map.control`; from 100 it is `2
+   to change`, the second being the policy **TR Fast path: no settle compared**,
+   which it switches off). Because
    `trusted-router-control-terminal-c1-backend` remains in the weighted rule
    at weight `0` even when the edge is at `100`, setting
    `fastpath_edge_settle_weight = 0` sends 100% of `/internal/gateway/settle`
@@ -1454,6 +1819,23 @@ To stop routing settles through the edge at any point:
    to confirm weight `100` on `trusted-router-control-terminal-c1-backend`
    and `0` on `tr-fastpath-edge-backend`, and verify `/internal/gateway/settle`
    traffic on `tr-fastpath-edge-backend` drops to zero.
+4. Once the url-map read-back confirms weight `0`, write that UTC confirmation
+   time (`W0`) atomically to `$HOME/.tr-settle-weight/way_back.txt`, remove the
+   ramp, handoff, configured-weight, and checkpoint files (`ramp.txt`,
+   `handoff.txt`, `configured_weight.txt`, `last_hour_end.txt`, and
+   `last_pool_end.txt`) from `$HOME/.tr-settle-weight`, and unset `RAMP` so a
+   later ramp cannot read or reuse an earlier ramp, handoff, weight, or hour:
+
+   ```bash
+   mkdir -p "$HOME/.tr-settle-weight" && python3 - "$HOME/.tr-settle-weight/way_back.txt" <<'PY' && rm -f "$HOME/.tr-settle-weight/ramp.txt" "$HOME/.tr-settle-weight/handoff.txt" "$HOME/.tr-settle-weight/configured_weight.txt" "$HOME/.tr-settle-weight/last_hour_end.txt" "$HOME/.tr-settle-weight/last_pool_end.txt" && unset RAMP
+   import datetime as d, os, sys
+   out_path = sys.argv[1]
+   tmp = out_path + ".tmp"
+   with open(tmp, "w", encoding="utf-8") as handle:
+       handle.write(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n")
+   os.replace(tmp, out_path)
+   PY
+   ```
 
 That is all that is done in a hurry, and it leaves two things as they were:
 
@@ -1501,7 +1883,7 @@ That is all that is done in a hurry, and it leaves two things as they were:
         --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
         --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
         ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
-      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object") and (.[0] | ((has("executionErrors") | not) or .executionErrors == []) and ((has("unreachable") | not) or .unreachable == []) and ((has("nextPageToken") | not) or (.nextPageToken | type == "string")) and ((has("timeSeries") | not) or (.timeSeries | type == "array")))' "$work/page.json" >/dev/null) || exit 1
       (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/instance_pages.jsonl") || exit 1
       page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
       [ -n "$page_token" ] || break
@@ -1512,8 +1894,12 @@ That is all that is done in a hurry, and it leaves two things as they were:
   ```
 
   A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
-  one JSON object (an empty body or any other JSON value fails the read before
-  any page is added). The Monitoring read follows `nextPageToken` across every
+  one JSON object whose `executionErrors` and `unreachable`, where there,
+  are empty lists, whose `timeSeries`, where there, is a list, and whose
+  `nextPageToken`, where there, is a string (an empty body, any other JSON
+  value, a partial answer, or any of those fields of another kind fails the
+  read before any page is added). The
+  Monitoring read follows `nextPageToken` across every
   page until none remains so no earlier revision on a later page is missed. Proceed only once `latest_instances` is `0`
   (or no series remains) for every revision from before the
   `TR_FASTPATH_EDGE_SETTLES=false` deploy across all four regions, and every
@@ -1531,10 +1917,14 @@ That is all that is done in a hurry, and it leaves two things as they were:
   watchdog and the URL map script read as they do today's map. Removing the
   weighted settle rule in `infra/control_lb_url_map.tf` (and
   `fastpath_edge_settle_weight` in `infra/fastpath_edge_backend.tf`) must be
-  accompanied in the same change by reversing the route assertions that pin
+  accompanied in the same change by `on = false` for `settle` in
+  `fastpath_compared` (`infra/fastpath_alerts.tf`), which reads the weight and
+  keeps its entry, as the apply refuses to delete a policy, and in its test
+  (`tests/test_fastpath_standing_comparison.py`,
+  `test_a_minute_in_which_one_was_compared_is_counted`); and by reversing the route assertions that pin
   that weighted rule: `tests/test_control_lb_deadlines.py`
   (`test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices`,
-  `test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights`),
+  `test_each_weight_accepts_every_runbook_step_and_rejects_other_weights`),
   `tests/test_billing_settle_503.py`
   (`test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace`),
   `tests/test_control_lb_url_map_parity.py`
@@ -1545,6 +1935,290 @@ That is all that is done in a hurry, and it leaves two things as they were:
   `test_terraform_unreadable_split_keeps_versioned_usable_and_marks_unversioned_unreadable`,
   `test_weight_replacement_works_from_any_configured_step`). Nothing calls
   for that while the alert and the gate read both backends.
+
+## Raising the heartbeat route weight
+
+`fastpath_edge_heartbeat_weight` (`infra/fastpath_edge_backend.tf`) is the
+share, in percent, of the enclave's unversioned `/internal/gateway/heartbeat`
+calls that the control load balancer sends through `tr-fastpath-edge-backend`.
+The remainder stays on `trusted-router-control-terminal-c1-backend`, never on
+the multi-region `trusted-router-control-backend`.
+`/v1/internal/gateway/heartbeat`, `/v1/internal/gateway/settle`, and both
+refunds stay on the plain `trusted-router-control-terminal-c1-backend` rule,
+and `/internal/gateway/settle` keeps its own weighted rule. Both sides of the
+split serve from `us-central1`, so raising this weight moves no heartbeat
+across regions.
+
+Follow step 13 of `docs/design/fast-admission-terminals.md` (section 5.2 and
+section 8) in strict order. Do not raise `fastpath_edge_heartbeat_weight`
+above `0` until steps 1 through 4 are complete.
+
+The step comes as two changes, and the second is not merged before the first
+has rolled out, since each rolls out by itself as soon as it is merged
+(`deploy-production.yml` for the routers and the scripts, `infra-apply.yml`
+for `infra/`, whatever else has or has not happened):
+
+1. Everything but the route: Go (steps 1 and 3 below, already on every node),
+   the router's policy field `TR_FASTPATH_EDGE_HEARTBEATS` (step 2, which
+   needs step 12's second marks and publishes nothing until its setting is
+   on), and what watches the route (step 4, up to "Before applying"): the
+   comparison tool, the URL map script, the 5xx gate, the alert, and both
+   backends' request logs kept in full for what fails. These read the map as
+   it is today and as it will be. The watchdog has nothing to learn: no
+   monitor calls the heartbeat path.
+2. The route itself, at weight `0` (`infra/control_lb_url_map.tf` and
+   `fastpath_edge_heartbeat_weight`; the rest of step 4). Merged only once
+   the first change's deploy has ended in every region and its alert has been
+   reconciled: the route's 24 s holds for every unversioned heartbeat from
+   its apply on, also at weight `0`, and nothing before the first change
+   pages or fails a deploy for a heartbeat that the balancer cut off there.
+
+### 1. Go on every node
+
+The switched-off half of step 13 is already merged and running on every
+fast-path node: the Go edge accepts `fastpath_edge_heartbeats` in the signed
+edge policy, checks and prices second-marked heartbeats beside Python
+(`fastpath/internal/edge/heartbeat.go`, `heartbeat_compare.go`), and holds
+`Stopping` (`fastpath/internal/service/service.go`) at 25 s past the 24 s
+heartbeat route timeout.
+
+Before moving on, confirm on every serving node that `/opt/fastpath/release`
+names a release containing that code, the running process matches
+`/opt/fastpath/fastpath`, and the balancer sees every node `HEALTHY`:
+
+```bash
+cat /opt/fastpath/release
+sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath
+gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+```
+
+A node must also write both totals of its heartbeats, its passes' and its
+comparison's, and name one process in them. A release from before the passes'
+totals (91fa09273) writes the second alone, and one from before #3884
+(a9ddb48ee) names two: the reads of step 5 refuse the lines of either. This
+exits 0 only if each node that it prints has both and one process. A node that
+the balancer named above and this does not print has neither. One whose process
+started in these five minutes has two ids as well: wait, and read again:
+
+```bash
+(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND labels."unit"="fastpath.service"
+  AND (jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: " OR jsonPayload.MESSAGE:"metric=edge_heartbeats ")' \
+  --project=quill-cloud-proxy --freshness=5m --limit=1000 \
+  --format='value(labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)' |
+  awk '!match($0, / process=[0-9a-f]+ /) { print $1, "a line names no process"; bad = 1; next }
+    { id = substr($0, RSTART + 1, RLENGTH - 2); total[$1, / pass total: / ? "passes" : "comparison"] = 1 }
+    !(($1, id) in seen) { seen[$1, id] = 1; ids[$1] = ids[$1] " " id; n[$1]++ }
+    END { for (node in n) { ok = n[node] == 1 && ((node, "passes") in total) && ((node, "comparison") in total)
+        print node ids[node], ok ? "ok" : "not both totals of one process"; if (!ok) bad = 1 }
+      exit bad || !NR }') || exit 1
+```
+
+### 2. The router's policy fields
+
+Deploy the control-plane change (`scripts/deploy/rollout.sh` via
+`.github/workflows/deploy-production.yml`) that turns on
+`TR_FASTPATH_EDGE_HEARTBEATS=true` (leaving
+`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` empty and
+`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT=0` so Go only compares beside Python
+during step 13).
+
+Before deploying:
+
+- Confirm step 1 is complete on every fast-path node. The edge policy parser
+  refuses unknown fields, so publishing `fastpath_edge_heartbeats` before
+  every node runs the reader release breaks policy refreshes on older nodes.
+- Confirm step 12's second marks (`TR_FASTPATH_MARKED_HEARTBEATS=true`) are
+  already deployed across every serving revision. `Settings` refuses
+  `TR_FASTPATH_EDGE_HEARTBEATS=true` without
+  `TR_FASTPATH_MARKED_HEARTBEATS=true` (`src/trusted_router/config.py`), and
+  the edge compares only second-marked streams and tells owner refusals apart
+  by the `X-TR-Heartbeat-Refusal-By` header that step 12 turns on. Step 13's
+  gate is read in the window of step 12's last size, which marks every
+  workspace that it can (`docs/design/fast-admission-terminals.md`, sections 8
+  and 8.1), if step 13's code and route at weight `100` are live before that
+  size starts; otherwise it takes a window of its own after it. A tenth or a half
+  does not satisfy step 13's gate.
+
+After deploying:
+
+- Confirm every region serves the new `trusted-router` revision:
+
+  ```bash
+  gcloud run services describe trusted-router --region=REGION --project=quill-cloud-proxy --format='value(status.traffic)'
+  ```
+
+- Confirm clean policy polls on the nodes (`fastpath_journal` has no policy
+  parse errors) and no open `TR Fast path` alert.
+
+### 3. Every node stops after its requests
+
+A heartbeat may take 24 s (its 20 s Spanner budget plus 2 s rollback cleanup
+and 1.5 s front-door wait), so a node that stops waits longer than that for
+its requests (`Stopping` is 25 s in `fastpath/internal/service/service.go`),
+its unit waits longer (`TimeoutStopSec` is 60 s), and the balancer drains it
+for as long (`connection_draining_timeout_sec` is 60 s). Confirm both on
+every serving node, and replace any node that says less:
+
+```bash
+systemctl show fastpath -p TimeoutStopUSec
+gcloud compute backend-services describe tr-fastpath-edge-backend --global --project=quill-cloud-proxy --format='value(connectionDraining.drainingTimeoutSec)'
+```
+
+Both are a minute (`1min`, `60`).
+
+### 4. The URL map script, alerts, and the zero-weight route
+
+Deploy the control-plane scripts that read the split heartbeat route and edge
+heartbeat 5xx before applying the split URL map:
+
+- `scripts/fastpath/comparison_day.py` (`--of edge_heartbeat` reads the
+  edge's heartbeat totals and diff lines) and
+  `scripts/fastpath/settle_weight_gate.py` (`--route heartbeat`).
+- `scripts/deploy/service_surface_url_map.py` (preserves live settle and
+  heartbeat split rules verbatim once applied while keeping the existing map
+  between merge and apply).
+- `scripts/deploy/assert_no_billing_5xx.sh` and
+  `scripts/deploy/billing_5xx_lease_headroom.py` (count edge-originated and
+  balancer-originated heartbeat 5xx on `tr-fastpath-edge-backend` and
+  `trusted-router-control-terminal-c1-backend`, paired by trace and path with
+  Cloud Run's entries and failing closed on unreadable entries).
+- `scripts/deploy/gateway-alerts/billing-5xx.yaml` (reconciled live via
+  `bash scripts/deploy/gateway_reliability.sh --apply` or
+  `.github/workflows/gateway-reliability.yml`).
+- Logging (`infra/logging_sampling.tf`, `infra/control_terminal_backend.tf`,
+  `infra/fastpath_edge_backend.tf`): both backends already log every request
+  without backend-side sampling and keep every heartbeat answer of 400 or
+  more, every call of 1 s or longer, every answer the backend did not send,
+  and a tenth of the quick successes.
+
+Before applying the zero-weight route in `infra/control_lb_url_map.tf`:
+
+- Confirm `fastpath_edge_heartbeat_weight = 0` in
+  `infra/fastpath_edge_backend.tf` and `terminal_c1_route_enabled = true` in
+  `infra/control_terminal_backend.tf`.
+- Confirm `"TR Gateway: billing path 5xx"` has been reconciled with the
+  heartbeat clause on both `tr-fastpath-edge-backend` and
+  `trusted-router-control-terminal-c1-backend`.
+- Check live Cloud Armor 429s on `tr-fastpath-edge-backend` against rule
+  1150's 12,000 requests/min per-IP ceiling
+  (`google_compute_security_policy.legacy_edge` in `infra/cloud_armor.tf`):
+
+  ```bash
+  gcloud logging read \
+    'resource.type="http_load_balancer" AND resource.labels.backend_service_name="tr-fastpath-edge-backend" AND httpRequest.status=429' \
+    --project=quill-cloud-proxy --freshness=1h --limit=50 \
+    --format='table(timestamp,httpRequest.remoteIp,httpRequest.requestUrl,jsonPayload.statusDetails)'
+  ```
+
+After `infra-apply.yml` applies the route (plan:
+`0 to add, 1 to change, 0 to destroy` on `google_compute_url_map.control`,
+removing `/internal/gateway/heartbeat` from rule 4 and appending the weighted
+heartbeat rule at index 8):
+
+- Read back the live URL map and confirm `/v1/internal/gateway/heartbeat`,
+  `/v1/internal/gateway/settle`, and both refunds stay on the plain
+  `trusted-router-control-terminal-c1-backend` rule, `/internal/gateway/settle`
+  keeps its weighted rule at index 7, and `/internal/gateway/heartbeat` has
+  `routeAction.timeout.seconds = 24` with weights `100` on
+  `trusted-router-control-terminal-c1-backend` and `0` on
+  `tr-fastpath-edge-backend` (never `trusted-router-control-backend`):
+
+  ```bash
+  gcloud compute url-maps describe trusted-router-control-map --global --project=quill-cloud-proxy --format=json
+  ```
+
+- Confirm zero balancer timeout (504 `backend_timeout`), other
+  balancer-generated 5xx, or edge 502 entries appear for
+  `/internal/gateway/heartbeat` on either backend. At weight `0` all
+  unversioned heartbeats still go to
+  `trusted-router-control-terminal-c1-backend`, so reading both backends
+  catches a 24 s `backend_timeout` there too. A nonzero exit of the read is a
+  failed read; if 50 rows are returned, rerun in smaller windows so nothing
+  is cut off by the limit:
+
+  ```bash
+  gcloud logging read \
+    'resource.type="http_load_balancer" AND (resource.labels.backend_service_name="tr-fastpath-edge-backend" OR resource.labels.backend_service_name="trusted-router-control-terminal-c1-backend") AND httpRequest.status>=500 AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/heartbeat([?].*)?$"' \
+    --project=quill-cloud-proxy --freshness=1h --limit=50 \
+    --format='table(timestamp,resource.labels.backend_service_name,httpRequest.status,jsonPayload.statusDetails,httpRequest.latency,trace)'
+  ```
+
+### 5. Steps of the weight, and the way back
+
+This route is raised, read and taken back by the commands of "Raising the
+settle route weight", steps 5 and 6, with its own names in them. This writes
+them out, to `$HOME/.tr-heartbeat-weight/steps.md`, from the page as it is in
+this checkout, less the parts that hold for settles alone:
+
+```bash
+(set -o pipefail; mkdir -p "$HOME/.tr-heartbeat-weight" || exit 1
+  awk '
+    /^## / { on = 0 }
+    /^### 5\. Steps of the weight$/ { on = 1 }
+    /^Materiality: / || /^Each settle that was counted apart / || /^- \*\*The route keeps its 24 s/ { cut = 1 }
+    /^Hold weight `0` for an hour/ || /^### / { cut = 0 }
+    on && !cut' docs/runbooks/fastpath-deploy.md |
+    sed -e 's/settle/heartbeat/g' -e 's/Settle/Heartbeat/g' -e 's/SETTLE/HEARTBEAT/g' \
+      -e 's/step 11/step 14/g' -e 's/step 10/step 13/g' \
+      -e 's/TR Gateway: heartbeat/TR Gateway: settle/g' \
+      -e 's/heartbeat_weight_gate\.py/settle_weight_gate.py/g' \
+      -e 's#python3 scripts/fastpath/settle_weight_gate\.py#& --route heartbeat#' \
+      -e 's/--of heartbeat /--of edge_heartbeat /' \
+      -e 's/that was counted apart or that differs/that differs/' \
+      -e 's/ OR jsonPayload\.MESSAGE=~"(\^| )fastpath\[\.\]heartbeat_apart "//' \
+      -e 's/ --apart apart\.txt//' -e 's/nodes\.txt/heartbeat_nodes.txt/g' \
+      -e 's/served\.txt/heartbeat_served.txt/g' -e 's/passes\.log/heartbeat_passes.log/g' \
+      -e 's/served_raw\.txt/heartbeat_served_raw.txt/g' > "$HOME/.tr-heartbeat-weight/steps.md.tmp" &&
+    test -s "$HOME/.tr-heartbeat-weight/steps.md.tmp" &&
+    mv "$HOME/.tr-heartbeat-weight/steps.md.tmp" "$HOME/.tr-heartbeat-weight/steps.md"
+) || exit 1
+```
+
+Follow that file. Its state is in `$HOME/.tr-heartbeat-weight`, and the files
+that its counted day writes beside it have names of their own, so the two
+routes' reads do not touch each other's. At most one of the two weights changes
+in an hour: a step of either needs the other route's last hour met.
+
+What is left out of it, for this route:
+
+- **Materiality.** The limits are the settle route's. The gateway sends a
+  heartbeat within an answer and passes on no more of it until the reply is
+  there or its budget is over (`defaultHeartbeatBudget`, 5 s, in
+  `quill-cloud-proxy` `enclave-go/cmd/enclave/stage_d.go`), once in ten seconds
+  or 256 tokens, so what the edge adds is a pause of that length in the answer,
+  and what is not material at a settle's end is not material here. Python's
+  own answer, a 503 that asks for another try among them, is the same on
+  either path.
+- **What the comparison counts apart.** A heartbeat that differs has a line
+  (`fastpath.heartbeat_differs`); one counted apart has none, so the counted
+  day has no list of them to look up (section 8.1 of the design). An owner's own refusal
+  (`owner_refused`), a retry (`owner_retry`, `retry`), a row that changed in
+  between (`row_changed`) and no answer from Python (`unanswered`) are no
+  differences; `gap.*`, `failed.*`, `answered`, `asked.*` and
+  `passed.no_rules` fail the day
+  ([fastpath-terminal-counts.md](fastpath-terminal-counts.md), "`edge_heartbeats`").
+- **The route's 24 s at weight 0.** It stays, as the settle route's does, and
+  goes only with the weighted rule, whose assertions are in the same four test
+  files, and whose weight `fastpath_compared`'s `heartbeat` reads
+  (`infra/fastpath_alerts.tf`): `on = false` in its place, there and in
+  `tests/test_fastpath_standing_comparison.py`.
+- **A release from before step 12's readers** (`f2d71bb2e`) is not given to a
+  node by the way back alone: "Stopping heartbeat marks, and going back" comes
+  first.
+
+The comparison's window for step 14 is one at weight `100` in which step 12 marks
+every workspace that it can, from its start on: within step 12's last size, or
+after it. A tenth or a half is not enough, however busy. The synthetic
+match, the calendar and the faults have passed on the releases it runs, and
+one that changes the path compared starts them and the window again
+(`docs/design/fast-admission-terminals.md`, section 8.1).
+
+Go on to step 14 (`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
+`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`) only once
+`comparison_day.py --of edge_heartbeat` has exited 0 for such a window (its end
+as `--end`), with nothing paged in it (section 4.6) and none of its latencies
+passed ("Answering heartbeats").
 
 ## Turning the edge policy and the decide shadow on
 
@@ -1701,6 +2375,14 @@ router's heartbeat senders before their Go writers, and keep Go readers that
 accept the newer records rather than pinning back to `6cca24c2e` (see
 "Writing `lease_id` on leased rows: the release order" below).
 
+**A release that answers `Unpublished` comes after the routers.** A front door
+that has the field (`TerminalAnswer.Unpublished`) sends it with a settle that
+`failed` since its full record was not acknowledged. A router or a settle drain
+from before it takes no key that it does not know: it reads the answer as
+broken, not as `failed`. So pin such a release only once every region's routers
+and the settle drain (`trusted-router-settle-drain`) run a deploy that reads it.
+Going back, the nodes go first.
+
 For each node, one at a time, the other serving:
 
 1. Mark it leaving and wait for its leases, as "For each node replaced"
@@ -1829,6 +2511,110 @@ up to the read before the first mark, with its gates and the test that held them
 #3754 until their removal, and a hand-over in either direction starts from a
 copy of them read again against the releases of its time.
 
+## The nodes' database role
+
+The nodes read and write rows and never change the schema, so their account
+holds `trustedRouterFastpathData` (`infra/fastpath.tf`) and not
+`roles/spanner.databaseUser`, which also changes it. The role reaches every
+table. It takes the place of the other in three steps, since both nodes have
+one account and a right it lacked would stop both:
+
+1. An owner creates the role, before the change that imports it merges:
+
+   ```bash
+   gcloud iam roles create trustedRouterFastpathData --project=quill-cloud-proxy --title="TrustedRouter fast path data" --description="Read and write rows of the database; no schema, no IAM, no backups." --stage=GA --permissions=spanner.databases.beginOrRollbackReadWriteTransaction,spanner.databases.beginReadOnlyTransaction,spanner.databases.read,spanner.databases.select,spanner.databases.write,spanner.sessions.create,spanner.sessions.delete,spanner.sessions.get
+   ```
+
+   The apply then gives it to the nodes beside the role they have.
+2. **See that it is enough, on an account that has nothing else.** A load run
+   from the load generator's machine is given this role and no other of the
+   database (`fastpath-p1.md`, "Before a run", step 3). A run that ends well
+   only reads: the workspace is turned on from a serving node, and stays on. So
+   make the run that its spend ceiling stops (`-max-spend 1`, among the stops
+   exercised there), since it writes: its watch turns the workspace off and
+   revokes its leases. Go on once that run has ended with exit 3 and an answer
+   with `turned_off_at`, and `fastpathctl status` on a serving node says that
+   the workspace is off.
+3. Remove `google_spanner_database_iam_member.fastpath_node_database` from
+   `infra/fastpath.tf`. An apply refuses a plan that deletes, so an owner
+   applies that one by hand. For ten minutes after it, watch both nodes'
+   journals for `PermissionDenied` and the balancer for `HEALTHY`. **The way
+   back** is the binding again, by hand at once:
+
+   ```bash
+   gcloud spanner databases add-iam-policy-binding trusted-router --instance=trusted-router-nam6 --project=quill-cloud-proxy --member=serviceAccount:tr-fastpath-node@quill-cloud-proxy.iam.gserviceaccount.com --role=roles/spanner.databaseUser --condition=None
+   ```
+
+## The nodes' internal port
+
+Port 8080 of a node takes authorizes, settles and refunds without a credential
+of its own. `infra/fastpath_door_firewall.tf` lets the services with the tag
+`tr-fastpath-client`, the nodes and the load generator connect to it, and refuses
+everyone else on the network.
+
+**A service that calls a node needs the tag.** Its deploy script gives it, as
+those of the router and of the settle drain do. Without it each of its calls to a
+node fails by timeout.
+
+**No traffic goes to a revision without the tag.** The routers have it since
+2026-12-24. This prints the tags of a revision:
+
+```bash
+gcloud run revisions describe REVISION --region=REGION --project=quill-cloud-proxy --format='value(metadata.annotations."run.googleapis.com/network-interfaces")'
+```
+
+Where an older one has to serve again, open the port first.
+
+**Opening it, at once:**
+
+```bash
+gcloud compute firewall-rules update tr-fastpath-door-closed --project=quill-cloud-proxy --disabled
+```
+
+**Any run of the workflow "Terraform static infrastructure" on main closes it
+again.** A merge starts one if it touches a path in the `push` list of
+`.github/workflows/infra-apply.yml`, which is more than `infra/`, and so does a
+person who starts it by hand. So wait for one that is on its way, open the port
+after it, and have nobody merge or start another until a change has set
+`fastpath_door_closed` to false in `infra/fastpath_door_firewall.tf`, and
+`test_the_port_is_closed_to_everyone_else` with it. That change's own apply
+leaves the port open.
+
+**To see that it works**, this asks a node from two jobs on the network, one with
+the tag and one without. Each first waits until it reaches the node's edge port,
+which no rule here is about, so that a job whose network is not up yet does not
+look like a closed port:
+
+```bash
+NODE="$(gcloud compute instances describe tr-fastpath-21 --project=quill-cloud-proxy --zone=us-central1-a --format='value(networkInterfaces[0].networkIP)')"
+IMAGE="$(gcloud run services describe trusted-router --region=us-central1 --project=quill-cloud-proxy --format='value(spec.template.spec.containers[0].image)')"
+PROBE='import time, urllib.error, urllib.request
+def ask(url, tries):
+    for _ in range(tries):
+        try:
+            return urllib.request.urlopen(url, timeout=5).status
+        except urllib.error.HTTPError as error:
+            return error.code
+        except OSError as error:
+            why = error
+            time.sleep(1)
+    return why
+print("edge", ask("http://NODE:8081/internal/gateway/edge/health", 30), "- internal port", ask("http://NODE:8080/owner/ping", 1))'
+JOB="tr-fastpath-port-probe-$(date -u +%H%M%S)"
+for TAG in --network-tags=tr-fastpath-client --clear-network-tags; do
+  gcloud run jobs deploy "$JOB" --project=quill-cloud-proxy --region=us-central1 --image="$IMAGE" \
+    --network=default --subnet=default --vpc-egress=private-ranges-only "$TAG" --tasks=1 --max-retries=0 --task-timeout=5m \
+    --command=/app/.venv/bin/python --args="^@^-c@${PROBE//NODE/$NODE}" --execute-now --wait --quiet
+done
+gcloud logging read "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\" AND textPayload:\"internal port\"" --project=quill-cloud-proxy --freshness=1h --format='value(timestamp,textPayload)'
+gcloud run jobs delete "$JOB" --project=quill-cloud-proxy --region=us-central1 --quiet
+```
+
+It prints two lines, the newest first. Read the logs again if one is missing.
+The run with the tag, the older line, says `edge 200 - internal port 204`, and
+the one without it `edge 200` and a time-out. An `edge` that is not 200 says
+nothing of the port.
+
 ## Turning the record comparer on
 
 The record comparer (`docs/design/fast-admission-terminals.md` section 8, step
@@ -1889,18 +2675,20 @@ settles has it on. In order:
 4. **Gate: every revision that serves has it on.** Each line ends `['true']`:
 
    ```bash
+   (set -o pipefail
    for at in trusted-router/us-central1 trusted-router/us-east4 trusted-router/europe-west4 \
      trusted-router/southamerica-east1 trusted-router-settle-drain/us-central1; do
      rev=$(gcloud run services describe "${at%/*}" --region="${at#*/}" --project=quill-cloud-proxy \
-       --format=json | python3 scripts/deploy/resolve_active_revision.py) || continue
-     echo "$at $rev $(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
-       --format=json | python3 -c 'import json,sys; print([v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"] if v["name"]=="TR_FASTPATH_FULL_RECORD"])')"
-   done
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
+     said=$(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; print([v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"] if v["name"]=="TR_FASTPATH_FULL_RECORD"])') || exit 1
+     echo "$at $rev $said"
+   done) || exit 1
    ```
 
-   The regions are `TR_CONTROL_PLANE_REGIONS` in `scripts/deploy/_lib.sh`. One
-   that is refused has traffic on two revisions, and is read again once its
-   rollout ends. This reads where requests go. The settle drain works without
+   The regions are `TR_CONTROL_PLANE_REGIONS` in `scripts/deploy/_lib.sh`. The
+   loop stops at one that is refused, which has traffic on two revisions, and is
+   run again once its rollout ends. This reads where requests go. The settle drain works without
    any, so also check that the revisions before have drained away, its own above
    all: one that still runs can settle what it had claimed with a short record.
 5. **Gate: no short record of Python's.** In the comparer's lines
@@ -2132,7 +2920,7 @@ to 4 are read from that.
      AND textPayload:"metric=settle_held_back"
      AND timestamp>="2026-12-21T00:10:00Z" AND timestamp<="2026-12-21T12:00:00Z"' \
      --project=quill-cloud-proxy --limit=200000 --format='value(textPayload)' > held.txt \
-     && test "$(wc -l < held.txt)" -lt 200000 \
+     && lines=$(wc -l < held.txt) && test "$lines" -lt 200000 \
      && python3 scripts/fastpath/close_off.py held-back --from 2026-12-21T00:10:00Z \
      --to 2026-12-21T12:00:00Z --short 0 held.txt
    ```
@@ -2178,19 +2966,24 @@ with S the start and E the end:
 
    ```bash
    E=2026-12-21T12:00:00Z
-   curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+   token=$(gcloud auth print-access-token) \
+     && now=$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))') \
+     && curl -fsS -G -H "Authorization: Bearer $token" \
      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
      --data-urlencode 'filter=resource.type = "pubsub_subscription" AND metric.type = "pubsub.googleapis.com/subscription/oldest_unacked_message_age" AND resource.labels.project_id = "quill-cloud-proxy" AND resource.labels.subscription_id = "auditor"' \
      --data-urlencode "interval.startTime=$E" \
-     --data-urlencode "interval.endTime=$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
-     > age.json
-   python3 scripts/fastpath/close_off.py age --end "$E" age.json
+     --data-urlencode "interval.endTime=$now" \
+     > age.json \
+     && python3 scripts/fastpath/close_off.py age --end "$E" age.json
    ```
 
    It exits 0 and prints T (`at`) and the sample: the first after E that is
    less than the time since E, to the fraction of a second. It fails while
    there is none, and refuses an answer that is not whole or is of another
-   project or subscription. No `gap` page is
+   project or subscription. This is us-central1's settle log, the only one that
+   nodes write today. Each region with nodes has its own: another's is read in
+   the same way, with `auditor-REGION` in the query and `--region REGION`, and
+   each has to pass. No `gap` page is
    open, and none of `a record the auditor
    cannot read`, `a record the auditor cannot apply` and `a record of a lease
    the store does not have`: a day or a size with one waits until that lease is
@@ -2203,8 +2996,8 @@ with S the start and E the end:
    gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
      --project=quill-cloud-proxy --priority=low --timeout=30s --format=json \
      --sql="WITH live AS (SELECT workspace_id, lease_id FROM tr_lease@{FORCE_INDEX=tr_lease_by_state} WHERE state IN ('open', 'draining')), won AS (SELECT p.workspace_id, p.lease_id, JSON_VALUE(w, '$.a') AS authorization_id FROM live l JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id CROSS JOIN UNNEST(JSON_QUERY_ARRAY(SAFE_CONVERT_BYTES_TO_STRING(p.pack), '$.winners')) AS w), drained AS (SELECT DISTINCT d.workspace_id, d.lease_id, d.authorization_id FROM live l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id WHERE d.commit_ts < TIMESTAMP '2026-12-21T12:00:00Z') SELECT 'undecided' AS what, d.workspace_id, d.lease_id, d.authorization_id, CAST(NULL AS INT64) AS commit_version FROM drained d LEFT JOIN@{JOIN_METHOD=HASH_JOIN} won w ON w.workspace_id = d.workspace_id AND w.lease_id = d.lease_id AND w.authorization_id = d.authorization_id WHERE w.authorization_id IS NULL UNION ALL SELECT 'waiting' AS what, workspace_id, lease_id, CAST(NULL AS STRING) AS authorization_id, commit_version FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} WHERE work_done_at IS NULL" \
-     > closeoff-1.json
-   python3 scripts/fastpath/close_off.py waiting closeoff-1.json closeoff-1.json
+     > closeoff-1.json \
+     && python3 scripts/fastpath/close_off.py waiting closeoff-1.json closeoff-1.json
    ```
 
    It seeks the leases that are open or draining by `tr_lease_by_state`, each
@@ -2242,7 +3035,7 @@ with S the start and E the end:
      AND timestamp>="2026-12-20T12:00:00Z"' \
      --project=quill-cloud-proxy --limit=5000 \
      --format='value(timestamp,jsonPayload.MESSAGE)' > windows.txt \
-     && test "$(wc -l < windows.txt)" -lt 5000 \
+     && lines=$(wc -l < windows.txt) && test "$lines" -lt 5000 \
      && python3 scripts/fastpath/close_off.py windows --from 2026-12-20T12:00:00Z \
      --through 2026-12-21T12:31:00Z --day-end 2026-12-21T12:00:00Z windows.txt
    ```
@@ -2337,8 +3130,11 @@ is not a day that counts:
 
 ### Stopping, and going back
 
-To stop, set the list to `""` and the percent to `"0"` in
-`scripts/deploy/fastpath_lists.sh` and deploy every region. New requests are
+To stop, set `TR_FASTPATH_SETTLE_MARK_WORKSPACES` and
+`TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES` to `""`, and
+`TR_FASTPATH_SETTLE_MARK_PERCENT` and `TR_FASTPATH_HEARTBEAT_MARK_PERCENT` to
+`"0"`, in `scripts/deploy/fastpath_lists.sh` and deploy every region: a router
+does not start with a heartbeat's mark where settles have none. New requests are
 Python's again two minutes after the last of them. Nothing else moves: what is
 marked stays marked, and its auditor writes it. This is enough for a fault in the
 new path, and it is all that is done in a hurry.
@@ -2388,8 +3184,16 @@ and in this order:
      --sql="SELECT COUNT(*) AS waiting FROM tr_settle_followup@{FORCE_INDEX=tr_settle_followup_by_due} WHERE due_shard BETWEEN 0 AND 15 AND due_at IS NOT NULL"
    ```
 
-5. Set `TR_FASTPATH_MARKED_SETTLES` to false in `scripts/deploy/rollout.sh`, and
-   in the two tests that hold it there
+5. A router does not start with `TR_FASTPATH_EDGE_SETTLES`,
+   `TR_FASTPATH_MARKED_HEARTBEATS` or `TR_FASTPATH_EDGE_HEARTBEATS` on and
+   `TR_FASTPATH_MARKED_SETTLES` off, so each of the three goes off first, by the
+   way back of its own section. Nor does it start with `TR_FASTPATH_EDGE_SETTLES`
+   off and `TR_FASTPATH_EDGE_SETTLE_PERCENT` other than `0`, or a workspace in
+   `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`: step 11 is stopped before that ("To stop"
+   in "Answering settles"), as step 14 is before the third goes off
+   (`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT`, `TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES`;
+   "To stop" in "Answering heartbeats"). Then set `TR_FASTPATH_MARKED_SETTLES` to false
+   in `scripts/deploy/rollout.sh`, and in the two tests that hold it there
    (`test_the_deployed_marks_are_ones_the_settings_start_with` in
    `tests/test_fastpath_lists.py` and
    `test_the_worker_has_all_three_on_as_the_routers_have_them_for_a_mark` in
@@ -2435,8 +3239,10 @@ and in this order:
 
    ```bash
    DEPLOYED=2026-12-21T12:00:00Z
-   read -r START END < <(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))')
-   curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+   times=$(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))') \
+     && read -r START END <<< "$times" \
+     && token=$(gcloud auth print-access-token) \
+     && curl -fsS -G -H "Authorization: Bearer $token" \
      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
      --data-urlencode 'filter=metric.type="run.googleapis.com/container/instance_count" AND resource.labels.service_name=one_of("trusted-router","trusted-router-settle-drain")' \
      --data-urlencode "interval.startTime=$START" \
@@ -2447,7 +3253,8 @@ and in this order:
      --data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
-     | python3 scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" --end "$END"
+     > instances.json \
+     && python3 scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" --end "$END" < instances.json
    ```
 
    with the time that the last deploy ended in place of the one here. The two
@@ -2545,6 +3352,199 @@ marked row is left, open or settled: an older one writes a row without its mark,
 also that of a hold which ended at nothing long ago and whose settle comes now, and
 then nobody reads it. The last is deleted some 30 days after it ended. The lists and the
 setting are the way back; the code goes forward.
+
+## Answering settles
+
+Step 11 of `docs/design/fast-admission-terminals.md` (sections 5.1 and 8): for
+the workspaces that the edge policy names, the edge answers a marked `async-v1`
+settle once the lease's owner has given it the win, and Python never sees it.
+Whose settles those are is `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
+`TR_FASTPATH_EDGE_SETTLE_PERCENT`, in `scripts/deploy/rollout.sh` beside
+`TR_FASTPATH_EDGE_SETTLES`.
+
+A settle that the edge asks about and gets no win for (`asked.<reason>`) goes
+on to Python, which answers it, as it does every settle that the edge passes.
+One settle in a hundred of those that the edge would answer is Python's at every
+size, and is compared as in step 10; so is every settle of a workspace that the
+edge does not answer yet.
+
+**Before the first size**, all of these hold:
+
+1. The corpus, the calendar and the faults have passed on the releases that run
+   (section 8.1 of the design), and each shape signature that production
+   counted, in the seven days before or in thirty once that many exist, has its
+   case. A signature or a heartbeat verdict that has none blocks the size until
+   it has one.
+2. Step 8's last size, every workspace, is closed off, and its day has counted
+   ("Marking settles").
+3. The three conditions at the end of "Raising the settle route weight", step 5
+   ("Go on to step 11 ..."), of a window of step 10, or a counted day, that began
+   after 1 had passed and after 2's size had begun, on the releases that still
+   run. One that counted while a tenth was marked, or on an earlier release, is
+   not the one. A shape first seen since it began, which 1 then asks a case for,
+   does not begin it again if the case passes on those releases with no change of
+   their code; nor does a release that changes nothing on the path compared, or a
+   node replaced (section 8.1 of the design). The route is still at weight `100`.
+4. No router is read-only: such a router publishes a policy that names nobody,
+   and the edge would answer in turns with whichever policy came last.
+
+   ```bash
+   (set -o pipefail
+   for region in us-central1 us-east4 europe-west4 southamerica-east1; do
+     rev=$(gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy \
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
+     said=$(gcloud run revisions describe "$rev" --region="$region" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; env=json.load(sys.stdin)["spec"]["containers"][0]["env"]; print([[v.get("value", v.get("valueFrom")) for v in env if v["name"].upper() == n] for n in ("TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES", "TR_FASTPATH_EDGE_SETTLE_PERCENT")])') || exit 1
+     echo "$region $rev $said"
+   done) || exit 1
+   ```
+
+   It exits 0, and each of the four regions prints `[[], ['true'], [], []]`.
+   After a size's deploy, the last is the size's percent, as `['10']`, and the
+   others are as they were. A setting that is read from a secret shows the
+   secret's name, and one that is there twice, in capitals or not, shows both:
+   either is to be taken out first.
+
+**Then the sizes**: a tenth (`10`), and then all (`100`), with a half (`50`)
+between them when the tenth has too few ("A tenth with too few", below), each by
+a change of `TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`, and
+of the test that holds it (`tests/test_fastpath_lists.py`), and its deploy to every
+region. No size is one workspace by name, since this file and that one are
+public. Each has a window of its own, four hours or more of the standing
+comparison (section 8.1 of the design), and no size begins before the window of the
+one before it is closed off.
+
+**A size starts at S.** Every node has logged `fastpath edge policy: poll
+status=200 outcome=installed` with an `issued_at` later than the end of the last
+region's deploy: S is the first tenth minute (the start of one of the comparer's
+windows) two minutes or more after the last of those lines, and is written down
+before anything is read. A deploy that failed or was made again has another S,
+after it. One that ended on the way, or left a region held, leaves routers with
+two percents, and a node goes by whichever policy came last. Each settle still
+gets the one win that its lease has, from the edge or from Python, but no size
+has begun, and every region is brought to one percent before one does ("A deploy
+that ended on the way", below). E is a tenth minute four hours or more after
+S, and is written down before anything is read for it. A window whose numbers in
+2 below are too low gets a later E, and everything is read again for that one.
+
+**A tenth with too few.** It is a tenth of the workspaces, of which a dozen or so
+run on leases, so it can be one of them, and a thousand would take days. A tenth
+that has had a day or more is then read with `--size --tenth` in 2 below. That asks
+for a hundred that the edge answered and for none of the hundredth, and for all else
+as of any size. The next size is a half, and not all, and is read without `--tenth`.
+
+**While a size runs**, look at it each hour, and stop (below) at once when any of
+these is so:
+
+- a `fastpath.settle_differs` line, which pages (`fastpath-alerts.md`). It
+  blocks the next size, and the size's window begins again, with a new S, once
+  its cause is mended on every node and router;
+- a page of a policy whose name begins `TR Fast path`, or of `TR Gateway:
+  settle unavailable surge`, `TR Gateway: billing path 5xx` or `TR Gateway:
+  settle 503 not marked retryable`;
+- a page that section 4.6 of the design names, or `settle_quarantined`;
+- a node that is not `HEALTHY` in `tr-fastpath-edge-backend` when nobody is
+  replacing it.
+
+**A size is closed off** a quarter of an hour or more after E:
+
+1. Take `settles.log`, `passes.log`, `nodes.txt` and `served.txt` by the reads of
+   "Raising the settle route weight", step 5, with this window's times, and hold
+   each to its limit as there.
+
+2. Read them as a size:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of settle --size \
+     --start 2026-12-26T14:00:00Z --end 2026-12-26T18:00:00Z \
+     --served served.txt --passes passes.log --apart apart.txt settles.log
+   ```
+
+   with S and E in place of the times. It exits 0 only if every settle that
+   arrived has its end and every node reported, as in step 10; none differs,
+   failed (but for `failed.no_snapshot` just after the end of its node's snapshot,
+   as in step 10) or hit `passed.no_rules`; the edge
+   answered a thousand or more (`served`); and ten or more of the hundredth were
+   compared (`held_back_compared`). `passed.no_rules` is a settle that came while
+   the node had no policy, or one with no rules for settles, and Python answered
+   it. A router's process that could not read its ticket key as it started
+   publishes such a policy for as long as it lives: a deploy of every region ends
+   it, and the window begins again with a new S. A process whose totals stop
+   without `last=1` is explained as in step 10. One whose passes and totals do not
+   go on together fails the window, whatever is known of how it ended.
+3. In what it printed, the `asked.<reason>` ends together are no more than one
+   in a hundred of `answered`. More is no wrong answer, since Python gave each
+   of those its own, but the edge is not doing what the step is for: find out
+   why before the next size.
+4. The window's records are closed off as step 8's are, by all four numbered
+   steps of "Closing off a day, or a size", with this S and E and, in the third,
+   `--size-end` with E in place of `--day-end`. That holds what the edge's settles booked to what they were charged,
+   and to section 4.6's bound: 99 of a hundred records written in 30 seconds.
+5. `tr_lease_quarantine` is read whole again, as 3 above had it read before the
+   first size, and has no entry but those whose cause is mended and written
+   down.
+
+**A deploy that ended on the way** can leave a region's traffic on two
+revisions, or the tag `staged-drain` on the one that it was leaving. The next
+deploy, whatever it sets, refuses to start while a region that is not held has
+either of these: two revisions with traffic, or the tag on one that has none. If
+the edge has to answer none, the settle route goes to weight `0`
+first, which needs no deploy ("The way back" of "Raising the settle route
+weight"). Then, with the deploy lock still held by the run that ended:
+
+1. See that the run is over and that nothing it started still goes on
+   ("Recovery" of `docs/design/two-cloud-rollouts.md`).
+2. In each region read the traffic and the tag:
+
+   ```bash
+   gcloud run services describe trusted-router --region=REGION --project=quill-cloud-proxy --format='yaml(status.traffic)'
+   ```
+
+   Where two revisions have traffic, all of it goes back to the one that served
+   before. That is the second of the two that the ended run's last line of the form
+   `[staged-traffic REGION] shifting traffic: N% NEW / M% OLD` names. At the first
+   two stages nothing else tells, since the tag comes with the last. The two have to
+   be those that have the traffic now, and the tag, where it is, has to be on the
+   second: if either is not so, find out why before anything is moved. A held region
+   is not the run's, and stays as it is.
+
+   ```bash
+   gcloud run services update-traffic trusted-router --region=REGION --project=quill-cloud-proxy --to-revisions=REVISION=100
+   ```
+
+3. Where the tag is, and only once the traffic is whole, it is taken off by the
+   rule of `docs/incidents/2026-10-22-retired-billing-revision.md`, "Verification
+   and recovery": at once if the revision with the tag has all the traffic, and
+   if the new one has it, after fifteen healthy minutes more.
+
+   ```bash
+   gcloud run services update-traffic trusted-router --region=REGION --project=quill-cloud-proxy --remove-tags=staged-drain
+   ```
+
+4. Recover the lock, as the same "Recovery" says.
+5. A held region was not moved, and no deploy moves it. Lift the hold once what it
+   was for is over ("Holding regional traffic during an incident" of
+   `docs/runbook.md`), and deploy again, this size or the stop.
+
+**To stop**, set `TR_FASTPATH_EDGE_SETTLE_PERCENT` to `0`, in
+`scripts/deploy/rollout.sh` and where `tests/test_fastpath_lists.py` has the size,
+both in one change, since CI refuses the one without the other, and deploy every
+region, until the look at the routers above prints `[[], ['true'], [], ['0']]`
+of each: a list of workspaces, the third, would go on being answered. A deploy
+whose billing gate rolls it back, since the edge itself answers with a 5xx, is no
+stop: then the route goes to weight `0` first ("The way back" of "Raising the
+settle route weight", step 1). A stop is
+never the size before: the workspaces of that one would still be answered by
+the edge. Python answers every settle that arrives once every node has installed a
+policy from after the last region's deploy, as for S, or, for a node that does
+not say so, two minutes after that deploy, when the policy that it holds has
+expired. Nothing else moves: what the edge answered is won in the lease, its
+auditor writes it, and a retry of it gets the same win from Python. That is all
+that is done in a hurry. The route goes back to weight `0` only for a fault
+that passing a settle on would have too, and a node goes back to an older
+release only after this stop, by "The way back" of "Raising the settle route
+weight" and, while `TR_FASTPATH_EDGE_HEARTBEATS` is on, step 5 of "Raising the
+heartbeat route weight", which have what must hold before it.
 
 ## Turning the fleet audit on
 
@@ -3210,10 +4210,10 @@ the row refused by one of those rules.
    started within the day is counted from nothing, also one that has its last line
    alone. `scripts/fastpath/comparison_day.py --of heartbeat` reads a day so. That
    day is no gate. Step 12's
-   asks, beside it, that every heartbeat that arrived in its day has its end, and
+   asks, beside it, that every heartbeat that arrived in its window has its end, and
    none ended `failed`; that at least a thousand were compared; and that each stream
    with one that ended `no_verdict`, `decided`, `other_sequence` or `not_asked`
-   ended in its lease's books in time. That gate and what a day needs to count
+   ended in its lease's books in time. That gate and what its window needs to count
    are in `docs/design/fast-admission-terminals.md`, section 8 (step 12) and 8.1,
    and nothing here replaces them.
 
@@ -3254,7 +4254,10 @@ its settles marked; any non-zero percent requires
    (`tr-fastpath-loadgen`), which has no `fastpath` systemd unit and installs
    only `loadgen`, `fastpathwatch`, and `load-mix.json` (`infra/fastpath.tf`),
    verify `/opt/fastpath/release` against the pinned commit and check all three
-   installed artifacts against the release's verified `SHA256SUMS`:
+   installed artifacts against the release's verified `SHA256SUMS`. It is off
+   between runs: while it is, it runs no generator and there is nothing to
+   verify, and it is checked when it is next started, before a run
+   (`fastpath-p1.md`, "Before a run"):
 
    ```bash
    (
@@ -3284,9 +4287,9 @@ its settles marked; any non-zero percent requires
    `TR_FASTPATH_SETTLE_FOLLOWUPS=true`, and `TR_FASTPATH_EDGE_SETTLES=true` are
    on in every region. Step 8's settle marks already cover any workspace to be
    second-marked (or are at 100 percent before any non-zero heartbeat mark
-   percent). Step 11 (Go answering settles across one workspace, a tenth, and
-   all, with `TR_FASTPATH_EDGE_SETTLE_PERCENT=100` and its two qualifying days
-   closed off) is live and complete before the first second mark (design
+   percent). Step 11 (Go answering settles, up to all of them, with
+   `TR_FASTPATH_EDGE_SETTLE_PERCENT=100` and each of its sizes closed
+   off) is live and complete before the first second mark (design
    section 8). The control-plane alert `heartbeat_divergence` in
    `infra/fastpath_control_plane_alerts.tf` is applied so both
    `fastpath.heartbeat_divergence` and `fastpath.heartbeat_rules_differ` page
@@ -3307,32 +4310,39 @@ its settles marked; any non-zero percent requires
    going back", step 5):
 
    ```bash
+   (set -o pipefail
    for at in trusted-router/us-central1 trusted-router/us-east4 trusted-router/europe-west4 \
      trusted-router/southamerica-east1; do
      rev=$(gcloud run services describe "${at%/*}" --region="${at#*/}" --project=quill-cloud-proxy \
-       --format=json | python3 scripts/deploy/resolve_active_revision.py) || continue
-     echo "$at $rev $(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
-       --format=json | python3 -c 'import json,sys; print([v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"] if v["name"]=="TR_FASTPATH_MARKED_HEARTBEATS"])')"
-   done
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
+     said=$(gcloud run revisions describe "$rev" --region="${at#*/}" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; print([v.get("value") for v in json.load(sys.stdin)["spec"]["containers"][0]["env"] if v["name"]=="TR_FASTPATH_MARKED_HEARTBEATS"])') || exit 1
+     echo "$at $rev $said"
+   done) || exit 1
    ```
 
-4. **Step 12's gate has passed on the releases that run, during step 11.**
+4. **Step 12's gate has passed on the releases that run, once step 11 answers
+   all.**
    Before the first second mark:
    - the synthetic match has passed on the releases being gated (the corpus,
      the calendar including a stream at the reservation's longest life, and the
      faults; design section 8.1);
-   - step 11 is live and its qualifying day is closed off;
-   - a counted 24-hour gate day of `heartbeat_rules`, taken as one of step 11's
-     qualifying days (never while step 11 is still off), has passed under
+   - step 11 is live and its size of all is closed off;
+   - a gate of `heartbeat_rules`, a window of four hours or more or a whole day,
+     begun at the S of step 11's size of all or later (never while step 11 is
+     still off), has passed under
      "Closing off a heartbeat gate day, or a size" below; and
-   - section 4.6's latency checks hold for that day (no section 4.6 page fired,
+   - section 4.6's latency checks hold for that time (no section 4.6 page fired,
      99 percent of timed full records ready and written under 30 seconds, and
      zero `over_2m` and zero `untimed` in `close_off.py windows`).
 
-**Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
-its deploy to every `trusted-router` region: one workspace by name and then a
-tenth (`10`, with the name kept, requiring `TR_FASTPATH_SETTLE_MARK_PERCENT=100`)
-in the first day, and all (`100`) in the second day. At every size, a hundredth
+**Then mark**, each size by a change of `TR_FASTPATH_HEARTBEAT_MARK_PERCENT` in
+`scripts/deploy/fastpath_lists.sh` and its deploy to every `trusted-router`
+region: a tenth (`10`), and then all (`100`), with a half (`50`) between them when
+the tenth has too few, and with `TR_FASTPATH_SETTLE_MARK_PERCENT=100` at each. No size is one workspace by name,
+since that file and this one are public. Each has a window of its own, four
+hours or more of the standing comparison (section 8.1 of the design), and no size
+begins before the window of the one before it is closed off. At each size, a hundredth
 of the marked stream authorizations that step 12 would give the second mark is
 left with `lease_mark = 'settle'` on Python's row path as the reference
 (`fastpath_shares.held_back(authorization_id, 12)`), and its compared heartbeat
@@ -3345,60 +4355,51 @@ credited admission hour is 12:00), excluding streams admitted before the size
 began and failing closed if `created_at` cannot be read. Every node
 takes the new signed edge policy within two minutes of the last region's deploy
 (the policy's 60 s lifetime plus refresh margin): a size begins then, and S is
-written down. Choose the first size's workspace busy enough to serve at least
-1,000 second-marked owner verdicts (`heartbeat_marked`) and compare at least 10
-of its post-S hundredth on its own.
+written down. E is four hours or more after S and a day at most, and is written
+down before anything is read for it. A size needs at least 1,000 second-marked
+owner verdicts (`heartbeat_marked`) and at least 10 compared of its post-S
+hundredth. A window with fewer gets a later E, and everything is read again for
+that one. One that has too few after a day gets a later S: a process says its
+hundredth for the last 28 hours of admission alone, and `comparison_day.py`
+refuses a longer size. But a tenth with a hundred verdicts or more in its day is
+read with `--size --tenth`, which asks for no more than those and for none of its
+hundredth. The next size is then a half, and not all, and is read without `--tenth`.
 
-**The first two sizes share a day only if the tenth begins in the day's first
-twelve hours, and every size transition keeps continuous 24-hour coverage.**
-The tenth begins two minutes after the last region's deploy of its list has
-ended, and that time is what the twelfth hour is held to. Close off the one
-workspace's size `[S1, E1)` early enough for the tenth's deploy, verifying its
-`--size` counts, `heartbeat-apart`, zero alerts, and section 4.6 latency checks
-(step 4 below: closing off delayed work past `E1` to find `R`, covering windows
-from `floor_10m(S1)` through `window_of(R)`, and verifying 99 percent of timed
-full records under 30 seconds, zero `over_2m`, and zero `untimed` via
-`close_off.py windows --size-end`) before advancing to the tenth. Once the
-tenth starts at S2 (within the first twelve hours of Day 1 `[D0, D0 + 24h)`),
-close off the tenth over `[S2, D0 + 24h)` with `--size` and `heartbeat-apart`,
-and also run `comparison_day.py --of heartbeat --size` (with `heartbeat-apart`)
-over the full unbroken 24 hours `[D0, D0 + 24h)` so the transition interval
-`[E1, S2)` between the first size's close-off and the tenth's start is checked
-with no gap. Check section 4.6 latency bounds over Day 1 (step 4 below) before
-advancing to all (`100`). Similarly, across any transition between the end of
-Day 1 (`D1`) and the start of Day 2 at `100` (`S3 > D1`), close off Day 2 over
-`[S3, S3 + 24h)` for its own size counts and also verify the continuous span
-`[D1, S3 + 24h)` (zero errors, zero `differs`, continuous ten-minute
-reporting, and `heartbeat-apart`) so no failure during `[D1, S3)` can escape.
-If the tenth cannot begin by the twelfth hour, the first day is the workspace's
-alone, the tenth takes the next day, and all takes the day after that, keeping
-continuous coverage across each transition the same way.
+A size is closed off, each before the next one begins and that of all before
+step 14, once its `[S, E)` has passed every step of "Closing off a heartbeat gate
+day, or a size" below, the list at its end included. What comes between one
+window's end and the next one's start is in neither. That list holds then too, for
+as long as a stream is second-marked, and an alert of it that fires then stops the
+step as one within a window does.
 
 ### Closing off a heartbeat gate day, or a size
 
 Step 12's gate (`docs/design/fast-admission-terminals.md` section 8, step 12,
-and section 8.1) closes off either a 24-hour gate day `[S, E)` or a size window
+and section 8.1) closes off either a gate `[S, E)`, which is a window of four
+hours or more or, as in the examples here, a whole day, or a size window
 `[S, E)` (where E is chosen and written down before reading, with the mark list
 unchanged until close-off finishes).
 
 1. **Read `heartbeat_rules` logs and the platform's served timestamps whole.**
-   Take the logs from ten minutes before S to ten minutes after E, and run the
-   reader only if each read exited 0 and returned fewer lines than its limit
+   Take the logs from twenty minutes before S, so that the totals of before the
+   last ten are there, to twelve minutes after E, since a difference within ten
+   minutes of it is of the window and a process writes its totals once a minute.
+   Run the reader only if each read exited 0 and returned fewer lines than its limit
    (if a read hits its limit, raise `--limit` and the number in `test` and read
-   again). Always read logs up to `E + 10m` for the specific window being closed
+   again). Always read logs up to `E + 12m` for the specific window being closed
    off rather than reusing a longer full-day export, because
    `comparison_day.py` takes each process's first complete post-end line and a
    process starting after `E` in a longer export can fail the earlier size.
 
    For the 24-hour gate day example (`2026-12-28T10:30:00Z` to
-   `2026-12-29T10:30:00Z`), read logs through `2026-12-29T10:40:00Z` and served
+   `2026-12-29T10:30:00Z`), read logs through `2026-12-29T10:42:00Z` and served
    timestamps over `[S, E)`:
 
    ```bash
    gcloud logging read 'resource.type="cloud_run_revision"
      AND resource.labels.service_name="trusted-router"
      AND (textPayload:"metric=heartbeat_rules" OR textPayload:"fastpath.heartbeat_rules_apart" OR textPayload:"fastpath.heartbeat_rules_differ")
-     AND timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-29T10:40:00Z"' \
+     AND timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-29T10:42:00Z"' \
      --project=quill-cloud-proxy --limit=200000 \
      --format='value(labels.instanceId,timestamp,textPayload)' > hb_rules.txt \
      && test "$(wc -l < hb_rules.txt)" -lt 200000
@@ -3420,14 +4421,14 @@ unchanged until close-off finishes).
    ```
 
    For the six-hour size example ending at `2026-12-28T16:30:00Z`, cut off the
-   logs at `2026-12-28T16:40:00Z` and the served timestamps at
+   logs at `2026-12-28T16:42:00Z` and the served timestamps at
    `2026-12-28T16:30:00Z` into their own size files:
 
    ```bash
    gcloud logging read 'resource.type="cloud_run_revision"
      AND resource.labels.service_name="trusted-router"
      AND (textPayload:"metric=heartbeat_rules" OR textPayload:"fastpath.heartbeat_rules_apart" OR textPayload:"fastpath.heartbeat_rules_differ")
-     AND timestamp>="2026-12-28T10:20:00Z" AND timestamp<="2026-12-28T16:40:00Z"' \
+     AND timestamp>="2026-12-28T10:10:00Z" AND timestamp<="2026-12-28T16:42:00Z"' \
      --project=quill-cloud-proxy --limit=200000 \
      --format='value(labels.instanceId,timestamp,textPayload)' > hb_rules_size.txt \
      && test "$(wc -l < hb_rules_size.txt)" -lt 200000
@@ -3445,7 +4446,8 @@ unchanged until close-off finishes).
    ```
 
 2. **Check completeness, zero errors, and traffic counts.**
-   For a gate day (24 hours from `--start`), pass repeatable `--earlier N` (up
+   For a gate's window, pass its end as `--end` and no `--earlier`. For a gate
+   day (24 hours from `--start`), pass repeatable `--earlier N` (up
    to seven prior gate days once the comparison has run a day) and
    `--explained PROCESS` for any process or instance ended by force (at most
    five, each verified in Cloud Run's instance log as nothing a compared
@@ -3462,14 +4464,15 @@ unchanged until close-off finishes).
    It exits 0 only when every heartbeat that arrived in its day has its end in
    the closed heartbeat vocabulary and none ended `failed` or `differs`
    (including boundary differences reflected across `[S, E)`'s closing lines,
-   or `answered` or `asked`), `hb_served.txt` has at least one in-window
+   or `answered` or `asked`, or `heartbeat_marked`, since no stream has the
+   second mark yet), `hb_served.txt` has at least one in-window
    request and every serving instance reported every ten minutes, at most five
    processes were ended by force and each is explained, every `apart` line is
    numbered without gaps, and at least 1,000 heartbeats (and half the mean of
    up to seven earlier days) were compared.
 
    For a size from S to E, run the same reader with `--size --end` on the
-   size-specific log (`16:40` cutoff) and served (`16:30` cutoff) exports:
+   size-specific log (`16:42` cutoff) and served (`16:30` cutoff) exports:
 
    ```bash
    python3 scripts/fastpath/comparison_day.py --of heartbeat --size \
@@ -3486,7 +4489,8 @@ unchanged until close-off finishes).
    held-back heartbeats from streams admitted in UTC hours starting at least 60
    seconds after S and before E (`[S + 60s, E)`, the clock-skew guard, so with
    S at 11:00 UTC the first credited hour is 12:00) were compared strictly
-   within `[S, E)` (`held_back_compared >= 10`).
+   within `[S, E)` (`held_back_compared >= 10`). With `--tenth`, which is for a
+   tenth with too few alone, it asks for 100 and for none of the hundredth.
 
 3. **Check every stream counted apart ended in its lease's books in time.**
    `apart.txt` names each stream with a heartbeat that ended `no_verdict`,
@@ -3583,8 +4587,9 @@ unchanged until close-off finishes).
 4. **Check section 4.6 latency bounds and include delayed work.**
    For every gate day and every heartbeat size `[S, E)`:
    - **Include delayed work past `E`.** Run steps 1 and 2 of "Closing off a
-     day, or a size" with `E` as the end: `close_off.py age --end E age.json`
-     to find `T` after `E`, then the store close-off query (`closeoff-1.json`,
+     day, or a size" with `E` as the end: `close_off.py age --end E age.json`,
+     and again with `--region REGION` for every other region with nodes, to find
+     `T` after `E`, then the store close-off query (`closeoff-1.json`,
      `closeoff-2.json`, and so on) after `T` checked with `close_off.py
      waiting` until `undecided = 0` and `still_waiting = 0`. Let `R` be when
      that last store read returned, and wait about 20 minutes after `R` so the
@@ -3602,7 +4607,7 @@ unchanged until close-off finishes).
      heartbeat size: `--of` represents step 8's count of marked settles and
      enforces `compared >= N + 10`. For a 24-hour gate day aligned to a
      ten-minute boundary, run `close_off.py windows --from S --through R
-     --day-end E windows.txt`. For any arbitrary heartbeat size `[S, E)`
+     --day-end E windows.txt`. For any other gate or heartbeat size `[S, E)`
      (including a mid-minute start like `10:32:17Z` or a duration shorter than
      24 hours), run `close_off.py windows` with `--size-end`:
 
@@ -3623,8 +4628,8 @@ unchanged until close-off finishes).
      denominator while any late record in the covering windows counts against
      the size.
 
-**While any stream is second-marked**, all of these hold, and a day or size
-with one that does not is not a day that counts:
+**While any stream is second-marked**, all of these hold, and a size with one
+that does not does not count:
 
 - None of `heartbeat_divergence` (which pages on both
   `fastpath.heartbeat_divergence` and `fastpath.heartbeat_rules_differ`),
@@ -3633,8 +4638,9 @@ with one that does not is not a day that counts:
   `record_compare_late`, or the settle follow-ups' two alerts has fired
   (`fastpath-alerts.md`).
 - No `fastpath.heartbeat_rules_differ` line has appeared, and
-  `comparison_day.py --of heartbeat` reports zero `differs` and zero `failed`.
-- Section 4.6 latency checks hold over the day or size (step 4 above): delayed
+  `comparison_day.py --of heartbeat --size` (step 2 above) reports zero
+  `differs` and zero `failed`.
+- Section 4.6 latency checks hold over the size (step 4 above): delayed
   work is closed off through `R`, every covering window from `floor_10m(S)`
   through `window_of(R)` is whole with zero `over_2m` and zero `untimed`, and
   99 percent of timed full records (`timed - short_timed` over the complete
@@ -3692,8 +4698,15 @@ before `f2d71bb2e` refuses both the second-mark policy members and
    2 h 40 min, resolve it as `leased_reap_overdue` or `settle_quarantined`
    (`fastpath-alerts.md`), then re-run the census with T and confirm a fresh
    `open_second_marked` count of 0 before going on.
-4. Set `TR_FASTPATH_MARKED_HEARTBEATS=false` in `scripts/deploy/rollout.sh`
-   together with the tests that hold it
+4. Set `TR_FASTPATH_MARKED_HEARTBEATS=false` and, since a router does not
+   start with it on without the marks, `TR_FASTPATH_EDGE_HEARTBEATS=false`
+   (the heartbeat route at weight `0` first, by "Raising the heartbeat route
+   weight"; nor does it start with that off and
+   `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` other than `0`, or a workspace in
+   `TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES`, so step 14 is stopped before it, "To
+   stop" in "Answering heartbeats") in `scripts/deploy/rollout.sh`, together with
+   the tests that hold
+   them
    (`test_the_deployed_marks_are_ones_the_settings_start_with` in
    `tests/test_fastpath_lists.py` and
    `test_the_switch_is_a_literal_once_with_its_comment` in
@@ -3709,8 +4722,10 @@ before `f2d71bb2e` refuses both the second-mark policy members and
 
    ```bash
    DEPLOYED=2026-12-28T12:00:00Z
-   read -r START END < <(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))')
-   curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+   times=$(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))') \
+     && read -r START END <<< "$times" \
+     && token=$(gcloud auth print-access-token) \
+     && curl -fsS -G -H "Authorization: Bearer $token" \
      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
      --data-urlencode 'filter=metric.type="run.googleapis.com/container/instance_count" AND resource.labels.service_name="trusted-router"' \
      --data-urlencode "interval.startTime=$START" \
@@ -3721,7 +4736,8 @@ before `f2d71bb2e` refuses both the second-mark policy members and
      --data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
-     | python3 scripts/fastpath/instances_left.py --serving hb-serving.txt --expect 4 --after "$DEPLOYED" --start "$START" --end "$END"
+     > instances.json \
+     && python3 scripts/fastpath/instances_left.py --serving hb-serving.txt --expect 4 --after "$DEPLOYED" --start "$START" --end "$END" < instances.json
    ```
 
    Re-run the four-region loop into `hb-serving-after.txt` and verify
@@ -3730,6 +4746,128 @@ before `f2d71bb2e` refuses both the second-mark policy members and
    12, or a Go node pin below `f2d71bb2e` (following step 10's settle route and
    `TR_FASTPATH_EDGE_SETTLES` rollback order too, and never pinning any Go node
    below `6cca24c2e` once `lease_id` has been written).
+
+## Answering heartbeats
+
+Step 14 of `docs/design/fast-admission-terminals.md` (sections 5.2 and 8): for
+the workspaces that the edge policy names, the edge answers a second-marked
+heartbeat once it has checked and priced it and the lease's owner has given its
+verdict, and Python never sees it. Whose heartbeats those are is
+`TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES` and
+`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT`, in `scripts/deploy/rollout.sh` beside
+`TR_FASTPATH_EDGE_HEARTBEATS`.
+
+A heartbeat that the edge asks the owner about and gets nothing to answer with
+(`asked.<reason>`) goes on to Python, which asks the owner itself, as it does for
+every one that the edge passes: the owner takes the same heartbeat twice as once.
+One stream in a hundred of those whose heartbeats the edge would answer is
+Python's at every size, and is compared as in step 13; so is every second-marked
+stream of a workspace that the edge does not answer yet.
+
+**Before the first size**, all of these hold:
+
+1. The corpus, the calendar and the faults have passed on the releases that run
+   (section 8.1 of the design), and each heartbeat verdict that production
+   counted has its case, by the rule of "Answering settles" for a shape.
+2. Step 12's last size, every workspace, is closed off ("Marking heartbeats").
+3. What the last two paragraphs of "Raising the heartbeat route weight", step 5,
+   ask, of a window on the releases that still run. The route is still at weight
+   `100`.
+4. No router withholds the answers. A router that is read-only, or whose limit of
+   a request's body or of the time to read one is not the edge's own, publishes a
+   policy that names nobody (`edge_heartbeats` in
+   `src/trusted_router/services/edge_policy_publisher.py`), and the edge would
+   answer in turns with whichever policy came last.
+
+   ```bash
+   (set -o pipefail
+   for region in us-central1 us-east4 europe-west4 southamerica-east1; do
+     rev=$(gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy \
+       --format=json | python3 scripts/deploy/resolve_active_revision.py) || exit 1
+     said=$(gcloud run revisions describe "$rev" --region="$region" --project=quill-cloud-proxy \
+       --format=json | python3 -c 'import json,sys; env=json.load(sys.stdin)["spec"]["containers"][0]["env"]; print([[v.get("value", v.get("valueFrom")) for v in env if v["name"].upper() == n] for n in ("TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "TR_FASTPATH_EDGE_HEARTBEATS", "TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES", "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT")])') || exit 1
+     echo "$region $rev $said"
+   done) || exit 1
+   ```
+
+   It exits 0, and each of the four regions prints
+   `[[], [], [], ['true'], [], []]`. After a size's deploy, the last is the
+   size's percent, as `['10']`, and the others are as they were. A setting that is
+   read from a secret, or is there twice, is to be taken out first.
+
+**Then the sizes**: a tenth (`10`), and then all (`100`), with a half (`50`)
+between them when the tenth has too few, each by a change of
+`TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` in `scripts/deploy/rollout.sh`, where the
+first size adds it, and of the test that holds it (`tests/test_fastpath_lists.py`),
+and its deploy to every region. No size is one workspace by name, since this file
+and that one are public. Each has a window of its own, four hours or more of the
+standing comparison (section 8.1 of the design), and no size begins before the
+window of the one before it is closed off. When a size starts and may end, S and
+E, and what a tenth with too few is, are as "Answering settles" has them.
+
+**While a size runs**, look at it each hour, and stop (below) at once when any of
+these is so:
+
+- a `fastpath.heartbeat_differs` line, which pages (`fastpath-alerts.md`). It
+  blocks the next size, and the size's window begins again, with a new S, once
+  its cause is mended on every node and router;
+- a page of a policy whose name begins `TR Fast path`, or of `TR Gateway:
+  billing path 5xx`;
+- a page that section 4.6 of the design names, or one of those in the list
+  "While any stream is second-marked" of "Marking heartbeats";
+- a node that is not `HEALTHY` in `tr-fastpath-edge-backend` when nobody is
+  replacing it.
+
+**A size is closed off** a quarter of an hour or more after E:
+
+1. Take `heartbeats.log`, `heartbeat_passes.log`, `heartbeat_nodes.txt` and
+   `heartbeat_served.txt` by the reads of `$HOME/.tr-heartbeat-weight/steps.md`
+   ("Raising the heartbeat route weight", step 5), with this window's times, and
+   hold each to its limit as there.
+
+2. Read them as a size:
+
+   ```bash
+   python3 scripts/fastpath/comparison_day.py --of edge_heartbeat --size \
+     --start 2026-12-30T14:00:00Z --end 2026-12-30T18:00:00Z \
+     --served heartbeat_served.txt --passes heartbeat_passes.log heartbeats.log
+   ```
+
+   with S and E in place of the times, and with `--tenth` for a tenth with too few
+   alone. It exits 0 only if every heartbeat that arrived has its end and every
+   node reported, as in step 13; none differs, failed or hit `passed.no_rules`,
+   and no owner gave a verdict that is not as the rules have it (`asked.accepted`,
+   `asked.stale`, `asked.rejected`, `asked.invalid`); the edge answered a thousand
+   or more by their owner's verdict (`served`), which leaves out what it refused
+   by itself; and ten or more of the hundredth were compared
+   (`held_back_compared`). A process whose totals stop without `last=1` is
+   explained as in step 13.
+3. In what it printed, the `asked.<reason>` ends and `unwritten` together are no
+   more than one in a hundred of the `answered.<reason>` ends. More is no wrong
+   answer: Python gave the first theirs, and the second's caller had gone. But the
+   edge is not doing what the step is for: find out why before the next size.
+4. All of the list "While any stream is second-marked" held in the window, with
+   its latencies read by step 4 of "Closing off a heartbeat gate day, or a size"
+   for this S and E. Its `comparison_day.py --of heartbeat --size` is of step 12's
+   sizes, and is not read again.
+
+**A deploy that ended on the way** is undone as in "Answering settles", with the
+heartbeat route in the place of the settle route.
+
+**To stop**, set `TR_FASTPATH_EDGE_HEARTBEAT_PERCENT` to `0`, in
+`scripts/deploy/rollout.sh` and where `tests/test_fastpath_lists.py` has the size,
+both in one change, since CI refuses the one without the other, and deploy every
+region, until the look at the routers above prints
+`[[], [], [], ['true'], [], ['0']]` of each. A deploy whose billing gate rolls it
+back, since the edge itself answers with a 5xx, is no stop: then the heartbeat
+route goes to weight `0` first ("6. The way back" in
+`$HOME/.tr-heartbeat-weight/steps.md`, step 2). A stop is never the size before:
+the workspaces of that one would still be answered by the edge. Python answers
+every heartbeat that arrives once every node has installed a policy from after
+the last region's deploy, or, for a node that does not say so, two minutes after
+that deploy. Nothing else moves: a stream keeps its marks, and its next heartbeat
+goes through Python to the same owner. The marks stay on: they stop only for a
+fault of theirs ("Stopping heartbeat marks, and going back").
 
 ## Holds: the backfill, the arm, the pause and rolling back below them
 
@@ -3970,7 +5108,7 @@ the other.
 
 The fast path node service account (`tr-fastpath-node`, `infra/fastpath.tf`)
 already holds `roles/secretmanager.secretAccessor` on `fastpath-envelope-key`
-and `roles/spanner.databaseUser` on `trusted-router`, so no new secret or IAM
+and reads and writes rows of `trusted-router`, so no new secret or IAM
 role is required. Before running the commands on a node, confirm the node has
 taken a pinned release whose `/opt/fastpath/fastpathctl` includes
 `lease-id-backfill` and `lease-census` ("Taking a pinned release").
@@ -5363,8 +6501,8 @@ pin revert (below).
     the explanation in the rollout log); or **any unresolved
     `audit_fault`, `fault_usage`, `gap`, or other existing auditor integrity
     alert** (`unreadable_record`, `unappliable_record`, `record_of_no_lease`,
-    `unreadable_pending_work`, `fleet_audit_fault`, or `other`, including alerts
-    in the unfiltered cross-node query (b)). A successful commit can pass
+    `record_of_other_region`, `unreadable_pending_work`, `fleet_audit_fault`, or
+    `other`, including alerts in the unfiltered cross-node query (b)). A successful commit can pass
     `acceptCommitResults` and supply valid `CommitStats` while publishing
     `AuditFault` or `Faults`, and `stopAtGap` can raise `gap` after a
     dirty-prefix commit succeeds, without incrementing `failures`, `malformed`,
@@ -5479,7 +6617,8 @@ pin revert (below).
 do not run `systemctl show fastpath -p MainPID`, `SIGUSR1`, or
 `fastpathctl -database $DB node` on it. Because `ignore_changes = [metadata_startup_script]`
 means it may hold an older startup script that skips digest verification,
-checking `/opt/fastpath/release` alone is not enough:
+checking `/opt/fastpath/release` alone is not enough. While it is off, the
+steps below wait until it is next started (`fastpath-p1.md`, "Before a run"):
 
 1. Inspect and quiesce running jobs (`pgrep -af 'loadgen|fastpathwatch'`).
 2. Update the installation after applying the pin (reset the VM, replace via

@@ -8,8 +8,17 @@ from __future__ import annotations
 import json
 import sys
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+
+
+def _next_off_peak_price(provider_lifecycle: Any, provider: str, model_id: str, at: datetime) -> Any:
+    for hours in range(1, 49):
+        probe = at + timedelta(hours=hours)
+        schedule = provider_lifecycle.provider_pricing_schedule(provider, model_id, at=probe)
+        if schedule is not None and schedule.get("current_period") != "peak":
+            return provider_lifecycle.provider_price_microdollars(provider, model_id, at=probe)
+    raise RuntimeError(f"{provider} {model_id}: no off-peak hour within 48 hours of {at}")
 
 
 def snapshot(at: datetime, freshness_at: datetime) -> dict[str, Any]:
@@ -44,8 +53,12 @@ def snapshot(at: datetime, freshness_at: datetime) -> dict[str, Any]:
             schedule = dict(schedule or {})
             period = schedule.pop("current_period", None)
             if price is not None:
-                rates = asdict(price)
                 multiplier = schedule.get("peak_multiplier", 1) if period == "peak" else 1
+                if period == "peak" and "peak_multiplier" not in schedule:
+                    # A tariff priced separately per period (Alibaba) is not
+                    # a multiple of off-peak: read the next off-peak hour.
+                    price = _next_off_peak_price(provider_lifecycle, ep.provider, model.id, at)
+                rates = asdict(price)
                 schedule["off_peak_microdollars_per_million_tokens"] = {
                     key: value // multiplier if value is not None else None
                     for key, value in rates.items()

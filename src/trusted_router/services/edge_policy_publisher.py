@@ -286,6 +286,7 @@ def settings_facts(
             **edge_leased(settings),
             **({"decide_route": True}
                if settings.fastpath_edge_hosted_decide in ("shadow", "on") and settings.async_settle_decide_route else {}),
+            **({"image_input": True} if settings.async_settle_image_input else {}),
         },
         # Optional, published only when not off (docs/design/
         # fast-admission-e2-key-windows.md section 5): the default body stays
@@ -312,9 +313,15 @@ def settings_facts(
         # hold (docs/design/fast-admission-streams.md section 12.4, PR 4).
         # Absent otherwise, so the default body stays byte-identical.
         **({"fastpath_stream_ceiling": True} if settings.fastpath_stream_ceiling else {}),
+        # Optional, published only while a strict key with no limit may stream
+        # on a lease (docs/design/fast-admission-e2-strict-keys.md section
+        # 10). Absent otherwise, so the default body stays byte-identical.
+        **({"fastpath_strict_streams": True} if settings.fastpath_strict_streams else {}),
         **settle_marks(settings),
         **heartbeat_marks(settings),
+        **not_streaming_marks(settings),
         **edge_settles(settings, runtime),
+        **edge_settle_not_streaming(settings, runtime),
         **edge_heartbeats(settings),
     }
 
@@ -325,7 +332,9 @@ def edge_settles(settings: Settings, runtime: Runtime | None) -> dict[str, Any]:
     and async admission are on and this process holds ticket authority (a
     signer, an epoch of at least 1 and a journal region). Absent otherwise, so
     the default body stays byte-identical and a node that predates the member is
-    unaffected."""
+    unaffected. While read_only is on, answer_workspaces and answer_percent are
+    omitted so the edge stops answering settles while keeping what comparison
+    needs."""
     if not (settings.fastpath_edge_settles and settings.async_settle_admission_enabled and ticket_authority(runtime)):
         return {}
     assert runtime is not None
@@ -333,11 +342,11 @@ def edge_settles(settings: Settings, runtime: Runtime | None) -> dict[str, Any]:
         {"aud": key.aud, "iss": key.iss, "kid": key.kid, "public_key": key.public_key_b64url}
         for key in sorted(runtime.ticket_keys, key=lambda key: key.kid)
     ]
-    named = sorted(settings.fastpath_edge_settle_workspace_ids)
+    named = [] if settings.read_only else sorted(settings.fastpath_edge_settle_workspace_ids)
+    percent = 0 if settings.read_only else settings.fastpath_edge_settle_percent
     return {
         "fastpath_edge_settles": {
-            **({"answer_percent": settings.fastpath_edge_settle_percent}
-               if settings.fastpath_edge_settle_percent else {}),
+            **({"answer_percent": percent} if percent else {}),
             **({"answer_workspaces": named} if named else {}),
             **({"decide_route": True} if settings.async_settle_decide_route else {}),
             "epoch": runtime.epoch,
@@ -347,13 +356,32 @@ def edge_settles(settings: Settings, runtime: Runtime | None) -> dict[str, Any]:
     }
 
 
+# Match fastpath/internal/edge/heartbeat.go (maxHeartbeatBody and
+# heartbeatBodyReadTimeout): withhold heartbeat answers whenever this process's
+# request body limit or upload deadline differs from the edge's.
+EDGE_HEARTBEAT_MAX_BODY_BYTES = 4 * 1024 * 1024
+EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS = 30.0
+
+
 def edge_heartbeats(settings: Settings) -> dict[str, Any]:
     """The policy's optional fastpath_edge_heartbeats member (docs/design/
     fast-admission-terminals.md section 5.2, steps 13 and 14): written only
     when fastpath_edge_heartbeats is on. Absent otherwise, so the default body
-    stays byte-identical and a node that predates the member is unaffected."""
+    stays byte-identical and a node that predates the member is unaffected.
+    While read_only is set, or the router's request body limit or upload
+    deadline differs from the edge's defaults (stricter or looser), answer
+    controls are omitted so the edge forwards every heartbeat to Python. The
+    router's rate limit is no reason to: it counts all the gateways' calls as
+    one caller's, to spare each router process, which a heartbeat that the
+    edge answers never reaches, and it is on in every region."""
     if not settings.fastpath_edge_heartbeats:
         return {}
+    if (
+        settings.read_only
+        or settings.max_request_body_bytes != EDGE_HEARTBEAT_MAX_BODY_BYTES
+        or settings.request_body_read_timeout_seconds != EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS
+    ):
+        return {"fastpath_edge_heartbeats": {}}
     named = sorted(settings.fastpath_edge_heartbeat_workspace_ids)
     return {
         "fastpath_edge_heartbeats": {
@@ -389,6 +417,32 @@ def heartbeat_marks(settings: Settings) -> dict[str, Any]:
         **({"fastpath_heartbeat_mark_percent": settings.fastpath_heartbeat_mark_percent}
            if settings.fastpath_heartbeat_mark_percent else {}),
     }
+
+
+def not_streaming_marks(settings: Settings) -> dict[str, Any]:
+    """Whose leased requests that do not stream freeze their prices and have
+    their settles marked (docs/design/fast-admission-not-streaming.md section
+    4, step 17). Absent at 0, so the default body stays byte-identical."""
+    if not settings.fastpath_not_streaming_percent:
+        return {}
+    return {"fastpath_not_streaming_percent": settings.fastpath_not_streaming_percent}
+
+
+def edge_settle_not_streaming(settings: Settings, runtime: Runtime | None) -> dict[str, Any]:
+    """Whether the edge also answers marked settles that did not stream
+    (docs/design/fast-admission-not-streaming.md section 4). Published only as
+    true beside fastpath_edge_settles with answer_percent 100, so it is omitted
+    while read_only is on or ticket authority is missing."""
+    if not (
+        settings.fastpath_edge_settle_not_streaming
+        and settings.fastpath_edge_settles
+        and settings.async_settle_admission_enabled
+        and ticket_authority(runtime)
+        and not settings.read_only
+        and settings.fastpath_edge_settle_percent == 100
+    ):
+        return {}
+    return {"fastpath_edge_settle_not_streaming": True}
 
 
 def edge_streams_on(settings: Settings) -> bool:

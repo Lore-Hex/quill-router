@@ -42,7 +42,10 @@ from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayHeartbeatRequest
 from trusted_router.services import settle_outbox_drain
 from trusted_router.services.shape_counts import Compared
-from trusted_router.stage_d import endpoint_cost_microdollars_from_document
+from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
+    endpoint_cost_microdollars_from_document,
+)
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_gcp_authorize import (
@@ -2369,3 +2372,77 @@ def test_evaluate_heartbeat_pure_seq_wire_range() -> None:
         stream=True,
     )
     assert largest == HeartbeatResult(accepted=True, cap_micro=300, running_micro=120)
+
+
+def test_leased_not_streaming_refuses_heartbeat_in_pure_and_atomic() -> None:
+    pure_auth = replace(_pure_authorization(), stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+    assert pure_auth.pricing_snapshot is not None
+    assert evaluate_heartbeat_pure(
+        pure_auth,
+        seq=1,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        stream=True,
+    ) == HeartbeatResult(accepted=False, reason="out_of_cohort")
+
+    db, authorization = _seed()
+    stored = db.gateway_authorizations[authorization.id]
+    payload = json.loads(stored["payload"])
+    payload["stage_d_reason"] = NOT_STREAMING_SNAPSHOT_REASON
+    stored["payload"] = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    expires_before = db.reservations["reservation"]["expires_at"]
+
+    result = _heartbeat(db)
+    assert result == HeartbeatResult(accepted=False, reason="out_of_cohort")
+    after = db.gateway_authorizations[authorization.id]
+    assert after["heartbeat_seq"] == 0
+    assert after["started_at"] is None
+    assert db.reservations["reservation"]["expires_at"] == expires_before
+
+
+def test_reaper_never_books_snapshot_for_leased_not_streaming_row() -> None:
+    db, authorization = _seed(heartbeat_seq=1, delivered_usage=_usage())
+    _seed_reaper_counters(db)
+    stored = db.gateway_authorizations[authorization.id]
+    payload = json.loads(stored["payload"])
+    payload["stage_d_reason"] = NOT_STREAMING_SNAPSHOT_REASON
+    stored["payload"] = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    stored["started_at"] = NOW
+
+    result = reap_expired_reservations_result(
+        db,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=True,
+    )
+    assert (result.count, result.snapshot_bookings, result.refunded) == (1, 0, 1)
+    assert result.out_of_cohort == 1
+    assert db.reservations["reservation"]["actual_micro"] == 0
+    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["total_usage"] == 0
+    assert db.typed[KEY_LIMIT_TABLE][("key", 0)]["usage"] == 0
+    after = db.gateway_authorizations[authorization.id]
+    assert after["settled"] is True
+    assert after["finalization_outcome"] == "refunded"
+    assert after["finalized_cost_microdollars"] == 0
+    assert db.generation_records == {}
+
+    # A leased_not_streaming row with no heartbeat columns also expires uncharged.
+    db_plain, auth_plain = _seed()
+    _seed_reaper_counters(db_plain)
+    plain_stored = db_plain.gateway_authorizations[auth_plain.id]
+    plain_payload = json.loads(plain_stored["payload"])
+    plain_payload["stage_d_reason"] = NOT_STREAMING_SNAPSHOT_REASON
+    plain_stored["payload"] = json.dumps(plain_payload, sort_keys=True, separators=(",", ":"))
+    plain_result = reap_expired_reservations_result(
+        db_plain,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=True,
+    )
+    assert (plain_result.count, plain_result.snapshot_bookings, plain_result.refunded) == (1, 0, 1)
+    assert plain_result.out_of_cohort == 1
+    plain_after = db_plain.gateway_authorizations[auth_plain.id]
+    assert plain_after["settled"] is True
+    assert plain_after["finalization_outcome"] == "refunded"
+    assert plain_after["finalized_cost_microdollars"] == 0
+    assert db_plain.generation_records == {}

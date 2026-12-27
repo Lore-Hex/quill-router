@@ -8,10 +8,14 @@ own per-workload rules.
 _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
 PROVIDER_REGIONS = dict.fromkeys(
     ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research",
-     "hetzner", "lithosai", "onton", "stealth", "general-reasoning"), _GCP,
+     "hetzner", "lithosai", "onton", "stealth", "general-reasoning",
+     "river", "subquadratic"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
-CREDENTIAL_REGIONS = {(slug, "Credits"): _GCP for slug in ("friendli", "phala", "inceptron", "wandb")}
+CREDENTIAL_REGIONS = {
+    (slug, "Credits"): _GCP
+    for slug in ("friendli", "phala", "inceptron", "wandb", "thinkingmachines", "chutes")
+}
 _GCP_ROUTES = {
     ("atlas-cloud", "midjourney/niji-8"),
     ("atlas-cloud", "midjourney/v8.1"),
@@ -20,6 +24,8 @@ _GCP_ROUTES = {
     ("alibaba", "qwen/qwen-image-2.1-turbo"),
     ("alibaba", "qwen/qwen-image-3"),
     ("alibaba", "qwen/qwen-image-3-pro"),
+    ("azure", "anthropic/claude-opus-5.6"),
+    ("azure", "anthropic/claude-sonnet-5.6"),
     ("azure", "microsoft/microsoft-decision-1.1"),
     ("baseten", "decision-models/baseten-bison-latest"),
     ("baseten", "decision-models/baseten-elephant-9b-latest"),
@@ -116,6 +122,7 @@ _GCP_ROUTES = {
     ("mistral", "mistralai/voxtral-mini-transcribe-3"),
     ("mistral", "mistralai/voxtral-mini-tts-3"),
     ("mistral", "mistralai/voxtral-small-transcribe-3"),
+    ("near-ai", "levanto/sage2"),
     ("near-ai", "z-ai/glm-5.3-flash"),
     ("neurometric", "deepseek/deepseek-v4.1-flash-1017"),
     ("openai", "openai/gpt-image-2.6-flare"),
@@ -127,12 +134,24 @@ _GCP_ROUTES = {
     ("regolo", "cloudflare/clef-flash"),
     ("scaledown", "scaledown/toolcall"),
     ("siliconflow", "jaredpalmer/kev-4b"),
+    ("subquadratic", "subquadratic/subq-snap-1.3"),
     ("tencent", "tencent/hy-image-v3.5-preview"),
+    ("tencent", "tencent/hy-image-v3.5"),
+    ("tencent", "tencent/seedream-image-v5.0-flash"),
+    ("tencent", "tencent/seedream-image-v5.5"),
+    ("tencent", "tencent/kinfra-text-embedding-0.6b"),
+    ("tencent", "tencent/kinfra-text-embedding-4b"),
+    ("tencent", "tencent/kinfra-vl-embedding-2b"),
+    ("tencent", "tencent/kinfra-vl-embedding-8b"),
     ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
     ("tinfoil", "thinkingmachines/inkling-2-small"),
     ("tinfoil", "deepseek/deepseek-v4.1-flash-1214"),
+    ("tinfoil", "tinfoil/decision-large"),
+    ("tinfoil", "tinfoil/decision-medium"),
+    ("tinfoil", "tinfoil/decision-small"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
     ("trustedrouter", "hixtube/peanut"),
+    ("trustedrouter", "hixtube/walnut"),
     ("upstage", "upstage/solar-decide"),
     ("upstage", "upstage/solar-decide-flash"),
 }
@@ -146,10 +165,17 @@ MODEL_REGIONS = {
 }
 
 
+def reviewed_regions(provider: str, model: str) -> frozenset[str] | None:
+    regions = MODEL_REGIONS.get((provider, model), PROVIDER_REGIONS.get(provider))
+    if regions is None and provider in {"decisionmodelsio", "decisionmodelsio-eu"}:
+        # Gateways outside GCP know only this provider's s1- names.
+        return None if model.startswith(f"{provider}/s1-") else _GCP
+    return regions
+
+
 def requires_explicit_origin(provider: str, model: str, usage_type: str) -> bool:
     return (
         provider in {"amazon-bedrock", "maple"}
         or (provider, usage_type) in CREDENTIAL_REGIONS
-        or provider in PROVIDER_REGIONS
-        or (provider, model) in MODEL_REGIONS
+        or reviewed_regions(provider, model) is not None
     )

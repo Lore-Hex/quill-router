@@ -144,6 +144,8 @@ class _Sweeps:
             lambda: frozenset((ROUTE[0], model) for model in (ROUTE[1], *OTHER_MODELS)),
         )
         monkeypatch.setattr(synthetic_routes, "report_catalog_freshness", lambda: None)
+        monkeypatch.setattr(synthetic_routes, "report_stuck_price_lists", lambda: None)
+        monkeypatch.setattr(synthetic_routes, "report_listed_retirements", lambda: None)
         monkeypatch.setattr(synthetic_routes, "_sweep_hour", lambda now=None: f"2026-11-23T{self.hour:02d}")
         # Keep the daily degradation digest out of these sweeps.
         monkeypatch.setattr(route_health, "DEGRADATION_DIGEST_HOUR_UTC", (_now().hour + 12) % 24)

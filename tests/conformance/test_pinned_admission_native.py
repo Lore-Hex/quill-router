@@ -9,6 +9,7 @@ import pytest
 
 from tests import test_storage_batch_runs as cases
 from tests.conformance.spanner_emulator import emulator_store
+from tests.patience import HANG
 from trusted_router.services.batch_runs import RunRefused
 from trusted_router.storage_batch_runs import BatchRuns
 
@@ -44,7 +45,7 @@ def test_pinned_admission_survives_client_replacement(native_emulator_resources,
 
         def reserve(digest):
             api = connect(first)
-            start.wait(timeout=10)
+            start.wait(timeout=HANG)
             try:
                 return api.reserve_pinned(job, shape, record_digest=digest).record_digest
             except RunRefused:

@@ -1,0 +1,74 @@
+[
+  {
+    "name": "Inkling 2 Small",
+    "url": "https://huggingface.co/thinkingmachines/Inkling-2-Small",
+    "tinker_id": "thinkingmachines/Inkling-2-Small:peft:262144:serving",
+    "context": "256K",
+    "input": "$0.30",
+    "cached_input": "$0.03",
+    "output": "$1.00"
+  },
+  {
+    "name": "Inkling 2 Mini",
+    "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
+    "tinker_id": "thinkingmachines/Inkling-2-Mini:peft:262144:serving",
+    "context": "256K",
+    "input": "$0.15",
+    "cached_input": "$0.015",
+    "output": "$0.50"
+  },
+  {
+    "name": "GLM-5.3",
+    "url": "https://huggingface.co/zai-org/GLM-5.3",
+    "tinker_id": "zai-org/GLM-5.3:peft:262144:serving",
+    "context": "256K",
+    "input": "$3.78",
+    "cached_input": "$0.756",
+    "output": "$12.15"
+  },
+  {
+    "name": "GLM-5.3-Flash",
+    "url": "https://huggingface.co/zai-org/GLM-5.3-Flash",
+    "tinker_id": "zai-org/GLM-5.3-Flash:peft:262144:serving",
+    "context": "256K",
+    "input": "$0.60",
+    "cached_input": "$0.12",
+    "output": "$1.40"
+  },
+  {
+    "name": "DeepSeek-V4.1-Flash-1017",
+    "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "tinker_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017:peft:262144:serving",
+    "context": "256K",
+    "input": "$0.35",
+    "cached_input": "$0.035",
+    "output": "$1.40"
+  },
+  {
+    "name": "DeepSeek-V4.1-Flash-1214",
+    "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "tinker_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214:peft:262144:serving",
+    "context": "256K",
+    "input": "$0.35",
+    "cached_input": "$0.035",
+    "output": "$1.40"
+  },
+  {
+    "name": "Qwen4-35B-A3B",
+    "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+    "tinker_id": "Qwen/Qwen4-35B-A3B:peft:262144:serving",
+    "context": "256K",
+    "input": "$0.12",
+    "cached_input": "$0.012",
+    "output": "$0.96"
+  },
+  {
+    "name": "Qwen3.8-27B",
+    "url": "https://huggingface.co/Qwen/Qwen3.8-27B",
+    "tinker_id": "Qwen/Qwen3.8-27B:peft:262144:serving",
+    "context": "256K",
+    "input": "$0.50",
+    "cached_input": "$0.10",
+    "output": "$3.50"
+  }
+]

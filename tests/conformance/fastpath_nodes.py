@@ -16,11 +16,14 @@ import os
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import IO, Any
+
+from tests.patience import HANG
 
 ROOT = Path(__file__).resolve().parents[2]
 FASTPATH_DIR = ROOT / "fastpath"
@@ -47,9 +50,26 @@ REQUIRED_FAULT_CASES: tuple[str, ...] = (
 )
 
 
-def verify_fault_junit(xml_path: str | Path) -> list[str]:
-    """Verify a fastpath-faults JUnit report ran exactly REQUIRED_FAULT_CASES
-    with no skips, failures, or errors."""
+CORPUS_TEST_CLASSNAME = "tests.conformance.test_fastpath_corpus_native"
+REQUIRED_CORPUS_CASES: tuple[str, ...] = (
+    "test_corpus_cases_are_all_accounted_for",
+    "test_corpus_vector_rows_match_seeded_helpers",
+    "test_corpus_live_endpoints_match_handler_catalog",
+    "test_edge_settle_vectors_match_async_v1_corpus",
+    "test_asyncsettle_compose_auditor_and_estimator_match_async_v1_corpus",
+    "test_mutated_recorded_answer_fails_go_tests",
+    "test_duplicated_vector_case_fails_name_check",
+    "test_checked_in_vectors_pass_without_env_var",
+)
+
+
+def _verify_junit(
+    xml_path: str | Path,
+    *,
+    label: str,
+    expected_classname: str,
+    required_cases: tuple[str, ...],
+) -> list[str]:
     root = ET.parse(xml_path).getroot()  # noqa: S314 - parses pytest's own local JUnit output.
     suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
     if not suites:
@@ -57,7 +77,7 @@ def verify_fault_junit(xml_path: str | Path) -> list[str]:
     for suite in suites:
         for attr in ("skipped", "failures", "errors"):
             if int(suite.get(attr, "0")) != 0:
-                raise AssertionError(f"fault testsuite reported {attr}={suite.get(attr)}")
+                raise AssertionError(f"{label} testsuite reported {attr}={suite.get(attr)}")
     cases = [case for suite in suites for case in suite.findall("testcase")]
     bad = [
         case.get("name", "")
@@ -67,24 +87,48 @@ def verify_fault_junit(xml_path: str | Path) -> list[str]:
         or case.find("error") is not None
     ]
     if bad:
-        raise AssertionError(f"fault tests did not all pass: {bad}")
+        raise AssertionError(f"{label} tests did not all pass: {bad}")
     wrong_class = [
         (case.get("classname"), case.get("name"))
         for case in cases
-        if case.get("classname") != FAULT_TEST_CLASSNAME
+        if case.get("classname") != expected_classname
     ]
     if wrong_class:
-        raise AssertionError(f"unexpected fault test classnames: {wrong_class}")
+        raise AssertionError(f"unexpected {label} test classnames: {wrong_class}")
     seen = [case.get("name", "") for case in cases]
-    expected = list(REQUIRED_FAULT_CASES)
+    expected = list(required_cases)
     if sorted(seen) != sorted(expected) or len(seen) != len(expected):
         missing = sorted(set(expected) - set(seen))
         extra = sorted(set(seen) - set(expected))
         raise AssertionError(
-            f"fault test matrix mismatch: count={len(seen)} expected={len(expected)} "
+            f"{label} test matrix mismatch: count={len(seen)} expected={len(expected)} "
             f"missing={missing} extra={extra}"
         )
     return seen
+
+
+# The parts of ci.yml's fastpath-faults job, each on a runner of its own: the
+# class name of a part's tests in a JUnit report, and its cases. The faults
+# took six minutes as one part.
+FAULT_PARTS = 3
+PARTS: dict[str, tuple[str, tuple[str, ...]]] = {
+    **{f"faults-{part}": (FAULT_TEST_CLASSNAME, REQUIRED_FAULT_CASES[part - 1::FAULT_PARTS])
+       for part in range(1, FAULT_PARTS + 1)},
+    "corpus": (CORPUS_TEST_CLASSNAME, REQUIRED_CORPUS_CASES),
+}
+
+
+def part_cases(part: str) -> list[str]:
+    """pytest's IDs of the part's cases."""
+    classname, cases = PARTS[part]
+    return [f"{classname.replace('.', '/')}.py::{case}" for case in cases]
+
+
+def verify_part(part: str, xml_path: str | Path) -> list[str]:
+    """Verify a JUnit report ran exactly the part's cases with no skips,
+    failures, or errors."""
+    classname, cases = PARTS[part]
+    return _verify_junit(xml_path, label=part, expected_classname=classname, required_cases=cases)
 
 
 def build_serve_binary(output_dir: Path) -> Path:
@@ -170,7 +214,7 @@ class FastpathNodes:
         if self._proc.poll() is None:
             self._proc.kill()
             try:
-                self._proc.wait(timeout=10)
+                self._proc.wait(timeout=HANG)
             except subprocess.TimeoutExpired:
                 pass
 
@@ -207,7 +251,7 @@ class FastpathNodes:
         line = self._read_line(waiting_for=waiting_for)
         if not line:
             try:
-                code: int | None = self._proc.wait(timeout=5)
+                code: int | None = self._proc.wait(timeout=HANG)
             except subprocess.TimeoutExpired:
                 code = self._proc.poll()
             raise RuntimeError(
@@ -218,7 +262,7 @@ class FastpathNodes:
             decoded = json.loads(line)
         except json.JSONDecodeError as exc:
             try:
-                code = self._proc.wait(timeout=5)
+                code = self._proc.wait(timeout=HANG)
             except subprocess.TimeoutExpired:
                 code = self._proc.poll()
             rest = ""
@@ -367,7 +411,7 @@ class FastpathNodes:
                 code = self._proc.wait(timeout=300)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
-                self._proc.wait(timeout=10)
+                self._proc.wait(timeout=HANG)
                 if not ignore:
                     raise RuntimeError(
                         f"fastpath server did not exit on EOF; stderr:\n{self._stderr_text()}"
@@ -381,3 +425,11 @@ class FastpathNodes:
             if self._proc.stdout is not None and not self._proc.stdout.closed:
                 self._proc.stdout.close()
             self._stderr.close()
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "cases":
+        print("\n".join(part_cases(sys.argv[2])))
+    else:
+        assert sys.argv[1] == "verify"
+        print(f"{len(verify_part(*sys.argv[2:]))} cases ran")

@@ -156,6 +156,21 @@ func (e *Emulator) Database(ctx context.Context, name string, statements []strin
 	return spanner.NewClientWithConfig(ctx, e.Path(name), spanner.ClientConfig{DisableNativeMetrics: true}, e.options()...)
 }
 
+// ApplySchema applies schema statements to a database Database created.
+func (e *Emulator) ApplySchema(ctx context.Context, name string, statements []string) error {
+	op, err := e.databases.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
+		Database:   e.Path(name),
+		Statements: statements,
+	})
+	if err == nil {
+		err = op.Wait(ctx)
+	}
+	if err != nil {
+		return fmt.Errorf("updating schema of database %s: %w", name, err)
+	}
+	return nil
+}
+
 // Client is another client of a database Database created, with the extra
 // options given, such as a counting interceptor; its caller closes it.
 func (e *Emulator) Client(ctx context.Context, name string, extra ...option.ClientOption) (*spanner.Client, error) {

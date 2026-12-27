@@ -1,15 +1,15 @@
 """CoralBricks' live catalog, using the enclave's no-paid-retention tariff."""
 
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "coralbricks"
 BASE_URL = "https://inference.coralbricks.ai/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/coralbricks.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "coralbricks.json"
 MANIFEST_STALE_FALLBACK = True
 EXPLICIT_MODEL_MAP = {
     "glm-5.3-fast": "z-ai/glm-5.3",

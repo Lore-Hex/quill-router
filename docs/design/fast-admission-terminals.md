@@ -56,10 +56,11 @@ in either order, and a switch can move between them at any time.
 10. **Regions:** one billing region per customer.
 11. **Proof before scaling up:** synthetic first (2026-12-12: weeks, not
     months): the synthetic match of §8.1, then a day of real traffic at each
-    gate and, since 2026-12-18, two for each step that cuts over: its first
-    two sizes in one day, then everyone in the next. Until then it was real
-    growth alone, a week at each, with a load test only before a customer who
-    would triple our traffic.
+    gate and, since 2026-12-18, one for each size of a step that cuts over
+    (§8). From step 11 on a window
+    of the standing comparison takes the place of each day (§8.1). Until
+    2026-12-12 it was real growth alone, a week at each, with a load test only
+    before a customer who would triple our traffic.
 12. **Our own monitoring traffic:** stays off Go. The workspace the gateway's
     rollout gate uses counts as ours.
 
@@ -151,7 +152,8 @@ and its mark. Only a stream that froze its prices on its row is marked: a chat
 or responses stream that Stage D let in, priced from its tokens. Stage D lets in
 no messages stream yet (step 15). A request that does not stream freezes none
 for this, so it is not marked, and Python writes its records as before. Those
-follow once they freeze their prices too, which is a change of its own. A few
+follow once they freeze their prices too, which is step 17
+(`fast-admission-not-streaming.md`). A few
 other requests freeze prices for reasons of their own, speech, transcription and
 fetch among them, and are not marked either: each has a way of its own to price
 its settle, which that change is to take in. A stream with a receipt's fee is not
@@ -776,7 +778,8 @@ terminal's origin, and the auditor writes it on the authorization's row, in
 `settle_origins`: the winner's first, then every other origin the staged
 record had merged when the auditor read it (its `origins`). An origin merged
 after that is a retry's after the win: the stager counts it and the row
-does not keep it, since the gates need the winner's (§8). So the same
+does not keep it, since what is read of a row is its winner's: the settle
+writer checks it when it writes a settle again. So the same
 settle's bytes, from the same stored intent that keeps its provider's name, are
 the same from every path, and
 every winning settle keeps where it came from.
@@ -939,11 +942,11 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   finds. A key with no row of counters at all, which deleting a key does not
   leave behind, has its settles' rows written and their winners kept in
   `tr_lease_quarantine` in the same commit, so that no charge is lost untold with
-  a reply. Each node's two workers
-  split the packs by lease, but every node sweeps every pack, as today, so two
-  nodes can work one pack at once. Correctness rests on the guards, not on
-  that split: a claim only if open, an idempotent quarantine, a pack marked
-  done once. A test replays one pack on two nodes at once.
+  a reply. The nodes split the packs by lease, and so do each node's workers.
+  Still two nodes can work one pack at once, when one takes a lease over or their
+  views of the members differ. Correctness rests on the guards, not on that split:
+  a claim only if open, an idempotent quarantine, a pack marked done once. A test
+  replays one pack on two nodes at once.
 
 Before any row is marked, the reaper learns to ask the lease about every
 leased row, as it already does for a stream with heartbeats, and to record
@@ -1304,9 +1307,9 @@ follow-ups are per workspace and per key:
   time a window turns, and a drain that falls behind pages. A batch's size
   counts the workspace's row and one row per key and window instance it booked,
   as it counts the records' tables (§4.4).
-- The control plane's follow-up drain claims one row at a time, the one that could
-  have been claimed for longest first, just before it makes its check, and ends it
-  at once. So a check that takes long, or fails, or whose worker stops, is in
+- The control plane's follow-up drain claims one row at a time, of those whose turn
+  has come the one that could have been claimed for longest first, just before it
+  makes its check, and ends it at once. So a check that takes long, or fails, or whose worker stops, is in
   no other's way: every process that runs the drain goes on with the others, and one
   whose claim ran out goes behind those that have been due since before that, as
   does one whose claim the store refuses a process, in that process's own order.
@@ -1402,8 +1405,11 @@ follow-ups are per workspace and per key:
 
 The drain is `services/settle_followup_drain.py`, over the rows of
 `tr_settle_followup`, in every process that owns the payments and the email,
-every five seconds. `TR_FASTPATH_SETTLE_FOLLOWUPS` switches it on, and the
-settings refuse a mark without it.
+every five seconds. They all look at the same rows, so each waits its own turn
+for one, up to six seconds from when it could be claimed; as they look at
+different moments, most often one alone goes for it.
+`TR_FASTPATH_SETTLE_FOLLOWUPS` switches it on, and the settings refuse a mark
+without it.
 
 Python makes no refill check, sends no budget email and records no milestone
 of its own for a marked settle: the follow-up drain does all three, after the
@@ -1595,9 +1601,11 @@ between them is never stale. Python's answer says whether a refusal was its
 own check or the owner's, in a header the gateway ignores, so the edge's
 verdict can be compared with Python's own. Which workspaces the edge answers
 heartbeats for is in the signed edge policy, as for settles: every node reads
-the field before the router publishes it. Both heartbeat paths get a route
-timeout of their own, set from Python's heartbeat deadline, as settles do
-(§5.1); the edge backend's default would cut a slow one. The edge's heartbeat
+the field before the router publishes it. The unversioned heartbeat path gets
+a route timeout of its own, set from Python's heartbeat deadline, as
+unversioned settles do (§5.1); the edge backend's default would cut a slow
+one, while `/v1/internal/gateway/heartbeat` stays on the plain terminal rule.
+The edge's heartbeat
 path ports the boot header check, the heartbeat switch Python reads, and the
 trace header Python passes on. A stream keeps its marks to the end, so no
 switch moves a live one. An owner that moves ends its streams no more often
@@ -1688,26 +1696,29 @@ it (step 5).
 | 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2), answers a check of a heartbeat without logging or keeping it, and says with its verdict on an open hold the sequence it held before, as the row's transaction now returns the row's (§8, step 12's gate) | Go, then router | revert |
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
-| 11 | **Stage B:** Go answers settles, one workspace, then 10%, then all | router (the policy's workspaces) | the policy's workspaces, then the route |
-| | **Gate: match** (the owner's heartbeat verdicts against the row's, from step 9; its day is one of step 11's) | | |
+| 11 | **Stage B:** Go answers settles, 10%, then all (§8: step 11 has no size of one workspace) | router (the policy's workspaces) | the policy's workspaces, then the route |
+| | **Gate: match** (the owner's heartbeat verdicts against the row's, from step 9; its window begins once step 11 answers all) | | |
 | 12 | Both marks at admission; Python stops writing heartbeats, the same way, and says whose a refusal is; the reservation's expiry covers the longest stream; the policy's second mark list reaches every node first | Go, then router | unmark; the router's code goes back only once live second-marked streams finish, up to 2 h 20 m |
 | 13 | Heartbeats reach the edge, which checks and prices them beside Python; the per-source request ceiling, applied by hand, is checked for heartbeats; the edge's heartbeat 5xx joins the billing alert and gate | Go on every node (the policy's heartbeat field), then router (the field), then deploy scripts, then the route (the unversioned heartbeat path) | the route, and the policy's heartbeat workspaces emptied |
 | | **Gate: match** | | |
 | 14 | Go answers heartbeats, the same way | router (the policy's workspaces) | the policy's workspaces, then the route |
+| 17 | Chat and responses requests that do not stream freeze their prices, are marked and are answered by the edge, and requests with an image get a ticket (`fast-admission-not-streaming.md`). It is turned on before 15 and does not wait for 12 to 14 | Go, then router (the policy's fields) | the percent, then the release |
 | 15 | `/v1/messages` (§7) | all | the capability |
 | 16 | Stage C's design | - | - |
 
 Steps 1 to 4 and 7a can be built at once. The rest are turned on in order,
 and each one's code is written, reviewed and merged ahead of its turn, off
 behind its switch, while the step before it is held. Steps 8, 11, 12 and 14
-each take two days that count: one workspace and then a tenth in the first,
-and all in the second, with a hundredth of their authorizations left on the
-path before them as the reference (§8.1). The gates of steps 11 and 14 read
-the second day of the step before: step 10's comparison runs on step 8's, and
-step 13's on step 12's, so that each adds no day. Step 8 is the one exception,
-by the owner's choice of 2026-12-22: it has no size of one workspace, and its
-first day is a tenth's alone, its second all's
-(`docs/runbooks/fastpath-deploy.md`, "Marking settles").
+each have two sizes, a tenth and then all, with a half between them when the
+tenth has too few requests (§8.1), and with a hundredth of their
+authorizations left on the path before them as the reference (§8.1). None has
+a size of one workspace, whose id would stand in a public file: step 8 by the
+owner's choice of 2026-12-22, and the others after it. Step 8's two took a day
+each. Each of the others' has a window of the standing comparison (§8.1). The
+gates of steps 11 and 14 are read while the last size of the step before runs:
+step 10's comparison on step 8's, and step 13's on step 12's
+(`docs/runbooks/fastpath-deploy.md`, "Marking settles", "Answering settles",
+"Marking heartbeats" and "Answering heartbeats").
 
 **Match** means the synthetic match (§8.1) passes on the releases being
 gated, and then a day that counts (§8.1), in production, with no unexplained
@@ -1822,11 +1833,13 @@ difference:
   activity event and the benchmark. Which one Stage C writes is decided with it
   (step 16).
 - Step 10 compares the answer, the charge and the full record for every marked
-  `async-v1` settle with a live ticket. Every other marked settle the lease
-  says won is accounted for by its winning origin, kept on its row (§4.3), and
-  by the edge's count of what it passed through and why. An unmarked row is
-  Python's to write, keeps no origin, and is counted apart, by why the edge
-  passed it through.
+  `async-v1` settle with a live ticket. Every other settle, of a marked row or
+  an unmarked one, is Python's to answer in step 10 and in step 11 alike. The
+  edge counts those it passes through: by its wire, and by why if it is of the
+  `async-v1` wire and has no boot header. They are not held against the
+  winners in the lease's books: a settle can also reach Python past the edge,
+  which says nothing of an answer that the edge would give. A marked row keeps
+  its winning origin (§4.3), and what was recorded is checked as in step 7.
 - Step 12's gate compares the owner's word on a heartbeat with the row's,
   for the rules the owner takes over in step 9 and no others (§5.2, item 2:
   sequence and replay, counts never falling, the endpoint, the first
@@ -1870,7 +1883,7 @@ difference:
   drain: the expiry, the longest hold's life, the grace and ten minutes
   (`DrainOverdue`, `fastpath/internal/auditor/runtime.go`). One that does
   not end so is a difference. The comparison runs from
-  step 9, and its day is one of step 11's, so it adds no wait.
+  step 9, and its window begins once step 11 answers all.
 - Step 13 compares, for each heartbeat, the edge's own verdict with Python's
   before the owner is asked: the exact status and reason of a refusal, or an
   accept with its running charge, cap and clamped running total. The owner's
@@ -1899,6 +1912,9 @@ step before. What that gives up is time: a fault in the new path that neither
 the corpus nor the hundredth shows reaches a tenth after some hours, where it
 had a day to show itself at one workspace. No step goes from one workspace to
 everyone in a day.
+
+Since 2026-12-24 a gate or a size from step 11 on has a window in place of a
+day (the standing comparison, below), and no size is one workspace (§8).
 
 #### The corpus
 
@@ -2063,7 +2079,7 @@ busy hour to show it.
   it can happen.
 - **Too slow:** a backlog at the auditor or the stager, a database near its
   CPU alarm. That is capacity, not a difference between two sides, and the
-  sizes are for it: one workspace, a tenth, all, each under §4.6's pages
+  sizes are for it: a tenth, a half where the tenth has too few, and all, each under §4.6's pages
   and the 5xx gate, each with its way back. The generator that exists
   (`fastpath/cmd/loadgen`) still loads the front doors, the owner and the
   auditor under the watch (`docs/runbooks/fastpath-watch.md`). It brings
@@ -2121,12 +2137,13 @@ gate read goes on for it:
 | 11 | the marked settles the edge would answer | passed through by the edge, which prices it beside Python | step 10 |
 | 12 | the marked rows it would give the second mark | not given it: Python writes its heartbeats to the row before it asks the owner | step 12's gate |
 | 14 | the second-marked heartbeats the edge would answer | passed through by the edge, which checks and prices it beside Python | step 13 |
+| 17 | the leased requests that do not stream which it would mark | their prices frozen and not marked: Python writes their rows, and the auditor compares | step 7 |
 
 Each step's hundredth is its own: a hash of the row's authorization id
 (not the lease's own, §3) with the step's number, which Python, the edge
 and the auditor compute alike, taken of what the step could change before
 the lease is asked anything.
-One hash for all four would pick the same authorizations each time, and
+One hash for all of them would pick the same authorizations each time, and
 those, unmarked since step 8, are none of what the later steps change: the
 later comparisons would run on nothing and find nothing. Every other step
 treats an authorization in one step's hundredth as any other.
@@ -2142,10 +2159,47 @@ It does not see a fault only in the new path's answering or writing, which
 a shadow does not do, and step 8's keeps what an unmarked `async-v1`
 settle risks today: the memory handoff's 202, which a crash can lose
 (§4.2). Four things hold the first: the corpus, which runs the new
-path answering and writing; the first two sizes, at which such a fault
-reaches one workspace, then a tenth, with the way back a switch; the daily
+path answering and writing; the first size, at which such a fault
+reaches a tenth, with the way back a switch; the daily
 check of the lease's books against the rows (§9), for every settle that
 reached the lease; and §4.6's pages.
+
+#### The standing comparison
+
+A comparison on a route that carries everything runs for as long as the route
+does, so since 2026-12-24 it is watched all the time, by two alerts
+(`infra/fastpath_alerts.tf`): one for each difference, and one for about twelve hours
+without a point that says one was compared. From step 11 on, a gate or a size is read over a
+window that ends at least ten minutes before it is read, in place of a day of
+its own:
+
+- **It begins** at the last of these: every node and router that can serve has
+  the code that is compared, as the gate names it; for a comparison at the edge,
+  the route's weight is 100; the marks that the gate needs are on, which for
+  step 13's comparison at the edge is step 12 marking every workspace that it
+  can, however busy a tenth or a half is (step 12's own gate is read before its first
+  mark); the cause of the last difference is mended there; and, for a size, the
+  size began.
+- **It is long enough** once it has four hours in a row and the numbers that a
+  day needs: a thousand compared at a gate; at a size, a thousand served by the
+  new path and ten of its hundredth compared. A gate needs no share of an
+  earlier day's number.
+- **A tenth may never have those numbers.** It is a tenth of the workspaces, of
+  which a dozen or so run on leases, so it can be one of them. It counts all the
+  same once it has had a whole day, with a hundred served by the new path, and by
+  the rest of the rules. The size after it is then a half and not all, and the
+  half needs the numbers of a size.
+- **It counts** by the rest of the rules of a day below: every process's totals,
+  an end for each request that arrived, no difference, nothing paged. A
+  difference written within the ten minutes after its end is one of its own.
+
+A release that changes nothing on the path compared, or a node replaced, starts
+nothing again. What a window gives up is the hours of the day that are not in
+it: a fault that only those show is not seen before the step.
+`scripts/fastpath/comparison_day.py` reads a gate, and a size of step 11, 12 or 14, over
+four hours or more, and refuses a shorter one. A size of step 12 is a day at
+most, since a process says its hundredth for the last 28 hours of admission
+alone.
 
 #### A day that counts
 
@@ -2160,7 +2214,8 @@ passed before step 8 marks its first request. A release that changes any of
 those starts the match and the day again. One that changes none does not, and a
 node replaced within the day reports for the time it served. So the release that
 brings the comparison of step 10 is on every node before the last day of step 8
-starts, and step 13's before step 12's, or that gate takes a day of its own. The
+starts, or that gate takes a day of its own, and step 13's before all are marked
+at step 12, or that gate takes a window of its own. The
 day is twenty-four hours in a row, and it counts when:
 
 - every count the gate reads was reported for every ten minutes of it, by
@@ -2199,20 +2254,29 @@ day is twenty-four hours in a row, and it counts when:
   and its totals are taken together, with no count between the two. What
   arrived and has no end is a comparison missing, which is a
   difference. The day's two ends fall between lines: what ended between the
-  lines on either side of one counts against the day if it differs or failed,
-  and not towards its thousand. A process that started within the day is
-  counted from nothing, whatever its first line has. Of a process whose totals
+  lines on either side of one counts against the day if it differs or failed
+  (but not a settle that found the edge between two routing snapshots, which
+  passes through by §5.1: one within a minute of the end that its own node told
+  of), and not towards its thousand; and a difference within ten minutes of
+  either end counts against the day, whether its own line or only the totals
+  tell of it. A process that started within the day is counted from nothing,
+  whatever its first line has. One of the edge's writes what it passed as well,
+  from its start on, so that one without totals is seen. Of a process whose totals
   stop without that last line, or that has none, it is not known how it ended
   (by force, or with its last line lost, or its writer never started), nor
   what reached it after its last: the logs of requests keep only a sample. The
   day counts with such a process only if the platform's log says what became
   of it and that is nothing that a request compared did, and with no more than
   five of them.
-  What differs, and what is counted apart, has a line of its own besides, with
-  the row's authorization id and the sequence of a heartbeat; one counted apart
-  gives its number among its process's of that word too, so that one lost is
-  seen. Steps 9, 10 and 13 each add this with their comparison; step 1's
-  counts are of kinds, and each is written once.
+  What differs, and in steps 9 and 10 what is counted apart, has a line of
+  its own besides, with the row's authorization id and the sequence of a
+  heartbeat; one counted apart gives its number among its process's of that
+  word too, so that one lost is seen. Step 13 writes a line of its own for
+  differences alone (`fastpath.heartbeat_differs`) and counts owner refusals,
+  retries, reconciled row races, and unanswered calls on its totals line
+  without per-heartbeat apart lines. Steps 9, 10 and 13 each add their totals
+  with their comparison; step 1's counts are of kinds, and each is written
+  once.
   The last ten minutes' are in before the day is called. The lease's books
   stay the check of what was recorded (§9);
 - there was traffic of the right kind. At a gate, the comparison compared
@@ -2221,23 +2285,15 @@ day is twenty-four hours in a row, and it counts when:
   size, the new path itself (the auditor's writes, the edge's answers,
   the owner's second-marked heartbeats) served at least a thousand
   requests across the size's workspaces together, and its hundredth
-  compared at least ten (step 8 begins at a tenth, as §8 says). The first
-  size's one workspace is chosen busy
-  enough for that alone; no workspace of a later size has to be, most of
-  them being quiet (`scripts/deploy/fastpath_enabler_job.sh`). In the day
-  that a step's first two sizes share, each reaches these numbers by itself:
-  the tenth is marked once the one workspace has, with nothing paged, no
-  difference and the latencies of §4.6 within their bounds so far, and it has
-  the rest of the day, twelve hours at least. If the one workspace is not there
-  in the day's first twelve hours, the day is its own, and the tenth has the
-  next;
+  compared at least ten. No workspace has to by itself, most of
+  them being quiet (`scripts/deploy/fastpath_enabler_job.sh`);
 - nothing in §4.6 that pages did, and no latency it bounds was passed.
 
 What a day then adds is what nothing above has: the customers' own mix and
 timing over a daily cycle. What is given up is whatever only many days of
 real traffic would show and neither the corpus, the clock, the faults, the
 hundredth nor one day does, a weekday's own peak among them. Against that,
-a size is still one workspace, then a tenth, then all, under the pages;
+a step still has a tenth before all, under the pages;
 the hundredth runs for as long as the step is on; and the corpus grows by
 every difference production finds.
 

@@ -59,6 +59,48 @@ const scenarios = () => {
     await expect(signin.getByRole("button", { name: "Continue with MetaMask" })).toBeVisible();
   });
 
+  test("newest models scroll sideways inside their own row", async ({ page, isMobile }) => {
+    const events = [];
+    await page.route("**/analytics/events", (route) => {
+      events.push(route.request().postDataJSON().event);
+      return route.fulfill({ status: 204 });
+    });
+    // Arrow clicks then jump at once, so nothing here waits on an animation.
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    // Half of visitors do not get the section; this link always shows it.
+    await page.goto("/?show=newest-models");
+    const section = page.locator("#newest-models");
+    // Picks leave 60 days after listing. With none left there is no section, and
+    // with three or four the row fits a desktop screen and has nothing to scroll.
+    test.skip(await section.count() === 0, "no current picks");
+    const row = section.locator(".trn-row");
+    test.skip(await row.evaluate((el) => el.scrollWidth <= el.clientWidth), "every card fits");
+    await row.scrollIntoViewIfNeeded();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    const copyTops = await section.locator("li p").evaluateAll((all) => all.map((el) => Math.round(el.getBoundingClientRect().top)));
+    expect(new Set(copyTops).size, "copy starts at one height on every card").toBe(1);
+    const next = section.getByRole("button", { name: "More models" });
+    const previous = section.getByRole("button", { name: "Previous models" });
+    if (isMobile) {
+      await expect(next).toBeHidden();
+      await row.evaluate((el) => el.scrollTo({ left: el.scrollWidth }));
+    } else {
+      await expect(previous).toHaveAttribute("aria-disabled", "true");
+      await next.click();
+      await expect.poll(() => row.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+      // By keyboard to the end, with presses to spare: a dimmed arrow does nothing.
+      for (let i = 0; i < 6; i += 1) await next.press("Enter");
+      await expect(next).toHaveAttribute("aria-disabled", "true");
+      await expect(next).toBeFocused();
+      await expect(previous).toHaveAttribute("aria-disabled", "false");
+    }
+    await expect(section.locator("li").last()).toBeInViewport({ ratio: 0.9 });
+    await expect.poll(() => events.filter((name) => name === "home.newest_models_scrolled").length).toBe(1);
+    await section.locator("[data-newest-model]").last().click();
+    await expect(page).toHaveURL(/\/models\//);
+    expect(events).toContain("home.newest_model_opened");
+  });
+
   test("responsive navigation and customer disclosure remain usable", async ({ page, isMobile }) => {
     await page.goto("/");
     const customer = page.locator(".customer-details");

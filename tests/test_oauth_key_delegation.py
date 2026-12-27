@@ -1114,7 +1114,8 @@ def test_oauth_google_login_rejects_external_next_cookie() -> None:
     )
 
     assert response.status_code == 302
-    assert "tr_oauth_next=" not in response.headers["set-cookie"]
+    assert "evil.example.com" not in response.headers["set-cookie"]
+    assert not local_client.cookies.get("tr_oauth_next")
 
 
 def test_oauth_github_login_stores_safe_next_cookie() -> None:
@@ -1146,7 +1147,8 @@ def test_oauth_github_login_rejects_external_next_cookie() -> None:
     )
 
     assert response.status_code == 302
-    assert "tr_oauth_next=" not in response.headers["set-cookie"]
+    assert "evil.example.com" not in response.headers["set-cookie"]
+    assert not local_client.cookies.get("tr_oauth_next")
 
 
 def test_in_memory_oauth_code_expiry_removes_lookup() -> None:

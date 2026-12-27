@@ -21,11 +21,11 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast
 
 from pydantic import Field, model_validator
 
+from trusted_router import refreshed_data
 from trusted_router.billing_snapshot import (
     MAX_INT,
     Frozen,
@@ -67,12 +67,11 @@ from trusted_router.pricing import (
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
     CREDENTIAL_GATEWAY_REGIONS,
-    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
-    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
-    PEANUT_ID,
+    LOCAL_GATEWAY_MODELS,
     SPONSORED_PROVIDER_MODELS,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     bedrock_gateway_regions,
+    explicit_gateway_regions,
     maple_gateway_regions,
     maple_managed_endpoint,
     qualified_gateway_origin_names,
@@ -495,15 +494,13 @@ class CatalogInputs:
 
     @classmethod
     def live(cls, settings: Settings) -> CatalogInputs:
-        from trusted_router import catalog_data, model_ranking, provider_ranking, routing
+        from trusted_router import catalog_data, model_ranking, routing
         from trusted_router.catalog_registry import CATALOG_RESOLVED_AT, MODEL_ENDPOINTS, MODELS
 
         before = _floor_seconds(catalog_data._utc_now())
         requested = live_requested_models(settings)
         after = _floor_seconds(catalog_data._utc_now())
-        evidence_path = Path(provider_ranking.__file__).with_name("data") / (
-            "provider_routing_evidence.json"
-        )
+        evidence_path = refreshed_data.DIRECTORY / "provider_routing_evidence.json"
         rerank_ids = {model.id for model in MODELS.values() if model.supports_rerank}
         return cls(
             providers=dict(catalog_data.PROVIDERS),
@@ -606,7 +603,7 @@ def live_requested_models(settings: Settings) -> tuple[RequestedModel, ...]:
         # paid estimate rounded to zero, including on older edge releases.
         | {model_id for _, model_id in SPONSORED_PROVIDER_MODELS if model_id in MODELS}
         # Only Python can enforce the local worker's exact single-ID request.
-        | ({PEANUT_ID} & set(MODELS))
+        | (LOCAL_GATEWAY_MODELS.keys() & set(MODELS))
         # An alias key is a canonical id of its own only when it is a model.
         | (set(ROUTING_MODEL_ALIAS_TARGETS) & set(MODELS))
     )
@@ -731,9 +728,7 @@ def _gateway_regions(endpoint: ModelEndpoint) -> GatewayRegions:
             only=tuple(sorted(bedrock_gateway_regions(endpoint.model_id))),
             deny=(), requires_explicit_origin=True,
         )
-    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
-        (endpoint.provider, endpoint.model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(endpoint.provider),
-    )
+    required_regions = explicit_gateway_regions(endpoint.provider, endpoint.model_id)
     credential_regions = CREDENTIAL_GATEWAY_REGIONS.get((endpoint.provider, endpoint.usage_type))
     if credential_regions is not None:
         required_regions = credential_regions if required_regions is None else required_regions & credential_regions

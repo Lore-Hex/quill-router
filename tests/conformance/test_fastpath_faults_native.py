@@ -57,7 +57,7 @@ from trusted_router.services.auto_refill import AutoRefillOutcome
 from trusted_router.services.settle_followup_drain import drain_settle_followups
 from trusted_router.storage import InMemoryStore, configure_store
 from trusted_router.storage_gcp_async_admission import HEALTH_ID, HEALTH_KIND
-from trusted_router.storage_gcp_settle_followups import settle_followups
+from trusted_router.storage_gcp_settle_followups import TURN_SECONDS, settle_followups
 from trusted_router.storage_models import ApiKey, generation_id_for_authorization
 
 pytestmark = pytest.mark.xdist_group("conformance-spanner-emulator")
@@ -1693,7 +1693,9 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
         "get_email_service",
         lambda _settings: MagicMock(send=lambda *_a, **_kw: True, can_receive_product_email=lambda _to: True),
     )
-    followup_now = max(dt.datetime.now(dt.UTC), *(r["due_at"] for r in due_followups))
+    # By when any worker's turn for each has come.
+    followup_now = max(dt.datetime.now(dt.UTC), *(r["due_at"] for r in due_followups)) + dt.timedelta(
+        seconds=TURN_SECONDS)
     followup_queue = settle_followups()
     followup_queue.clock = lambda: followup_now
     ended = drain_settle_followups(harness.settings, queue=followup_queue)

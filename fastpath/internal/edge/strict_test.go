@@ -11,6 +11,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -61,12 +62,17 @@ func withStrictMode(c authorizeCase, mode string) authorizeCase {
 // the key's estimate on the key (its strict hold) and Go's holds nothing on
 // it. The key Python 402s for a missing row or a mirrored limit passes under
 // every mode, as do the key with two usage shards Python answers 500 and a
-// strict key with a lifetime limit.
+// strict key with a lifetime limit. The limitless key's stream (section 10)
+// is an uncapped key's with the policy's fastpath_strict_streams, Stage D's
+// reason ok, and without it passes at Stage D under enforce, as Python keeps
+// it out; with the member its request that does not stream is not_streaming.
 func TestTheStrictGoldensUnderEachMode(t *testing.T) {
 	f := authorizeGoldens(t)
 	shadow, enforce := routingsnapshot.StrictKeysShadow, routingsnapshot.StrictKeysEnforce
 	const limitless, noRow, mirrored, capped, sharded = "pass:key.budget_strict", "pass:key.budget_strict:no_row",
 		"pass:key.budget_strict:mirror_limit", "pass:key.key_cap:strict", "pass:key.budget_strict:two_shards"
+	const stream, streamDisabled = "pass:key.budget_strict:stream", "pass:key.budget_strict:stream_disabled"
+	const notStreaming = "pass:key.budget_strict:not_streaming"
 	for _, v := range []struct {
 		name, mode, pass string
 		decided          bool
@@ -86,6 +92,15 @@ func TestTheStrictGoldensUnderEachMode(t *testing.T) {
 		{capped, "", PassKeyCap, false},
 		{capped, shadow, PassKeyCap, false},
 		{capped, enforce, PassKeyCap, false},
+		{stream, "", PassKeyBudgetStrict, false},
+		{stream, shadow, PassKeyBudgetStrict, true},
+		{stream, enforce, "", true},
+		{streamDisabled, "", PassKeyBudgetStrict, false},
+		{streamDisabled, shadow, PassKeyBudgetStrict, false},
+		{streamDisabled, enforce, PassStreamStageD + "stage_d_disabled", false},
+		{notStreaming, "", PassKeyBudgetStrict, false},
+		{notStreaming, shadow, PassKeyBudgetStrict, true},
+		{notStreaming, enforce, "", true},
 	} {
 		c := withStrictMode(authorizeCaseNamed(t, v.name), v.mode)
 		label := v.name + "@" + v.mode
@@ -106,8 +121,15 @@ func TestTheStrictGoldensUnderEachMode(t *testing.T) {
 			t.Fatalf("%s: the golden holds no unleased 200 of Python's", label)
 		}
 		dec := d.ForShadow()
-		if !dec.StrictLimitless || dec.Input.StageDReason != "stage_d_disabled" {
-			t.Errorf("%s: strict %v, Stage D %q", label, dec.StrictLimitless, dec.Input.StageDReason)
+		stageD := "stage_d_disabled"
+		switch v.name {
+		case stream:
+			stageD = "ok"
+		case notStreaming:
+			stageD = "not_streaming"
+		}
+		if !dec.StrictLimitless || dec.Input.StageDReason != stageD {
+			t.Errorf("%s: strict %v, Stage D %q, want %q", label, dec.StrictLimitless, dec.Input.StageDReason, stageD)
 		}
 		if dec.Estimate != s.Estimate || dec.Reservation != s.Reservation || dec.Identity.Fingerprint != s.Fingerprint ||
 			dec.Identity.Scope != s.IdempotencyScope {
@@ -295,6 +317,70 @@ func TestTheShadowCountsAStrictKeysComparisonsApart(t *testing.T) {
 	}
 	if got := (&Edge{full: sh}).DecideShadowCounts(); got.Strict == nil {
 		t.Fatal("DecideShadowCounts has no strict map")
+	}
+}
+
+// TestStrictLimitlessNotStreamingFreezesAndMarksOnEdge verifies step 17 on a
+// limitless strict key: Python does not lease it (unfrozen row,
+// stage_d_disabled), while Go under fastpath_pilot_strict_keys=enforce answers
+// Python's exact 200 (still stage_d_disabled, no candidate_prices) and freezes
+// and marks its authorization row at step 17.
+func TestStrictLimitlessNotStreamingFreezesAndMarksOnEdge(t *testing.T) {
+	f := authorizeGoldens(t)
+	base := authorizeCaseNamed(t, "pass:key.budget_strict:frozen")
+	for _, mode := range []string{"", routingsnapshot.StrictKeysShadow} {
+		in, _ := caseInputs(t, f, withStrictMode(base, mode))
+		d := Decide(in)
+		if d.Pass != PassKeyBudgetStrict {
+			t.Errorf("mode %q: Pass = %q, want %q", mode, d.Pass, PassKeyBudgetStrict)
+		}
+	}
+	c := withStrictMode(base, routingsnapshot.StrictKeysEnforce)
+	in, _ := caseInputs(t, f, c)
+	d := Decide(in)
+	dec, ok := d.Admit()
+	if !ok || !dec.StrictLimitless {
+		t.Fatalf("enforce: Pass = %q, Admit = %v", d.Pass, ok)
+	}
+	if dec.Input.StageDReason != "stage_d_disabled" || !dec.Input.FreezesNotStreaming {
+		t.Fatalf("StageDReason = %q FreezesNotStreaming = %v", dec.Input.StageDReason, dec.Input.FreezesNotStreaming)
+	}
+	s := c.Expect.Shadow
+	if s == nil || c.Expect.Python.Leased || c.Expect.Python.Status != http.StatusOK {
+		t.Fatal("expected unleased Python 200 in shadow")
+	}
+	if s.AuthorizationRow["pricing_snapshot"] != nil {
+		t.Fatalf("expected Python's unleased row unfrozen, got %v", s.AuthorizationRow["pricing_snapshot"])
+	}
+	authorization, _ := s.AuthorizationRow["authorization_id"].(string)
+	reservation, _ := s.ReservationRow["reservation_id"].(string)
+	staged, err := dec.Restage(authorization, reservation, dec.Input.IdempotencyKey, dec.Input.At)
+	if err != nil {
+		t.Fatalf("Restage: %v", err)
+	}
+	composed, err := staged.Finish(c.Admitted.Envelope, endOfLifeOf(t, c))
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if got := composed.Render(s.timing(), false); string(got) != s.Response {
+		t.Errorf("200 differs from Python's:\n got %s\nwant %s", got, s.Response)
+	}
+	if composed.Authorization.PricingSnapshot == nil || *composed.Authorization.PricingSnapshot == "" {
+		t.Fatal("expected frozen PricingSnapshot on edge row")
+	}
+	if composed.Authorization.HeartbeatSeq == nil || *composed.Authorization.HeartbeatSeq != 0 {
+		t.Fatalf("HeartbeatSeq = %v, want 0", composed.Authorization.HeartbeatSeq)
+	}
+	if !strings.Contains(composed.Authorization.Payload, `"stage_d_reason":"leased_not_streaming"`) {
+		t.Errorf("payload missing leased_not_streaming: %s", composed.Authorization.Payload)
+	}
+	// Check the mark on the golden's own authorization id (not held back at step 17).
+	ownComposed, err := dec.Finish(c.Admitted.Envelope, endOfLifeOf(t, c))
+	if err != nil {
+		t.Fatalf("Finish(own): %v", err)
+	}
+	if ownComposed.Authorization.LeaseMark != marks.Settles {
+		t.Errorf("LeaseMark = %q, want %q", ownComposed.Authorization.LeaseMark, marks.Settles)
 	}
 }
 

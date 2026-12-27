@@ -688,6 +688,7 @@ def test_the_console_save_tells_this_processes_follow_ups() -> None:
         follow_ups._settings["ws-other"] = refill_followups._Setting(enabled=False, read_at=0.0)
         resp = client.post(
             "/console/credits/auto-refill",
+            headers={"Origin": "http://testserver"},
             data={"enabled": "1", "threshold": "10", "amount": "30"},
             follow_redirects=False,
         )

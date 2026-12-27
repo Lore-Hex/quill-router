@@ -256,7 +256,9 @@ class OutstandingAdverse:
         if self.kind == "refund":
             return self.occurred_at + REFUND_HORIZON
         if self.evidence_deadline is None:
-            raise ValueError("a dispute horizon requires its last evidence deadline")
+            # The provider gave none: open until the provider ends it. Raising
+            # here would stop every run, and with them every workspace's mark.
+            return datetime.max.replace(tzinfo=UTC)
         return self.evidence_deadline + DISPUTE_HORIZON_AFTER_EVIDENCE
 
 

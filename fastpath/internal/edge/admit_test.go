@@ -14,6 +14,10 @@ func (s stubAdmitter) Authorize(context.Context, frontdoor.AuthorizeOf) frontdoo
 	return frontdoor.Authorized{Status: s.status}
 }
 
+func (s stubAdmitter) Heartbeat(context.Context, frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
+	return frontdoor.HeartbeatAnswer{Status: s.status}
+}
+
 func (s stubAdmitter) Refund(context.Context, frontdoor.RefundOf) frontdoor.TerminalAnswer {
 	return frontdoor.TerminalAnswer{Status: s.status}
 }

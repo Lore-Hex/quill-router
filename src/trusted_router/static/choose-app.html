@@ -9,7 +9,7 @@
   <link rel="canonical" href="https://trustedrouter.com/choose">
   <link rel="stylesheet" href="/static/fonts/pelikan.css?v=1">
   <link rel="stylesheet" href="/static/choose-app.css?v=9">
-  <script src="/static/choose-app.js?v=19" defer></script>
+  <script src="/static/choose-app.js?v=20" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -44,7 +44,7 @@
             <div class="legend" aria-label="Provider route privacy legend">
               <span><i class="tier-dot tier-0"></i>Open</span>
               <span><i class="tier-dot tier-2"></i>ZDR policy</span>
-              <span><i class="tier-dot tier-3"></i>Verified Confidential</span>
+              <span><i class="tier-dot tier-3"></i>Confidential</span>
               <span id="valueKey"><i class="value-key"></i>Fast &amp; low cost</span>
               <span id="decisionKey" hidden><i class="decision-key"></i>Decision</span>
               <span id="fusionKey" hidden><i class="fusion-key"></i>Fusion</span>
@@ -73,12 +73,12 @@
         <aside class="controls" aria-label="Model requirements">
           <section class="control-section">
             <label for="privacy"><span>1</span>Upstream privacy floor</label>
-            <p>For privacy, choose Verified Confidential or Trusted. A zero data retention (ZDR) policy alone is not independently verifiable.</p>
+            <p>Confidential and Trusted require verified hardware and end-to-end encryption in addition to zero data retention (ZDR).</p>
             <select id="privacy">
-              <option value="0" selected>Open: any upstream posture</option>
-              <option value="3">Verified Confidential</option>
               <option value="4">Trusted</option>
-              <option value="2">ZDR policy or stronger</option>
+              <option value="3">Confidential</option>
+              <option value="2">ZDR</option>
+              <option value="0" selected>Open</option>
             </select>
             <div class="privacy-note" id="privacyNote"></div>
           </section>
@@ -101,7 +101,10 @@
           <fieldset class="control-section">
             <legend><span>4</span>Speed</legend>
             <div class="segments speed-metrics" id="metricSegments" role="group" aria-label="Speed metric"></div>
-            <p>Any includes routes without measurements.</p>
+            <p>Any includes routes without measurements. For API and streaming tests, compare
+              <a href="/models/hixtube/peanut" target="_top">Peanut</a> and
+              <a href="/models/hixtube/walnut" target="_top">Walnut</a> by first token.
+              We assume the lowest intelligence level for both.</p>
             <div class="segments" id="speedSegments"></div>
             <div class="weights" aria-live="polite">
               <div class="weight quality"><strong id="qualityWeight">33</strong><span>Intelligence</span></div>

@@ -35,6 +35,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.patience import HANG
 from tests.test_gateway_lb_terraform import (
     GATEWAY_GROUPS,
     GATEWAY_LB,
@@ -62,10 +63,10 @@ DEFAULT = 300
 CONTACT_SECRET = "tr-quota-contact-email"  # noqa: S105 - a Secret Manager secret's name, not its value
 CONTACT_DATA = "data.google_secret_manager_secret_version.gateway_attestation_quota_contact"
 
-# Where the switch is now: off until an owner has done the three steps in
-# infra/README.md ("Gateway attestation quotas"). The pull request that turns
-# it on changes this too; every other test here holds in either state.
-ENABLED = False
+# Where the switch is now: on, after an owner's three steps in
+# infra/README.md ("Gateway attestation quotas"). A pull request that turns it
+# off changes this too; every other test here holds in either state.
+ENABLED = True
 SWITCH = re.compile(r"^  gateway_attestation_quotas_enabled = (true|false)$", re.MULTILINE)
 
 # The one expression the instances come from, as terraform fmt writes it:
@@ -217,6 +218,19 @@ def test_the_switch_is_where_the_owner_left_it() -> None:
     text = source()
     assert switch(text) is ENABLED
     assert len(instances(text)) == (8 if ENABLED else 0)
+
+
+def test_the_request_filed_by_hand_is_adopted_only_while_the_switch_is_on() -> None:
+    # Off, the file has no such preference, and an import to none fails every plan.
+    imports = uncommented((ROOT / "infra" / "imports.tf").read_text(encoding="utf-8"))
+    ours = [text for text in imports.split("import {")[1:] if "quota" in text]
+    assert len(ours) == 1
+    (adopted,) = re.findall(
+        r'^  for_each = local\.gateway_attestation_quotas_enabled \? toset\(\["([^"]+)"\]\) : toset\(\[\]\)$',
+        ours[0], re.MULTILINE)
+    assert adopted in instances(turned_on(source()))
+    assert "google_cloud_quotas_quota_preference.gateway_attestation[each.key]" in ours[0]
+    assert f'"projects/{PROJECT}/locations/global/quotaPreferences/gateway-${{each.key}}"' in ours[0]
 
 
 def test_both_quotas_are_raised_in_every_gateway_region() -> None:
@@ -754,7 +768,7 @@ def mask_behaviour_problems(script: Path, raw: str, root: Path) -> list[str]:
             env=env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=HANG,
             check=False,
         )
         made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []

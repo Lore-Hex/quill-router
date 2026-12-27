@@ -23,7 +23,8 @@ too, without changing the frozen file.
 
 The frozen leg also applies an independent search-processor privacy contract:
 Trusted, NYTE aliases, suffixes and fallback lists cannot authorize search.
-And it calls the fast path's pilot_reason through a stand-in that supplies the
+It accepts a hosted-tool reservation on the Messages route, for Claude's own
+web search. And it calls the fast path's pilot_reason through a stand-in that supplies the
 three edge reasons the frozen route predates, each false, as that route had them.
 """
 
@@ -50,10 +51,11 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from starlette.requests import Request
 
-from tests.gateway_origin_contract import CREDENTIAL_REGIONS, MODEL_REGIONS, PROVIDER_REGIONS
+from tests.gateway_origin_contract import CREDENTIAL_REGIONS, reviewed_regions
 from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
+from trusted_router import config
 from trusted_router.catalog import META_MODEL_IDS, MODELS, NAMED_DECISION_MODEL_PROVIDERS
 from trusted_router.catalog_data import PRIVATE_PROXY_MODEL_TARGETS
 from trusted_router.config import Settings
@@ -92,7 +94,12 @@ def _load_frozen() -> types.ModuleType:
     module = types.ModuleType(FROZEN_NAME)
     module.__file__ = str(FROZEN)
     sys.modules[FROZEN_NAME] = module
-    exec(compile(source, str(FROZEN), "exec"), module.__dict__)  # noqa: S102 - pinned copy of main
+    # The frozen route imports the membership test of the settlement shadow,
+    # removed on 2026-12-25, and calls it for every request. No workspace is a
+    # member of an empty list, which is what the matrix's settings hold.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(config, "in_v2_cohort", lambda *args, **kwargs: False, raising=False)
+        exec(compile(source, str(FROZEN), "exec"), module.__dict__)  # noqa: S102 - pinned copy of main
     return module
 
 
@@ -127,6 +134,12 @@ assert hashlib.sha256(_PHALA_REGISTRATION).hexdigest() == "dd08b893f5ab3472eb67c
     _PHALA_REGISTRATION.decode(),
 )
 _PRIVATE_IDENTITIES.add((*_phala_identity, "Credits"))
+
+# QCP #1221 keeps the attested decision identities out of its chat auction registry.
+_DECISION_TABLE = (FROZEN.parent / "tinfoil_decisions_e33d8f76.go.txt").read_bytes()
+assert hashlib.sha256(_DECISION_TABLE).hexdigest() == "e33d8f76836cd226cdd5f9f9549db9c79038e5ad5897175532e7f7c21945790d"
+for _model, _upstream in re.findall(r'^\s*"(tinfoil/decision-[a-z]+)":\s+"(decision-[a-z]+)",', _DECISION_TABLE.decode(), re.M):
+    _PRIVATE_IDENTITIES.add(("tinfoil", _model, _upstream, "Credits"))
 
 
 def test_router_admission_table_matches_the_pinned_gateway() -> None:
@@ -380,6 +393,8 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     and str(provider.get("min_privacy") or "").strip().lower() == "trusted"
                 )
 
+            # Claude's own web search is reserved on the Messages route since 2026-12-26.
+            scope.setattr(module, "_ADDITIONAL_COST_ROUTE_TYPES", module._ADDITIONAL_COST_ROUTE_TYPES | {"messages"})
             scope.setattr(module, "_is_web_search_restricted_model", reference_search_model)
             scope.setattr(module, "_is_web_search_restricted_provider", reference_search_provider)
             old_chat = module.chat_route_endpoint_candidates
@@ -437,7 +452,7 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                         "us-central1", "us-east4", "us-west1", "europe-west4",
                         "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
                     }
-                regions = MODEL_REGIONS.get((provider, model), PROVIDER_REGIONS.get(provider))
+                regions = reviewed_regions(provider, model)
                 if regions is not None:
                     return body.region in regions
                 return old_available(provider, model, region)
@@ -756,7 +771,7 @@ def test_the_comparison_rejects_missing_native_origin_guard(monkeypatch, caplog,
 
     serve_committed_route(monkeypatch, tmp_path, "cloudflare/clef-flash@regolo/prepaid")
 
-    monkeypatch.setattr(authorize_candidates, "EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL", {})
+    monkeypatch.setattr(authorize_candidates, "explicit_gateway_regions", lambda *_: None)
     case = {"model": "cloudflare/clef-flash", "route_type": "decide"}
     with pytest.raises(AssertionError, match="1 differences"):
         _compare([case], "memory", monkeypatch, caplog)

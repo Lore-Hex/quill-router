@@ -35,12 +35,9 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from trusted_router import catalog as model_catalog
 from trusted_router import design_billing, design_jobs, featherless_on_demand, provider_choice
-from trusted_router import openai_service_tiers as _openai_service_tiers
 from trusted_router import provider_contracts as _provider_contracts
 from trusted_router import routing as _routing
-from trusted_router import stage_d as _stage_d
 from trusted_router.acquisition import (
     record_free_credit_exhausted_safely,
     record_successful_api_call_safely,
@@ -92,7 +89,7 @@ from trusted_router.catalog import (
     MONITOR_MODEL_ID as MONITOR_MODEL_ID,
 )
 from trusted_router.client_context import parse_client_context, parse_gateway_request_id
-from trusted_router.config import Settings, get_settings, in_v2_cohort
+from trusted_router.config import Settings, get_settings
 from trusted_router.credit_refusal_read import (
     CreditRefusalRead,
     LeaseUnderFloor,
@@ -240,6 +237,7 @@ from trusted_router.stage_d import (
     ESTIMATED_USAGE_SNAPSHOT_MODELS,
     ESTIMATED_USAGE_SNAPSHOT_REASON,
     FETCH_SNAPSHOT_REASON,
+    NOT_STREAMING_SNAPSHOT_REASON,
     SPEECH_SNAPSHOT_REASON,
     TRANSCRIPTION_SNAPSHOT_REASON,
     billing_pricing_snapshot,
@@ -248,6 +246,7 @@ from trusted_router.stage_d import (
     endpoint_pricing_document,
     parse_pricing_snapshot,
 )
+from trusted_router.standard_models import is_standard_route
 from trusted_router.storage import (
     STORE,
     Generation,
@@ -280,6 +279,7 @@ from trusted_router.storage_gcp_settle_outbox import (
     ENQ_REFRESHED,
 )
 from trusted_router.storage_gcp_stage_d import evaluate_heartbeat_pure
+from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import (
     SYNTHETIC_APP_NAME,
     AmbiguousGatewayRequestId,
@@ -335,30 +335,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The frozen-main oracles (tests/fakes/shadow_main_routes_internal_gateway.py.txt)
-# compile main's route functions against this module's globals. These are the
-# names that code read before the candidate pipeline moved to
-# authorize_candidates; the live route does not use them.
-DECIDE_PATH = model_catalog.DECIDE_PATH
-NAMED_DECISION_MODEL_PROVIDERS = model_catalog.NAMED_DECISION_MODEL_PROVIDERS
-OPENAI_PRIORITY_MAX_PROMPT_TOKENS = _openai_service_tiers.OPENAI_PRIORITY_MAX_PROMPT_TOKENS
-OPENAI_SERVICE_TIERS = _openai_service_tiers.OPENAI_SERVICE_TIERS
-openai_priority_cost_microdollars = _openai_service_tiers.openai_priority_cost_microdollars
-openai_priority_pricing = _openai_service_tiers.openai_priority_pricing
-provider_model_available_from_gateway_region = (
-    _provider_contracts.provider_model_available_from_gateway_region
-)
-_apply_endpoint_provider_filters = _routing._apply_endpoint_provider_filters
-chat_route_endpoint_candidates = _routing.chat_route_endpoint_candidates
-decide_route_endpoint_candidates = _routing.decide_route_endpoint_candidates
-embeddings_route_endpoint_candidates = _routing.embeddings_route_endpoint_candidates
-fetch_route_endpoint_candidates = _routing.fetch_route_endpoint_candidates
-image_route_endpoint_candidates = _routing.image_route_endpoint_candidates
-normalize_routing_inputs = _routing.normalize_routing_inputs
-speech_route_endpoint_candidates = _routing.speech_route_endpoint_candidates
-transcription_route_endpoint_candidates = _routing.transcription_route_endpoint_candidates
-video_route_endpoint_candidates = _routing.video_route_endpoint_candidates
-_stage_d_document_cost = _stage_d.endpoint_cost_microdollars_from_document
 
 def _log_home_host(home: str) -> str:
     """The peer plane's HOST only: a configured URL may carry a path, a query,
@@ -590,6 +566,9 @@ def _register_gateway_boot_sync(
             declares_settle_outbox=bool(
                 body.capabilities is not None and body.capabilities.settle_outbox
             ),
+            declares_messages_heartbeat=bool(
+                body.capabilities is not None and body.capabilities.messages_heartbeat
+            ),
         )
         stored = STORE.observe_gateway_boot(record)
     except ValueError as exc:
@@ -676,12 +655,6 @@ async def settle_gateway(
     from trusted_router.services.async_settle_handler import MarkedSettleFrontDoorFailed, unreadable
 
     try:
-        if settings.async_settle_shadow_workspace_ids:
-            from trusted_router.services.async_settle_shadow import observe_entry
-            return await observe_entry(request, body, settings, background_tasks,
-                lambda: run_in_threadpool(_settle_gateway_with_admission_sync, body,
-                    settings=settings, background_tasks=background_tasks, _shadow_request=request,
-                    _boot_auth=boot_auth), kind="settle")
         return await run_in_threadpool(
             _settle_gateway_with_admission_sync,
             body,
@@ -710,12 +683,6 @@ async def refund_gateway(
     from trusted_router.services.async_settle_handler import unreadable
 
     try:
-        if settings.async_settle_shadow_workspace_ids:
-            from trusted_router.services.async_settle_shadow import observe_entry
-            return await observe_entry(request, body, settings, background_tasks,
-                lambda: run_in_threadpool(_settle_gateway_authorization, body, success=False,
-                    settings=settings, background_tasks=background_tasks, _shadow_request=request,
-                    _boot_auth=boot_auth), kind="refund")
         return await run_in_threadpool(
             _settle_gateway_authorization,
             body,
@@ -1805,6 +1772,7 @@ def _authorize_gateway_sync_impl(
                 frozenset() if catalog_video_request
                 else effective_route_preferences.input_modalities
             ),
+            aligned_only=body.aligned_only,
             available=(
                 functools.partial(available_from_gateway, body_region=body.region, region=region)
                 if moved_batch_item else None
@@ -1827,6 +1795,7 @@ def _authorize_gateway_sync_impl(
             else None
         )
         return _gateway_authorize_response(
+            aligned_only=body.aligned_only,
             authorization=existing_authorization,
             workspace_id=workspace.id,
             **_openai_response_fields(request, api_key, workspace, existing_candidates),
@@ -1956,7 +1925,8 @@ def _authorize_gateway_sync_impl(
             provider="featherless", usage_type="Credits",
             upstream_id=route_model_id.removeprefix(featherless_on_demand.PREFIX),
         )
-        if not _routing.endpoint_matches_provider(
+        # An on-demand model is anyone's upload, so it is never standard.
+        if route_preferences.aligned_only or not _routing.endpoint_matches_provider(
             host, route_preferences, _routing._required_privacy_postures(route_preferences),
         ):
             raise api_error(400, "No route candidates match the requested provider filters", ErrorType.MODEL_NOT_SUPPORTED)
@@ -2154,7 +2124,8 @@ def _authorize_gateway_sync_impl(
         and not native_batch_eligible
     )
     stage_d_reason = _stage_d_eligibility_reason(
-        eligibility_enabled=settings.stage_d_eligibility_enabled and not api_key.budget_strict,
+        eligibility_enabled=settings.stage_d_eligibility_enabled and (
+            not api_key.budget_strict or (settings.fastpath_strict_streams and not has_spend_limit(api_key))),
         workspace_id=workspace.id,
         pilot_workspace_ids=settings.stage_d_pilot_workspaces,
         heartbeat_enabled=settings.stage_d_heartbeat_enabled,
@@ -2234,6 +2205,7 @@ def _authorize_gateway_sync_impl(
 
     credit_reservation_id: str | None = None
     idempotent_replay = False
+    peanut_ack = None
     # C1 removed the workspace cohort/denylist brake: GCP now always uses typed
     # billing when the store exposes that capability. Emergency rollback is the
     # previous deploy revision; the memory store below remains the test twin.
@@ -2273,6 +2245,38 @@ def _authorize_gateway_sync_impl(
             enabled=settings.fastpath_stream_ceiling, stream=bool(body.stream),
             reservation=reservation, estimate=estimate,
         )
+        # Step 17 (docs/design/fast-admission-not-streaming.md section 2):
+        # compute the frozen snapshot before admission so nothing that can raise
+        # comes between admission and the row write. Attached only if a lease
+        # admits the request; the local stage_d_reason and the response stay
+        # unchanged.
+        not_streaming_snapshot = None
+        if (
+            settings.fastpath_freezes_not_streaming_of(workspace.id)
+            and body.stream is not True
+            and body.route_type in {"chat.completions", "responses"}
+            and pricing_snapshot is None
+            and standard_endpoint_pricing
+            and endpoint_candidates
+            # One with an estimated count of tokens beside others leaves the
+            # list to Python, as the edge does (EstimatedUsageModels in decide.go).
+            and all(
+                UsageType.for_endpoint(candidate_endpoint) == UsageType.CREDITS
+                and candidate_model.id not in ESTIMATED_USAGE_SNAPSHOT_MODELS
+                for candidate_model, candidate_endpoint in endpoint_candidates
+            )
+            and receipt_fee_basis_points == 0
+            and app_markup_basis_points == 0
+            and service_tier not in {"priority", "auto"}
+            and bool(boot_context["boot_verified"])
+            and getattr(_typed_store, "request_record_write_mode", "legacy") == "typed"
+        ):
+            not_streaming_snapshot = canonical_pricing_snapshot(
+                endpoint_pricing_document(
+                    effective_endpoint(candidate_endpoint, at=pricing_effective_at)
+                    for _candidate_model, candidate_endpoint in endpoint_candidates
+                )
+            )
         # The fast path's pilot (docs/design/fast-admission-pilot.md): a
         # request in the cohort is admitted by the front door under a lease,
         # and the typed store then reserves nothing for it; any other answer,
@@ -2280,7 +2284,10 @@ def _authorize_gateway_sync_impl(
         # the key's caps and the boot in hand, before any hold is taken.
         # Made here only where the lease is to be told of it.
         fastpath_reservation_id = (
-            fastpath_marks.new_reservation_id() if settings.fastpath_marks_settles_of(workspace.id) else None)
+            fastpath_marks.new_reservation_id()
+            if settings.fastpath_marks_settles_of(workspace.id)
+            else None
+        )
         try:
             admitted = _fastpath_admission(
                 settings,
@@ -2349,6 +2356,17 @@ def _authorize_gateway_sync_impl(
                 )
 
         try:
+            opening_ms = None
+            if (body.peanut_open_ms is not None and admitted is None and stage_d_reason == "ok"
+                    and boot_context["boot_verified"] and boot_context["heartbeat_declared"]
+                    and boot_auth is not None and boot_context["raw_body"]
+                    and body.model == _provider_contracts.PEANUT_ID and not body.models
+                    and body.route_type == "chat.completions" and body.stream is True
+                    and body.region in _provider_contracts.EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL[
+                        "trustedrouter", _provider_contracts.PEANUT_ID]
+                    and len(endpoint_candidates) == 1 and endpoint.id == _provider_contracts.PEANUT_ENDPOINT
+                    and settings.heartbeat_grace_seconds + 60 < reservation_ttl_seconds):
+                opening_ms = body.peanut_open_ms
             with gateway_phase("store_ms", after="post_commit_ms"):
                 outcome, authorization = _typed_store.authorize_gateway_typed(
                     workspace_id=workspace.id,
@@ -2399,10 +2417,19 @@ def _authorize_gateway_sync_impl(
                     native_batch_eligible=native_batch_eligible,
                     expires_at=expires_at,
                     window_limits=window_limits or None,
-                    pricing_snapshot=pricing_snapshot,
+                    pricing_snapshot=(
+                        not_streaming_snapshot
+                        if admitted is not None and not_streaming_snapshot is not None
+                        else pricing_snapshot
+                    ),
                     video_pricing_snapshot=video_snapshot,
-                    stage_d_reason=stage_d_reason,
+                    stage_d_reason=(
+                        NOT_STREAMING_SNAPSHOT_REASON
+                        if admitted is not None and not_streaming_snapshot is not None
+                        else stage_d_reason
+                    ),
                     stage_d_prompt_tokens=input_tokens,
+                    **({"peanut_open_ms": opening_ms} if opening_ms is not None else {}),
                     stage_d_max_output_tokens=output_tokens,
                     stage_d_boot_kid=(
                         boot_auth.kid
@@ -2674,6 +2701,10 @@ def _authorize_gateway_sync_impl(
             release_after_error()
             return _replay_response(authorization, endpoint_candidates)
         credit_reservation_id = authorization.credit_reservation_id
+        if opening_ms is not None and outcome == AuthorizeOutcome.ACCEPTED and authorization.heartbeat_seq == 1:
+            from trusted_router.peanut_open import acknowledge_opening
+
+            peanut_ack = acknowledge_opening(authorization, opening_ms, expires_at, boot_context["raw_body"])
     else:
         from trusted_router.spend_windows import (
             KeyLimitExceeded,
@@ -2966,7 +2997,8 @@ def _authorize_gateway_sync_impl(
     # Measurement only: how often session affinity changes the routed answer.
     # Fixed categories and the gateway region; never the key or any identifier.
     logger.info("gateway.authorize_affinity affinity=%s region=%s", affinity, region)
-    return _gateway_authorize_response(
+    reply = _gateway_authorize_response(
+        aligned_only=body.aligned_only,
         authorization=authorization,
         workspace_id=workspace.id,
         **_openai_response_fields(request, api_key, workspace, endpoint_candidates),
@@ -2991,6 +3023,17 @@ def _authorize_gateway_sync_impl(
         async_federated=bool(workspace.federated_home or api_key.federated_home),
         async_effective_at=pricing_effective_at,
     )
+    if peanut_ack is not None:
+        reply["data"]["invocation_nonce"] = authorization.invocation_nonce
+        reply["peanut_open_v1"] = peanut_ack
+    if body.model == _provider_contracts.PEANUT_ID and body.peanut_open_ms is not None:
+        # Distinguish an accepted opening from a gateway merely offering it.
+        # No request, credential, workspace or authorization identifiers.
+        path = "combined" if peanut_ack is not None else "separate"
+        if authorization.fastpath_envelope is not None:
+            path = "leased"
+        logger.info("peanut.opening path=%s", path)
+    return reply
 
 
 def _workspace_origin_candidates(
@@ -3719,6 +3762,7 @@ def _authorization_endpoint_candidates(
     video_replay: bool = False,
     measured_privacy_pool: bool = False,
     input_modalities: frozenset[str] = frozenset(),
+    aligned_only: bool = False,
     available: Callable[[ModelEndpoint], bool] | None = None,
 ) -> list[tuple[Model, ModelEndpoint]]:
     user_model_pair = _authorized_user_model_pair(authorization)
@@ -3730,6 +3774,7 @@ def _authorization_endpoint_candidates(
         endpoint_ids = [authorization.endpoint_id]
     privacy_excluded = False
     modality_excluded = False
+    aligned_excluded = False
     for endpoint_id in endpoint_ids:
         endpoint = (
             featherless_on_demand.frozen(authorization, endpoint_id)
@@ -3773,7 +3818,18 @@ def _authorization_endpoint_candidates(
         if not endpoint_supports_input_modalities(endpoint, input_modalities):
             modality_excluded = True
             continue
+        # The review of a model can change between a request and its replay.
+        if aligned_only and not is_standard_route(model, endpoint):
+            aligned_excluded = True
+            continue
         candidates.append((model, endpoint))
+    if not candidates and aligned_excluded:
+        raise api_error(
+            409,
+            "This authorization's routes are no longer on the /v1/standard list; "
+            "retry with a new idempotency key",
+            ErrorType.BAD_REQUEST,
+        )
     if not candidates and modality_excluded:
         raise api_error(
             409,
@@ -3800,6 +3856,17 @@ def _authorization_endpoint_candidates(
             "This authorization's routes are not available from this gateway's region",
             ErrorType.PROVIDER_NOT_SUPPORTED,
         )
+    if not candidates:
+        from trusted_router.catalog_registry import HELD_CHAT_SETTLEMENT_ROUTES
+
+        if any(endpoint_id in HELD_CHAT_SETTLEMENT_ROUTES for endpoint_id in endpoint_ids):
+            # Settlement and refund accept only the routes this authorization
+            # holds, so a replay must not hand out a different one.
+            raise api_error(
+                409,
+                "This authorization's routes are on hold; retry with a new idempotency key",
+                ErrorType.BAD_REQUEST,
+            )
     return candidates or fallback
 
 
@@ -3874,6 +3941,7 @@ def _gateway_authorize_response(
     async_body: GatewayAuthorizeRequest | None = None,
     async_federated: bool = False,
     async_effective_at: dt.datetime | None = None,
+    aligned_only: bool = False,
 ) -> dict[str, Any]:
     """Compose the authorization response with a prospective generation identity.
 
@@ -3916,21 +3984,6 @@ def _gateway_authorize_response(
             authorization, header=async_request.headers.getlist("X-TR-Settlement-Mode") == ["async-v1"],
             replay=idempotent_replay, additions=async_additions,
         )
-        try:
-            _v2_authorize_hook(settings, async_request, async_body, authorization, async_additions,
-                endpoint_candidates, async_federated, idempotent_replay)
-        except Exception:  # noqa: S110 - observation entry cannot change committed authorization
-            pass
-    if authorization.workspace_id in settings.async_settle_shadow_workspace_ids and async_request is not None:
-        try:
-            shadow_runtime = getattr(async_request.app.state, "async_settle_shadow", None)
-            if shadow_runtime is not None:
-                shadow_runtime.authorize(authorization, async_additions, replay=idempotent_replay,
-                    header=async_request.headers.getlist("X-TR-Settlement-Mode") == ["async-v1"],
-                    route=async_body.route_type if async_body else None,
-                    streamed=bool(async_body and async_body.stream), endpoints=[e for _, e in endpoint_candidates])
-        except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
-            pass
     generation_id = generation_id_for_authorization(authorization.id)
     if not idempotent_replay and async_body is not None:
         provider_choice.record(
@@ -3977,7 +4030,14 @@ def _gateway_authorize_response(
                if authorization.rampart_fee_basis_points else {}),
             # Eligible requests bill the served endpoint's authorization-time
             # snapshot, including on retries after a catalog refresh.
-            "candidate_cost_reporting": billing_pricing_snapshot(authorization) is not None,
+            "candidate_cost_reporting": (
+                authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
+                and billing_pricing_snapshot(authorization) is not None
+            ),
+            # The gateway refuses an aligned-only request without this answer.
+            **({"aligned_only": True} if aligned_only and all(
+                is_standard_route(m, e) for m, e in ((model, endpoint), *endpoint_candidates)
+            ) else {}),
             "request_metadata_version": REQUEST_METADATA_VERSION,
             "native_batch_eligible": authorization.native_batch_eligible,
             **({"video_token_billing": True} if authorization.video_pricing_snapshot else {}),
@@ -4081,8 +4141,6 @@ def _gateway_stage_d_payload(
         {"candidate_prices": billing_snapshot["candidates"], "cap_micro": int(authorization.estimated_microdollars)}
         if billing_snapshot is not None and authorization.stage_d_reason == ESTIMATED_USAGE_SNAPSHOT_REASON else {}
     )
-    if reason_override is not None and reason_override != "ok":
-        return {"stage_d": {"eligible": False, "reason": reason_override}, **billing_fields}
     snapshot = authorization.pricing_snapshot
     reason = reason_override or authorization.stage_d_reason or "settlement_backend"
     if snapshot is None or reason != "ok":
@@ -4409,12 +4467,13 @@ def _api_key_for_gateway_lookup(
         raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
     if api_key is not None and not getattr(api_key, "federated_home", ""):
         return api_key
-    if not api_key_lookup_hash:
-        # Nothing to re-resolve against. A federated record reached only by
-        # key hash cannot be refreshed, so it is served as-is; the lookup-hash
-        # path (which every enclave request uses) does the age check.
-        return api_key
-    return _federated_key_still_valid(api_key, api_key_lookup_hash)
+    lookup = api_key_lookup_hash or getattr(api_key, "lookup_hash", None)
+    if not lookup:
+        return None
+    resolved = _federated_key_still_valid(api_key, lookup)
+    if resolved is not None and api_key_hash and resolved.hash != api_key_hash:
+        raise api_error(401, "Invalid API key", ErrorType.INVALID_API_KEY)
+    return resolved
 
 
 def _assert_gateway_key_scope(api_key: Any) -> None:
@@ -4515,10 +4574,12 @@ def _federated_key_still_valid(cached: Any | None, lookup_hash: str) -> Any | No
     home = getattr(settings, "federation_home_base_url", "") or ""
     token = getattr(settings, "federation_home_token", "") or ""
     if not home or not token:
-        # Federation is off. There is nothing to refresh against, so expiring
-        # the record would take the plane down over a config change without
-        # making any revoked key one bit less usable.
-        return cached
+        if cached is None:
+            return None
+        raise api_error(
+            503, "Key directory is temporarily unavailable; retry shortly",
+            ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "5"},
+        )
 
     age = _federated_record_age_seconds(cached)
     if cached is not None and age < federation.SOFT_TTL_SECONDS:
@@ -4588,7 +4649,8 @@ def _federated_record_age_seconds(api_key: Any | None) -> float:
         return float("inf")
     if stamped.tzinfo is None:
         stamped = stamped.replace(tzinfo=dt.UTC)
-    return max(0.0, (dt.datetime.now(dt.UTC) - stamped).total_seconds())
+    age = (dt.datetime.now(dt.UTC) - stamped).total_seconds()
+    return float("inf") if age < -60 else max(0.0, age)
 
 
 @lru_cache(maxsize=4)
@@ -4804,83 +4866,6 @@ def _record_refund_benchmark_safely(
         )
 
 
-def _v2_authorize_hook(settings: Settings, request: Any, body: Any, authorization: GatewayAuthorization,
-                       additions: dict, candidates: Any, federated: bool, replay: bool) -> None:
-    if not in_v2_cohort(settings.regional_async_settle_shadow_policy(), authorization.workspace_id,
-                        settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids):
-        return None
-    try:
-        from trusted_router.services.async_settle_shadow_cohort_runtime import authorize_http
-        backend = typed_billing_store(STORE)
-        authorize_http(request, body, authorization, additions, [e for _, e in candidates],
-            typed=backend is not None and getattr(backend, "request_record_write_mode", "legacy") == "typed",
-            federated=federated, replay=replay)
-    except Exception:  # noqa: S110 - committed authorization owns the response
-        pass
-
-
-def _terminal_once(hook: Any, callback: Any) -> Any:
-    # The boundary includes acquisition/import/entry, and retains either money
-    # outcome before any observation error can escape. A faulty hook cannot retry it.
-    invoked = False
-    result: Any = None
-    failure: BaseException | None = None
-    def once() -> Any:
-        nonlocal invoked, result, failure
-        if not invoked:
-            invoked = True
-            try:
-                result = callback()
-            except BaseException as error:
-                failure = error
-        if failure is not None:
-            raise failure
-        return result
-    try:
-        hook(once)
-    except Exception:  # noqa: S110 - observation errors preserve the money outcome
-        pass
-    return once()
-
-
-def _v2_settle_hook(settings: Settings, request: Any, body: Any, authorization: GatewayAuthorization,
-                    callback: Any) -> Any:
-    if not in_v2_cohort(settings.regional_async_settle_shadow_policy(), authorization.workspace_id,
-                        settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids):
-        return callback()
-    def invoke(once: Any) -> Any:
-        from trusted_router.services.async_settle_shadow_cohort_runtime import terminal_http
-        return terminal_http(request, body, authorization, "settle", once)
-    return _terminal_once(invoke, callback)
-
-
-def _v2_refund_hook(settings: Settings, request: Any, body: Any, authorization: GatewayAuthorization,
-                    callback: Any, *, success: bool) -> Any:
-    if not in_v2_cohort(settings.regional_async_settle_shadow_policy(), authorization.workspace_id,
-                        settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids):
-        return callback()
-    def invoke(once: Any) -> Any:
-        from trusted_router.services.async_settle_shadow_cohort_runtime import terminal_http
-        return terminal_http(request, body, authorization, "settle" if success else "refund", once)
-    return _terminal_once(invoke, callback)
-
-
-def _v2_capture_hook(settings: Settings, authorization: GatewayAuthorization, body: Any,
-                    endpoint: Any, document: Any, *, replay: bool) -> None:
-    if not in_v2_cohort(settings.regional_async_settle_shadow_policy(), authorization.workspace_id,
-                        settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids):
-        return None
-    try:
-        from trusted_router.services.async_settle_shadow_cohort_runtime import capture_prices
-        if replay:
-            endpoint = _select_authorized_endpoint(authorization, body)
-            document = billing_pricing_snapshot(authorization)
-        capture_prices(authorization, endpoint, document, model_catalog.MODEL_ENDPOINTS,
-                       prices_match_booking=not replay)
-    except Exception:  # noqa: S110 - capture cannot affect money
-        pass
-
-
 @spanner_rpc_budget(_BILLING_PATH_SPANNER_BUDGET_SECONDS)
 @timed_gateway_sync
 def _settle_gateway_with_admission_sync(
@@ -4888,31 +4873,13 @@ def _settle_gateway_with_admission_sync(
     *,
     settings: Settings,
     background_tasks: BackgroundTasks | None = None,
-    _shadow_request: Request | None = None,
-    _authorization: GatewayAuthorization | None = None,
     _boot_auth: tuple[Request, bytes] | None = None,
-    _boot_auth_outcome: str | None = None,
 ) -> dict[str, Any]:
     with gateway_phase("key_lookup_ms", after="routing_ms"):
-        authorization = _authorization or STORE.get_gateway_authorization(body.authorization_id)
+        authorization = STORE.get_gateway_authorization(body.authorization_id)
     if authorization is None:
         raise api_error(404, "Gateway authorization not found", ErrorType.NOT_FOUND)
-    boot_auth_outcome = _boot_auth_outcome or _terminal_boot_auth_outcome(
-        _boot_auth, authorization, kind="settle"
-    )
-    if _shadow_request is not None and in_v2_cohort(settings.regional_async_settle_shadow_policy(),
-            authorization.workspace_id, settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids):
-        return _terminal_once(
-            lambda once: _v2_settle_hook(settings, _shadow_request, body, authorization, once),
-            lambda: _settle_gateway_with_admission_sync(body, settings=settings,
-                background_tasks=background_tasks, _authorization=authorization,
-                _boot_auth_outcome=boot_auth_outcome))
-    if settings.async_settle_shadow_workspace_ids and authorization.workspace_id in settings.async_settle_shadow_workspace_ids:
-        try:
-            from trusted_router.services.async_settle_shadow import capture_authorization
-            capture_authorization(authorization)
-        except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
-            pass
+    boot_auth_outcome = _terminal_boot_auth_outcome(_boot_auth, authorization, kind="settle")
     subject = authorization.key_hash
     if not _SETTLE_ADMISSION.try_acquire(
         subject,
@@ -4953,7 +4920,6 @@ def _settle_gateway_authorization(
     settings: Settings,
     background_tasks: BackgroundTasks | None = None,
     _authorization: GatewayAuthorization | None = None,
-    _shadow_request: Request | None = None,
     _boot_auth: tuple[Request, bytes] | None = None,
     _boot_auth_outcome: str | None = None,
 ) -> dict[str, Any]:
@@ -4969,19 +4935,6 @@ def _settle_gateway_authorization(
     boot_auth_outcome = _boot_auth_outcome or _terminal_boot_auth_outcome(
         _boot_auth, authorization, kind="settle" if success else "refund"
     )
-    if _shadow_request is not None and in_v2_cohort(settings.regional_async_settle_shadow_policy(),
-            authorization.workspace_id, settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids):
-        return _terminal_once(
-            lambda once: _v2_refund_hook(settings, _shadow_request, body, authorization, once, success=success),
-            lambda: _settle_gateway_authorization(body, success=success, settings=settings,
-                background_tasks=background_tasks, _authorization=authorization,
-                _boot_auth_outcome=boot_auth_outcome))
-    if settings.async_settle_shadow_workspace_ids and authorization.workspace_id in settings.async_settle_shadow_workspace_ids:
-        try:
-            from trusted_router.services.async_settle_shadow import capture_authorization
-            capture_authorization(authorization)
-        except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
-            pass
     shape_counts.older_settle(body, authorization, success=success)
     zero_reap_pending = (
         authorization.settled
@@ -4990,7 +4943,7 @@ def _settle_gateway_authorization(
         and authorization.finalized_generation_id is None
     )
     if authorization.settled and not zero_reap_pending:
-        return _settled_replay_response(authorization, body=body, settings=settings)
+        return _settled_replay_response(authorization)
 
     if authorization.settlement in _RETIRED_SETTLEMENTS:
         logger.error(
@@ -5188,11 +5141,28 @@ def _settle_gateway_authorization(
     # Adding cache counts on top would double-bill the prompt and let an owner
     # who reports cached_tokens == prompt_tokens double their revenue. Owner
     # prices have no cache tier, so the whole prompt bills at the prompt price.
+    # Fixed-fee and media routes validate the submitted usage, not the
+    # normalized token partitions (which can legitimately clamp to zero).
+    reported_cache = bool(
+        body.cache_read_count or body.cache_creation_count or body.cache_creation_1h_input_tokens
+    )
     uncached_input, total_input, cache_read, cache_creation = normalized_prompt_accounting(
         selected_endpoint.provider, body, model_id=selected_endpoint.model_id
     )
+    if (cache_read, cache_creation) != (body.cache_read_count, body.cache_creation_count):
+        logger.warning("gateway.settle cache counters clamped to inclusive input total")
+        body = body.model_copy(update={
+            "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_creation,
+        })
+        # Activity and outbox replay use the sanitized dict captured before pricing.
+        settle_body["cache_read_input_tokens"] = cache_read
+        settle_body["cache_creation_input_tokens"] = cache_creation
+        settle_body.pop("cached_input_tokens", None)
+        settle_body.pop("cached_tokens", None)
     cache_creation_1h = body.cache_creation_1h_count
     if (body.cache_creation_1h_input_tokens or 0) > cache_creation:
+        settle_body["cache_creation_1h_input_tokens"] = cache_creation
         logger.warning("gateway.settle cache_creation_1h_input_tokens clamped to cache creation total")
     if user_model_pair is not None:
         uncached_input = total_input
@@ -5222,7 +5192,7 @@ def _settle_gateway_authorization(
     )
     video_cost = None
     if success and authorization.video_pricing_snapshot is not None:
-        if body.route_type != "videos" or total_input:
+        if body.route_type != "videos" or total_input or reported_cache:
             raise api_error(400, "Video settlement requires video output usage only", ErrorType.BAD_REQUEST)
         try:
             video_cost = video_cost_microdollars(
@@ -5233,17 +5203,6 @@ def _settle_gateway_authorization(
         except ValueError as exc:
             raise api_error(400, str(exc), ErrorType.BAD_REQUEST) from exc
     billing_snapshot = billing_pricing_snapshot(authorization)
-    if not zero_reap_pending:
-        try:
-            _v2_capture_hook(settings, authorization, body, selected_endpoint, billing_snapshot, replay=False)
-        except Exception:  # noqa: S110 - observation entry cannot become a money failure
-            pass
-        if settings.async_settle_shadow_workspace_ids and authorization.workspace_id in settings.async_settle_shadow_workspace_ids:
-            try:
-                from trusted_router.services.async_settle_shadow import capture_prices
-                capture_prices(authorization, selected_endpoint, billing_snapshot, model_catalog.MODEL_ENDPOINTS)
-            except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
-                pass
     priced_by_snapshot = billing_snapshot is not None and not (
         selected_endpoint.id in _authorized_endpoint_ids(authorization)
         and openai_priority_applies(selected_endpoint, service_tier, at=authorization.created_at)
@@ -5351,7 +5310,7 @@ def _settle_gateway_authorization(
     if authorization.model_id == design_billing.MODEL:
         job = STORE.design_purchases().owned(design_jobs.public_id(authorization.id), authorization.workspace_id, authorization.key_hash)
         if (not job or job.authorization_id != authorization.id or body.route_type != design_billing.ROUTE
-            or selected_endpoint.id != design_billing.ENDPOINT or additional_cost or cache_read or cache_creation
+            or selected_endpoint.id != design_billing.ENDPOINT or additional_cost or reported_cache
             or body.service_tier or body.usage_estimated or job.status != ("settle_due" if success else "refund_due")
             or (total_input, output_tokens) != (job.prompt_tokens, job.completion_tokens)):
             raise api_error(409, "Design settlement requires a matching terminal receipt", ErrorType.CONFLICT)
@@ -5365,7 +5324,7 @@ def _settle_gateway_authorization(
     if authorization.model_id == FETCH_MODEL_ID:
         if additional_cost or (success and (
             body.route_type != FETCH_ROUTE_TYPE or total_input or output_tokens
-            or cache_read or cache_creation or body.service_tier
+            or reported_cache or body.service_tier
             or billing_snapshot is None
             or type(fetch_operator_cost) is not int or fetch_operator_cost <= 0
             or actual_cost <= 0
@@ -5383,13 +5342,13 @@ def _settle_gateway_authorization(
                 body.route_type != "audio.transcriptions" or additional_cost != 0
                 or not 0 < total_input <= TRANSCRIPTION_MAX_INPUT_TOKENS
                 or not 0 <= output_tokens <= TRANSCRIPTION_MAX_OUTPUT_TOKENS
-                or cache_read or cache_creation or body.service_tier
+                or reported_cache or body.service_tier
                 or actual_cost > authorization.estimated_microdollars
             ):
                 raise api_error(400, "Invalid transcription token settlement", ErrorType.BAD_REQUEST)
         elif success and (
             body.route_type != "audio.transcriptions"
-            or total_input or output_tokens or cache_read or cache_creation
+            or total_input or output_tokens or reported_cache
             or body.service_tier
             or additional_cost != authorization.additional_cost_reservation_microdollars
             or additional_cost <= 0
@@ -5408,12 +5367,12 @@ def _settle_gateway_authorization(
         if success and speech_spec.token_billed:
             if (body.route_type != "audio.speech" or additional_cost != 0
                 or not 0 < total_input <= 8192 or not 0 < output_tokens <= 16384
-                or cache_read or cache_creation or body.service_tier
+                or reported_cache or body.service_tier
                 or actual_cost > authorization.estimated_microdollars):
                 raise api_error(400, "Invalid speech token settlement", ErrorType.BAD_REQUEST)
         elif success and (
             body.route_type != "audio.speech"
-            or total_input != 0 or output_tokens != 0
+            or total_input != 0 or output_tokens != 0 or reported_cache
             or additional_cost != authorization.additional_cost_reservation_microdollars
             or additional_cost <= 0
         ):
@@ -5574,7 +5533,7 @@ def _settle_gateway_authorization(
             mark_intent="settle",
             settings=settings,
         )
-        return _settled_replay_response(authorization, body=body, settings=settings)
+        return _settled_replay_response(authorization)
 
     user_model_payout: UserModelPayout | None = None
     if user_model_pair is not None:
@@ -6453,6 +6412,7 @@ def _new_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None:
         _fastpath.SpannerFrontDoors(database),
         timeout_seconds=settings.fastpath_front_door_timeout_seconds,
         names_every_row=settings.fastpath_marked_settles,
+        cells=settings.fastpath_cells_to_ask,
     )
 
 
@@ -6465,11 +6425,11 @@ def _fastpath_switch_copy(settings: Settings) -> _fastpath.EnabledWorkspaceCopy 
     (docs/design/fast-admission-widening.md section 11, PR 5), built and
     started on first use, over the store's Spanner database. None, and
     nothing read, unless the pilot is on in all mode and this process's
-    serving region is a pilot region; None without a database, which then
+    serving region may admit; None without a database, which then
     enables nobody."""
     global _fastpath_switch  # noqa: PLW0603 - one copy per process, as the front door client
     if not (settings.fastpath_pilot_enabled and settings.fastpath_pilot_all
-            and settings.effective_serving_region in settings.fastpath_pilot_region_ids):
+            and settings.effective_serving_region in settings.fastpath_admission_region_ids):
         return None
     if _fastpath_switch is not None:
         return _fastpath_switch
@@ -6533,7 +6493,7 @@ def _fastpath_admission(
         workspace_id=workspace_id,
         pilot_workspace_ids=settings.fastpath_pilot_workspace_ids,
         region=settings.effective_serving_region,
-        pilot_region_ids=settings.fastpath_pilot_region_ids,
+        pilot_region_ids=settings.fastpath_admission_region_ids,
         federated=federated,
         # The workspaces the edge policy publishes as
         # async_settle_shadow_workspaces, whatever the shadow's own gates say.
@@ -6906,28 +6866,7 @@ def _settle_leased_authorization(
     return {"data": _already_settled_gateway_data(finalized)}
 
 
-def _settled_replay_response(
-    authorization: GatewayAuthorization,
-    *,
-    body: GatewaySettleRequest,
-    settings: Settings,
-) -> dict[str, Any]:
-    try:
-        _v2_capture_hook(settings, authorization, body, None, None, replay=True)
-    except Exception:  # noqa: S110 - observation entry cannot become a money failure
-        pass
-    if settings.async_settle_shadow_workspace_ids and authorization.workspace_id in settings.async_settle_shadow_workspace_ids:
-        try:
-            from trusted_router.services.async_settle_shadow import capture_prices
-            capture_prices(
-                authorization,
-                _select_authorized_endpoint(authorization, body),
-                billing_pricing_snapshot(authorization),
-                model_catalog.MODEL_ENDPOINTS,
-                prices_match_booking=False,
-            )
-        except Exception:  # noqa: S110 - replay diagnostics cannot affect billing
-            pass
+def _settled_replay_response(authorization: GatewayAuthorization) -> dict[str, Any]:
     _release_user_model_slot_safely(authorization)
     # No timing line for replays: they are ~one point-read and would dominate
     # the latency dataset with noise.
@@ -7598,7 +7537,8 @@ def _held_settlement_endpoint(
     the endpoint that served it, since the primary route the authorization
     implies may not be the one. A heartbeat must have recorded that endpoint,
     unless it is the only one authorized: the first heartbeat can commit after
-    this read, and the endpoint it records never changes. A settlement also
+    this read, and the endpoint it records never changes. A request that does not
+    stream has no heartbeat to wait for. A settlement also
     needs prices frozen at authorization: the refresh can reprice a held row,
     so its own tariff is not evidence of what was authorized. Priority is priced from
     the catalog even with a snapshot. Without frozen prices the settlement
@@ -7613,7 +7553,11 @@ def _held_settlement_endpoint(
     endpoint, recorded = held[1], authorization.selected_endpoint_id
     if success and (
         body.selected_endpoint_id != endpoint.id
-        or (recorded is None and _authorized_endpoint_ids(authorization) != {endpoint.id})
+        or (
+            recorded is None
+            and authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
+            and _authorized_endpoint_ids(authorization) != {endpoint.id}
+        )
         or recorded not in {None, endpoint.id}
         or billing_pricing_snapshot(authorization) is None
         or openai_priority_applies(

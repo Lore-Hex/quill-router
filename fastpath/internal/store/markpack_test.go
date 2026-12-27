@@ -154,8 +154,8 @@ func (s noted) SendMsg(m any) error {
 
 // withPacks is a draining lease with n packs whose work is pending,
 // versions 1 to n: drained's commit, one that decides a1 with the holds
-// listed, and empty commits after it, so that a close is taken. It returns
-// the lease, its version and the drain log's read time a close needs.
+// listed, and zero-charge refund commits after it, so that a close is taken.
+// It returns the lease, its version and the drain log's read time a close needs.
 func withPacks(t *testing.T, s *Store, n int) (LeaseRef, int64, time.Time) {
 	t.Helper()
 	ref, version := drained(t, s, 100)
@@ -163,7 +163,9 @@ func withPacks(t *testing.T, s *Store, n int) (LeaseRef, int64, time.Time) {
 	got := commitOne(t, s, CommitRequest{Ref: ref, ReadVersion: version, AppliedSeq: 2, HoldsListedSeq: &listed,
 		Winners: []Winner{{AuthorizationID: "a1", Kind: "refund", RecordID: "o3"}}})
 	for got.NewVersion < int64(n) {
-		got = commitOne(t, s, CommitRequest{Ref: ref, ReadVersion: got.NewVersion, AppliedSeq: 2, HoldsListedSeq: &listed})
+		v := got.NewVersion + 1
+		got = commitOne(t, s, CommitRequest{Ref: ref, ReadVersion: got.NewVersion, AppliedSeq: 2, HoldsListedSeq: &listed,
+			Winners: []Winner{{AuthorizationID: fmt.Sprintf("pack-%d", v), Kind: "refund", RecordID: fmt.Sprintf("o%d", v+1)}}})
 	}
 	if got.Refused != "" || got.NewVersion != int64(n) {
 		t.Fatalf("commit: %+v", got)

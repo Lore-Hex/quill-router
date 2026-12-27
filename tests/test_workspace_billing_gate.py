@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from tests.patience import HANG, HOLD, no_waiting
 from trusted_router import workspace_billing_gate as gate_module
 from trusted_router.config import Settings
 from trusted_router.workspace_billing_gate import (
@@ -37,7 +38,7 @@ from trusted_router.workspace_billing_gate import (
 )
 
 WS = "ws-gate"
-LONG = 10.0
+LONG = HANG
 
 
 @pytest.fixture(autouse=True)
@@ -46,7 +47,29 @@ def a_new_request() -> None:
     forget_request_waits()
 
 
-def _until(predicate: Any, *, seconds: float = 5.0) -> None:
+class WaitClock:
+    """A gate clock that only waiting moves: a wait nobody ends lasts exactly
+    as long as it was allowed to, however busy the machine is. Call the gate
+    under no_waiting(): it then waits for nothing that this clock does not see."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.now = 0.0
+        waiter = gate_module._Waiter
+
+        class Event(threading.Event):
+            def wait(event, timeout: float | None = None) -> bool:  # noqa: N805 - `self` is the clock
+                assert timeout is not None, "the gate never waits without a bound"
+                if not event.is_set():
+                    self.now += timeout
+                return event.is_set()
+
+        monkeypatch.setattr(gate_module, "_Waiter", lambda *, first: waiter(event=Event(), first=first))
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _until(predicate: Any, *, seconds: float = HANG) -> None:
     deadline = time.monotonic() + seconds
     while not predicate():
         assert time.monotonic() < deadline, "condition never became true"
@@ -57,6 +80,25 @@ def _acquire(gate: FifoKeyedGate, subject: str = WS, **overrides: Any) -> tuple[
     options: dict[str, Any] = {"width": 1, "max_waiters": 8, "wait_seconds": LONG}
     options.update(overrides)
     return gate.acquire(subject, **options)
+
+
+def _refused_at_once(gate: FifoKeyedGate, subject: str = WS, **overrides: Any) -> tuple[int | None, Any]:
+    """The refusals report no wait whatever they did, so this looks for one."""
+    with no_waiting():
+        return _acquire(gate, subject, **overrides)
+
+
+def _pass_through(gate: FifoKeyedGate, subject: str = WS, **overrides: Any) -> threading.Thread:
+    """A started caller that waits for the slot and gives it straight back."""
+
+    def caller() -> None:
+        token, passed = _acquire(gate, subject, **overrides)
+        assert token is not None and passed.held
+        gate.release(subject, token, width=1)
+
+    thread = threading.Thread(target=caller)
+    thread.start()
+    return thread
 
 
 def test_a_free_slot_is_taken_at_once_and_the_entry_goes_when_it_is_given_back() -> None:
@@ -93,7 +135,7 @@ def test_waiters_get_the_slot_in_arrival_order() -> None:
     assert gate.holders(WS) == 1 and gate.total_waiting() == 5
     gate.release(WS, first, width=1)
     for thread in threads:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
     assert order == [0, 1, 2, 3, 4]
     assert outcomes == [(WAITED, queued) for queued in range(5)]
@@ -124,7 +166,7 @@ def test_first_callers_go_before_the_rest_and_each_group_keeps_arrival_order() -
         _until(lambda expected=index + 1: gate.waiting(WS) == expected)
     gate.release(WS, holder, width=1)
     for thread in threads:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
     # Both settles before both reserves, each pair in the order it arrived.
     assert order == ["settle-1", "settle-2", "reserve-1", "reserve-2"]
@@ -138,21 +180,15 @@ def test_a_first_caller_counts_toward_the_same_waiter_cap() -> None:
     gate = FifoKeyedGate()
     holder, _ = _acquire(gate)
     assert holder is not None
-    done = threading.Event()
-    parked = [
-        threading.Thread(target=lambda: (_acquire(gate, max_waiters=2), done.wait(10)))
-        for _ in range(2)
-    ]
-    for thread in parked:
-        thread.start()
+    parked = [_pass_through(gate, max_waiters=2) for _ in range(2)]
     _until(lambda: gate.waiting(WS) == 2)
     # Going first is an order, not extra room: the cap is the workspace's.
-    token, passed = _acquire(gate, max_waiters=2, first=True)
+    token, passed = _refused_at_once(gate, max_waiters=2, first=True)
     assert token is None and passed.outcome == WAITERS_FULL and passed.queued == 2
     gate.release(WS, holder, width=1)
-    done.set()
     for thread in parked:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
+    assert (gate.total_waiting(), gate.subjects()) == (0, 0)
 
 
 def test_width_bounds_the_holders_and_the_rest_wait() -> None:
@@ -169,7 +205,7 @@ def test_width_bounds_the_holders_and_the_rest_wait() -> None:
         with lock:
             inside += 1
             peak = max(peak, inside)
-        release.wait(10)
+        release.wait(HOLD)
         with lock:
             inside -= 1
         gate.release(WS, token, width=2)
@@ -180,22 +216,21 @@ def test_width_bounds_the_holders_and_the_rest_wait() -> None:
     _until(lambda: gate.holders(WS) == 2 and gate.waiting(WS) == 4)
     release.set()
     for thread in threads:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
         assert not thread.is_alive()
     assert peak == 2
     assert gate.subjects() == 0
 
 
-def test_a_wait_past_its_bound_ends_ungated_and_leaves_no_waiter() -> None:
-    gate = FifoKeyedGate()
+def test_a_wait_past_its_bound_ends_ungated_and_leaves_no_waiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = WaitClock(monkeypatch)
+    gate = FifoKeyedGate(clock=clock)
     holder, _ = _acquire(gate)
     assert holder is not None
-    started = time.monotonic()
-    token, passed = _acquire(gate, wait_seconds=0.05)
-    elapsed = time.monotonic() - started
+    with no_waiting():
+        token, passed = _acquire(gate, wait_seconds=0.05)
     assert token is None
-    assert (passed.outcome, passed.held) == (TIMEOUT, False)
-    assert 0.04 <= passed.wait_seconds <= elapsed < 2.0
+    assert (passed.outcome, passed.held, passed.wait_seconds) == (TIMEOUT, False, 0.05)
     # The timed-out caller is gone from the queue: the holder's release finds
     # nobody to hand the slot to, and never grants it to a caller that left.
     assert (gate.holders(WS), gate.waiting(WS), gate.total_waiting()) == (1, 0, 0)
@@ -207,10 +242,9 @@ def test_no_wait_budget_means_no_wait() -> None:
     gate = FifoKeyedGate()
     holder, _ = _acquire(gate)
     assert holder is not None
-    started = time.monotonic()
-    token, passed = _acquire(gate, wait_seconds=0.0)
+    token, passed = _refused_at_once(gate, wait_seconds=0.0)
     assert token is None and passed.outcome == NO_BUDGET and not passed.held
-    assert time.monotonic() - started < 0.5
+    assert passed.wait_seconds == 0.0
     assert gate.waiting(WS) == 0
     gate.release(WS, holder, width=1)
 
@@ -219,24 +253,17 @@ def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once() 
     gate = FifoKeyedGate()
     holder, _ = _acquire(gate)
     assert holder is not None
-    done = threading.Event()
-    waiters = [
-        threading.Thread(target=lambda: (_acquire(gate, max_waiters=2), done.wait(10)))
-        for _ in range(2)
-    ]
-    for thread in waiters:
-        thread.start()
+    waiters = [_pass_through(gate, max_waiters=2) for _ in range(2)]
     _until(lambda: gate.waiting(WS) == 2)
-    started = time.monotonic()
-    token, passed = _acquire(gate, max_waiters=2)
+    token, passed = _refused_at_once(gate, max_waiters=2)
     assert token is None
     assert (passed.outcome, passed.held, passed.queued) == (WAITERS_FULL, False, 2)
-    assert time.monotonic() - started < 0.5
+    assert passed.wait_seconds == 0.0
     assert gate.waiting(WS) == 2
     gate.release(WS, holder, width=1)
-    done.set()
     for thread in waiters:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
+    assert (gate.total_waiting(), gate.subjects()) == (0, 0)
 
 
 def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocked() -> None:
@@ -247,22 +274,16 @@ def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocke
         # A held workspace never delays another workspace's free slot.
         assert token is not None and passed.outcome == FREE
         holders[subject] = token
-    done = threading.Event()
-    parked = [
-        threading.Thread(target=lambda s=subject: (_acquire(gate, s), done.wait(10)))
-        for subject in ("ws-a", "ws-b")
-    ]
-    for thread in parked:
-        thread.start()
+    parked = [_pass_through(gate, subject) for subject in ("ws-a", "ws-b")]
     _until(lambda: gate.total_waiting() == 2)
-    token, passed = _acquire(gate, "ws-c")
+    token, passed = _refused_at_once(gate, "ws-c")
     assert token is None and passed.outcome == WAITERS_FULL
     assert gate.waiting("ws-c") == 0
     for subject, held in holders.items():
         gate.release(subject, held, width=1)
-    done.set()
     for thread in parked:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
+    assert (gate.total_waiting(), gate.subjects()) == (0, 0)
 
 
 def test_the_map_is_bounded_and_a_caller_past_it_runs_ungated() -> None:
@@ -270,7 +291,7 @@ def test_the_map_is_bounded_and_a_caller_past_it_runs_ungated() -> None:
     first, _ = _acquire(gate, "ws-a")
     second, _ = _acquire(gate, "ws-b")
     assert first is not None and second is not None
-    token, passed = _acquire(gate, "ws-c")
+    token, passed = _refused_at_once(gate, "ws-c")
     assert token is None and passed.outcome == SUBJECTS_FULL and not passed.held
     assert gate.subjects() == 2
     gate.release("ws-a", first, width=1)
@@ -284,7 +305,7 @@ def test_a_leaked_slot_stops_counting_and_its_late_release_is_ignored() -> None:
     leaked, _ = _acquire(gate)
     assert leaked is not None
     now[0] += 59.0
-    token, passed = _acquire(gate, wait_seconds=0.0)
+    token, passed = _refused_at_once(gate, wait_seconds=0.0)
     assert token is None and passed.outcome == NO_BUDGET
     now[0] += 1.0
     token, passed = _acquire(gate)
@@ -302,7 +323,7 @@ def test_a_full_map_forgets_subjects_whose_only_holders_leaked() -> None:
     gate = FifoKeyedGate(max_subjects=1, abandoned_hold_seconds=60.0, clock=lambda: now[0])
     leaked, _ = _acquire(gate, "ws-a")
     assert leaked is not None
-    token, passed = _acquire(gate, "ws-b")
+    token, passed = _refused_at_once(gate, "ws-b")
     assert token is None and passed.outcome == SUBJECTS_FULL
     now[0] = 61.0
     token, passed = _acquire(gate, "ws-b")
@@ -414,11 +435,9 @@ def test_a_nested_transaction_of_the_same_workspace_does_not_wait_for_itself() -
     gate = FifoKeyedGate()
     with _gated(gate) as outer:
         assert outer.outcome == FREE
-        started = time.monotonic()
-        with _gated(gate) as inner:
-            assert (inner.outcome, inner.held) == (REENTRANT, False)
+        with no_waiting(), _gated(gate) as inner:
+            assert (inner.outcome, inner.held, inner.wait_seconds) == (REENTRANT, False, 0.0)
             assert gate.holders(WS) == 1
-        assert time.monotonic() - started < 0.5
         # The inner exit must not give the outer slot back.
         assert gate.holders(WS) == 1
     assert gate.subjects() == 0
@@ -435,29 +454,27 @@ def test_a_caller_that_times_out_still_runs_and_frees_nothing() -> None:
 
         thread = threading.Thread(target=late)
         thread.start()
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
         assert ran == [(TIMEOUT, False)]
         # Its exit released nothing: the first caller still holds the slot.
         assert gate.holders(WS) == 1
     assert gate.subjects() == 0
 
 
-def test_the_budget_caps_the_wait() -> None:
-    gate = FifoKeyedGate()
+def test_the_budget_caps_the_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = FifoKeyedGate(clock=WaitClock(monkeypatch))
     with _gated(gate):
         result = []
 
         def short_budget() -> None:
-            started = time.monotonic()
-            with _gated(gate, wait_seconds=LONG, budget_seconds=0.2) as passed:
-                result.append((passed.outcome, time.monotonic() - started))
+            with no_waiting(), _gated(gate, wait_seconds=LONG, budget_seconds=0.2) as passed:
+                result.append((passed.outcome, passed.wait_seconds))
 
         thread = threading.Thread(target=short_budget)
         thread.start()
-        thread.join(timeout=10)
-    (outcome, waited), = result
-    # A quarter of the 200 ms it had left, not the ten configured seconds.
-    assert outcome == TIMEOUT and 0.04 <= waited < 2.0
+        thread.join(timeout=HANG)
+    # A quarter of the 200 ms it had left, not the configured wait.
+    assert result == [(TIMEOUT, pytest.approx(0.05))]
 
 
 def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
@@ -475,7 +492,7 @@ def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
         assert caplog.records == []  # the uncontended path logs nothing
         thread = threading.Thread(target=late)
         thread.start()
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
     assert outcomes == [TIMEOUT]
     (record,) = caplog.records
     message = record.getMessage()
@@ -510,38 +527,35 @@ def test_a_failure_to_write_the_line_never_stops_the_transaction(
     # A caller that reaches its bound and goes around.
     bypass = threading.Thread(target=waiter, kwargs={"wait_seconds": 0.05})
     bypass.start()
-    bypass.join(timeout=10)
+    bypass.join(timeout=HANG)
     assert ran == [(TIMEOUT, False)]
     # A caller that is handed the slot after waiting.
     granted = threading.Thread(target=waiter)
     granted.start()
     _until(lambda: gate.waiting(WS) == 1)
     gate.release(WS, first, width=1)
-    granted.join(timeout=10)
+    granted.join(timeout=HANG)
     assert ran == [(TIMEOUT, False), (WAITED, True)]
     # And it gave the slot back afterwards.
     assert (gate.holders(WS), gate.waiting(WS), gate.subjects()) == (0, 0, 0)
 
 
-def test_one_requests_waits_add_up_to_at_most_the_configured_bound() -> None:
-    gate = FifoKeyedGate()
+def test_one_requests_waits_add_up_to_at_most_the_configured_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = WaitClock(monkeypatch)
+    gate = FifoKeyedGate(clock=clock)
     holder, _ = _acquire(gate)
     assert holder is not None
-    began = time.monotonic()
     # First transaction of the request: its budget allows 50 ms (a quarter).
-    with _gated(gate, wait_seconds=0.2, budget_seconds=0.2) as one:
-        assert one.outcome == TIMEOUT and 0.04 <= one.wait_seconds < 0.15
+    with no_waiting(), _gated(gate, wait_seconds=0.2, budget_seconds=0.2) as one:
+        assert (one.outcome, one.wait_seconds) == (TIMEOUT, pytest.approx(0.05))
     # Second: a large budget, but the request has 150 ms of waits left.
-    with _gated(gate, wait_seconds=0.2) as two:
-        assert two.outcome == TIMEOUT and 0.1 <= two.wait_seconds < 0.19
+    with no_waiting(), _gated(gate, wait_seconds=0.2) as two:
+        assert (two.outcome, two.wait_seconds) == (TIMEOUT, pytest.approx(0.15))
     # Third and later: nothing left, so no wait at all, however large the budget.
     for _ in range(3):
-        started = time.monotonic()
-        with _gated(gate, wait_seconds=0.2) as more:
+        with no_waiting(), _gated(gate, wait_seconds=0.2) as more:
             assert (more.outcome, more.held, more.wait_seconds) == (ALLOWANCE_SPENT, False, 0.0)
-        assert time.monotonic() - started < 0.05
-    assert one.wait_seconds + two.wait_seconds <= 0.2 + 0.03
-    assert time.monotonic() - began < 0.6
+    assert clock.now == pytest.approx(0.2)
     # A free slot is still taken at once: the allowance limits waiting only.
     gate.release(WS, holder, width=1)
     with _gated(gate, wait_seconds=0.2) as free:
@@ -551,31 +565,31 @@ def test_one_requests_waits_add_up_to_at_most_the_configured_bound() -> None:
 def test_another_request_has_its_own_allowance_and_a_reused_context_starts_afresh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    gate = FifoKeyedGate()
+    gate = FifoKeyedGate(clock=WaitClock(monkeypatch))
     holder, _ = _acquire(gate)
     assert holder is not None
-    with _gated(gate, wait_seconds=0.05) as spent:
+    with no_waiting(), _gated(gate, wait_seconds=0.05) as spent:
         assert spent.outcome == TIMEOUT
-    with _gated(gate, wait_seconds=0.05) as none_left:
+    with no_waiting(), _gated(gate, wait_seconds=0.05) as none_left:
         assert none_left.outcome == ALLOWANCE_SPENT
     # Another request (its own context, as every route call has): a full allowance.
     outcomes: list[str] = []
 
     def other_request() -> None:
-        with _gated(gate, wait_seconds=0.05) as passed:
+        with no_waiting(), _gated(gate, wait_seconds=0.05) as passed:
             outcomes.append(passed.outcome)
 
     thread = threading.Thread(target=other_request)
     thread.start()
-    thread.join(timeout=10)
+    thread.join(timeout=HANG)
     assert outcomes == [TIMEOUT]
     # The same context, played again as a new request.
     forget_request_waits()
-    with _gated(gate, wait_seconds=0.05) as again:
+    with no_waiting(), _gated(gate, wait_seconds=0.05) as again:
         assert again.outcome == TIMEOUT
     # Or simply reused long after the request it served can have ended.
     monkeypatch.setattr(gate_module, "REQUEST_WINDOW_SECONDS", 0.0)
-    with _gated(gate, wait_seconds=0.05) as later:
+    with no_waiting(), _gated(gate, wait_seconds=0.05) as later:
         assert later.outcome == TIMEOUT
     gate.release(WS, holder, width=1)
 

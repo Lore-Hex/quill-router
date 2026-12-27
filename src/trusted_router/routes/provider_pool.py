@@ -291,7 +291,7 @@ def _refusal_error_key(
 
 def _load_owned_offer(
     exchange: pool_portal.PoolExchange,
-    provider: str,
+    context: ProviderPoolContext,
     offer_id: str,
 ) -> Offer:
     def _fetch() -> Offer | None:
@@ -301,7 +301,10 @@ def _load_owned_offer(
         offer = pool_portal.call_exchange(_fetch)
     except RuleError:
         raise HTTPException(status_code=404, detail="Not Found") from None
-    if offer is None or offer.provider != provider:
+    if (
+        offer is None or offer.provider != context.provider
+        or offer.owner not in context.management_workspace_ids
+    ):
         raise HTTPException(status_code=404, detail="Not Found")
     return offer
 
@@ -333,6 +336,7 @@ def _offer_view(
     settings: Settings,
     index_level: int | None,
     workspace_by_id: dict[str, Workspace],
+    management_workspace_ids: frozenset[str],
 ) -> dict[str, Any]:
     model_info = MODELS.get(offer.model)
     display_name = model_info.name if model_info is not None else offer.model
@@ -417,6 +421,7 @@ def _offer_view(
         "free_capacity": lifecycle.free_capacity(offer.max_concurrency, offer.in_flight),
         "reveal_provider": offer.reveal_provider,
         "paid_to": paid_to,
+        "manager": offer.owner in management_workspace_ids,
         "updated_at": pool_portal.format_utc_datetime(offer.updated_at),
         "updated_at_iso": pool_portal.format_iso_utc(offer.updated_at),
         "can_turn_on": can_turn_on,
@@ -536,6 +541,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
                 settings=settings,
                 index_level=index_levels.get(offer.grade),
                 workspace_by_id=workspace_by_id,
+                management_workspace_ids=context.management_workspace_ids,
             )
             for offer in ordered_offers
         ]
@@ -722,7 +728,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
     ) -> Response:
         _require_csrf(context, csrf_token)
         exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
-        offer = _load_owned_offer(exchange, context.provider, offer_id)
+        offer = _load_owned_offer(exchange, context, offer_id)
         if offer.status is OfferStatus.WITHDRAWN:
             return _offers_redirect(context.provider, error="offer_withdrawn")
         if offer.status is OfferStatus.SUSPENDED:
@@ -755,7 +761,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
     ) -> Response:
         _require_csrf(context, csrf_token)
         exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
-        offer = _load_owned_offer(exchange, context.provider, offer_id)
+        offer = _load_owned_offer(exchange, context, offer_id)
         try:
             pool_portal.call_exchange(lambda: exchange.book.pause_offer(offer.offer_id))
         except NotFoundError:
@@ -780,7 +786,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
     ) -> Response:
         _require_csrf(context, csrf_token)
         exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
-        offer = _load_owned_offer(exchange, context.provider, offer_id)
+        offer = _load_owned_offer(exchange, context, offer_id)
         try:
             pool_portal.call_exchange(lambda: exchange.book.withdraw_offer(offer.offer_id))
         except NotFoundError:
@@ -808,7 +814,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
     ) -> Response:
         _require_csrf(context, csrf_token)
         exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
-        offer = _load_owned_offer(exchange, context.provider, offer_id)
+        offer = _load_owned_offer(exchange, context, offer_id)
         try:
             limit_price_val, limit_bps_val = pool_portal.parse_offer_limit(
                 limit_kind,
@@ -848,7 +854,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
     ) -> Response:
         _require_csrf(context, csrf_token)
         exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
-        offer = _load_owned_offer(exchange, context.provider, offer_id)
+        offer = _load_owned_offer(exchange, context, offer_id)
         try:
             capacity_val = pool_portal.parse_capacity(max_concurrency)
         except pool_portal.PoolInputError:

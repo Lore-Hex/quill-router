@@ -11,6 +11,7 @@ only the first to claim the hour's sweep reports.
 from __future__ import annotations
 
 import datetime as dt
+import types
 from collections.abc import Iterator
 from typing import Any
 
@@ -22,10 +23,18 @@ from trusted_router.synthetic.route_health import RouteHealthFlag, UnservedRoute
 
 HEADERS = {"x-trustedrouter-internal-token": "test-observer-secret"}
 HELD = ("nextbit-eu", "google/gemma-3-27b-it")
+# The daily digest goes out in its hour alone.
+NOW = dt.datetime(2026, 11, 23, route_health.DEGRADATION_DIGEST_HOUR_UTC, 5, tzinfo=dt.UTC)
+
+
+class _AtNow(dt.datetime):
+    @classmethod
+    def now(cls, tz: dt.tzinfo | None = None) -> _AtNow:
+        return cls.fromtimestamp(NOW.timestamp(), tz)
 
 
 def _held_evidence() -> dict[tuple[str, str], UnservedRoute]:
-    qualified = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=30)
+    qualified = NOW - dt.timedelta(minutes=30)
     stamp = qualified.replace(microsecond=0).isoformat().replace("+00:00", "Z")
     return {HELD: UnservedRoute(*HELD, samples=6, first_failure_at="2026-11-22T15:34:15Z",
                                 last_failure_at=stamp, error_types=("rate_limit_error",),
@@ -106,9 +115,34 @@ def _client(monkeypatch: pytest.MonkeyPatch, evaluations: list[Any] | None = Non
     monkeypatch.setattr(synthetic_routes, "evaluate_route_health", evaluate)
     monkeypatch.setattr(synthetic_routes, "_route_holds", lambda: (_held_evidence(), frozenset(), {}))
     monkeypatch.setattr(synthetic_routes, "report_catalog_freshness", lambda: None)
-    # The daily digest fires only in its hour; make every hour that hour.
-    monkeypatch.setattr(route_health, "DEGRADATION_DIGEST_HOUR_UTC", dt.datetime.now(dt.UTC).hour)
+    monkeypatch.setattr(synthetic_routes, "report_stuck_price_lists", lambda: None)
+    monkeypatch.setattr(synthetic_routes, "report_listed_retirements", lambda: None)
+    monkeypatch.setattr(route_health, "dt", types.SimpleNamespace(**{**vars(dt), "datetime": _AtNow}))
     return TestClient(create_app(_benchmark_ingest_settings(), init_observability=False))
+
+
+def test_every_sweep_checks_expiry_stuck_price_lists_and_listed_retirements(
+    monkeypatch: pytest.MonkeyPatch, alerts: list[list[str]],
+) -> None:
+    from trusted_router.routes.internal import synthetic as synthetic_routes
+    from trusted_router.synthetic.alerts import ops_alert
+
+    client = _client(monkeypatch, [[], []])
+    # Both monitors post in one hour; the claims are of the hour.
+    monkeypatch.setattr(synthetic_routes, "_sweep_hour", lambda now=None: "2026-11-21T08")
+    names = ["report_catalog_freshness", "report_stuck_price_lists", "report_listed_retirements"]
+    checked: list[str] = []
+
+    def report(name: str) -> None:
+        checked.append(name)
+        ops_alert(name, fingerprint=[name], tags={})
+
+    for name in names:
+        monkeypatch.setattr(synthetic_routes, name, lambda name=name: report(name))
+    for _monitor in range(2):
+        assert client.post("/v1/internal/synthetic/route-health", headers=HEADERS).status_code == 200
+    assert checked == names * 2
+    assert alerts == [[name] for name in names]
 
 
 def test_two_callers_in_one_sweep_emit_each_alert_once(
@@ -204,6 +238,7 @@ def test_fast_refusal_scope_alerts_once_across_instances(
     refusal = RouteHealthFlag("maple", "x/y", 3, 3, 1.0, "provider_auth_config", None,
                               kind="configuration", account_refusal=True)
     monkeypatch.setattr(synthetic_routes, "evaluate_account_refusals", lambda _store: [refusal])
+    monkeypatch.setattr(synthetic_routes, "_sweep_hour", lambda now=None: "2026-11-21T08")
     client = TestClient(create_app(_benchmark_ingest_settings(), init_observability=False))
     for _instance in range(2):
         # A second regional instance has its own in-process cooldown.

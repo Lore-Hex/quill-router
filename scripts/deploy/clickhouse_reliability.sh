@@ -164,6 +164,7 @@ ensure_alerts() {
         --set-notification-channels="$channel"
     fi
     rm -f "$rendered"
+    [ "$APPLY" -eq 0 ] || require_alert_policy_on gc "$display_name"
   done
 }
 

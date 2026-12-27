@@ -47,6 +47,7 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     EU_MODEL_ID,
     FAST_MODEL_ID,
     FREE_MODEL_ID,
+    FRONTIER_MODEL_ID,
     FUSION_CODE_MODEL_ID,
     FUSION_MODEL_ID,
     GATEWAY_PREPAID_PROVIDER_SLUGS,
@@ -179,6 +180,7 @@ from trusted_router.catalog_ingest import (  # noqa: F401 - used by import-time 
     _filter_unserved_provider_endpoints,
     _ingested_models_and_endpoints,
     _is_provider_deprecated_model,
+    _merged_output_modalities,
     _rerank_models,
     _supplemental_provider_models_and_endpoints,
 )
@@ -216,16 +218,18 @@ from trusted_router.pricing import (  # noqa: F401 - re-exported for back-compat
 )
 from trusted_router.provider_contracts import (
     GCP_NATIVE_SPEECH,
-    PEANUT_ENDPOINT,
+    LOCAL_GATEWAY_MODELS,
     PEANUT_ID,
-    PEANUT_NATIVE,
     PREPAID_PROVIDER_HOLD_REASONS,
     STEALTH_RED_DOLPHIN,
+    WALNUT_ID,
 )
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.request_capabilities import normalize_request_capabilities
 from trusted_router.speech import SPEECH_MODELS
 from trusted_router.transcription import TRANSCRIPTION_MODELS
+from trusted_router.venice_videos import VIDEO_UPSTREAM_IDS as _VENICE_VIDEO_UPSTREAM_IDS
+from trusted_router.venice_videos import unlisted_videos
 from trusted_router.web_fetch import FETCH_MODEL_ID, FETCH_PRICE_MICRODOLLARS, FETCH_PRICING_SOURCE
 
 # Catalog seed — only TR's Auto meta-model is hand-coded. Every other
@@ -1036,7 +1040,8 @@ DELISTED_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {
 }
 # The same for rows held for another reason. Their tariff can change while
 # held, so it never prices a settlement: a refund charges nothing, and a
-# settlement needs the prices its authorization froze.
+# settlement needs the prices its authorization froze. Credential-gated chat
+# routes dropped in this region by apply_gateway_admission_holds go here too.
 HELD_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {}
 _SUPPLEMENTAL_MODELS, _SUPPLEMENTAL_ENDPOINTS = _supplemental_provider_models_and_endpoints(
     at=CATALOG_RESOLVED_AT, delisted=DELISTED_CHAT_SETTLEMENT_ROUTES,
@@ -1067,9 +1072,7 @@ for _model_id, _model in _SUPPLEMENTAL_MODELS.items():
         input_modalities=tuple(
             dict.fromkeys((*_existing_model.input_modalities, *_model.input_modalities))
         ),
-        output_modalities=tuple(
-            dict.fromkeys((*_existing_model.output_modalities, *_model.output_modalities))
-        ),
+        output_modalities=_merged_output_modalities(_existing_model, _model),
     )
 
 # Archimedes is a one-model private proxy. Clone the canonical model after
@@ -1771,25 +1774,6 @@ def _settle_deepseek_v4_pro_0423_leaf(host_windows: dict[str, int]) -> None:
 
 _DEEPSEEK_V4_PRO_0423_HOST_WINDOWS = _install_deepseek_v4_pro_release_routes()
 
-_VIDEO_UPSTREAM_IDS = {
-    "bytedance/seedance-2.5": "seedance-2-5-text-to-video-basic",
-    "bytedance/seedance-2.0": "seedance-2-0-text-to-video",
-    "bytedance/seedance-2.0-fast": "seedance-2-0-fast-text-to-video",
-    "lightricks/ltx-2.3": "ltx-2-v2-3-full-text-to-video",
-    "lightricks/ltx-2.3-fast": "ltx-2-v2-3-fast-text-to-video",
-    "google/gemini-omni-flash": "gemini-omni-flash-text-to-video",
-    "minimax/hailuo-3": "minimax-h3-text-to-video",
-    "google/veo-3.1": "veo3.1-full-text-to-video",
-    "google/veo-3.1-fast": "veo3.1-fast-text-to-video",
-    "openai/sora-2": "sora-2-text-to-video",
-    "openai/sora-2-pro": "sora-2-pro-text-to-video",
-    "runway/gen-4.5": "runway-gen4-5-text",
-    "kling/v3-pro": "kling-v3-pro-text-to-video",
-    "kling/o3-pro": "kling-o3-pro-text-to-video",
-    "alibaba/wan-2.7": "wan-2-7-text-to-video",
-    "shengshu/vidu-q3": "vidu-q3-text-to-video",
-    "pixverse/c1": "pixverse-c1-text-to-video",
-}
 _NATIVE_VIDEO_UPSTREAM_IDS = {
     "lightricks/ltx-2.3": (("ltx", "ltx-2-3-pro"),),
     "lightricks/ltx-2.3-fast": (("ltx", "ltx-2-3-fast"),),
@@ -1819,24 +1803,28 @@ _NATIVE_VIDEO_UPSTREAM_IDS = {
     "decart/lucy-vton-3.5": (("decart", "lucy-vton-3.5"),),
     "decart/lucy-restyle-2": (("decart", "lucy-restyle-2"),),
 }
+# A video takes minutes to make, so a job can finish on a release that no longer
+# sells its route. It settles or refunds with these.
+_WITHDRAWN_VIDEO_ENDPOINTS: dict[str, ModelEndpoint] = {}
 for _model_id, _native_routes in _NATIVE_VIDEO_UPSTREAM_IDS.items():
     for _provider_slug, _upstream_id in _native_routes:
         # Video routes honor scheduled retirements like every other route.
-        if provider_model_retired(_provider_slug, _model_id, _upstream_id, at=CATALOG_RESOLVED_AT):
-            continue
+        _withdrawn = provider_model_retired(_provider_slug, _model_id, _upstream_id, at=CATALOG_RESOLVED_AT)
         _endpoint_id = f"{_model_id}@{_provider_slug}/prepaid"
-        MODEL_ENDPOINTS[_endpoint_id] = ModelEndpoint(
+        (_WITHDRAWN_VIDEO_ENDPOINTS if _withdrawn else MODEL_ENDPOINTS)[_endpoint_id] = ModelEndpoint(
             id=_endpoint_id,
             model_id=_model_id,
             provider=_provider_slug,
             usage_type="Credits",
             upstream_id=_upstream_id,
         )
-for _model_id, _upstream_id in _VIDEO_UPSTREAM_IDS.items():
-    if provider_model_retired("venice", _model_id, _upstream_id, at=CATALOG_RESOLVED_AT):
-        continue
+_unlisted_venice_videos = unlisted_videos()
+for _model_id, _upstream_id in _VENICE_VIDEO_UPSTREAM_IDS.items():
+    _withdrawn = _upstream_id in _unlisted_venice_videos or provider_model_retired(
+        "venice", _model_id, _upstream_id, at=CATALOG_RESOLVED_AT
+    )
     _endpoint_id = f"{_model_id}@venice/prepaid"
-    MODEL_ENDPOINTS[_endpoint_id] = ModelEndpoint(
+    (_WITHDRAWN_VIDEO_ENDPOINTS if _withdrawn else MODEL_ENDPOINTS)[_endpoint_id] = ModelEndpoint(
         id=_endpoint_id,
         model_id=_model_id,
         provider="venice",
@@ -1900,32 +1888,41 @@ for _model_id, _upstream_id in _VIDEO_UPSTREAM_IDS.items():
 
 # The weights are part of the measured GCP gateway, not the remote Hixtube
 # pilot. Never merge a discovered provider into this first-party ID.
-for _key in [key for key, ep in MODEL_ENDPOINTS.items() if ep.model_id == PEANUT_ID]:
+for _key in [key for key, ep in MODEL_ENDPOINTS.items() if ep.model_id in LOCAL_GATEWAY_MODELS]:
     del MODEL_ENDPOINTS[_key]
-MODELS[PEANUT_ID] = Model(
-    id=PEANUT_ID, name="Hixtube Peanut", provider="trustedrouter",
-    upstream_id=PEANUT_NATIVE, context_length=2048, max_completion_tokens=1024,
-    supported_parameters=("max_tokens",), prepaid_available=True, byok_available=False,
-    prompt_price_microdollars_per_million_tokens=_customer_price(0),
-    completion_price_microdollars_per_million_tokens=_customer_price(0),
-    published_prompt_price_microdollars_per_million_tokens=_customer_price(0),
-    published_completion_price_microdollars_per_million_tokens=_customer_price(0),
-    documentation=ModelDocumentation(
-        description=(
+for _local_id, (_native, _local_endpoint) in LOCAL_GATEWAY_MODELS.items():
+    _local_name, _description = {
+        PEANUT_ID: ("Hixtube Peanut", (
             "Hixtube Peanut is a low-latency, high-throughput 15M-parameter model for testing "
             "API clients and streaming. It runs inside the TrustedRouter GCP gateway, without "
             "a network call to another provider. It is not reliable for factual answers or instructions."
+        )),
+        WALNUT_ID: ("Hixtube Walnut", (
+            "Hixtube Walnut runs TinyBrainBot 53M Hybrid Instruct, a text model in pure 4-bit Q4_0, "
+            "inside the TrustedRouter GCP gateway. It is intended for testing chat clients and "
+            "streaming, not reliable factual answers or complex instructions."
+        )),
+    }[_local_id]
+    MODELS[_local_id] = Model(
+        id=_local_id, name=_local_name, provider="trustedrouter",
+        upstream_id=_native, context_length=2048, max_completion_tokens=1024,
+        supported_parameters=("max_tokens",), prepaid_available=True, byok_available=False,
+        prompt_price_microdollars_per_million_tokens=_customer_price(0),
+        completion_price_microdollars_per_million_tokens=_customer_price(0),
+        published_prompt_price_microdollars_per_million_tokens=_customer_price(0),
+        published_completion_price_microdollars_per_million_tokens=_customer_price(0),
+        documentation=ModelDocumentation(
+            description=_description,
+            input_format="Plain text chat messages. Input and output share 2,048 tokens.",
+            output_format="Text only, up to 1,024 tokens. No tools or structured output.",
+            example_input="Once upon a time",
+            example_output="There was a little house.",
         ),
-        input_format="Plain text chat messages. Input and output share 2,048 tokens.",
-        output_format="Text only, up to 1,024 tokens. No tools or structured output.",
-        example_input="Once upon a time",
-        example_output="There was a little house.",
-    ),
-)
-MODEL_ENDPOINTS[PEANUT_ENDPOINT] = replace(
-    _endpoint(MODELS[PEANUT_ID], usage_type="Credits"),
-    input_modalities=("text",), supported_parameters=("max_tokens",), max_completion_tokens=1024,
-)
+    )
+    MODEL_ENDPOINTS[_local_endpoint] = replace(
+        _endpoint(MODELS[_local_id], usage_type="Credits"),
+        input_modalities=("text",), supported_parameters=("max_tokens",), max_completion_tokens=1024,
+    )
 MODEL_ENDPOINTS = _apply_provider_manifest_expiry(MODEL_ENDPOINTS)
 # Operator holds block new admissions, not settlement of already-authorized
 # calls. Keep their last published tariffs outside every routable registry.
@@ -1934,6 +1931,7 @@ HELD_PREPAID_SETTLEMENT_ENDPOINTS = {
     if endpoint.usage_type == "Credits" and endpoint.provider in PREPAID_PROVIDER_HOLD_REASONS
 }
 HELD_PREPAID_SETTLEMENT_ENDPOINTS.update(_HELD_DECISION_ENDPOINTS)
+HELD_PREPAID_SETTLEMENT_ENDPOINTS.update(_WITHDRAWN_VIDEO_ENDPOINTS)
 # Closed-weight reseller routes are refused at admission for every usage type.
 # Requests authorized by a control plane that still listed one must settle or
 # refund at the tariff they were quoted, so archive them settlement-only. This
@@ -1972,7 +1970,7 @@ if "amazon/ergo" in MODELS:
 
 # Apply gateway rollout holds after every catalog source has merged and before
 # capabilities are derived. An hourly refresh must not reintroduce held routes.
-apply_gateway_admission_holds(MODELS, MODEL_ENDPOINTS)
+apply_gateway_admission_holds(MODELS, MODEL_ENDPOINTS, held=HELD_CHAT_SETTLEMENT_ROUTES)
 
 # Normalize the completed route inventory before any routing or public reader
 # sees it. Reviewed contracts update the declarations those readers share.
@@ -2047,7 +2045,8 @@ for _tier_model_id, _grade_members in GRADE_MEMBERS.items():
 for _tier_model_id, _tier_model_order in TIER_MODEL_ORDERS.items():
     MODELS[_tier_model_id] = Model(
         id=_tier_model_id,
-        name=f"TrustedRouter {_tier_model_id.split('/', 1)[1].title()}",
+        # The top grade is called SOTA; its routing id stays trustedrouter/frontier.
+        name=f"TrustedRouter {'SOTA' if _tier_model_id == FRONTIER_MODEL_ID else _tier_model_id.split('/', 1)[1].title()}",
         provider="trustedrouter",
         context_length=min(
             (MODELS[member].context_length for member in _tier_model_order if member in MODELS),
@@ -2201,8 +2200,13 @@ if not provider_model_retired(
 ):
     MODEL_ENDPOINTS[_fortanix_public_endpoint.id] = _fortanix_public_endpoint
 
-# Rerank inference uses its dedicated authorization resolver.
-_RERANK_MODELS = {key: model for key, model in _rerank_models().items() if key not in MODELS}
+# Rerank inference uses its dedicated authorization resolver. Rerank rows skip
+# the chat build's filters, so apply the scheduled retirements here too.
+_RERANK_MODELS = {
+    key: model for key, model in _rerank_models().items()
+    if key not in MODELS
+    and not provider_model_retired(model.provider, model.id, model.upstream_id, at=CATALOG_RESOLVED_AT)
+}
 if _RERANK_MODELS:
     _rerank_endpoints = _apply_provider_manifest_expiry(_build_endpoints(_RERANK_MODELS))
     apply_gateway_admission_holds(_RERANK_MODELS, _rerank_endpoints)

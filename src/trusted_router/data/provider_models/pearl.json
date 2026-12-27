@@ -393,7 +393,8 @@
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 2000000,
       "cached_input_token_price_per_m": 20000,
-      "routable": true
+      "routable": true,
+      "missing_since": "2026-12-27"
     },
     {
       "display_name": "Qwen: Qwen3.8-Flash-Next",
@@ -567,7 +568,8 @@
       "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 160000,
-      "cached_input_token_price_per_m": 2400
+      "cached_input_token_price_per_m": 2400,
+      "missing_since": "2026-12-27"
     },
     {
       "display_name": "DeepSeek: DeepSeek V4.1 Flash 1214",
@@ -655,9 +657,52 @@
       "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 300000,
-      "cached_input_token_price_per_m": 3000
+      "cached_input_token_price_per_m": 3000,
+      "missing_since": "2026-12-27"
+    },
+    {
+      "display_name": "Z.AI: GLM-5.4",
+      "title": "zai-org/GLM-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "zai-org/GLM-5.4",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_features": [
+        "chat",
+        "completion",
+        "tools",
+        "json_mode",
+        "reasoning",
+        "structured_outputs",
+        "prompt_caching"
+      ],
+      "supported_sampling_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "frequency_penalty",
+        "presence_penalty",
+        "stop",
+        "seed",
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 1080000,
+      "output_token_price_per_m": 3400000,
+      "cached_input_token_price_per_m": 180000
     }
   ],
-  "generated_at": "2026-12-23T22:45:35Z",
-  "model_count": 15
+  "generated_at": "2026-12-27T16:46:45Z",
+  "model_count": 16
 }

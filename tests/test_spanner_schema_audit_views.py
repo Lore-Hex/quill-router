@@ -8,6 +8,7 @@ primary-key and constraint check.
 from __future__ import annotations
 
 import copy
+import re
 
 import pytest
 
@@ -144,6 +145,8 @@ def test_the_fixture_creates_every_reviewed_view_after_the_tables_it_reads():
         for text in statements if text.startswith("CREATE VIEW ")
     ]
     assert reviewed_views, "the workspace directory view is reviewed DDL"
+    reviewed_views += [" ".join(view.split()) for name in spanner_schema_source.VIEW_FILES
+                       for view in spanner_schema_source.view_file_ddl((spanner_schema_source.ROOT / name).read_text(encoding="utf-8"))]
     fixture_views = [" ".join(statement.split()) for statement in DDL if statement.startswith("CREATE VIEW ")]
     assert fixture_views == reviewed_views
     first_view = next(i for i, statement in enumerate(DDL) if statement.startswith("CREATE VIEW "))
@@ -160,3 +163,64 @@ def test_shell_variables_are_still_refused_in_extracted_ddl(statement):
 
 def test_quoted_json_paths_are_not_shell_variables():
     spanner_schema_source.assert_no_shell_variables("CREATE VIEW v AS SELECT JSON_QUERY(b, '$.owner_user_id') AS o FROM t", "test")
+
+
+A_VIEW = re.compile(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?VIEW\b.*?\bSQL\s+SECURITY\b", re.I | re.S)
+
+
+def has_a_view(text):
+    return bool(A_VIEW.search(spanner_schema_source.without_comments(text)))
+
+
+@pytest.mark.parametrize("text", ["CREATE VIEW v SQL SECURITY DEFINER AS", "create  view v\nsql security invoker as",
+                                  "-- one\nCREATE\nOR REPLACE VIEW v SQL  SECURITY DEFINER AS",
+                                  "CREATE /* notes */ VIEW v SQL -- the owner's\nSECURITY DEFINER AS"])
+def test_a_view_is_known_however_it_is_written(text):
+    assert has_a_view(text)
+
+
+def test_a_view_in_a_comment_is_none():
+    text = "-- CREATE VIEW v SQL SECURITY DEFINER AS SELECT 1;\n/* CREATE VIEW w SQL SECURITY DEFINER AS\nSELECT 1; */\n"
+    assert not has_a_view(text) and spanner_schema_source.view_file_ddl(text) == []
+
+
+def files_with_views(folder):
+    return {path for path in folder.rglob("*") if path.suffix.lower() == ".sql" and has_a_view(path.read_text(encoding="utf-8"))}
+
+
+def test_a_view_file_is_found_however_its_name_is_written(tmp_path):
+    (tmp_path / "deeper").mkdir()
+    for name in ("one.sql", "deeper/TWO.SQL", "three.md"):
+        (tmp_path / name).write_text("CREATE VIEW v SQL SECURITY DEFINER AS SELECT 1 AS a;", encoding="utf-8")
+    assert {path.name for path in files_with_views(tmp_path)} == {"one.sql", "TWO.SQL"}
+
+
+def test_every_view_file_of_ops_is_in_the_expected_schema():
+    """The welcome mailer's four views (2026-12-23) came with plain SQL in ops/, which the schema's
+    generator did not read, and the nightly audit failed on them for two days."""
+    root = spanner_schema_source.ROOT
+    files = {str(path.relative_to(root)) for path in files_with_views(root / "ops")}
+    assert files == set(spanner_schema_source.VIEW_FILES)
+    for name in files:
+        views = spanner_schema_source.view_file_ddl((root / name).read_text(encoding="utf-8"))
+        assert views and set(views) <= set(DDL)
+
+
+@pytest.mark.parametrize("statement", [
+    "CREATE VIEW v SQL SECURITY INVOKER AS SELECT 1", "DROP VIEW v", "CREATE TABLE v (id INT64) PRIMARY KEY (id)",
+    "CREATE OR REPLACE VIEW v SQL SECURITY DEFINER AS SELECT 1", "GRANT SELECT ON TABLE t TO ROLE r",
+    # Two statements, with the semicolon between them lost.
+    "GRANT SELECT ON VIEW v TO ROLE r\nCREATE VIEW w SQL SECURITY DEFINER AS SELECT 1",
+    "GRANT SELECT ON VIEW v TO ROLE r CREATE VIEW w SQL SECURITY DEFINER AS SELECT 1",
+    "CREATE VIEW w SQL SECURITY DEFINER AS SELECT 1\nCREATE VIEW x SQL SECURITY DEFINER AS SELECT 1",
+    "CREATE VIEW w SQL SECURITY DEFINER AS SELECT 1 CREATE VIEW x SQL SECURITY DEFINER AS SELECT 1",
+    "CREATE VIEW w SQL SECURITY DEFINER AS SELECT '-- a' CREATE VIEW x SQL SECURITY DEFINER AS SELECT 1",
+    "CREATE VIEW w SQL SECURITY DEFINER AS SELECT 1\n  GRANT SELECT ON VIEW w TO ROLE r",
+])
+def test_a_view_file_has_views_with_their_owners_rights_and_grants_alone(statement):
+    good = "CREATE VIEW v SQL SECURITY DEFINER AS\nSELECT 1;\n\nGRANT SELECT ON VIEW v TO ROLE r;\n"
+    assert spanner_schema_source.view_file_ddl(good) == ["CREATE VIEW v SQL SECURITY DEFINER AS\nSELECT 1"]
+    named = "CREATE VIEW v SQL SECURITY DEFINER AS SELECT 'drop -- it' AS what"
+    assert spanner_schema_source.view_file_ddl(f"-- create one;\n{named}; /* grant; */\n") == [named]
+    with pytest.raises(AssertionError, match="not one definer-rights view"):
+        spanner_schema_source.view_file_ddl(good + statement)

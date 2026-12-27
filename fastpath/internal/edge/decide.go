@@ -365,7 +365,8 @@ type Decision struct {
 	LeasedAnswer bool
 	// StrictLimitless: the decision of a budget_strict key with no limit
 	// (gwstate.KeyFacts.StrictLimitless), composed as an uncapped key's,
-	// no key hold and Stage D disabled. The shadow counts its classes apart
+	// no key hold, and Stage D disabled unless the policy carries
+	// fastpath_strict_streams. The shadow counts its classes apart
 	// (its strict map), the gate of fastpath_pilot_strict_keys
 	// (docs/design/fast-admission-e2-strict-keys.md section 6).
 	StrictLimitless bool
@@ -749,14 +750,16 @@ func Decide(in DecideInputs) Decided {
 		return pass(p.Reason)
 	}
 	sd := policy.StageD
+	typedSettlement := policy.AsyncSettle != nil && policy.AsyncSettle.TypedRecords
 	stageD := gwauth.StageDReasonOf(gwauth.StageDSettings{
-		// Python ANDs the switch with not budget_strict (gateway.py,
+		// Python keeps every strict key out but one with no limit at all
+		// while fastpath_strict_streams is on (gateway.py,
 		// _stage_d_eligibility_reason's caller): a strict key with a limit
 		// passed above (key.budget_strict, key.key_cap or a window's
 		// reason), and a limitless one reaching here is stage_d_disabled
-		// whatever the switch, as Python answers it (e2-strict-keys
-		// section 4.3).
-		EligibilityEnabled:          sd.EligibilityEnabled && !key.StrictLimitless,
+		// without the policy's member, an uncapped key with it
+		// (e2-strict-keys sections 4.3 and 10).
+		EligibilityEnabled:          sd.EligibilityEnabled && (!key.StrictLimitless || policy.StrictStreams()),
 		HeartbeatEnabled:            sd.HeartbeatEnabled,
 		RequireHeartbeatDeclaration: sd.RequireHeartbeatDeclaration, PilotWorkspaces: sd.PilotWorkspaces,
 	}, gwauth.StageDRequest{
@@ -768,7 +771,7 @@ func Decide(in DecideInputs) Decided {
 		BootDeclaresHeartbeat: in.Request.Boot.Boot.DeclaresUsageHeartbeat,
 		Stream:                r.Streamed(), RouteType: r.Routing.RouteType,
 		CreditsOnly: true, StandardPricing: true, ServiceTier: res.ServiceTier,
-		TypedSettlement: policy.AsyncSettle != nil && policy.AsyncSettle.TypedRecords,
+		TypedSettlement: typedSettlement,
 	})
 	if r.Streamed() {
 		if reason := streamGate(stageD, in.Request.Boot.Boot.DeclaresUsageHeartbeat, res,
@@ -802,6 +805,21 @@ func Decide(in DecideInputs) Decided {
 		BootKid:                in.Request.Boot.Kid,
 		MarksSettles:           policy.MarksSettles(key.WorkspaceID),
 		MarksHeartbeats:        policy.MarksHeartbeats(key.WorkspaceID),
+		// Step 17 (docs/design/fast-admission-not-streaming.md section 2):
+		// every other condition of the rule is held by the gates above:
+		// credits-only candidates (snap.CreditsOnly), standard pricing
+		// (request cohort and PassCandidatesPrivate), no receipt fee, rampart
+		// or extra cost (request cohort), no app markup (key.At / PassKeyApp),
+		// no service_tier (request cohort and res.ServiceTier), accepted
+		// verified boot (bootPass and PassDigestNotAccepted), no Abliterate
+		// estimated usage (PassCandidatesEstimated), no Featherless quote
+		// (absent from routing snapshot, PassEvaluateRefused), and leased
+		// (Decided.Admit). The request cohort still permits messages,
+		// embeddings, decide and omitted route_type, and fastpath_edge_streams
+		// permits streams, so route type, non-streaming and typed records are
+		// checked here.
+		FreezesNotStreaming: !r.Streamed() && gwauth.IsChatOrResponsesRoute(r.Routing.RouteType) &&
+			typedSettlement && policy.FreezesNotStreaming(key.WorkspaceID),
 	}
 	if r.Async.V1 {
 		// The additions Python splices in (shape A or B). Edge tickets

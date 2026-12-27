@@ -13,7 +13,6 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -34,6 +33,7 @@ from scripts.pricing.manifest import (
 )
 from scripts.pricing.model_ids import canonicalize_native_model_id
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import NEMOTRON_DECISION
 
 SLUG = "nvidia-nim"
@@ -41,9 +41,7 @@ BASE_URL = "https://integrate.api.nvidia.com/v1"
 CATALOG_URL = f"{BASE_URL}/models"
 LLM_REFERENCE_URL = "https://docs.api.nvidia.com/nim/reference/llm-apis"
 URL = "https://docs.api.nvidia.com/nim/docs/run-anywhere"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/nvidia-nim.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "nvidia-nim.json"
 
 # NVIDIA does not publish a per-token price for the hosted API Catalog. Keep
 # unpriced preview capacity out of cheapest-route selection with a conservative
@@ -95,10 +93,12 @@ _VISION_MARKERS = (
 # QUILL-ROUTER-GF). Held routes are already re-canaried every refresh, but a
 # route that passed once stayed live until its daily slot came round, so a
 # flaky route kept serving failures. Every refresh therefore also re-canaries
-# live routes: a failure holds the route as provider-canary-failed, and the
-# next passing canary lifts it again. The cap bounds the probes one hourly
-# refresh adds (at most this many, 3 at a time, each within the provider fetch
-# timeout); past it the window rotates so each live route is still rechecked.
+# live routes: three failures in a row (manifest.CANARY_FAILURES_BEFORE_HOLD)
+# hold the route as provider-canary-failed, and the next passing canary lifts
+# it again. The cap bounds the probes one hourly refresh adds (at most this
+# many plus the live routes with a failure on record, 3 at a time, each within
+# the provider fetch timeout); past it the window rotates so each live route is
+# still rechecked.
 MAX_LIVE_RECHECKS_PER_RUN = 24
 _CANARY_FAILED_REASON = "provider-canary-failed"
 

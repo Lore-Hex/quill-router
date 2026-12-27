@@ -1,0 +1,6130 @@
+{
+  "provider": "novita",
+  "source": "https://api.novita.ai/openai/v1/models",
+  "price_source": "https://novita.ai/pricing",
+  "price_scale_to_microdollars_per_million_tokens": 100,
+  "generated_at": "2026-12-25T04:37:08Z",
+  "model_count": 194,
+  "models": [
+    {
+      "id": "Sao10K/L3-8B-Stheno-v3.2",
+      "display_name": "Llama 3 8B Stheno V3.2",
+      "title": "Sao10K/L3-8B-Stheno-v3.2",
+      "created": 1732875917,
+      "context_length": 8192,
+      "max_output_tokens": 32000,
+      "input_token_price_per_m": 500,
+      "output_token_price_per_m": 500,
+      "model_type": "chat",
+      "features": [
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "Sao10K/L3-8B-Stheno-v3.2",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "baichuan/baichuan-m2-32b",
+      "display_name": "Baichuan M2 32B",
+      "title": "baichuan/baichuan-m2-32b",
+      "created": 1755106514,
+      "context_length": 131072,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 700,
+      "output_token_price_per_m": 700,
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "baichuan/baichuan-m2-32b",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "baidu/ernie-4.5-21B-a3b",
+      "display_name": "ERNIE 4.5 21B A3B",
+      "title": "baidu/ernie-4.5-21B-a3b",
+      "created": 1751258682,
+      "context_length": 120000,
+      "max_output_tokens": 8000,
+      "input_token_price_per_m": 700,
+      "output_token_price_per_m": 2800,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "baidu/ernie-4.5-21B-a3b",
+      "missing_since": "2026-11-01",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "baidu/ernie-4.5-21B-a3b-thinking",
+      "display_name": "ERNIE-4.5-21B-A3B-Thinking",
+      "title": "baidu/ernie-4.5-21B-a3b-thinking",
+      "created": 1758272653,
+      "context_length": 131072,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 700,
+      "output_token_price_per_m": 2800,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "upstream_id": "baidu/ernie-4.5-21B-a3b-thinking",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "baidu/ernie-4.5-300b-a47b-paddle",
+      "display_name": "ERNIE 4.5 300B A47B",
+      "title": "baidu/ernie-4.5-300b-a47b-paddle",
+      "created": 1751243379,
+      "context_length": 123000,
+      "max_output_tokens": 12000,
+      "input_token_price_per_m": 2800,
+      "output_token_price_per_m": 11000,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "baidu/ernie-4.5-300b-a47b-paddle",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "baidu/ernie-4.5-vl-28b-a3b",
+      "display_name": "ERNIE 4.5 VL 28B A3B",
+      "title": "baidu/ernie-4.5-vl-28b-a3b",
+      "created": 1751258754,
+      "context_length": 30000,
+      "max_output_tokens": 8000,
+      "input_token_price_per_m": 1400,
+      "output_token_price_per_m": 5600,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "upstream_id": "baidu/ernie-4.5-vl-28b-a3b",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "baidu/ernie-4.5-vl-28b-a3b-thinking",
+      "display_name": "ERNIE-4.5-VL-28B-A3B-Thinking",
+      "title": "baidu/ernie-4.5-vl-28b-a3b-thinking",
+      "created": 1764128673,
+      "context_length": 131072,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 3900,
+      "output_token_price_per_m": 3900,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "baidu/ernie-4.5-vl-28b-a3b-thinking",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "baidu/ernie-4.5-vl-424b-a47b",
+      "display_name": "ERNIE 4.5 VL 424B A47B",
+      "title": "baidu/ernie-4.5-vl-424b-a47b",
+      "created": 1751258620,
+      "context_length": 123000,
+      "max_output_tokens": 16000,
+      "input_token_price_per_m": 4200,
+      "output_token_price_per_m": 12500,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "baidu/ernie-4.5-vl-424b-a47b",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-ocr",
+      "display_name": "DeepSeek OCR",
+      "title": "deepseek/deepseek-ocr",
+      "created": 1761290363,
+      "context_length": 8192,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 300,
+      "output_token_price_per_m": 300,
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "upstream_id": "deepseek/deepseek-ocr",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-ocr-2",
+      "display_name": "DeepSeek OCR 2",
+      "title": "deepseek/deepseek-ocr-2",
+      "created": 1769499613,
+      "context_length": 8192,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 300,
+      "output_token_price_per_m": 300,
+      "model_type": "chat",
+      "features": [
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "deepseek/deepseek-ocr-2",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-prover-v2-671b",
+      "display_name": "Deepseek Prover V2 671B",
+      "title": "deepseek/deepseek-prover-v2-671b",
+      "created": 1746010994,
+      "context_length": 160000,
+      "max_output_tokens": 160000,
+      "input_token_price_per_m": 7000,
+      "output_token_price_per_m": 25000,
+      "model_type": "chat",
+      "features": [
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "deepseek/deepseek-prover-v2-671b",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-r1-0528",
+      "display_name": "DeepSeek R1 0528",
+      "title": "deepseek/deepseek-r1-0528",
+      "created": 1748457624,
+      "context_length": 163840,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 7000,
+      "output_token_price_per_m": 25000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "batch-api"
+      ],
+      "status": 1,
+      "upstream_id": "deepseek/deepseek-r1-0528",
+      "cached_input_token_price_per_m": 3500,
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-r1-0528-qwen3-8b",
+      "display_name": "DeepSeek R1 Distill Qwen3 8B 0528",
+      "title": "deepseek/deepseek-r1-0528-qwen3-8b",
+      "created": 1748526709,
+      "context_length": 128000,
+      "max_output_tokens": 32000,
+      "input_token_price_per_m": 600,
+      "output_token_price_per_m": 900,
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "deepseek/deepseek-r1-0528-qwen3-8b",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-r1-distill-llama-70b",
+      "display_name": "DeepSeek R1 Distill Llama 70B",
+      "title": "deepseek/deepseek-r1-distill-llama-70b",
+      "created": 1737957190,
+      "context_length": 8192,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 8000,
+      "output_token_price_per_m": 8000,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "deepseek/deepseek-r1-distill-llama-70b",
+      "missing_since": "2026-09-28",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-r1-distill-qwen-14b",
+      "display_name": "DeepSeek R1 Distill Qwen 14B",
+      "title": "deepseek/deepseek-r1-distill-qwen-14b",
+      "created": 1738498371,
+      "context_length": 32768,
+      "max_output_tokens": 16384,
+      "input_token_price_per_m": 1500,
+      "output_token_price_per_m": 1500,
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "deepseek/deepseek-r1-distill-qwen-14b",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-r1-distill-qwen-32b",
+      "display_name": "DeepSeek R1 Distill Qwen 32B",
+      "title": "deepseek/deepseek-r1-distill-qwen-32b",
+      "created": 1738498293,
+      "context_length": 64000,
+      "max_output_tokens": 32000,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 3000,
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "deepseek/deepseek-r1-distill-qwen-32b",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-r1-turbo",
+      "display_name": "DeepSeek R1 Turbo",
+      "title": "deepseek/deepseek-r1-turbo",
+      "created": 1741174465,
+      "context_length": 64000,
+      "max_output_tokens": 16000,
+      "input_token_price_per_m": 7000,
+      "output_token_price_per_m": 25000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "deepseek/deepseek-r1-turbo",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-v3-0324",
+      "display_name": "DeepSeek V3 0324",
+      "title": "deepseek/deepseek-v3-0324",
+      "created": 1742909352,
+      "context_length": 163840,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 2700,
+      "output_token_price_per_m": 11200,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "anthropic"
+      ],
+      "status": 4,
+      "upstream_id": "deepseek/deepseek-v3-0324",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-v3-turbo",
+      "display_name": "DeepSeek V3 Turbo",
+      "title": "deepseek/deepseek-v3-turbo",
+      "created": 1741174512,
+      "context_length": 64000,
+      "max_output_tokens": 16000,
+      "input_token_price_per_m": 4000,
+      "output_token_price_per_m": 13000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "deepseek/deepseek-v3-turbo",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-v3.1",
+      "display_name": "DeepSeek V3.1",
+      "title": "deepseek/deepseek-v3.1",
+      "created": 1755759094,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 2700,
+      "output_token_price_per_m": 10000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "deepseek/deepseek-v3.1",
+      "cached_input_token_price_per_m": 1350,
+      "missing_since": "2026-09-28",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-v3.1-terminus",
+      "display_name": "DeepSeek V3.1 Terminus",
+      "title": "deepseek/deepseek-v3.1-terminus",
+      "created": 1758549812,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 2700,
+      "output_token_price_per_m": 10000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "deepseek/deepseek-v3.1-terminus",
+      "cached_input_token_price_per_m": 1350,
+      "missing_since": "2026-09-28",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-v3.2",
+      "display_name": "DeepSeek V3.2",
+      "title": "deepseek/deepseek-v3.2",
+      "created": 1764588967,
+      "context_length": 163840,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 2690,
+      "output_token_price_per_m": 4000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "deepseek/deepseek-v3.2",
+      "cached_input_token_price_per_m": 1345,
+      "missing_since": "2026-09-28",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-v3.2-exp",
+      "display_name": "DeepSeek V3.2 Exp",
+      "title": "deepseek/deepseek-v3.2-exp",
+      "created": 1759142233,
+      "context_length": 163840,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 2700,
+      "output_token_price_per_m": 4100,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "deepseek/deepseek-v3.2-exp",
+      "missing_since": "2026-09-28",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-v4-flash",
+      "display_name": "DeepSeek V4 Flash",
+      "title": "deepseek/deepseek-v4-flash",
+      "created": 1777001037,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 1400,
+      "output_token_price_per_m": 2800,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "upstream_id": "deepseek/deepseek-v4-flash",
+      "retirement_at": "2026-11-06T19:00:00Z",
+      "replacement_model_id": "deepseek/deepseek-v4-flash-0731",
+      "cached_input_token_price_per_m": 280,
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-v4-pro",
+      "display_name": "DeepSeek V4 Pro",
+      "title": "deepseek/deepseek-v4-pro",
+      "created": 1777000931,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 16000,
+      "output_token_price_per_m": 32000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "upstream_id": "deepseek/deepseek-v4-pro",
+      "cached_input_token_price_per_m": 1350,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "elephant",
+      "display_name": "Ling 2.6 Flash",
+      "title": "elephant",
+      "created": 1775827701,
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 1000,
+      "output_token_price_per_m": 3000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "upstream_id": "elephant",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "google/gemma-3-12b-it",
+      "display_name": "Gemma 3 12B",
+      "title": "google/gemma-3-12b-it",
+      "created": 1756965597,
+      "context_length": 131072,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 500,
+      "output_token_price_per_m": 1000,
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "google/gemma-3-12b-it",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "google/gemma-3-27b-it",
+      "display_name": "Gemma 3 27B",
+      "title": "google/gemma-3-27b-it",
+      "created": 1742889385,
+      "context_length": 98304,
+      "max_output_tokens": 16384,
+      "input_token_price_per_m": 1190,
+      "output_token_price_per_m": 2000,
+      "model_type": "chat",
+      "features": [
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "google/gemma-3-27b-it",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "google/gemma-4-26b-a4b-it",
+      "display_name": "Gemma 4 26B A4B",
+      "title": "google/gemma-4-26b-a4b-it",
+      "created": 1775113502,
+      "context_length": 262144,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 1300,
+      "output_token_price_per_m": 4000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "structured-outputs",
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "google/gemma-4-26b-a4b-it",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "google/gemma-4-31b-it",
+      "display_name": "Gemma 4 31B",
+      "title": "google/gemma-4-31b-it",
+      "created": 1775113407,
+      "context_length": 262144,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 1400,
+      "output_token_price_per_m": 4000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "structured-outputs",
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "google/gemma-4-31b-it",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "gryphe/mythomax-l2-13b",
+      "display_name": "MythoMax L2 13B",
+      "title": "gryphe/mythomax-l2-13b",
+      "created": 1714024873,
+      "context_length": 4096,
+      "max_output_tokens": 3200,
+      "input_token_price_per_m": 900,
+      "output_token_price_per_m": 900,
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "gryphe/mythomax-l2-13b",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "inclusionai/ling-2.6-1t",
+      "display_name": "Ling 2.6 1T",
+      "title": "inclusionai/ling-2.6-1t",
+      "created": 1776911025,
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 25000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "upstream_id": "inclusionai/ling-2.6-1t",
+      "cached_input_token_price_per_m": 600,
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "inclusionai/ling-2.6-flash",
+      "display_name": "Ling 2.6 Flash",
+      "title": "inclusionai/ling-2.6-flash",
+      "created": 1777017414,
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 1000,
+      "output_token_price_per_m": 3000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "upstream_id": "inclusionai/ling-2.6-flash",
+      "cached_input_token_price_per_m": 200,
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "inclusionai/ring-2.6-1t",
+      "display_name": "Ring 2.6 1T",
+      "title": "inclusionai/ring-2.6-1t",
+      "created": 1778229656,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 25000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "upstream_id": "inclusionai/ring-2.6-1t",
+      "cached_input_token_price_per_m": 600,
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "kwaipilot/kat-coder-pro",
+      "display_name": "KAT Coder Pro",
+      "title": "kwaipilot/kat-coder-pro",
+      "created": 1767593645,
+      "context_length": 256000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "upstream_id": "kwaipilot/kat-coder-pro",
+      "cached_input_token_price_per_m": 600,
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "meta-llama/llama-3-70b-instruct",
+      "display_name": "Llama3 70B Instruct",
+      "title": "meta-llama/llama-3-70b-instruct",
+      "created": 1714024815,
+      "context_length": 8192,
+      "max_output_tokens": 8000,
+      "input_token_price_per_m": 5100,
+      "output_token_price_per_m": 7400,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "meta-llama/llama-3-70b-instruct",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "meta-llama/llama-3-8b-instruct",
+      "display_name": "Llama 3 8B Instruct",
+      "title": "meta-llama/llama-3-8b-instruct",
+      "created": 1714024874,
+      "context_length": 8192,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 400,
+      "output_token_price_per_m": 400,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "meta-llama/llama-3-8b-instruct",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "meta-llama/llama-3.1-8b-instruct",
+      "display_name": "Llama 3.1 8B Instruct",
+      "title": "meta-llama/llama-3.1-8b-instruct",
+      "created": 1721801867,
+      "context_length": 16384,
+      "max_output_tokens": 16384,
+      "input_token_price_per_m": 200,
+      "output_token_price_per_m": 500,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "meta-llama/llama-3.1-8b-instruct",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "meta-llama/llama-3.2-3b-instruct",
+      "display_name": "Llama 3.2 3B Instruct",
+      "title": "meta-llama/llama-3.2-3b-instruct",
+      "created": 1732607748,
+      "context_length": 32768,
+      "max_output_tokens": 32000,
+      "input_token_price_per_m": 300,
+      "output_token_price_per_m": 500,
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "meta-llama/llama-3.2-3b-instruct",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "meta-llama/llama-3.3-70b-instruct",
+      "display_name": "Llama 3.3 70B Instruct",
+      "title": "meta-llama/llama-3.3-70b-instruct",
+      "created": 1733560109,
+      "context_length": 12288,
+      "max_output_tokens": 12288,
+      "input_token_price_per_m": 1350,
+      "output_token_price_per_m": 4000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "meta-llama/llama-3.3-70b-instruct",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "meta-llama/llama-4-maverick-17b-128e-instruct-fp8",
+      "display_name": "Llama 4 Maverick Instruct",
+      "title": "meta-llama/llama-4-maverick-17b-128e-instruct-fp8",
+      "created": 1743906990,
+      "context_length": 1048576,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 2700,
+      "output_token_price_per_m": 8500,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "meta-llama/llama-4-maverick-17b-128e-instruct-fp8",
+      "missing_since": "2026-11-18",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "meta-llama/llama-4-scout-17b-16e-instruct",
+      "display_name": "Llama 4 Scout Instruct",
+      "title": "meta-llama/llama-4-scout-17b-16e-instruct",
+      "created": 1743906925,
+      "context_length": 131072,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 1800,
+      "output_token_price_per_m": 5900,
+      "model_type": "chat",
+      "features": [
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "meta-llama/llama-4-scout-17b-16e-instruct",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "microsoft/wizardlm-2-8x22b",
+      "display_name": "WizardLM 2 8x22B",
+      "title": "microsoft/wizardlm-2-8x22b",
+      "created": 1713938472,
+      "context_length": 65535,
+      "max_output_tokens": 8000,
+      "input_token_price_per_m": 6200,
+      "output_token_price_per_m": 6200,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "microsoft/wizardlm-2-8x22b",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "minimax/minimax-m2",
+      "display_name": "MiniMax M2",
+      "title": "minimax/minimax-m2",
+      "created": 1761536024,
+      "context_length": 204800,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "minimax/minimax-m2",
+      "cached_input_token_price_per_m": 300,
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "minimax/minimax-m2.1",
+      "display_name": "MiniMax M2.1",
+      "title": "minimax/minimax-m2.1",
+      "created": 1766485136,
+      "context_length": 204800,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "minimax/minimax-m2.1",
+      "cached_input_token_price_per_m": 300,
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "minimax/minimax-m2.5",
+      "display_name": "MiniMax M2.5",
+      "title": "minimax/minimax-m2.5",
+      "created": 1770874862,
+      "context_length": 204800,
+      "max_output_tokens": 131100,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "minimax/minimax-m2.5",
+      "cached_input_token_price_per_m": 300,
+      "missing_since": "2026-11-19",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "minimax/minimax-m2.5-highspeed",
+      "display_name": "MiniMax M2.5 Highspeed",
+      "title": "minimax/minimax-m2.5-highspeed",
+      "created": 1772422895,
+      "context_length": 204800,
+      "max_output_tokens": 131100,
+      "input_token_price_per_m": 6000,
+      "output_token_price_per_m": 24000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "minimax/minimax-m2.5-highspeed",
+      "cached_input_token_price_per_m": 300,
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "minimax/minimax-m2.7",
+      "display_name": "MiniMax M2.7",
+      "title": "minimax/minimax-m2.7",
+      "created": 1773739876,
+      "context_length": 204800,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "minimax/minimax-m2.7",
+      "retirement_at": "2026-12-10T00:00:00Z",
+      "replacement_model_id": "minimax/minimax-m3.1-flash",
+      "cached_input_token_price_per_m": 600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
+    },
+    {
+      "id": "minimaxai/minimax-m1-80k",
+      "display_name": "MiniMax M1",
+      "title": "minimaxai/minimax-m1-80k",
+      "created": 1750139830,
+      "context_length": 1000000,
+      "max_output_tokens": 40000,
+      "input_token_price_per_m": 5500,
+      "output_token_price_per_m": 22000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "minimaxai/minimax-m1-80k",
+      "missing_since": "2026-11-27",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "mistralai/mistral-nemo",
+      "display_name": "Mistral Nemo",
+      "title": "mistralai/mistral-nemo",
+      "created": 1722337858,
+      "context_length": 60288,
+      "max_output_tokens": 16000,
+      "input_token_price_per_m": 400,
+      "output_token_price_per_m": 1700,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "mistralai/mistral-nemo",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "moonshotai/kimi-k2-0905",
+      "display_name": "Kimi K2 Instruct 0905",
+      "title": "moonshotai/kimi-k2-0905",
+      "created": 1757052991,
+      "context_length": 262144,
+      "max_output_tokens": 98304,
+      "input_token_price_per_m": 6000,
+      "output_token_price_per_m": 25000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "moonshotai/kimi-k2-0905",
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
+    },
+    {
+      "id": "moonshotai/kimi-k2-instruct",
+      "display_name": "Kimi K2 Instruct",
+      "title": "moonshotai/kimi-k2-instruct",
+      "created": 1752263515,
+      "context_length": 131072,
+      "max_output_tokens": 98304,
+      "input_token_price_per_m": 5700,
+      "output_token_price_per_m": 23000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "moonshotai/kimi-k2-instruct",
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
+    },
+    {
+      "id": "moonshotai/kimi-k2-thinking",
+      "display_name": "Kimi K2 Thinking",
+      "title": "moonshotai/kimi-k2-thinking",
+      "created": 1762480786,
+      "context_length": 262144,
+      "max_output_tokens": 98304,
+      "input_token_price_per_m": 6000,
+      "output_token_price_per_m": 25000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "moonshotai/kimi-k2-thinking",
+      "cached_input_token_price_per_m": 1500,
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "moonshotai/kimi-k2.5",
+      "display_name": "Kimi K2.5",
+      "title": "moonshotai/kimi-k2.5",
+      "created": 1769495073,
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "input_token_price_per_m": 6000,
+      "output_token_price_per_m": 30000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "reasoning",
+        "structured-outputs",
+        "function-calling"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "moonshotai/kimi-k2.5",
+      "cached_input_token_price_per_m": 1000,
+      "missing_since": "2026-11-30",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "moonshotai/kimi-k2.6",
+      "display_name": "Kimi K2.6",
+      "title": "moonshotai/kimi-k2.6",
+      "created": 1776654459,
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "input_token_price_per_m": 8000,
+      "output_token_price_per_m": 34000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "reasoning",
+        "structured-outputs",
+        "function-calling"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "moonshotai/kimi-k2.6",
+      "cached_input_token_price_per_m": 1600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "moonshotai/kimi-k3",
+      "display_name": "Kimi K3",
+      "title": "moonshotai/kimi-k3",
+      "created": 1784168859,
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "input_token_price_per_m": 30000,
+      "output_token_price_per_m": 150000,
+      "cached_input_token_price_per_m": 3000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "upstream_id": "moonshotai/kimi-k3",
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "nousresearch/hermes-2-pro-llama-3-8b",
+      "display_name": "Hermes 2 Pro Llama 3 8B",
+      "title": "nousresearch/hermes-2-pro-llama-3-8b",
+      "created": 1719493012,
+      "context_length": 8192,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 1400,
+      "output_token_price_per_m": 1400,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "nousresearch/hermes-2-pro-llama-3-8b",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "openai/gpt-oss-120b",
+      "display_name": "OpenAI GPT OSS 120B",
+      "title": "openai/gpt-oss-120b",
+      "created": 1754438873,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 500,
+      "output_token_price_per_m": 2500,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "batch-api"
+      ],
+      "status": 1,
+      "upstream_id": "openai/gpt-oss-120b",
+      "routable": false,
+      "missing_since": "2026-11-26",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "openai/gpt-oss-20b",
+      "display_name": "OpenAI GPT OSS 20B",
+      "title": "openai/gpt-oss-20b",
+      "created": 1754438961,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 400,
+      "output_token_price_per_m": 1500,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "openai/gpt-oss-20b",
+      "routable": false,
+      "missing_since": "2026-10-10",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "paddlepaddle/paddleocr-vl",
+      "display_name": "PaddleOCR VL",
+      "title": "paddlepaddle/paddleocr-vl",
+      "created": 1761138629,
+      "context_length": 16384,
+      "max_output_tokens": 16384,
+      "input_token_price_per_m": 200,
+      "output_token_price_per_m": 200,
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "paddlepaddle/paddleocr-vl",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen-2.5-72b-instruct",
+      "display_name": "Qwen2.5 72B Instruct",
+      "title": "qwen/qwen-2.5-72b-instruct",
+      "created": 1728962258,
+      "context_length": 32000,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 3800,
+      "output_token_price_per_m": 4000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen-2.5-72b-instruct",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen-mt-plus",
+      "display_name": "Qwen MT Plus",
+      "title": "qwen/qwen-mt-plus",
+      "created": 1756888269,
+      "context_length": 16384,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 2590,
+      "output_token_price_per_m": 7750,
+      "model_type": "chat",
+      "features": [
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen-mt-plus",
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "qwen/qwen2.5-7b-instruct",
+      "display_name": "Qwen2.5 7B Instruct",
+      "title": "qwen/qwen2.5-7b-instruct",
+      "created": 1744797581,
+      "context_length": 32000,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 700,
+      "output_token_price_per_m": 700,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "qwen/qwen2.5-7b-instruct",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen2.5-vl-72b-instruct",
+      "display_name": "Qwen2.5 VL 72B Instruct",
+      "title": "qwen/qwen2.5-vl-72b-instruct",
+      "created": 1742888969,
+      "context_length": 32768,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 8000,
+      "output_token_price_per_m": 8000,
+      "model_type": "chat",
+      "features": [
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "qwen/qwen2.5-vl-72b-instruct",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-235b-a22b-fp8",
+      "display_name": "Qwen3 235B A22B",
+      "title": "qwen/qwen3-235b-a22b-fp8",
+      "created": 1745897024,
+      "context_length": 40960,
+      "max_output_tokens": 20000,
+      "input_token_price_per_m": 2000,
+      "output_token_price_per_m": 8000,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-235b-a22b-fp8",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-235b-a22b-instruct-2507",
+      "display_name": "Qwen3 235B A22B Instruct 2507",
+      "title": "qwen/qwen3-235b-a22b-instruct-2507",
+      "created": 1753176794,
+      "context_length": 131072,
+      "max_output_tokens": 16384,
+      "input_token_price_per_m": 900,
+      "output_token_price_per_m": 5800,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-235b-a22b-instruct-2507",
+      "retirement_at": "2026-11-06T19:00:00Z",
+      "replacement_model_id": "qwen/qwen3.5-397b-a17b",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-235b-a22b-thinking-2507",
+      "display_name": "Qwen3 235B A22B Thinking 2507",
+      "title": "qwen/qwen3-235b-a22b-thinking-2507",
+      "created": 1753443150,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 30000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-235b-a22b-thinking-2507",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-30b-a3b-fp8",
+      "display_name": "Qwen3 30B A3B",
+      "title": "qwen/qwen3-30b-a3b-fp8",
+      "created": 1745897181,
+      "context_length": 40960,
+      "max_output_tokens": 20000,
+      "input_token_price_per_m": 900,
+      "output_token_price_per_m": 4500,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "qwen/qwen3-30b-a3b-fp8",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-32b-fp8",
+      "display_name": "Qwen3 32B",
+      "title": "qwen/qwen3-32b-fp8",
+      "created": 1745897287,
+      "context_length": 40960,
+      "max_output_tokens": 20000,
+      "input_token_price_per_m": 1000,
+      "output_token_price_per_m": 4500,
+      "model_type": "chat",
+      "features": [
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "qwen/qwen3-32b-fp8",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-4b-fp8",
+      "display_name": "Qwen3 4B",
+      "title": "qwen/qwen3-4b-fp8",
+      "created": 1745901504,
+      "context_length": 128000,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 300,
+      "output_token_price_per_m": 300,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "batch-api"
+      ],
+      "status": 4,
+      "upstream_id": "qwen/qwen3-4b-fp8",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-8b-fp8",
+      "display_name": "Qwen3 8B",
+      "title": "qwen/qwen3-8b-fp8",
+      "created": 1745901633,
+      "context_length": 128000,
+      "max_output_tokens": 20000,
+      "input_token_price_per_m": 350,
+      "output_token_price_per_m": 1380,
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "qwen/qwen3-8b-fp8",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-coder-30b-a3b-instruct",
+      "display_name": "Qwen3 Coder 30B A3B Instruct",
+      "title": "qwen/qwen3-coder-30b-a3b-instruct",
+      "created": 1759991077,
+      "context_length": 160000,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 700,
+      "output_token_price_per_m": 2700,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-coder-30b-a3b-instruct",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-coder-480b-a35b-instruct",
+      "display_name": "Qwen3 Coder 480B A35B Instruct",
+      "title": "qwen/qwen3-coder-480b-a35b-instruct",
+      "created": 1753233789,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 3800,
+      "output_token_price_per_m": 15500,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-coder-480b-a35b-instruct",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-coder-next",
+      "display_name": "Qwen3 Coder Next",
+      "title": "qwen/qwen3-coder-next",
+      "created": 1770138288,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 2000,
+      "output_token_price_per_m": 15000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-coder-next",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-max",
+      "display_name": "Qwen3 Max",
+      "title": "qwen/qwen3-max",
+      "created": 1758682246,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 21100,
+      "output_token_price_per_m": 84500,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-max",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-next-80b-a3b-instruct",
+      "display_name": "Qwen3 Next 80B A3B Instruct",
+      "title": "qwen/qwen3-next-80b-a3b-instruct",
+      "created": 1757534155,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 1500,
+      "output_token_price_per_m": 15000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-next-80b-a3b-instruct",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-next-80b-a3b-thinking",
+      "display_name": "Qwen3 Next 80B A3B Thinking",
+      "title": "qwen/qwen3-next-80b-a3b-thinking",
+      "created": 1757533943,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 1500,
+      "output_token_price_per_m": 15000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "anthropic"
+      ],
+      "status": 4,
+      "upstream_id": "qwen/qwen3-next-80b-a3b-thinking",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-omni-30b-a3b-instruct",
+      "display_name": "Qwen3 Omni 30B A3B Instruct",
+      "title": "qwen/qwen3-omni-30b-a3b-instruct",
+      "created": 1758695025,
+      "context_length": 65536,
+      "max_output_tokens": 16384,
+      "input_token_price_per_m": 2500,
+      "output_token_price_per_m": 9700,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "video",
+        "audio",
+        "image"
+      ],
+      "output_modalities": [
+        "text",
+        "audio"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-omni-30b-a3b-instruct",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-omni-30b-a3b-thinking",
+      "display_name": "Qwen3 Omni 30B A3B Thinking",
+      "title": "qwen/qwen3-omni-30b-a3b-thinking",
+      "created": 1758695093,
+      "context_length": 65536,
+      "max_output_tokens": 16384,
+      "input_token_price_per_m": 2500,
+      "output_token_price_per_m": 9700,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "audio",
+        "video",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-omni-30b-a3b-thinking",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-vl-235b-a22b-instruct",
+      "display_name": "Qwen3 VL 235B A22B Instruct",
+      "title": "qwen/qwen3-vl-235b-a22b-instruct",
+      "created": 1758695214,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 15000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "batch-api"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-vl-235b-a22b-instruct",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-vl-235b-a22b-thinking",
+      "display_name": "Qwen3 VL 235B A22B Thinking",
+      "title": "qwen/qwen3-vl-235b-a22b-thinking",
+      "created": 1758695177,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 9800,
+      "output_token_price_per_m": 39500,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-vl-235b-a22b-thinking",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-vl-30b-a3b-instruct",
+      "display_name": "Qwen3 VL 30B A3B Instruct",
+      "title": "qwen/qwen3-vl-30b-a3b-instruct",
+      "created": 1760182393,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 2000,
+      "output_token_price_per_m": 7000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "video",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3-vl-30b-a3b-instruct",
+      "missing_since": "2026-12-07",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-vl-30b-a3b-thinking",
+      "display_name": "qwen/qwen3-vl-30b-a3b-thinking",
+      "title": "qwen/qwen3-vl-30b-a3b-thinking",
+      "created": 1760182346,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 2000,
+      "output_token_price_per_m": 10000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "upstream_id": "qwen/qwen3-vl-30b-a3b-thinking",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3-vl-8b-instruct",
+      "display_name": "qwen/qwen3-vl-8b-instruct",
+      "title": "qwen/qwen3-vl-8b-instruct",
+      "created": 1760687842,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 800,
+      "output_token_price_per_m": 5000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "upstream_id": "qwen/qwen3-vl-8b-instruct",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3.5-122b-a10b",
+      "display_name": "Qwen3.5 122B A10B",
+      "title": "qwen/qwen3.5-122b-a10b",
+      "created": 1772074350,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 4000,
+      "output_token_price_per_m": 32000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3.5-122b-a10b",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3.5-27b",
+      "display_name": "Qwen3.5 27B",
+      "title": "qwen/qwen3.5-27b",
+      "created": 1772075943,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 24000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3.5-27b",
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "qwen/qwen3.5-35b-a3b",
+      "display_name": "Qwen3.5 35B A3B",
+      "title": "qwen/qwen3.5-35b-a3b",
+      "created": 1772072318,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 2500,
+      "output_token_price_per_m": 20000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3.5-35b-a3b",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3.5-397b-a17b",
+      "display_name": "Qwen3.5 397B A17B",
+      "title": "qwen/qwen3.5-397b-a17b",
+      "created": 1771236163,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 6000,
+      "output_token_price_per_m": 36000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3.5-397b-a17b",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3.6-27b",
+      "display_name": "Qwen3.6 27B",
+      "title": "qwen/qwen3.6-27b",
+      "created": 1776936762,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 6000,
+      "output_token_price_per_m": 36000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3.6-27b",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3.6-35b-a3b",
+      "display_name": "Qwen3.6 35B A3B",
+      "title": "qwen/qwen3.6-35b-a3b",
+      "created": 1776765179,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 2480,
+      "output_token_price_per_m": 14850,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "qwen/qwen3.6-35b-a3b",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "sao10k/l3-70b-euryale-v2.1",
+      "display_name": "Llama 3 70B Euryale V2.1",
+      "title": "sao10k/l3-70b-euryale-v2.1",
+      "created": 1718699128,
+      "context_length": 8192,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 14800,
+      "output_token_price_per_m": 14800,
+      "model_type": "chat",
+      "features": [
+        "function-calling"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "sao10k/l3-70b-euryale-v2.1",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "sao10k/l3-8b-lunaris",
+      "display_name": "Llama 3 8B Lunaris",
+      "title": "sao10k/l3-8b-lunaris",
+      "created": 1732791714,
+      "context_length": 8192,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 500,
+      "output_token_price_per_m": 500,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "sao10k/l3-8b-lunaris",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "sao10k/l31-70b-euryale-v2.2",
+      "display_name": "Llama 3.1 70B Euryale V2.2",
+      "title": "sao10k/l31-70b-euryale-v2.2",
+      "created": 1726742141,
+      "context_length": 8192,
+      "max_output_tokens": 8192,
+      "input_token_price_per_m": 14800,
+      "output_token_price_per_m": 14800,
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "sao10k/l31-70b-euryale-v2.2",
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "xiaomimimo/mimo-v2-flash",
+      "display_name": "XiaomiMiMo/MiMo-V2-Flash",
+      "title": "xiaomimimo/mimo-v2-flash",
+      "created": 1766140400,
+      "context_length": 262144,
+      "max_output_tokens": 32000,
+      "input_token_price_per_m": 1000,
+      "output_token_price_per_m": 3000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "anthropic"
+      ],
+      "status": 4,
+      "upstream_id": "xiaomimimo/mimo-v2-flash",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "xiaomimimo/mimo-v2.5-pro",
+      "display_name": "Xiaomi MiMo V2.5 Pro",
+      "title": "xiaomimimo/mimo-v2.5-pro",
+      "created": 1778060944,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 5220,
+      "output_token_price_per_m": 10440,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "completions",
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "xiaomimimo/mimo-v2.5-pro",
+      "retirement_at": "2026-10-23T00:00:00Z",
+      "replacement_model_id": "xiaomi/mimo-v2.6-pro",
+      "cached_input_token_price_per_m": 43,
+      "missing_since": "2026-10-25",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "zai-org/autoglm-phone-9b-multilingual",
+      "display_name": "AutoGLM Phone 9B Multilingual",
+      "title": "zai-org/autoglm-phone-9b-multilingual",
+      "created": 1765370191,
+      "context_length": 65536,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 350,
+      "output_token_price_per_m": 1380,
+      "model_type": "chat",
+      "features": [
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "zai-org/autoglm-phone-9b-multilingual",
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "zai-org/glm-4.5",
+      "display_name": "GLM-4.5",
+      "title": "zai-org/glm-4.5",
+      "created": 1753709673,
+      "context_length": 131072,
+      "max_output_tokens": 98304,
+      "input_token_price_per_m": 6000,
+      "output_token_price_per_m": 22000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 4,
+      "upstream_id": "zai-org/glm-4.5",
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "zai-org/glm-4.5-air",
+      "display_name": "GLM 4.5 Air",
+      "title": "zai-org/glm-4.5-air",
+      "created": 1760367673,
+      "context_length": 131072,
+      "max_output_tokens": 98304,
+      "input_token_price_per_m": 1300,
+      "output_token_price_per_m": 8500,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "zai-org/glm-4.5-air",
+      "cached_input_token_price_per_m": 250,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "zai-org/glm-4.5v",
+      "display_name": "GLM 4.5V",
+      "title": "zai-org/glm-4.5v",
+      "created": 1754914926,
+      "context_length": 65536,
+      "max_output_tokens": 16384,
+      "input_token_price_per_m": 6000,
+      "output_token_price_per_m": 18000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "video",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "zai-org/glm-4.5v",
+      "cached_input_token_price_per_m": 1100,
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "zai-org/glm-4.6",
+      "display_name": "GLM 4.6",
+      "title": "zai-org/glm-4.6",
+      "created": 1759220284,
+      "context_length": 204800,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 5500,
+      "output_token_price_per_m": 22000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "zai-org/glm-4.6",
+      "cached_input_token_price_per_m": 1100,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "zai-org/glm-4.6v",
+      "display_name": "GLM 4.6V",
+      "title": "zai-org/glm-4.6v",
+      "created": 1765204180,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 9000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "video",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "zai-org/glm-4.6v",
+      "cached_input_token_price_per_m": 550,
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "tencent/hy3",
+      "display_name": "Hy3",
+      "title": "tencent/hy3",
+      "created": 1782798401,
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "input_token_price_per_m": 1400,
+      "output_token_price_per_m": 5800,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "tencent/hy3",
+      "cached_input_token_price_per_m": 350,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "zai-org/glm-4.7",
+      "display_name": "GLM 4.7",
+      "title": "zai-org/glm-4.7",
+      "created": 1766422299,
+      "context_length": 204800,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 6000,
+      "output_token_price_per_m": 22000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "completions"
+      ],
+      "status": 1,
+      "upstream_id": "zai-org/glm-4.7",
+      "cached_input_token_price_per_m": 1100,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "zai-org/glm-4.7-flash",
+      "display_name": "GLM 4.7 Flash",
+      "title": "zai-org/glm-4.7-flash",
+      "created": 1768823553,
+      "context_length": 200000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 700,
+      "output_token_price_per_m": 4000,
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "upstream_id": "zai-org/glm-4.7-flash",
+      "cached_input_token_price_per_m": 100,
+      "missing_since": "2026-11-27",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "zai-org/glm-5",
+      "display_name": "GLM 5",
+      "title": "zai-org/glm-5",
+      "created": 1770519748,
+      "context_length": 202800,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 32000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "zai-org/glm-5",
+      "cached_input_token_price_per_m": 2000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "z-ai/glm-5.2",
+      "upstream_id": "zai-org/glm-5.2",
+      "display_name": "GLM 5.2",
+      "title": "zai-org/glm-5.2",
+      "created": 1781262235,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 14000,
+      "output_token_price_per_m": 44000,
+      "cached_input_token_price_per_m": 2600,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "zai-org/glm-5.1",
+      "display_name": "GLM 5.1",
+      "title": "zai-org/glm-5.1",
+      "created": 1775554586,
+      "context_length": 204800,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 13800,
+      "output_token_price_per_m": 44000,
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "upstream_id": "zai-org/glm-5.1",
+      "cached_input_token_price_per_m": 2600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "baidu/cobuddy",
+      "upstream_id": "baidu/cobuddy",
+      "display_name": "CoBuddy",
+      "title": "baidu/cobuddy",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "created": 1780454207,
+      "context_length": 131072,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 2800,
+      "output_token_price_per_m": 11300,
+      "cached_input_token_price_per_m": 700,
+      "missing_since": "2026-11-20",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-r1",
+      "upstream_id": "deepseek/deepseek-r1",
+      "display_name": "DeepSeek R1",
+      "title": "deepseek/deepseek-r1",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "created": 1737876558,
+      "context_length": 64000,
+      "max_output_tokens": 16000,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-09-28"
+    },
+    {
+      "id": "deepseek/deepseek-r1-community",
+      "upstream_id": "deepseek/deepseek-r1/community",
+      "display_name": "DeepSeek R1",
+      "title": "deepseek/deepseek-r1/community",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "created": 1739525865,
+      "context_length": 64000,
+      "max_output_tokens": 8000,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-11-19"
+    },
+    {
+      "id": "deepseek/deepseek-v3-community",
+      "upstream_id": "deepseek/deepseek-v3/community",
+      "display_name": "DeepSeek V3",
+      "title": "deepseek/deepseek-v3/community",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "created": 1739525912,
+      "context_length": 64000,
+      "max_output_tokens": 8000,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-09-28"
+    },
+    {
+      "id": "deepseek/deepseek_v3",
+      "upstream_id": "deepseek/deepseek_v3",
+      "display_name": "DeepSeek V3",
+      "title": "deepseek/deepseek_v3",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "created": 1736942072,
+      "context_length": 64000,
+      "max_output_tokens": 16000,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-11-19"
+    },
+    {
+      "id": "dev/glm46",
+      "upstream_id": "dev/glm46",
+      "display_name": "dev/glm46",
+      "title": "dev/glm46",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1763607567,
+      "context_length": 256000,
+      "max_output_tokens": 256000,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-11-20"
+    },
+    {
+      "id": "meta-llama/llama-3.2-1b-instruct",
+      "upstream_id": "meta-llama/llama-3.2-1b-instruct",
+      "display_name": "Llama 3.2 1B Instruct\t",
+      "title": "meta-llama/llama-3.2-1b-instruct",
+      "model_type": "chat",
+      "features": [
+        "structured-outputs"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "batch-api"
+      ],
+      "status": 1,
+      "created": 1732609540,
+      "context_length": 131000,
+      "max_output_tokens": 32000,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-11-06"
+    },
+    {
+      "id": "minimax/m2-her",
+      "upstream_id": "minimax/m2-her",
+      "display_name": "M2-her",
+      "title": "minimax/m2-her",
+      "model_type": "chat",
+      "features": [
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "created": 1769050364,
+      "context_length": 32000,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-08-31"
+    },
+    {
+      "id": "minimax/minimax-m2.7-highspeed",
+      "upstream_id": "minimax/minimax-m2.7-highspeed",
+      "display_name": "MiniMax M2.7-highspeed",
+      "title": "minimax/minimax-m2.7-highspeed",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1775119268,
+      "context_length": 204800,
+      "max_output_tokens": 131072,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-11-19"
+    },
+    {
+      "id": "minimax/minimax-m3",
+      "upstream_id": "minimax/minimax-m3",
+      "display_name": "MiniMax M3",
+      "title": "minimax/minimax-m3",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1780282959,
+      "context_length": 1000000,
+      "max_output_tokens": 131072,
+      "routable": true,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "cached_input_token_price_per_m": 600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "minimax/minimax-m3.1-flash",
+      "upstream_id": "minimax/minimax-m3.1-flash",
+      "display_name": "MiniMax M3.1 Flash",
+      "title": "minimax/minimax-m3.1-flash",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1792406343,
+      "context_length": 1000000,
+      "max_output_tokens": 524288,
+      "routable": true,
+      "input_token_price_per_m": 1500,
+      "output_token_price_per_m": 6000,
+      "cached_input_token_price_per_m": 150,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "moonshotai/kimi-k2.7-code",
+      "upstream_id": "moonshotai/kimi-k2.7-code",
+      "display_name": "Kimi K2.7 Code",
+      "title": "moonshotai/kimi-k2.7-code",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1781260548,
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "input_token_price_per_m": 9500,
+      "output_token_price_per_m": 40000,
+      "cached_input_token_price_per_m": 1900,
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "nex-agi/nex-n2-pro",
+      "upstream_id": "nex-agi/nex-n2-pro",
+      "display_name": "Nex-N2-Pro",
+      "title": "nex-agi/nex-n2-pro",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "created": 1780541483,
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-09-14"
+    },
+    {
+      "id": "nousresearch/nous-hermes-llama2-13b",
+      "upstream_id": "nousresearch/nous-hermes-llama2-13b",
+      "display_name": "Nous Hermes Llama2 13B",
+      "title": "nousresearch/nous-hermes-llama2-13b",
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "created": 1714024873,
+      "context_length": 4096,
+      "max_output_tokens": 32768,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-09-14"
+    },
+    {
+      "id": "nvidia/nemotron-3-nano-30b-a3b",
+      "upstream_id": "nvidia/nemotron-3-nano-30b-a3b",
+      "display_name": "NVIDIA Nemotron 3 Nano 30B A3B",
+      "title": "nvidia/nemotron-3-nano-30b-a3b",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "created": 1781004459,
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 500,
+      "output_token_price_per_m": 2000,
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "openchat/openchat-7b",
+      "upstream_id": "openchat/openchat-7b",
+      "display_name": "OpenChat 7B",
+      "title": "openchat/openchat-7b",
+      "model_type": "chat",
+      "features": [
+        "structured-outputs"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "created": 1721992172,
+      "context_length": 4096,
+      "max_output_tokens": 4096,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-09-14"
+    },
+    {
+      "id": "qwen/qwen-2-7b-instruct",
+      "upstream_id": "qwen/qwen-2-7b-instruct",
+      "display_name": "Qwen 2 7B Instruct",
+      "title": "qwen/qwen-2-7b-instruct",
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "created": 1726661307,
+      "context_length": 32768,
+      "max_output_tokens": 32768,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-09-14"
+    },
+    {
+      "id": "qwen/qwen-2-vl-72b-instruct",
+      "upstream_id": "qwen/qwen-2-vl-72b-instruct",
+      "display_name": "Qwen 2 VL 72B Instruct",
+      "title": "qwen/qwen-2-vl-72b-instruct",
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "created": 1734600120,
+      "context_length": 32768,
+      "max_output_tokens": 120000,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-09-14"
+    },
+    {
+      "id": "qwen/qwen3.5-plus",
+      "upstream_id": "qwen/qwen3.5-plus",
+      "display_name": "Qwen3.5-Plus",
+      "title": "qwen/qwen3.5-plus",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "created": 1771234162,
+      "context_length": 1000000,
+      "max_output_tokens": 65536,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-10-10"
+    },
+    {
+      "id": "qwen/qwen3.6-plus",
+      "upstream_id": "qwen/qwen3.6-plus",
+      "display_name": "Qwen3.6-Plus",
+      "title": "qwen/qwen3.6-plus",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "created": 1776757830,
+      "context_length": 1000000,
+      "max_output_tokens": 65536,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-10-10"
+    },
+    {
+      "id": "qwen/qwen3.7-max",
+      "upstream_id": "qwen/qwen3.7-max",
+      "display_name": "Qwen3.7 Max",
+      "title": "qwen/qwen3.7-max",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "created": 1779367973,
+      "context_length": 1000000,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 16500,
+      "output_token_price_per_m": 49510,
+      "cached_input_token_price_per_m": 3300,
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "stepfun/step-3.7-flash",
+      "upstream_id": "stepfun/step-3.7-flash",
+      "display_name": "Step 3.7 Flash",
+      "title": "stepfun/step-3.7-flash",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "created": 1781231066,
+      "context_length": 262144,
+      "max_output_tokens": 256000,
+      "input_token_price_per_m": 2000,
+      "output_token_price_per_m": 11500,
+      "cached_input_token_price_per_m": 400,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "teknium/openhermes-2.5-mistral-7b",
+      "upstream_id": "teknium/openhermes-2.5-mistral-7b",
+      "display_name": "Openhermes2.5 Mistral 7B",
+      "title": "teknium/openhermes-2.5-mistral-7b",
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "created": 1713938473,
+      "context_length": 4096,
+      "max_output_tokens": 8000,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-09-14"
+    },
+    {
+      "id": "thudm/glm-4-32b-0414",
+      "upstream_id": "thudm/glm-4-32b-0414",
+      "display_name": "GLM-4-32B-0414",
+      "title": "thudm/glm-4-32b-0414",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "created": 1744798076,
+      "context_length": 32000,
+      "max_output_tokens": 32000,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-10-10"
+    },
+    {
+      "id": "xiaomimimo/mimo-v2-pro",
+      "upstream_id": "xiaomimimo/mimo-v2-pro",
+      "display_name": "XiaomiMiMo/MiMo-V2-Pro",
+      "title": "xiaomimimo/mimo-v2-pro",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "completions",
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 4,
+      "created": 1773977023,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-09-14"
+    },
+    {
+      "id": "xiaomimimo/mimo-v2.5",
+      "upstream_id": "xiaomimimo/mimo-v2.5",
+      "retirement_at": "2026-10-23T00:00:00Z",
+      "replacement_model_id": "xiaomi/mimo-v2.6-flash",
+      "display_name": "Xiaomi MiMo V2.5",
+      "title": "xiaomimimo/mimo-v2.5",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "completions",
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1780040346,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "routable": false,
+      "input_token_price_per_m": 1680,
+      "output_token_price_per_m": 3360,
+      "cached_input_token_price_per_m": 34,
+      "missing_since": "2026-10-25",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "z-ai/glm-4.7-h",
+      "upstream_id": "zai-org/glm-4.7-h",
+      "display_name": "GLM 4.7",
+      "title": "zai-org/glm-4.7-h",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "completions"
+      ],
+      "status": 1,
+      "created": 1769395795,
+      "context_length": 204800,
+      "max_output_tokens": 131072,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-11-19"
+    },
+    {
+      "id": "z-ai/glm-5-turbo",
+      "upstream_id": "zai-org/glm-5-turbo",
+      "display_name": "GLM-5-Turbo",
+      "title": "zai-org/glm-5-turbo",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "created": 1774514974,
+      "context_length": 202800,
+      "max_output_tokens": 131072,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-10-10"
+    },
+    {
+      "id": "z-ai/glm-5v-turbo",
+      "upstream_id": "zai-org/glm-5v-turbo",
+      "display_name": "GLM-5V-Turbo",
+      "title": "zai-org/glm-5v-turbo",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1775118243,
+      "context_length": 204800,
+      "max_output_tokens": 131072,
+      "routable": false,
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-10-10"
+    },
+    {
+      "id": "inclusionai/ling-3.0-flash",
+      "upstream_id": "inclusionai/ling-3.0-flash",
+      "display_name": "Ling 3.0 Flash",
+      "title": "inclusionai/ling-3.0-flash",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "created": 1784701806,
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 600,
+      "output_token_price_per_m": 1800,
+      "cached_input_token_price_per_m": 120,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "missing_since": "2026-12-23",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "mindai/macaron-v1-venti",
+      "upstream_id": "mindai/macaron-v1-venti",
+      "display_name": "Macaron V1 Venti",
+      "title": "mindai/macaron-v1-venti",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1784605406,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 8250,
+      "output_token_price_per_m": 24750,
+      "cached_input_token_price_per_m": 1650,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "mindai/macaron-v1-tall",
+      "upstream_id": "mindai/macaron-v1-tall",
+      "display_name": "Macaron V1 Tall",
+      "title": "mindai/macaron-v1-tall",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1784113196,
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 2475,
+      "output_token_price_per_m": 14300,
+      "cached_input_token_price_per_m": 440,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "deepseek/deepseek-v4-flash-0731",
+      "upstream_id": "deepseek/deepseek-v4-flash-0731",
+      "display_name": "DeepSeek V4 Flash 0731",
+      "title": "deepseek/deepseek-v4-flash-0731",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1785546565,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 4400,
+      "output_token_price_per_m": 13200,
+      "cached_input_token_price_per_m": 280,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "qwen/qwen3.8-max",
+      "upstream_id": "qwen/qwen3.8-max",
+      "display_name": "Qwen3.8 Max",
+      "title": "qwen/qwen3.8-max",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "reasoning",
+        "structured-outputs",
+        "function-calling"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1785494178,
+      "context_length": 1000000,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 60000,
+      "cached_input_token_price_per_m": 2500,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "inclusionai/ling-3.0-tiny",
+      "upstream_id": "inclusionai/ling-3.0-tiny",
+      "display_name": "Ling 3.0 Tiny",
+      "title": "inclusionai/ling-3.0-tiny",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "created": 1785941340,
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-09-14"
+    },
+    {
+      "id": "deepseek/deepseek-v4-pro-0813",
+      "upstream_id": "deepseek/deepseek-v4-pro-0813",
+      "display_name": "DeepSeek V4 Pro 0813",
+      "title": "deepseek/deepseek-v4-pro-0813",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1786588436,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 13200,
+      "output_token_price_per_m": 39600,
+      "cached_input_token_price_per_m": 440,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "inclusionai/ling-3.0-flash-fast",
+      "upstream_id": "inclusionai/ling-3.0-flash-fast",
+      "display_name": "Ling 3.0 Flash Fast",
+      "title": "inclusionai/ling-3.0-flash-fast",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 4,
+      "created": 1787022607,
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 600,
+      "output_token_price_per_m": 1800,
+      "cached_input_token_price_per_m": 120,
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "z-ai/glm-5.3",
+      "upstream_id": "zai-org/glm-5.3",
+      "display_name": "GLM 5.3",
+      "title": "zai-org/glm-5.3",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1787105676,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 14000,
+      "output_token_price_per_m": 44000,
+      "cached_input_token_price_per_m": 2600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "deepseek/deepseek-v4-flash-vision-exp",
+      "upstream_id": "deepseek/deepseek-v4-flash-vision-exp",
+      "display_name": "DeepSeek V4 Flash Vision Exp",
+      "title": "deepseek/deepseek-v4-flash-vision-exp",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1787550870,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 4400,
+      "output_token_price_per_m": 13200,
+      "cached_input_token_price_per_m": 280,
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "inclusionai/ling-3.0-flash-fin",
+      "upstream_id": "inclusionai/ling-3.0-flash-fin",
+      "display_name": "Ling 3.0 Flash Fin",
+      "title": "inclusionai/ling-3.0-flash-fin",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "created": 1787726682,
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "routable": false,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "input_token_price_per_m": 750,
+      "output_token_price_per_m": 2200,
+      "cached_input_token_price_per_m": 150,
+      "missing_since": "2026-12-23",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "qwen/qwen3.8-2.4t-a95b",
+      "upstream_id": "qwen/qwen3.8-2.4t-a95b",
+      "display_name": "Qwen3.8 2.4T A95B",
+      "title": "qwen/qwen3.8-2.4t-a95b",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1787637817,
+      "context_length": 1000000,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 60000,
+      "cached_input_token_price_per_m": 2500,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "z-ai/glm-5.3-flash",
+      "upstream_id": "zai-org/glm-5.3-flash",
+      "display_name": "GLM 5.3 Flash",
+      "title": "zai-org/glm-5.3-flash",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1787754787,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 1500,
+      "output_token_price_per_m": 5000,
+      "cached_input_token_price_per_m": 300,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "qwen/qwen3.8-27b",
+      "upstream_id": "qwen/qwen3.8-27b",
+      "display_name": "Qwen3.8 27B",
+      "title": "qwen/qwen3.8-27b",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1787737609,
+      "context_length": 1000000,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 4200,
+      "output_token_price_per_m": 30000,
+      "cached_input_token_price_per_m": 850,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "qwen/qwen3.8-flash",
+      "upstream_id": "qwen/qwen3.8-flash",
+      "display_name": "Qwen3.8 Flash",
+      "title": "qwen/qwen3.8-flash",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1787815610,
+      "context_length": 1000000,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 1500,
+      "output_token_price_per_m": 4700,
+      "cached_input_token_price_per_m": 160,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "inclusionai/ling-3.0-flash-sante",
+      "upstream_id": "inclusionai/ling-3.0-flash-sante",
+      "display_name": "Ling 3.0 Flash Sante",
+      "title": "inclusionai/ling-3.0-flash-sante",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "reasoning",
+        "structured-outputs"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1788406672,
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "routable": false,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "input_token_price_per_m": 750,
+      "output_token_price_per_m": 2200,
+      "cached_input_token_price_per_m": 150,
+      "missing_since": "2026-12-23",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "inclusionai/ling-3.0-flash-vl",
+      "upstream_id": "inclusionai/ling-3.0-flash-vl",
+      "display_name": "Ling 3.0 Flash VL",
+      "title": "inclusionai/ling-3.0-flash-vl",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1788406767,
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "routable": false,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "input_token_price_per_m": 750,
+      "output_token_price_per_m": 2200,
+      "cached_input_token_price_per_m": 150,
+      "missing_since": "2026-12-23",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash-expires-on-0910",
+      "upstream_id": "deepseek/deepseek-v4.1-flash-expires-on-0910",
+      "display_name": "DeepSeek V4.1 Flash Expires Exp",
+      "title": "deepseek/deepseek-v4.1-flash-expires-on-0910",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 4,
+      "created": 1788936242,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-09-14"
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash",
+      "upstream_id": "deepseek/deepseek-v4.1-flash",
+      "display_name": "DeepSeek V4.1 Flash",
+      "title": "deepseek/deepseek-v4.1-flash",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1789024319,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "cached_input_token_price_per_m": 60,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "hermes/mercury-oss-120b",
+      "upstream_id": "hermes/mercury-oss-120b",
+      "display_name": "hermes/mercury-oss-120b",
+      "title": "hermes/mercury-oss-120b",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "batch-api"
+      ],
+      "status": 1,
+      "created": 1754438873,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 500,
+      "output_token_price_per_m": 2500,
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "hermes/mercury-oss-20b",
+      "upstream_id": "hermes/mercury-oss-20b",
+      "display_name": "hermes/mercury-oss-20b",
+      "title": "hermes/mercury-oss-20b",
+      "model_type": "chat",
+      "features": [
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions"
+      ],
+      "status": 1,
+      "created": 1754438961,
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "input_token_price_per_m": 400,
+      "output_token_price_per_m": 1500,
+      "missing_since": "2026-09-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "z-ai/glm-5.3-p",
+      "upstream_id": "zai-org/glm-5.3-p",
+      "display_name": "zai-org/glm-5.3-p",
+      "title": "zai-org/glm-5.3-p",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1789095097,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 14000,
+      "output_token_price_per_m": 44000,
+      "cached_input_token_price_per_m": 2600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash-z",
+      "upstream_id": "deepseek/deepseek-v4.1-flash-z",
+      "display_name": "DS F41 Flash",
+      "title": "deepseek/deepseek-v4.1-flash-z",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1789458112,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-09-24"
+    },
+    {
+      "id": "tencent/hy4-preview",
+      "upstream_id": "tencent/hy4-preview",
+      "display_name": "Hy4 Preview",
+      "title": "tencent/hy4-preview",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1789634674,
+      "context_length": 1000000,
+      "max_output_tokens": 64000,
+      "input_token_price_per_m": 8340,
+      "output_token_price_per_m": 25010,
+      "cached_input_token_price_per_m": 420,
+      "missing_since": "2026-11-26",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "xiaomi/mimo-v2.6-flash",
+      "upstream_id": "xiaomimimo/mimo-v2.6-flash",
+      "display_name": "MiMo V2.6 Flash",
+      "title": "xiaomimimo/mimo-v2.6-flash",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1790230295,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable"
+    },
+    {
+      "id": "xiaomi/mimo-v2.6-pro",
+      "upstream_id": "xiaomimimo/mimo-v2.6-pro",
+      "display_name": "MiMo V2.6 Pro",
+      "title": "xiaomimimo/mimo-v2.6-pro",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1790230183,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable"
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash-p",
+      "upstream_id": "deepseek/deepseek-v4.1-flash-p",
+      "display_name": "DeepSeek V4.1 Flash",
+      "title": "deepseek/deepseek-v4.1-flash-p",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1790240765,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "cached_input_token_price_per_m": 60,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
+    },
+    {
+      "id": "deepseek/deepseek-v4-flash-0731-p",
+      "upstream_id": "deepseek/deepseek-v4-flash-0731-p",
+      "display_name": "deepseek/deepseek-v4-flash-0731-p",
+      "title": "deepseek/deepseek-v4-flash-0731-p",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1790471310,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 4400,
+      "output_token_price_per_m": 13200,
+      "cached_input_token_price_per_m": 148,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
+    },
+    {
+      "id": "deepseek/deepseek-v4-pro-0813-p",
+      "upstream_id": "deepseek/deepseek-v4-pro-0813-p",
+      "display_name": "deepseek/deepseek-v4-pro-0813-p",
+      "title": "deepseek/deepseek-v4-pro-0813-p",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1790471016,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 13200,
+      "output_token_price_per_m": 39600,
+      "cached_input_token_price_per_m": 440,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash-dst",
+      "upstream_id": "deepseek/deepseek-v4.1-flash-dst",
+      "display_name": "DeepSeek V4.1 Flash DST",
+      "title": "deepseek/deepseek-v4.1-flash-dst",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1790413998,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "cached_input_token_price_per_m": 60,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
+    },
+    {
+      "id": "inclusionai/ling-3.1-flash",
+      "upstream_id": "inclusionai/ling-3.1-flash",
+      "display_name": "Ling 3.1 Flash 1019",
+      "title": "inclusionai/ling-3.1-flash",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1790563605,
+      "context_length": 1000000,
+      "max_output_tokens": 262144,
+      "routable": true,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 9000,
+      "cached_input_token_price_per_m": 600
+    },
+    {
+      "id": "moonshotai/kimi-k3-p",
+      "upstream_id": "moonshotai/kimi-k3-p",
+      "display_name": "Kimi K3",
+      "title": "moonshotai/kimi-k3-p",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1788944660,
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "input_token_price_per_m": 30000,
+      "output_token_price_per_m": 150000,
+      "cached_input_token_price_per_m": 3000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
+    },
+    {
+      "id": "apodex/apodex-1.1-mini",
+      "upstream_id": "apodex/apodex-1.1-mini",
+      "display_name": "Apodex 1.1 Mini",
+      "title": "apodex/apodex-1.1-mini",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1790824276,
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-11-18"
+    },
+    {
+      "id": "stepfun/step-5-preview",
+      "upstream_id": "stepfun/step-5-preview",
+      "display_name": "Step 5 Preview",
+      "title": "stepfun/step-5-preview",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1790740518,
+      "context_length": 1000000,
+      "max_output_tokens": 64000,
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 27000,
+      "cached_input_token_price_per_m": 1000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1017",
+      "upstream_id": "deepseek/deepseek-v4.1-flash-1017",
+      "display_name": "DeepSeek V4.1 Flash 1017",
+      "title": "deepseek/deepseek-v4.1-flash-1017",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1792375957,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "cached_input_token_price_per_m": 60,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "moonshotai/kimi-k3.1-pro",
+      "upstream_id": "moonshotai/kimi-k3.1-pro",
+      "display_name": "Kimi K3.1 Pro",
+      "title": "moonshotai/kimi-k3.1-pro",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1792803011,
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 100000,
+      "cached_input_token_price_per_m": 2000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "moonshotai/kimi-k3.1-pro-highspeed",
+      "upstream_id": "moonshotai/kimi-k3.1-pro-highspeed",
+      "display_name": "Kimi K3.1 Pro Highspeed",
+      "title": "moonshotai/kimi-k3.1-pro-highspeed",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1792803395,
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 200000,
+      "cached_input_token_price_per_m": 2000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "nvrouter/auto",
+      "upstream_id": "nvrouter/auto",
+      "display_name": "Auto",
+      "title": "nvrouter/auto",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1793083113,
+      "context_length": 1000000,
+      "max_output_tokens": 328000,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-11-19"
+    },
+    {
+      "id": "nvrouter/fusion",
+      "upstream_id": "nvrouter/fusion",
+      "display_name": "Fusion",
+      "title": "nvrouter/fusion",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1793082715,
+      "context_length": 1000000,
+      "max_output_tokens": 328000,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-11-19"
+    },
+    {
+      "id": "tencent/hy4",
+      "upstream_id": "tencent/hy4",
+      "display_name": "Hy4",
+      "title": "tencent/hy4",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1793757877,
+      "context_length": 1000000,
+      "max_output_tokens": 64000,
+      "input_token_price_per_m": 4170,
+      "output_token_price_per_m": 12505,
+      "cached_input_token_price_per_m": 210,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "z-ai/glm-5.3-flashx",
+      "upstream_id": "zai-org/glm-5.3-flashX",
+      "display_name": "GLM 5.3 FlashX",
+      "title": "zai-org/glm-5.3-flashX",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1793786609,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 3700,
+      "output_token_price_per_m": 12500,
+      "cached_input_token_price_per_m": 750,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "qwen/qwen4-max",
+      "upstream_id": "qwen/qwen4-max",
+      "display_name": "Qwen4 Max",
+      "title": "qwen/qwen4-max",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "reasoning",
+        "structured-outputs",
+        "function-calling"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1794812497,
+      "context_length": 1000000,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 14130,
+      "output_token_price_per_m": 42400,
+      "cached_input_token_price_per_m": 710,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "tencent/hy4-flash",
+      "upstream_id": "tencent/hy4-flash",
+      "display_name": "Hy4 Flash",
+      "title": "tencent/hy4-flash",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1794810842,
+      "context_length": 1000000,
+      "max_output_tokens": 64000,
+      "input_token_price_per_m": 700,
+      "output_token_price_per_m": 2810,
+      "cached_input_token_price_per_m": 30,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "qwen/qwen3-vl-plus",
+      "upstream_id": "qwen/qwen3-vl-plus",
+      "display_name": "Qwen3 VL Plus",
+      "title": "qwen/qwen3-vl-plus",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "reasoning",
+        "structured-outputs",
+        "function-calling"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1794907470,
+      "context_length": 262000,
+      "max_output_tokens": 32000,
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 10000,
+      "cached_input_token_price_per_m": 10000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "z-ai/glm-new",
+      "upstream_id": "zai-org/glm-new",
+      "display_name": "zai-org/glm-new",
+      "title": "zai-org/glm-new",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1773213209,
+      "context_length": 198000,
+      "max_output_tokens": 131072,
+      "routable": false,
+      "routable_reason": "zero-price-unbillable",
+      "missing_since": "2026-11-19"
+    },
+    {
+      "id": "openai/gpt-6.1-terra",
+      "upstream_id": "openai/gpt-6.1-terra",
+      "display_name": "openai/gpt-6.1-terra",
+      "title": "openai/gpt-6.1-terra",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "responses",
+        "chat/completions",
+        "anthropic",
+        "compact"
+      ],
+      "status": 1,
+      "created": 1793084063,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 50000,
+      "cached_input_token_price_per_m": 500,
+      "missing_since": "2026-11-20",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "openai/gpt-6.2-astra",
+      "upstream_id": "openai/gpt-6.2-astra",
+      "display_name": "openai/gpt-6.2-astra",
+      "title": "openai/gpt-6.2-astra",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "responses",
+        "chat/completions",
+        "compact"
+      ],
+      "status": 1,
+      "created": 1794968498,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 80000,
+      "output_token_price_per_m": 400000,
+      "cached_input_token_price_per_m": 4000,
+      "missing_since": "2026-11-20",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "openai/gpt-6.2-astra-azure-dst",
+      "upstream_id": "openai/gpt-6.2-astra-azure-dst",
+      "display_name": "openai/gpt-6.2-astra-azure-dst",
+      "title": "openai/gpt-6.2-astra-azure-dst",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "responses",
+        "chat/completions",
+        "compact"
+      ],
+      "status": 1,
+      "created": 1794973518,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 80000,
+      "output_token_price_per_m": 400000,
+      "cached_input_token_price_per_m": 4000,
+      "missing_since": "2026-11-20",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "openai/gpt-6.2-astra-es",
+      "upstream_id": "openai/gpt-6.2-astra-es",
+      "display_name": "openai/gpt-6.2-astra-es",
+      "title": "openai/gpt-6.2-astra-es",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "responses",
+        "chat/completions",
+        "compact"
+      ],
+      "status": 1,
+      "created": 1794979994,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 80000,
+      "output_token_price_per_m": 400000,
+      "cached_input_token_price_per_m": 4000,
+      "missing_since": "2026-11-20",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "openai/gpt-6.2-sol",
+      "upstream_id": "openai/gpt-6.2-sol",
+      "display_name": "openai/gpt-6.2-sol",
+      "title": "openai/gpt-6.2-sol",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "responses",
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1794967732,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 100000,
+      "cached_input_token_price_per_m": 1000,
+      "missing_since": "2026-11-20",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "openai/gpt-6.2-sol-azure-dst",
+      "upstream_id": "openai/gpt-6.2-sol-azure-dst",
+      "display_name": "openai/gpt-6.2-sol-azure-dst",
+      "title": "openai/gpt-6.2-sol-azure-dst",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "responses",
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1794973590,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 100000,
+      "cached_input_token_price_per_m": 1000,
+      "missing_since": "2026-11-20",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "openai/gpt-6.2-sol-es",
+      "upstream_id": "openai/gpt-6.2-sol-es",
+      "display_name": "openai/gpt-6.2-sol-es",
+      "title": "openai/gpt-6.2-sol-es",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "responses",
+        "chat/completions",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1794979914,
+      "context_length": 1050000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 100000,
+      "cached_input_token_price_per_m": 1000,
+      "missing_since": "2026-11-20",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "deepseek/deepseek-v4-pro-0813-byteplus",
+      "upstream_id": "deepseek/deepseek-v4-pro-0813-byteplus",
+      "display_name": "DeepSeek V4 Pro 0813",
+      "title": "deepseek/deepseek-v4-pro-0813-byteplus",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses",
+        "anthropic"
+      ],
+      "status": 1,
+      "created": 1796278814,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 13200,
+      "output_token_price_per_m": 39600,
+      "cached_input_token_price_per_m": 440,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
+    },
+    {
+      "id": "z-ai/glm-5.3-flash-z-ai",
+      "upstream_id": "zai-org/glm-5.3-flash-z-ai",
+      "display_name": "GLM 5.3 Flash Z Ai",
+      "title": "zai-org/glm-5.3-flash-z-ai",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1796264547,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 1500,
+      "output_token_price_per_m": 5000,
+      "cached_input_token_price_per_m": 300,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "qwen/qwen4-35b-a3b",
+      "display_name": "Qwen4 35B A3B",
+      "title": "qwen/qwen4-35b-a3b",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1796376640,
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "input_token_price_per_m": 570,
+      "output_token_price_per_m": 3390,
+      "cached_input_token_price_per_m": 200,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "stepfun/step-5",
+      "upstream_id": "stepfun/step-5",
+      "display_name": "Step 5",
+      "title": "stepfun/step-5",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1796356773,
+      "context_length": 1000000,
+      "max_output_tokens": 64000,
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 27000,
+      "cached_input_token_price_per_m": 1000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek/deepseek-v4.1-flash-1214",
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "title": "deepseek/deepseek-v4.1-flash-1214",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1797262910,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "cached_input_token_price_per_m": 60,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "zai-org/glm-5.4",
+      "display_name": "GLM 5.4",
+      "title": "zai-org/glm-5.4",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1795487252,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "input_token_price_per_m": 14000,
+      "output_token_price_per_m": 44000,
+      "cached_input_token_price_per_m": 2600
+    }
+  ]
+}

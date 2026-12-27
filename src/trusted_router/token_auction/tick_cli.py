@@ -24,7 +24,8 @@ Exit and heartbeat behaviour:
   code location (no exception text) and keeps exit code 0. No heartbeat
   reaches the store, so the staleness alert fires.
 
-After logging the tick report and after the heartbeat step (whether the
+Pause emails are off unless ``TR_AUCTION_PAUSE_EMAILS`` is true. With them on,
+after logging the tick report and after the heartbeat step (whether the
 heartbeat was recorded, withheld or could not be written), the job also tries
 unsent overload pause emails when the credit store and email delivery are
 available and the fence has opened the book, or logs an error with the count
@@ -250,6 +251,9 @@ class TickRunner:
                         type(exc).__name__,
                         _innermost_frame_location(exc),
                     )
+
+            if not self.settings.auction_pause_emails:
+                return exit_code, report
 
             try:
                 active_store = self.store

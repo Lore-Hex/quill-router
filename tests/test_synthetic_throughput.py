@@ -8,6 +8,8 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.loop_clock import skip_waits
+from tests.patience import HANG
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.config import Settings
@@ -63,6 +65,34 @@ def test_top_200_throughput_routes_are_deterministic_and_provider_complete() -> 
         if anchor in available_models:
             assert any(model == anchor for _, model in first)
     assert all(model in pool[provider] for provider, model in first)
+
+
+def test_discovered_routes_take_fixed_not_extra_throughput_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    import trusted_router.synthetic.fast_routes as fast
+
+    new = ("example", "vendor/model-ultrafast")
+    models = [f"a/{i:04}" for i in range(1000)] + [new[1]]
+    monkeypatch.setattr(throughput_module, "_text_routes", lambda: {"example": models})
+    monkeypatch.setattr(fast, "eligible", lambda routes: {new: "fresh"} if new in routes else {})
+    inventory = throughput_candidates(limit=None)
+    assert new in inventory[:640] and len(inventory) == len(set(inventory)) == 1001
+    assert len(throughput_candidates()) == 800
+    models.remove(new[1])
+    assert new not in throughput_candidates(limit=None)
+
+
+def test_fireworks_ultrafast_anchors_cover_both_schedules(monkeypatch: pytest.MonkeyPatch) -> None:
+    models = [
+        "deepseek/deepseek-v4.1-flash-1214-ultrafast",
+        "moonshotai/kimi-k3.1-pro-ultrafast",
+        "z-ai/glm-5.3-flash-ultrafast",
+    ]
+    routes = {("fireworks", model) for model in models}
+    assert routes <= set(THROUGHPUT_ANCHOR_ROUTES)
+    monkeypatch.setattr(throughput_module, "_text_routes", lambda: {"fireworks": models})
+    monkeypatch.setattr(throughput_module, "rotation_candidates", lambda **_: {"fireworks": models})
+    assert routes <= set(throughput_candidates(limit=200))
+    assert routes <= set(throughput_module.throughput_hot_candidates())
 
 
 def test_throughput_route_anchors_pin_hosts_and_skip_missing_routes(
@@ -594,7 +624,9 @@ async def test_throughput_probe_errors_keep_separate_provenance() -> None:
 
 
 @pytest.mark.asyncio
-async def test_throughput_probe_has_a_total_wall_clock_deadline() -> None:
+async def test_throughput_probe_has_a_total_wall_clock_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    skip_waits(monkeypatch)
+
     class _SlowStream(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             await asyncio.sleep(1)
@@ -735,7 +767,7 @@ async def test_throughput_batch_is_concurrent_and_retains_successful_siblings(
 
     monkeypatch.setattr(cli_module, "provider_throughput_probe", probe)
     failures: list[BaseException] = []
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(HANG):
         results = await cli_module._throughput_pass(
             settings=Settings(environment="test", sentry_dsn=None),
             monitor_region="us-central1", api_key="sk-test",  # noqa: S106
@@ -919,7 +951,7 @@ async def test_concurrent_throughput_failure_preserves_other_samples(monkeypatch
         started.add(model)
         if len(started) == 4:
             all_started.set()
-        await asyncio.wait_for(all_started.wait(), timeout=2)
+        await asyncio.wait_for(all_started.wait(), timeout=HANG)
         if model == "0":
             raise RuntimeError("fixture failure")
         from dataclasses import replace

@@ -64,7 +64,7 @@ func TestStatementsAreTheFastPathsTablesAndIndexes(t *testing.T) {
 		"tr_gateway_authorization_by_zero_reap tr_gateway_authorization_by_mark tr_generation " +
 		"tr_settle_outbox tr_operational_analytics_outbox tr_analytics_outbox " +
 		"tr_entities tr_lease tr_lease_by_state tr_lease_by_owner tr_lease_by_id tr_lease_by_retirement " +
-		"tr_lease.admit_floor " +
+		"tr_lease.admit_floor tr_lease.granted_at tr_lease.granted_at.default " +
 		"tr_lease_donor tr_lease_hold " +
 		"tr_lease_hold.ceiling tr_lease_handoff tr_lease_winners " +
 		"tr_lease_winners_by_work tr_lease_drain tr_lease_drain.origin tr_lease_drain.publish_began " +

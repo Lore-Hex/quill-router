@@ -77,6 +77,9 @@ _OPEN_WEIGHT_EXACT: frozenset[str] = frozenset({"x-ai/grok-1", "x-ai/grok-2"})
 # end to end on these providers only (docs/providers/2026-11-10-gemini-carbon.md);
 # adding a provider is a reviewed admission, never something discovery does.
 FIRST_PARTY_ONLY_MODEL_PROVIDERS: dict[str, frozenset[str]] = {
+    # Only these reviewed Foundry deployments use the native Claude wire.
+    "anthropic/claude-opus-5.6": CLOSED_WEIGHT_FAMILY_PROVIDERS["anthropic"] | {"azure"},
+    "anthropic/claude-sonnet-5.6": CLOSED_WEIGHT_FAMILY_PROVIDERS["anthropic"] | {"azure"},
     # Sand AI's partner endpoints: https://fal.ai/magi-2. Not MAGI-2 Preview.
     "sand-ai/magi-2": frozenset({"fal"}),
     "google/chirp-3": frozenset({"google-cloud-speech"}),

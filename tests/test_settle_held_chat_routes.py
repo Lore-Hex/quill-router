@@ -15,10 +15,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import serve_on_fixture_route
-from tests.pinned_manifests import build_manifest_rows, serve_manifest_rows
+from tests.pinned_manifests import build_manifest_rows, serve_committed_route, serve_manifest_rows
 from tests.test_settle_endpoint_missing_here import (
     LYCEUM_ENDPOINT,
     LYCEUM_MODEL,
@@ -34,12 +35,24 @@ from tests.test_settle_one_commit import INTERNAL, _money, _settle_body
 from tests.test_settle_one_commit import fixed_catalog as fixed_catalog
 from tests.test_settle_one_commit import prod_store as prod_store
 from tests.test_snapshot_billing import authorize as authorize_stream
-from trusted_router import catalog, catalog_ingest, catalog_registry, provider_contracts
+from trusted_router import (
+    catalog,
+    catalog_deployment,
+    catalog_ingest,
+    catalog_registry,
+    provider_contracts,
+)
+from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.catalog_registry import PROVIDERS
 from trusted_router.errors import ExpectedHTTPException
 from trusted_router.pricing import _flat_tier
+from trusted_router.provider_manifest_policy import (
+    UNSERVED_ROUTE_HELD_AT_FIELD,
+    UNSERVED_ROUTE_HOLD_REASON,
+)
 from trusted_router.routes.internal import gateway
 from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
     endpoint_pricing_document,
@@ -179,9 +192,11 @@ def test_a_held_route_is_not_offered_to_new_requests_replays_or_other_authorizat
         "provider": {"only": ["lyceum"], "allow_fallbacks": False},
     })
     assert refused.status_code in {400, 404, 503}, refused.text
-    # An idempotent replay rebuilds its candidates from the stored ids.
+    # An idempotent replay refuses when its stored route is on hold.
     stored = STORE.get_gateway_authorization(prior["authorization_id"])
-    assert gateway._authorization_endpoint_candidates(stored, []) == []
+    with pytest.raises(HTTPException) as replayed:
+        gateway._authorization_endpoint_candidates(stored, [])
+    assert replayed.value.status_code == 409
     before = _billing_state(inference_key, unrelated)
     for path in ("settle", "refund"):
         assert _terminal(client, unrelated, **ARGS, path=path).status_code == 400
@@ -263,6 +278,39 @@ def test_each_hold_with_a_full_tariff_is_kept_apart_from_delistings(
     assert not delisted and set(held) == {LYCEUM_ENDPOINT}
 
 
+def test_held_inkling_2_rows_are_archived_for_settlement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    raw = json.loads(
+        (catalog_ingest._PROVIDER_MODELS_DIR / "thinkingmachines.json").read_text(encoding="utf-8")
+    )
+    target_ids = ("thinkingmachines/inkling-2-mini", "thinkingmachines/inkling-2-small")
+    held_rows = [
+        {
+            **row,
+            "routable": False,
+            "routable_reason": UNSERVED_ROUTE_HOLD_REASON,
+            UNSERVED_ROUTE_HELD_AT_FIELD: "2026-12-24T00:00:00Z",
+        }
+        for row in raw["models"]
+        if row["id"] in target_ids
+    ]
+    assert {row["id"] for row in held_rows} == set(target_ids)
+    manifest = tmp_path / "thinkingmachines.json"
+    manifest.write_text(json.dumps({**raw, "models": held_rows}), encoding="utf-8")
+
+    delisted: dict[str, Any] = {}
+    held: dict[str, Any] = {}
+    with monkeypatch.context() as patch:
+        patch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
+        models, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints(
+            delisted=delisted, held=held,
+        )
+    assert not models and not endpoints
+    assert not delisted
+    assert set(held) == {f"{model_id}@thinkingmachines/prepaid" for model_id in target_ids}
+
+
 def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
     prod_store: tuple[Any, Any, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -285,12 +333,16 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
     # read. Only a recorded endpoint, or a sole authorized one, is settled.
     stored = STORE.get_gateway_authorization(aid)
     assert stored is not None
-    for recorded, candidates, settles in (
-        (other, [endpoint_id, other], False), (endpoint_id, [endpoint_id, other], True),
-        (None, [endpoint_id, other], False), (None, [endpoint_id], True), (other, [endpoint_id], False),
+    # A request that does not stream has none, so its settle has only the name to go by.
+    streams, whole = "ok", NOT_STREAMING_SNAPSHOT_REASON
+    for reason, recorded, candidates, settles in (
+        (streams, other, [endpoint_id, other], False), (streams, endpoint_id, [endpoint_id, other], True),
+        (streams, None, [endpoint_id, other], False), (streams, None, [endpoint_id], True),
+        (streams, other, [endpoint_id], False),
+        (whole, None, [endpoint_id, other], True), (whole, None, [endpoint_id], True),
     ):
         seen = replace(
-            stored, selected_endpoint_id=recorded, candidate_endpoint_ids=candidates,
+            stored, stage_d_reason=reason, selected_endpoint_id=recorded, candidate_endpoint_ids=candidates,
             pricing_snapshot=canonical_pricing_snapshot(endpoint_pricing_document(
                 replace(live, id=candidate) for candidate in candidates
             )),
@@ -298,11 +350,56 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
         assert billing_pricing_snapshot(seen) is not None
         held = gateway._held_settlement_endpoint(seen, named, endpoint_id, success=True)
         assert (held is not None) is settles
+        # The primary is not necessarily the one, whatever the request.
+        assert gateway._held_settlement_endpoint(seen, unnamed, endpoint_id, success=True) is None
         # A refund charges nothing, whichever route served.
         assert gateway._held_settlement_endpoint(seen, named, endpoint_id, success=False) is not None
     data = gateway._settle_gateway_authorization(named, success=True, settings=INTERNAL)["data"]
     assert data["cost_microdollars"] == 49  # the price at authorize, as test_snapshot_billing has it
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
+
+
+@pytest.mark.parametrize(("reason", "status"), [(NOT_STREAMING_SNAPSHOT_REASON, 200), ("ok", 503)])
+def test_a_held_fallback_settles_a_request_that_does_not_stream_at_its_own_price(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    reason: str, status: int,
+) -> None:
+    """No heartbeat records which route served it, so its settle's name is enough.
+    A stream's settle waits for its heartbeat. (The leased settle of a whole
+    request is in test_fastpath_pilot_route.py.)"""
+    streamed = reason != NOT_STREAMING_SNAPSHOT_REASON
+    serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
+    primary = serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
+    authorized, charges = [], {}
+    for name in ("primary", "fallback", "held"):
+        prior = _authorize(client, inference_key, name, model=SERVED_MODEL, models=[SERVED_MODEL, LYCEUM_MODEL])
+        stored = STORE.get_gateway_authorization(prior["authorization_id"])
+        assert stored is not None and stored.endpoint_id == primary.id and stored.selected_endpoint_id is None
+        stored.candidate_endpoint_ids = [primary.id, LYCEUM_ENDPOINT]
+        stored.stage_d_reason = reason
+        stored.pricing_snapshot = canonical_pricing_snapshot(
+            endpoint_pricing_document((primary, catalog.MODEL_ENDPOINTS[LYCEUM_ENDPOINT]))
+        )
+        assert billing_pricing_snapshot(stored) is not None
+        authorized.append(prior)
+    # What each route charges while the catalog has it.
+    for prior, endpoint_id, model_id in (
+        (authorized[0], primary.id, SERVED_MODEL), (authorized[1], LYCEUM_ENDPOINT, LYCEUM_MODEL),
+    ):
+        settled = _terminal(client, prior, endpoint_id=endpoint_id, model_id=model_id, streamed=streamed)
+        assert settled.status_code == 200, settled.text
+        charges[endpoint_id] = settled.json()["data"]["cost_microdollars"]
+    assert 0 < charges[primary.id] != charges[LYCEUM_ENDPOINT] > 0
+
+    _hold(monkeypatch, tmp_path, **CANARY, **REPRICED)
+    before = _billing_state(inference_key, authorized[2])
+    held = _terminal(client, authorized[2], **ARGS, streamed=streamed)
+    assert held.status_code == status, held.text
+    if status == 200:
+        data = held.json()["data"]
+        assert (data["endpoint_id"], data["cost_microdollars"]) == (LYCEUM_ENDPOINT, charges[LYCEUM_ENDPOINT])
+    else:
+        assert _billing_state(inference_key, authorized[2]) == before
 
 
 @pytest.mark.parametrize(("tier", "status"), [("priority", 503), ("default", 200), (None, 200)])
@@ -486,3 +583,246 @@ def test_a_hold_the_listing_does_not_name_archives_nothing(
     serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
     monkeypatch.setattr(catalog_ingest, "provider_model_operator_held", lambda *_a, **_kw: True)
     assert _parse(monkeypatch, tmp_path, routable=True) == ({}, {})
+
+
+def _apply_region_holds(monkeypatch: pytest.MonkeyPatch, region: str) -> None:
+    """Apply gateway admission holds for `region` to the live dicts via monkeypatch."""
+    monkeypatch.setenv("TR_ENVIRONMENT", "production")
+    monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
+    monkeypatch.setenv("TR_SERVING_REGION", region)
+    models = dict(catalog.MODELS)
+    endpoints = dict(catalog.MODEL_ENDPOINTS)
+    held: dict[str, tuple[Model, ModelEndpoint]] = {}
+    monkeypatch.setattr(catalog_registry, "DELISTED_CHAT_SETTLEMENT_ROUTES", {})
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", held)
+    catalog_deployment.apply_gateway_admission_holds(models, endpoints, held=held)
+    for endpoint_id in set(catalog.MODEL_ENDPOINTS) - set(endpoints):
+        monkeypatch.delitem(catalog.MODEL_ENDPOINTS, endpoint_id)
+    for model_id in set(catalog.MODELS) - set(models):
+        monkeypatch.delitem(catalog.MODELS, model_id)
+    for model_id, model in models.items():
+        if catalog.MODELS.get(model_id) != model:
+            monkeypatch.setitem(catalog.MODELS, model_id, model)
+
+
+@pytest.mark.parametrize("model_id", ["thinkingmachines/inkling-small", "z-ai/glm-5.3"])
+@pytest.mark.parametrize("region", ["eu-west-1", "uaenorth"])
+def test_a_credential_region_hold_lets_prior_requests_finish(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    model_id: str, region: str,
+) -> None:
+    endpoint_id = f"{model_id}@thinkingmachines/prepaid"
+    serve_committed_route(monkeypatch, tmp_path / model_id.replace("/", "_"), endpoint_id)
+    model_before = catalog.MODELS[model_id]
+    endpoint_before = catalog.MODEL_ENDPOINTS[endpoint_id]
+
+    key = STORE.get_key_by_raw(inference_key)
+    assert key is not None
+    money = STORE.credit_money.get(key.workspace_id)
+    reserved_before = money.reserved_microdollars if money else 0
+    used_before = money.total_usage_microdollars if money else 0
+
+    # Pre-deploy: authorize while the route is listed and not yet GCP-only.
+    with monkeypatch.context() as before_hold:
+        before_hold.delitem(
+            provider_contracts.CREDENTIAL_GATEWAY_REGIONS,
+            ("thinkingmachines", "Credits"),
+        )
+        prior_refund = _authorize(
+            client, inference_key, "prior-refund", model=model_id, provider="thinkingmachines",
+        )
+        reserved_after_refund_auth = STORE.credit_money[key.workspace_id].reserved_microdollars
+        prior_settle = _authorize(
+            client, inference_key, "prior-settle", model=model_id, provider="thinkingmachines",
+        )
+    assert prior_refund["endpoint_id"] == endpoint_id
+    assert prior_settle["endpoint_id"] == endpoint_id
+    _freeze_prices(prior_settle, endpoint_id)
+    refund_hold = reserved_after_refund_auth - reserved_before
+    reserved_after_both = STORE.credit_money[key.workspace_id].reserved_microdollars
+    assert refund_hold > 0 and reserved_after_both > reserved_after_refund_auth
+
+    _apply_region_holds(monkeypatch, region)
+
+    assert endpoint_id not in catalog.MODEL_ENDPOINTS
+    assert catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES.get(endpoint_id) == (
+        model_before, endpoint_before,
+    )
+
+    # New admissions for this provider are refused, even naming a GCP gateway.
+    for extra in ({}, {"region": "us-central1"}):
+        refused = client.post("/internal/gateway/authorize", json={
+            "api_key_lookup_hash": key.lookup_hash,
+            "idempotency_key": f"new-{extra.get('region', 'none')}",
+            "model": model_id,
+            "estimated_input_tokens": 1_000,
+            "max_output_tokens": 200,
+            "provider": {"only": ["thinkingmachines"], "allow_fallbacks": False},
+            **extra,
+        })
+        assert refused.status_code in {400, 404, 503}, refused.text
+
+    refund = _terminal(client, prior_refund, endpoint_id=endpoint_id, model_id=model_id, path="refund")
+    assert refund.status_code == 200, refund.text
+    assert refund.json()["data"]["cost_microdollars"] == 0
+    assert not _unsettled(prior_refund)
+    assert STORE.credit_money[key.workspace_id].reserved_microdollars == reserved_after_both - refund_hold
+
+    settle = _terminal(client, prior_settle, endpoint_id=endpoint_id, model_id=model_id, path="settle")
+    assert settle.status_code == 200, settle.text
+    cost = settle.json()["data"]["cost_microdollars"]
+    assert cost > 0
+    assert not _unsettled(prior_settle)
+    assert STORE.credit_money[key.workspace_id].reserved_microdollars == reserved_before
+    assert STORE.credit_money[key.workspace_id].total_usage_microdollars == used_before + cost
+
+
+@pytest.mark.parametrize("region", ["eu-west-1", "uaenorth"])
+def test_a_replay_refuses_with_409_when_its_authorized_route_is_on_hold(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    region: str,
+) -> None:
+    model_id = "z-ai/glm-5.3"
+    endpoint_id = f"{model_id}@thinkingmachines/prepaid"
+    deepinfra_endpoint_id = f"{model_id}@deepinfra/prepaid"
+    serve_committed_route(monkeypatch, tmp_path / "thinkingmachines", endpoint_id)
+    serve_committed_route(monkeypatch, tmp_path / "deepinfra", deepinfra_endpoint_id)
+
+    key = STORE.get_key_by_raw(inference_key)
+    assert key is not None
+    money = STORE.credit_money.get(key.workspace_id)
+    reserved_before = money.reserved_microdollars if money else 0
+
+    payload = {
+        "api_key_lookup_hash": key.lookup_hash,
+        "idempotency_key": f"replay-held-{region}",
+        "model": model_id,
+        "estimated_input_tokens": 1_000,
+        "max_output_tokens": 200,
+        "provider": {"order": ["thinkingmachines", "deepinfra"], "allow_fallbacks": False},
+    }
+    with monkeypatch.context() as before_hold:
+        before_hold.delitem(
+            provider_contracts.CREDENTIAL_GATEWAY_REGIONS,
+            ("thinkingmachines", "Credits"),
+        )
+        first = client.post("/internal/gateway/authorize", json=payload)
+    assert first.status_code == 200, first.text
+    prior = first.json()["data"]
+    assert prior["endpoint_id"] == endpoint_id
+    stored = STORE.get_gateway_authorization(prior["authorization_id"])
+    assert stored is not None
+    assert stored.candidate_endpoint_ids == [endpoint_id]
+    assert STORE.credit_money[key.workspace_id].reserved_microdollars > reserved_before
+
+    _apply_region_holds(monkeypatch, region)
+    assert endpoint_id not in catalog.MODEL_ENDPOINTS
+    assert deepinfra_endpoint_id in catalog.MODEL_ENDPOINTS
+
+    # Same request and idempotency key must refuse rather than fall back to DeepInfra.
+    replay = client.post("/internal/gateway/authorize", json=payload)
+    assert replay.status_code == 409, replay.text
+    assert "deepinfra" not in replay.text
+    assert "on hold" in replay.text
+    assert _unsettled(prior)
+
+    refund = _terminal(client, prior, endpoint_id=endpoint_id, model_id=model_id, path="refund")
+    assert refund.status_code == 200, refund.text
+    assert refund.json()["data"]["cost_microdollars"] == 0
+    assert not _unsettled(prior)
+    assert STORE.credit_money[key.workspace_id].reserved_microdollars == reserved_before
+
+
+def test_gateway_admission_holds_record_only_credential_held_chat_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TR_ENVIRONMENT", "production")
+    monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
+
+    chat_model = Model(
+        id="thinkingmachines/inkling-small", name="Inkling Small",
+        provider="thinkingmachines", context_length=262_144, prepaid_available=True,
+    )
+    chat_ep = ModelEndpoint(
+        id="thinkingmachines/inkling-small@thinkingmachines/prepaid",
+        model_id=chat_model.id, provider="thinkingmachines", usage_type="Credits",
+        upstream_id="thinkingmachines/Inkling-Small",
+    )
+    non_chat_model = Model(
+        id="thinkingmachines/fixture-embed", name="Fixture Embed",
+        provider="thinkingmachines", context_length=8_192,
+        supports_chat=False, supports_embeddings=True, prepaid_available=True,
+    )
+    non_chat_ep = ModelEndpoint(
+        id="thinkingmachines/fixture-embed@thinkingmachines/prepaid",
+        model_id=non_chat_model.id, provider="thinkingmachines", usage_type="Credits",
+        upstream_id="thinkingmachines/fixture-embed",
+    )
+    other_reason_model = Model(
+        id="deepseek/deepseek-ocr-2", name="DeepSeek OCR 2",
+        provider="deepseek", context_length=8_192, prepaid_available=True,
+    )
+    other_reason_ep = ModelEndpoint(
+        id="deepseek/deepseek-ocr-2@privatemode/prepaid",
+        model_id=other_reason_model.id, provider="privatemode", usage_type="Credits",
+        upstream_id="deepseek-ocr-2",
+    )
+    bedrock_model = Model(
+        id="anthropic/fixture-bedrock", name="Fixture Bedrock",
+        provider="anthropic", context_length=200_000, prepaid_available=True,
+    )
+    bedrock_ep = ModelEndpoint(
+        id="anthropic/fixture-bedrock@amazon-bedrock/prepaid",
+        model_id=bedrock_model.id, provider="amazon-bedrock", usage_type="Credits",
+        upstream_id="fixture-bedrock",
+    )
+    peanut_model = Model(
+        id=provider_contracts.PEANUT_ID, name="Peanut",
+        provider="trustedrouter", context_length=2_048, prepaid_available=True,
+    )
+    peanut_on_tm_ep = ModelEndpoint(
+        id=f"{provider_contracts.PEANUT_ID}@thinkingmachines/prepaid",
+        model_id=peanut_model.id, provider="thinkingmachines", usage_type="Credits",
+        upstream_id="peanut",
+    )
+
+    # AWS region: record only the credential-gated chat route, with its pre-pop model.
+    monkeypatch.setenv("TR_SERVING_REGION", "eu-west-1")
+    models = {
+        chat_model.id: chat_model,
+        non_chat_model.id: non_chat_model,
+        other_reason_model.id: other_reason_model,
+        bedrock_model.id: bedrock_model,
+    }
+    endpoints = {
+        chat_ep.id: chat_ep,
+        non_chat_ep.id: non_chat_ep,
+        other_reason_ep.id: other_reason_ep,
+        bedrock_ep.id: bedrock_ep,
+    }
+    held: dict[str, tuple[Model, ModelEndpoint]] = {}
+    catalog_deployment.apply_gateway_admission_holds(models, endpoints, held=held)
+    assert not endpoints
+    assert not models
+    assert held == {chat_ep.id: (chat_model, chat_ep)}
+
+    # GCP region: keep the credential-gated route and record nothing, even when
+    # another rule deletes a route of that same provider.
+    monkeypatch.setenv("TR_SERVING_REGION", "us-central1")
+    gcp_models = {
+        chat_model.id: chat_model,
+        non_chat_model.id: non_chat_model,
+        other_reason_model.id: other_reason_model,
+        peanut_model.id: peanut_model,
+    }
+    gcp_endpoints = {
+        chat_ep.id: chat_ep,
+        non_chat_ep.id: non_chat_ep,
+        other_reason_ep.id: other_reason_ep,
+        peanut_on_tm_ep.id: peanut_on_tm_ep,
+    }
+    gcp_held: dict[str, tuple[Model, ModelEndpoint]] = {}
+    catalog_deployment.apply_gateway_admission_holds(gcp_models, gcp_endpoints, held=gcp_held)
+    assert chat_ep.id in gcp_endpoints
+    assert peanut_on_tm_ep.id not in gcp_endpoints
+    assert gcp_held == {}

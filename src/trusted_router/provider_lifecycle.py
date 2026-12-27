@@ -30,6 +30,7 @@ DATABRICKS_INKLING_RETIREMENT_AT = datetime(2026, 10, 30, 0, 0, tzinfo=UTC)
 TOGETHER_MINIMAX_M27_RETIREMENT_AT = datetime(2026, 7, 27, 0, 0, tzinfo=UTC)
 TOGETHER_SEPTEMBER_2026_RETIREMENT_AT = datetime(2026, 9, 14, 0, 0, tzinfo=UTC)
 TOGETHER_OCTOBER_22_RETIREMENT_AT = datetime(2026, 10, 22, 0, 0, tzinfo=UTC)
+OPENAI_SORA_RETIREMENT_AT = datetime(2026, 9, 24, 0, 0, tzinfo=UTC)
 OPENAI_SEPTEMBER_28_RETIREMENT_AT = datetime(2026, 9, 28, 0, 0, tzinfo=UTC)
 OPENAI_OCTOBER_23_RETIREMENT_AT = datetime(2026, 10, 23, 0, 0, tzinfo=UTC)
 GOOGLE_AI_STUDIO_VEO_PREVIEW_RETIREMENT_AT = datetime(2026, 10, 22, 0, 0, tzinfo=UTC)
@@ -78,10 +79,17 @@ NEBIUS_NOVEMBER_9_RETIREMENT_AT = datetime(2026, 11, 9, 0, 0, tzinfo=UTC)
 # Decision Models (Passau, CET): pinned ids answer through 30 Nov 2026 and
 # return 410 from 1 Dec; retire at 1 Dec 00:00 CET.
 DECISIONMODELS_PINNED_S1_PRO_RETIREMENT_AT = datetime(2026, 11, 30, 23, 0, tzinfo=UTC)
+# They extended s1-pro-3 (read 2026-12-26 in their catalog: "available through at
+# least 27 January 2027", retires_at 2027-01-28).
+DECISIONMODELS_S1_PRO_3_RETIREMENT_AT = datetime(2027, 1, 27, 23, 0, tzinfo=UTC)
 # Anthropic retires claude-sonnet-4-5 on 30 Nov 2026 at 9AM PT (PST, UTC-8).
 ANTHROPIC_SONNET_45_RETIREMENT_AT = datetime(2026, 11, 30, 17, 0, tzinfo=UTC)
 # Anthropic retires claude-opus-4-5 on 22 Jan 2027 at 12PM PT (PST, UTC-8).
 ANTHROPIC_OPUS_45_RETIREMENT_AT = datetime(2027, 1, 22, 20, 0, tzinfo=UTC)
+# Confidential.ai deprecates DeepSeek V4.1 Flash 1017 on Friday 25 Dec 2026 (date only, so 00:00 UTC).
+CONFIDENTIAL_AI_FLASH_1017_RETIREMENT_AT = datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
+# Fireworks deprecates these serverless models on Tuesday 19 Jan 2027 (date only, so 00:00 UTC).
+FIREWORKS_JANUARY_19_2027_RETIREMENT_AT = datetime(2027, 1, 19, 0, 0, tzinfo=UTC)
 MISTRAL_MEDIUM_35_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 # Mistral's models page (checked 2026-11-07) deprecates Voxtral TTS 26.03 on
 # 10/31/2026 and retires it on 4/30/2027 (date-only, so 00:00 UTC).
@@ -228,6 +236,8 @@ SILICONFLOW_STEP_35_FLASH_RETIREMENT_AT = datetime(2026, 11, 29, 4, 24, tzinfo=U
 # 2026-10-30 10:00 PDT: Crusoe redirects four serverless models to replacements.
 CRUSOE_OCTOBER_30_RETIREMENT_AT = datetime(2026, 10, 30, 17, 0, tzinfo=UTC)
 TELNYX_NOVEMBER_2_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
+# Telnyx announced January 15 only; midnight UTC is our conservative assumption.
+TELNYX_KIMI_K3_RETIREMENT_AT = datetime(2027, 1, 15, tzinfo=UTC)
 INCEPTION_MERCURY_2_RETIREMENT_AT = datetime(2026, 11, 15, 0, 0, tzinfo=UTC)
 DEEPINFRA_LLAMA_31_70B_TURBO_RETIREMENT_AT = datetime(2026, 11, 3, 0, 0, tzinfo=UTC)
 DEEPINFRA_STEP_5_PREVIEW_RETIREMENT_AT = datetime(2026, 11, 4, 0, 0, tzinfo=UTC)
@@ -332,20 +342,19 @@ class ProviderPrice:
 
 
 # Model Studio Frankfurt, Global scope. Rounded independently, not a 2x
-# multiplier. The hourly adapter checks both periods and the cache tariff.
+# multiplier. The hourly adapter checks both periods, their hours and the cache
+# tariff. The peak hours are Tencent's, _tencent_period; until 2026-12 they were
+# 08:00 to 22:00 every day.
 ALIBABA_FLASH_1214_PRICES = {
     "peak": ProviderPrice(283_000, 1_131_000, 6_000),
     "off_peak": ProviderPrice(141_000, 565_000, 3_000),
 }
 
 
-def _alibaba_flash_period(at: datetime) -> str:
-    return "peak" if 8 <= at.astimezone(_BEIJING_TIME).hour < 22 else "off_peak"
-
-
 # Tencent Singapore prices its own routes independently of DeepSeek direct.
 # The refresh adapter verifies these against the official regional table.
 TENCENT_OFF_PEAK_PRICES = {
+    DEEPSEEK_FLASH_1214: ProviderPrice(150_000, 600_000, 3_000),
     "deepseek/deepseek-v4.1-flash": ProviderPrice(150_000, 600_000, 3_000),
     "deepseek/deepseek-v4-flash-0731": ProviderPrice(220_000, 660_000, 7_000),
     "deepseek/deepseek-v4-pro-0813": ProviderPrice(660_000, 1_980_000, 22_000),
@@ -369,6 +378,11 @@ def _toolcall_promotion(at: datetime) -> bool:
 
 
 def _tencent_period(at: datetime) -> str:
+    """The peak hours of Tencent and Alibaba, Monday to Friday in Beijing.
+
+    Chinese public holidays are off-peak at both all day. They are billed as
+    the weekday they fall on: no calendar of them is kept here.
+    """
     local = at.astimezone(_BEIJING_TIME)
     return "peak" if local.weekday() < 5 and (9 <= local.hour < 12 or 14 <= local.hour < 18) else "off_peak"
 
@@ -866,6 +880,18 @@ _RETIREMENTS = (
         }),
         effective_at=OPENAI_OCTOBER_23_RETIREMENT_AT,
     ),
+    # OpenAI's March 24 notice, read late on December 27: the Sora 2 models and
+    # the whole Videos API shut down on September 24, with no replacement.
+    # https://developers.openai.com/api/docs/deprecations
+    _Retirement(
+        provider="openai",
+        model_ids=frozenset({"openai/sora-2", "openai/sora-2-pro"}),
+        upstream_ids=frozenset({
+            "sora-2", "sora-2-pro",
+            "sora-2-2025-10-06", "sora-2-2025-12-08", "sora-2-pro-2025-10-06",
+        }),
+        effective_at=OPENAI_SORA_RETIREMENT_AT,
+    ),
     # Google AI Studio's October 8 notice deprecates the Veo 3.1 and Gemini
     # Omni previews in the Gemini API on 2026-10-22 (date only, so 00:00 UTC).
     # Retire only the AI Studio preview routes; Venice's Veo routes stay. The
@@ -1137,6 +1163,65 @@ _RETIREMENTS = (
             "accounts/fireworks/models/kimi-k2p7-code",
         }),
         effective_at=FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT,
+    ),
+    # Confidential.ai's December 23 notice: DeepSeek V4.1 Flash 1017 is
+    # deprecated on Friday, December 25 and requests to the 1017 ID then stop
+    # working; the replacement is DeepSeek V4.1 Flash 1214. No time given, so
+    # 00:00 UTC. Retire only Confidential.ai's route; other providers' 1017
+    # routes stay. TrustedRouter has no Confidential.ai 1214 route yet (held
+    # until the attested gateway and exact-model probes pass), so the
+    # replacement is quoted, never substituted.
+    _Retirement(
+        provider="confidential-ai",
+        model_ids=frozenset({"deepseek/deepseek-v4.1-flash-1017"}),
+        upstream_ids=frozenset({"deepseek-ai/DeepSeek-V4.1-Flash-1017"}),
+        effective_at=CONFIDENTIAL_AI_FLASH_1017_RETIREMENT_AT,
+        replacement_model_ids=("deepseek/deepseek-v4.1-flash-1214",),
+    ),
+    # Fireworks' December 23 notice deprecates these serverless models on
+    # Tuesday, January 19, 2027 (no time, so 00:00 UTC). Only the exact
+    # serverless routes named are retired: the -spot routers and dedicated
+    # deployments are separate products, and other providers' routes stay.
+    # TrustedRouter does not route "DeepSeek V4.1 Flash US"
+    # (accounts/fireworks/routers/deepseek-v4p1-flash-us) through Fireworks.
+    _Retirement(
+        provider="fireworks",
+        model_ids=frozenset({"minimax/minimax-m3"}),
+        upstream_ids=frozenset({"accounts/fireworks/models/minimax-m3"}),
+        effective_at=FIREWORKS_JANUARY_19_2027_RETIREMENT_AT,
+        replacement_model_ids=("minimax/minimax-m3.1-flash", "minimax/minimax-m4"),
+    ),
+    _Retirement(
+        provider="fireworks",
+        model_ids=frozenset({"qwen/qwen3.8-max"}),
+        upstream_ids=frozenset({"accounts/fireworks/models/qwen3p8-max"}),
+        effective_at=FIREWORKS_JANUARY_19_2027_RETIREMENT_AT,
+        replacement_model_ids=("qwen/qwen4-max",),
+    ),
+    _Retirement(
+        provider="fireworks",
+        model_ids=frozenset({"deepseek/deepseek-v4p1-flash"}),
+        upstream_ids=frozenset({"accounts/fireworks/models/deepseek-v4p1-flash"}),
+        effective_at=FIREWORKS_JANUARY_19_2027_RETIREMENT_AT,
+        replacement_model_ids=("deepseek/deepseek-v4.1-flash-1214",),
+    ),
+    # Qwen3 Embedding 8B and Qwen3 Reranker 8B move to on-demand deployments;
+    # Ember-1 and Rune leave serverless with no replacement.
+    _Retirement(
+        provider="fireworks",
+        model_ids=frozenset({
+            "qwen/qwen3-embedding-8b",
+            "fireworks/qwen3-reranker-8b",
+            "fireworks/ember-1",
+            "fireworks/rune",
+        }),
+        upstream_ids=frozenset({
+            "accounts/fireworks/models/qwen3-embedding-8b",
+            "accounts/fireworks/models/qwen3-reranker-8b",
+            "accounts/fireworks/models/ember-1",
+            "accounts/fireworks/models/rune",
+        }),
+        effective_at=FIREWORKS_JANUARY_19_2027_RETIREMENT_AT,
     ),
     # Cerebras announced that Qwen 3.8 27B replaces Gemma 4 31B on its
     # Shared Tier on 2026-09-03. The notice did not specify a time zone, so
@@ -1435,7 +1520,8 @@ _RETIREMENTS = (
     ),
     # Decision Models' October 29 notice (re-sent from info@decisionmodels.io)
     # retires the pinned s1-pro-2 and s1-pro-3 ids: available through
-    # 30 November, HTTP 410 model_retired from 1 December. The unpinned
+    # 30 November, HTTP 410 model_retired from 1 December. s1-pro-3 was
+    # extended later, see its date above. The unpinned
     # s1-pro alias moves to mammoth-1 on 5 November and keeps routing, as
     # Joseph decided for unversioned aliases (2026-10-29).
     _Retirement(
@@ -1449,7 +1535,7 @@ _RETIREMENTS = (
         provider="decisionmodelsio",
         model_ids=frozenset({"decisionmodelsio/s1-pro-3"}),
         upstream_ids=frozenset({"s1-pro-3"}),
-        effective_at=DECISIONMODELS_PINNED_S1_PRO_RETIREMENT_AT,
+        effective_at=DECISIONMODELS_S1_PRO_3_RETIREMENT_AT,
         replacement_model_ids=("decisionmodelsio/s1-pro",),
     ),
     _Retirement(
@@ -1463,7 +1549,7 @@ _RETIREMENTS = (
         provider="decisionmodelsio-eu",
         model_ids=frozenset({"decisionmodelsio-eu/s1-pro-3"}),
         upstream_ids=frozenset({"s1-pro-3"}),
-        effective_at=DECISIONMODELS_PINNED_S1_PRO_RETIREMENT_AT,
+        effective_at=DECISIONMODELS_S1_PRO_3_RETIREMENT_AT,
         replacement_model_ids=("decisionmodelsio-eu/s1-pro",),
     ),
     # Nebius's October 30 notice retires these Token Factory Serverless models
@@ -2375,6 +2461,15 @@ _RETIREMENTS = (
         effective_at=INCEPTION_MERCURY_2_RETIREMENT_AT,
         replacement_model_ids=("inception/mercury-3",),
     ),
+    # Telnyx Inference will silently serve K3.1 Pro for K3 requests.
+    # Retire the old identity rather than accepting a different checkpoint.
+    _Retirement(
+        provider="telnyx",
+        model_ids=frozenset({"moonshotai/kimi-k3"}),
+        upstream_ids=frozenset({"moonshotai/Kimi-K3"}),
+        effective_at=TELNYX_KIMI_K3_RETIREMENT_AT,
+        replacement_model_ids=("moonshotai/kimi-k3.1-pro",),
+    ),
     # Telnyx's Inference API notice (reminder received October 26) deprecates
     # these models from 2026-11-02 (date only; 00:00 UTC conservatively);
     # requests then error. Retire only Telnyx's routes. The notice gives two
@@ -3088,8 +3183,9 @@ def provider_pricing_schedule(
     if provider_slug == "alibaba" and model_id == DEEPSEEK_FLASH_1214:
         return {
             "kind": "time_of_day", "timezone": "Asia/Shanghai",
-            "current_period": _alibaba_flash_period(effective_at),
-            "peak_windows": [{"start": "08:00", "end": "22:00"}],
+            "current_period": _tencent_period(effective_at),
+            "peak_windows": [{"start": "09:00", "end": "12:00"}, {"start": "14:00", "end": "18:00"}],
+            "weekend_off_peak": {"timezone": "Asia/Shanghai", "days": ["Saturday", "Sunday"]},
             "rate_locked_at": "authorization",
         }
 
@@ -3217,7 +3313,7 @@ def provider_price_microdollars(
     """
     effective_at = _effective_time(at)
     if provider_slug == "alibaba" and model_id == DEEPSEEK_FLASH_1214:
-        return ALIBABA_FLASH_1214_PRICES[_alibaba_flash_period(effective_at)]
+        return ALIBABA_FLASH_1214_PRICES[_tencent_period(effective_at)]
     if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
         return ProviderPrice(0, 0) if _toolcall_promotion(effective_at) else None
     if provider_slug == "tencent" and model_id == "tencent/hy4":

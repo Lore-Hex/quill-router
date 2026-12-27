@@ -170,6 +170,7 @@ def test_boundless_survivors_keep_serving_after_the_cutoff() -> None:
     assert _OPEN_SURVIVORS - held <= catalog_ingest._authoritative_provider_model_ids("boundless", at=later)
 
 
+@pytest.mark.live_catalog
 def test_frontier_rows_are_not_routed_through_boundless() -> None:
     boundless_models = {e.model_id for e in MODEL_ENDPOINTS.values() if e.provider == "boundless"}
     assert not boundless_models & (_FRONTIER | _FRONTIER_SURVIVORS)
@@ -212,6 +213,7 @@ def test_every_retiring_model_stays_on_another_provider() -> None:
         assert others, model_id
 
 
+@pytest.mark.live_catalog
 def test_gpt_oss_120b_stays_held_until_the_cutoff() -> None:
     # The provider already rejects it, so the operator hold keeps it dark
     # until the retirement takes over; Boundless will not serve it again.

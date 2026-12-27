@@ -22,6 +22,8 @@ MODEL_LISTING_ALIASES = {
     "zai-org/GLM-5.1": "z-ai/glm-5.1",
     "zai-org/glm-5.1": "z-ai/glm-5.1",
     "zai-org/GLM-5.2": "z-ai/glm-5.2",
+    # Keep BytePlus's dated endpoint valid for pinned clients and existing holds.
+    "bytedance/glm-5-4-261123": "z-ai/glm-5.4",
     "MiniMaxAI/MiniMax-M3": "minimax/minimax-m3",
     "deepseek-ai/DeepSeek-V4-Pro": "deepseek/deepseek-v4-pro",
     # Venice uses dashes in the version. Keep that ID valid for existing callers.

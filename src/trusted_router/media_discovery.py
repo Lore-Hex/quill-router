@@ -19,6 +19,12 @@ from trusted_router.transcription import TRANSCRIPTION_MODELS
 _VIDEO: dict[str, Any] = json.loads(
     (Path(__file__).parent / "data" / "video_discovery.json").read_bytes()
 )["models"]
+VIDEO_MODEL_IDS: tuple[str, ...] = tuple(_VIDEO)
+
+
+def video_maker_provider(model_id: str) -> str:
+    """The provider that sells the model first hand, whether or not it does today."""
+    return str(_VIDEO[model_id]["legacy"]["trustedrouter"]["provider"])
 
 
 def _video(model_id: str, prepaid: list[ModelEndpoint]) -> dict[str, Any]:

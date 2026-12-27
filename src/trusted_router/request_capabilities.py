@@ -18,6 +18,7 @@ from typing import Any, TypedDict
 from trusted_router.catalog_capabilities import union_supported_parameters
 from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL, Model, ModelEndpoint, offers_chat
 from trusted_router.catalog_privacy import endpoint_meets_privacy_requirement
+from trusted_router.provider_contracts import TINFOIL_DECISIONS
 from trusted_router.speech import SPEECH_MODELS
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 
@@ -119,6 +120,8 @@ def endpoint_capabilities(model: Model, endpoint: ModelEndpoint) -> RequestCapab
         ("qwen/qwen3-embedding-4b", "privatemode", "qwen3-embedding-4b"),
         ("qwen/qwen3-embedding-0.6b-tinfoil", "tinfoil", "qwen-embed-text"),
     }
+    # The gateway refuses a Tinfoil decision on any but its attested connection.
+    attested_decision = endpoint.provider == "tinfoil" and model.id in TINFOIL_DECISIONS
     return {
         "reasoning_effort": (
             [value for value in EFFORT_ORDER if value in effort] if effort is not None else None
@@ -126,7 +129,7 @@ def endpoint_capabilities(model: Model, endpoint: ModelEndpoint) -> RequestCapab
         "tools": "tools" in endpoint.supported_parameters,
         "seed": "seed" in endpoint.supported_parameters,
         "vision": "image" in (endpoint.input_modalities or ()),
-        "confidential": (offers_chat(model) or attested_speech or attested_transcription or attested_embedding) and endpoint_meets_privacy_requirement(
+        "confidential": (offers_chat(model) or attested_speech or attested_transcription or attested_embedding or attested_decision) and endpoint_meets_privacy_requirement(
             endpoint, PRIVACY_TIER_CONFIDENTIAL,
         ),
     }

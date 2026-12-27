@@ -22,12 +22,10 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": false,
+      "routable": true,
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 2850000,
-      "cached_input_token_price_per_m": 47500,
-      "missing_since": "2026-12-16",
-      "routable_reason": "delisted-upstream"
+      "cached_input_token_price_per_m": 28500
     },
     {
       "display_name": "primalabs-ai/DeepSeek-V4.1-Flash-1017",
@@ -129,9 +127,9 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 1584000,
-      "output_token_price_per_m": 3168000,
-      "cached_input_token_price_per_m": 14400
+      "input_token_price_per_m": 792000,
+      "output_token_price_per_m": 1584000,
+      "cached_input_token_price_per_m": 7200
     },
     {
       "display_name": "primalabs-ai/DeepSeek-V4.1-Flash-1214",
@@ -183,13 +181,91 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 189000,
-      "output_token_price_per_m": 7200000,
-      "cached_input_token_price_per_m": 180000
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 7000000,
+      "cached_input_token_price_per_m": 140000
+    },
+    {
+      "display_name": "primalabs-ai/DeepSeek-V4.1-Flash-1214-experimental",
+      "title": "primalabs-ai/DeepSeek-V4.1-Flash-1214-experimental",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214-experimental",
+      "upstream_id": "primalabs-ai/DeepSeek-V4.1-Flash-1214-experimental",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_sampling_parameters": [
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 480000,
+      "cached_input_token_price_per_m": 4000
+    },
+    {
+      "display_name": "primalabs-ai/Kimi-K3.1-Pro-fast",
+      "title": "primalabs-ai/Kimi-K3.1-Pro-fast",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro-fast",
+      "upstream_id": "primalabs-ai/Kimi-K3.1-Pro-fast",
+      "context_length": 1048576,
+      "max_output_tokens": 943718,
+      "supported_sampling_parameters": [
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "primalabs-ai/GLM-5.4",
+      "title": "primalabs-ai/GLM-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "primalabs-ai/GLM-5.4",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_sampling_parameters": [
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
     }
   ],
   "source": "https://api.primalabs.ai/v1/models",
-  "generated_at": "2026-12-17T21:46:46Z",
+  "generated_at": "2026-12-27T16:46:45Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 7
+  "model_count": 10
 }

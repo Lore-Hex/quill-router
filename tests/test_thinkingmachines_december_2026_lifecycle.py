@@ -25,7 +25,7 @@ _UNROUTED_RETIRING = (
 )
 # Tinker routes the newsletter does not name. These must keep serving.
 _RETAINED = {
-    "thinkingmachines/inkling-small": "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4",
+    "thinkingmachines/inkling-small": "thinkingmachines/Inkling-Small:peft:262144",
     "thinkingmachines/inkling-2-mini": "thinkingmachines/Inkling-2-Mini:peft:262144",
     "thinkingmachines/inkling-2-small": "thinkingmachines/Inkling-2-Small:peft:262144",
     "z-ai/glm-5.3": "zai-org/GLM-5.3:peft:262144",
@@ -135,9 +135,10 @@ def test_inkling_2_small_keeps_its_liberty_hosts() -> None:
     )
 
 
+# A row that no route of ours has, so that the feed is never empty.
 _SERVERLESS = [
-    {"tinker_id": "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4",
-     "input": "$0.30", "cached_input": "$0.06", "output": "$1.20"},
+    {"tinker_id": "zai-org/GLM-5.3-Flash:peft:262144:serving",
+     "input": "$0.60", "cached_input": "$0.12", "output": "$1.40"},
 ]
 _INKLING_ROW = {"tinker_id": _INKLING[1], "input": "$1.00", "cached_input": "$0.17", "output": "$4.05"}
 _SAMPLER = [
@@ -147,6 +148,8 @@ _SAMPLER = [
      "cached_prefill": "$0.03", "sample": "$1.00"},
     {"tinker_id": "thinkingmachines/Inkling-2-Mini:peft:262144", "prefill": "$0.15",
      "cached_prefill": "$0.015", "sample": "$0.50"},
+    {"tinker_id": "thinkingmachines/Inkling-Small:peft:262144", "prefill": "$0.58",
+     "cached_prefill": "$0.116", "sample": "$1.44"},
 ]
 
 
@@ -162,11 +165,9 @@ def test_refresh_tolerates_delisting_and_ignores_stale_inkling_after_cutoff(
         provider_lifecycle, "_utc_now",
         lambda: _CUTOFF if after_cutoff else _CUTOFF - timedelta(microseconds=1),
     )
-    if not after_cutoff and not feed_lists_inkling:
-        with pytest.raises(RuntimeError, match="missing exact model prices"):
-            thinkingmachines.fetch()
-        return
     result = thinkingmachines.fetch()
     expected = set(_RETAINED) | (set() if after_cutoff else {_INKLING[0]})
     assert set(result.prices) == expected
+    # Before the cutoff a feed without it leaves its last price in place, for a review.
+    assert set(result.price_holds) == ({_INKLING[0]} if not after_cutoff and not feed_lists_inkling else set())
     assert thinkingmachines._expected_live_models() == expected

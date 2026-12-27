@@ -11,7 +11,8 @@ A claim writes an id on its row that is never used again, and when it runs out,
 after which another worker may claim it. Only the id lets a worker touch the row
 again, or send its email (holds). One whose claim ran out goes behind those that have
 been due since before it did, and so does one that the store did not let this worker
-claim. The batch that finds a claimed row leaves the claim and adds to the
+claim. Every control process looks at the same rows, so each waits its own turn for
+one (Due.turn). The batch that finds a claimed row leaves the claim and adds to the
 generation, so its worker sees that there is more to check and leaves the row due.
 No worker has a claim on a row but while it makes that row's check, so a check that
 takes long is in no other's way.
@@ -22,6 +23,8 @@ they did (told): the settle path's email is then not sent again for the auditor.
 
 from __future__ import annotations
 
+import hashlib
+import math
 import secrets
 from collections import Counter
 from collections.abc import Callable, Iterable
@@ -39,6 +42,12 @@ CLAIM_SECONDS = 300
 # claims it again, and those transactions queue on the row with each batch. Its
 # next check then takes all that the batches asked meanwhile.
 ASKED_AGAIN_SECONDS = 5
+# How long it takes until every worker may go for a row that may be claimed. The share
+# of them that may doubles each second, from one in 2**TURN_SECONDS at once: with a few
+# of them or hundreds, one goes for it in some seconds and most often alone, and the
+# others then find it claimed. Were they all to go at once, their transactions would
+# queue on the row, and the auditor's batches behind them.
+TURN_SECONDS = 6
 # How many shards tr_settle_followup.due_shard splits pending rows across.
 DUE_SHARDS = 16
 
@@ -70,12 +79,23 @@ _DUE_SQL = (
     "ORDER BY since, f.workspace_id, f.key_hash, f.spend_window, f.window_start LIMIT @limit"
 )
 
+# A row by its primary key, locked as it will be written: workers that read it under a
+# shared lock and then write abort each other.
+_LOCKED_SQL = (
+    f"@{{LOCK_SCANNED_RANGES=EXCLUSIVE}} SELECT {', '.join(_COLUMNS)} FROM tr_settle_followup "  # noqa: S608 - constants
+    "WHERE workspace_id = @workspace_id AND key_hash = @key_hash AND spend_window = @spend_window "
+    "AND window_start = @window_start"
+)
+
 Key = tuple[str, str, str, datetime]
 
 
 class Due(NamedTuple):
     key: Key
     due_at: datetime
+    # From when it could be claimed, and from when this worker may go for it.
+    since: datetime
+    turn: datetime
 
 
 @dataclass(frozen=True)
@@ -146,11 +166,14 @@ def settle_followups() -> SpannerSettleFollowups:
 
 class SpannerSettleFollowups:
     def __init__(
-        self, database: Any, param_types: Any, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+        self, database: Any, param_types: Any, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        turn_seconds: float = TURN_SECONDS,
     ) -> None:
         self._database = database
         self._pt = param_types
         self.clock = clock
+        self._worker = secrets.token_hex(8)
+        self._turn_seconds = turn_seconds
         # The due rows that the store did not let this worker claim, and when it last
         # tried. One that was claimed after all is due later than that again.
         self._refused: dict[Key, datetime] = {}
@@ -160,26 +183,36 @@ class SpannerSettleFollowups:
         self.passed_over: Counter[str] = Counter()
 
     def due(self, *, limit: int) -> list[Due]:
-        """The rows that may be claimed, those first that could have been for longest, or
-        whose claim the store refused this worker the longest ago: one that it always
-        refuses is then in the way of no other."""
+        """The rows that may be claimed, the one that could have been for longest first,
+        whether or not this worker's turn for them has come. One that the store refused
+        this worker counts from when it did: one that it always refuses is then in the
+        way of no other."""
         found, refused = [], dict[Key, datetime]()
         with self._database.snapshot() as snapshot:
             for *key, due_at, since in snapshot.execute_sql(
                 _DUE_SQL, params={"now": self.clock(), "limit": limit + len(self._refused)},
                 param_types={"now": self._pt.TIMESTAMP, "limit": self._pt.INT64},
             ):
-                row = Due(tuple(key), due_at)
-                if (at := self._refused.get(row.key)) is not None:
-                    refused[row.key] = at
-                    since = max(since, at)
-                found.append((since, row))
+                waited = since
+                if (at := self._refused.get(tuple(key))) is not None:
+                    refused[tuple(key)] = at
+                    waited = max(since, at)
+                found.append((waited, Due(tuple(key), due_at, since, self._turn(tuple(key), waited))))
         self._refused = refused
         return [row for _, row in sorted(found, key=lambda each: each[0])[:limit]]
 
-    def claim(self, key: Key) -> Claim | None:
+    def _turn(self, key: Key, since: datetime) -> datetime:
+        """When this worker may go for a row that could be claimed since then: at random
+        among the workers, and another each time, but the same at each look."""
+        of = hashlib.sha256(repr((self._worker, *key, since)).encode()).digest()
+        share = (int.from_bytes(of[:8]) + 1) / 2**64
+        return since + timedelta(seconds=max(0.0, self._turn_seconds + math.log2(share)))
+
+    def claim(self, key: Key, since: datetime | None = None) -> Claim | None:
         """None if it may not be claimed any more: another worker has it, or has ended
-        its check. Reads due_at and claimed_until from a strong snapshot first, without
+        its check. With since, as a look found it, None too if it could be claimed only
+        from another time on: it was checked and asked for again, and this worker's turn
+        for it is another. Reads due_at and claimed_until from a strong snapshot first, without
         locks, so workers whose due list is behind another's claim do not open a locking
         transaction on a row the winner or a settle batch is writing; the transaction
         checks again in case another worker takes the row in between."""
@@ -187,7 +220,7 @@ class SpannerSettleFollowups:
         try:
             with self._database.snapshot() as snapshot:
                 found = [tuple(row) for row in snapshot.read(_TABLE, ("due_at", "claimed_until"), self._keys([key]))]
-            if not found or not _claimable(found[0][0], found[0][1], now):
+            if not found or not _claimable(found[0][0], found[0][1], now, since):
                 self.passed_over["read"] += 1
                 return None
             claim_id = secrets.token_hex(16)
@@ -195,7 +228,7 @@ class SpannerSettleFollowups:
 
             def txn(transaction: Any) -> Followup | None:
                 row = self._read(transaction, key)
-                if row is None or not _claimable(row["due_at"], row["claimed_until"], now):
+                if row is None or not _claimable(row["due_at"], row["claimed_until"], now, since):
                     return None
                 self._write(transaction, {**row, "claim_id": claim_id, "claimed_until": until})
                 return Followup(
@@ -261,7 +294,9 @@ class SpannerSettleFollowups:
         return KeySet(keys=[list(key) for key in keys])
 
     def _read(self, transaction: Any, key: Key) -> dict[str, Any] | None:
-        for row in transaction.read(_TABLE, _COLUMNS, self._keys([key])):
+        names = dict(zip(_KEY, key, strict=True))
+        types = {name: self._pt.TIMESTAMP if name == "window_start" else self._pt.STRING for name in _KEY}
+        for row in transaction.execute_sql(_LOCKED_SQL, params=names, param_types=types):
             return dict(zip(_COLUMNS, row, strict=True))
         return None
 
@@ -270,8 +305,13 @@ class SpannerSettleFollowups:
         transaction.update(_TABLE, _WRITTEN, [[row[name] for name in _WRITTEN]])
 
 
-def _claimable(due_at: datetime | None, claimed_until: datetime | None, now: datetime) -> bool:
-    return due_at is not None and due_at <= now and (claimed_until is None or claimed_until <= now)
+def _claimable(
+    due_at: datetime | None, claimed_until: datetime | None, now: datetime, since: datetime | None,
+) -> bool:
+    if due_at is None:
+        return False
+    could = max(due_at, claimed_until or due_at)
+    return could <= now and since in (None, could)
 
 
 def _end(row: dict[str, Any], claimed: Followup, end: Checked, now: datetime) -> Ended:

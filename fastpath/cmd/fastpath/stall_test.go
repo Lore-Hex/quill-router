@@ -35,6 +35,8 @@ func TestTheSpannerClientGetsItsKeepaliveOptions(t *testing.T) {
 		wantSwitch      string
 		wantBootWait    string
 		wantBootAttempt string
+		wantWorkers     string
+		wantOut         string
 	}{
 		{
 			name:            "defaults",
@@ -43,15 +45,20 @@ func TestTheSpannerClientGetsItsKeepaliveOptions(t *testing.T) {
 			wantSwitch:      "500ms",
 			wantBootWait:    "2s",
 			wantBootAttempt: "500ms",
+			wantWorkers:     "2",
+			wantOut:         "1000",
 		},
 		{
-			name:            "custom values",
-			extra:           []string{"-spanner-keepalive-timeout", "12s", "-switch-attempt", "250ms", "-edge-boot-attempt", "400ms"},
+			name: "custom values",
+			extra: []string{"-spanner-keepalive-timeout", "12s", "-switch-attempt", "250ms", "-edge-boot-attempt", "400ms",
+				"-pending-workers", "16", "-max-outstanding", "4000"},
 			wantTimeout:     12 * time.Second,
 			wantOptCount:    1,
 			wantSwitch:      "250ms",
 			wantBootWait:    "2s",
 			wantBootAttempt: "400ms",
+			wantWorkers:     "16",
+			wantOut:         "4000",
 		},
 		{
 			name:            "off values",
@@ -61,6 +68,8 @@ func TestTheSpannerClientGetsItsKeepaliveOptions(t *testing.T) {
 			wantSwitch:      "0s",
 			wantBootWait:    "2s",
 			wantBootAttempt: "0s",
+			wantWorkers:     "2",
+			wantOut:         "1000",
 		},
 		{
 			name:            "shorter boot wait with matching attempt",
@@ -70,6 +79,8 @@ func TestTheSpannerClientGetsItsKeepaliveOptions(t *testing.T) {
 			wantSwitch:      "500ms",
 			wantBootWait:    "400ms",
 			wantBootAttempt: "200ms",
+			wantWorkers:     "2",
+			wantOut:         "1000",
 		},
 		{
 			name:            "shorter boot wait with attempt off",
@@ -79,6 +90,8 @@ func TestTheSpannerClientGetsItsKeepaliveOptions(t *testing.T) {
 			wantSwitch:      "500ms",
 			wantBootWait:    "400ms",
 			wantBootAttempt: "0s",
+			wantWorkers:     "2",
+			wantOut:         "1000",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -136,6 +149,8 @@ func TestTheSpannerClientGetsItsKeepaliveOptions(t *testing.T) {
 				"switch-attempt":    tc.wantSwitch,
 				"edge-boot-wait":    tc.wantBootWait,
 				"edge-boot-attempt": tc.wantBootAttempt,
+				"pending-workers":   tc.wantWorkers,
+				"max-outstanding":   tc.wantOut,
 			} {
 				f := flag.CommandLine.Lookup(name)
 				if f == nil || f.Value.String() != want {
@@ -143,6 +158,32 @@ func TestTheSpannerClientGetsItsKeepaliveOptions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestANodeOutsideItsRegionsRangeIsRefused: before it creates any client;
+// one inside it, or given no range, goes on to them.
+func TestANodeOutsideItsRegionsRangeIsRefused(t *testing.T) {
+	oldNew, oldArm := newSpannerClient, armStartWatch
+	t.Cleanup(func() { newSpannerClient, armStartWatch = oldNew, oldArm })
+	armStartWatch = func(time.Duration, func(int)) func() bool { return func() bool { return true } }
+	asked := errors.New("the client was asked for")
+	newSpannerClient = func(context.Context, string, ...option.ClientOption) (*spanner.Client, error) {
+		return nil, asked
+	}
+	for _, tc := range []struct{ address, within, want string }{
+		{"10.128.0.35:8080", "10.128.0.0/20", asked.Error()},
+		{"10.142.0.35:8080", "", asked.Error()},
+		{"10.142.0.35:8080", "10.128.0.0/20", `the address "10.142.0.35:8080" is not in region us-central1's range 10.128.0.0/20`},
+		{"10.128.0.35:8080", "10.128.0.0/0", "region us-central1's range 10.128.0.0/0 is every address"},
+		{"[::1]:8080", "::/0", "region us-central1's range ::/0 is every address"},
+		{"node-22:8080", "10.128.0.0/20", `the address "node-22:8080" is not in region us-central1's range 10.128.0.0/20`},
+	} {
+		args := []string{"-roles", "auditor", "-database", "projects/p/instances/i/databases/d", "-project", "p", "-debug-address", "",
+			"-region", "us-central1", "-address", tc.address, "-region-range", tc.within}
+		if err := runWith(t, args...); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s in %q: %v, want an error naming %q", tc.address, tc.within, err, tc.want)
+		}
 	}
 }
 
@@ -173,6 +214,10 @@ func TestTheNodeRefusesInvalidSpannerStallFlags(t *testing.T) {
 		{[]string{"-edge-boot-wait", "400ms"}, "boot read attempt"},
 		{[]string{"-edge-boot-wait", "400ms", "-edge-boot-attempt", "400ms"}, "boot read attempt"},
 		{[]string{"-edge-boot-wait", "-1s", "-edge-boot-attempt", "0"}, "boot wait"},
+		{[]string{"-pending-workers", "0"}, "-pending-workers is"},
+		{[]string{"-pending-workers", "65"}, "-pending-workers is"},
+		{[]string{"-max-outstanding", "0"}, "-max-outstanding is"},
+		{[]string{"-max-outstanding", "10001"}, "-max-outstanding is"},
 	} {
 		err := runWith(t, tc.args...)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {

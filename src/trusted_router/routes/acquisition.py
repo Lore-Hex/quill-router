@@ -80,6 +80,8 @@ class MarketingEventRequest(BaseModel):
         "home.code_copied",
         "home.faq_opened",
         "home.catalog_row_clicked",
+        "home.newest_model_opened",
+        "home.newest_models_scrolled",
         "home.token_exchange_clicked",
         "home.cta_clicked.hero",
         "home.cta_clicked.migration",

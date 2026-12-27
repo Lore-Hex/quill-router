@@ -39,6 +39,7 @@ from trusted_router.acquisition import (
     exchange_site_touch,
     log_browser_funnel_event,
     log_exchange_site_funnel_event,
+    request_visitor_fingerprint,
 )
 from trusted_router.apps import aggregate_apps
 from trusted_router.benchmark_reports import monthly_benchmark_report
@@ -142,6 +143,8 @@ from trusted_router.encrypted_ai import directory as app_directory
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
 from trusted_router.gift_catalog import gift_products
+from trusted_router.homepage import newest_models_shown
+from trusted_router.markdown_negotiation import MARKDOWN_CONTENT_TYPE
 from trusted_router.marketing_experiments import (
     GOOGLE_SEARCH_CELLS_BY_ID,
     GOOGLE_SEARCH_EXPERIMENT_ID,
@@ -187,6 +190,7 @@ from trusted_router.receipt_keys import (
 from trusted_router.request_limits import normalized_client_identity
 from trusted_router.routes.mcp import MCP_PROTOCOL_VERSION
 from trusted_router.routes.notes import register_notes
+from trusted_router.routes.oauth_keys import agent_auth_md
 from trusted_router.scopes import KNOWN_SCOPES
 from trusted_router.services.email import EmailMessage, get_email_service, sendable_address
 from trusted_router.services.reserved_tokens import (
@@ -215,7 +219,7 @@ from trusted_router.storage_models import (
     utcnow,
 )
 from trusted_router.synthetic.fleet import fleet_peers, fleet_snapshot
-from trusted_router.synthetic.leaderboard import aggregate_leaderboard
+from trusted_router.synthetic.leaderboard import aggregate_leaderboard, current_leaderboard_samples
 from trusted_router.synthetic.status import history_payload, status_snapshot
 from trusted_router.synthetic.video_leaderboard import aggregate_video_leaderboard
 from trusted_router.token_exchange import PROFILES as EXCHANGE_PROFILES
@@ -1413,6 +1417,11 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             )
         if hostname == "eu.trustedrouter.com":
             return public_page_html(settings, "eu", site_url="https://eu.trustedrouter.com/")
+        # Every brand follows the split, because analysis cannot tell their homepages apart.
+        # /?show=newest-models always has the section, for previews and tests.
+        show_newest_models = request.query_params.get("show") == "newest-models" or newest_models_shown(
+            request_visitor_fingerprint(request)
+        )
         alternate_brand = {
             "uptimerouter.com": "UptimeRouter",
             "www.uptimerouter.com": "UptimeRouter",
@@ -1426,8 +1435,9 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 api_base_url=api_base_url,
                 brand_name=alternate_brand,
                 site_url=f"https://{canonical_host}/",
+                show_newest_models=show_newest_models,
             )
-        return dashboard_html(settings, api_base_url=api_base_url)
+        return dashboard_html(settings, api_base_url=api_base_url, show_newest_models=show_newest_models)
 
     @public_html_route("/trust")
     async def trust_page(request: Request) -> HTMLResponse:
@@ -1829,6 +1839,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             },
         )
 
+    @public_html_route("/digitalocean-vs-openrouter")
+    def seo_digitalocean_vs_openrouter() -> str:
+        return public_page_html(settings, "digitalocean-vs-openrouter")
+
     @public_html_route("/openrouter-alternative")
     def seo_openrouter_alternative(
         request: Request,
@@ -1897,6 +1911,30 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/llm-zero-data-retention")
     def seo_llm_zero_data_retention() -> str:
         return public_page_html(settings, "llm-zero-data-retention")
+
+    @public_html_route("/verify-ai-model")
+    def seo_verify_ai_model() -> str:
+        return public_page_html(settings, "verify-ai-model")
+
+    @public_html_route("/llm-model-substitution")
+    def seo_llm_model_substitution() -> str:
+        return public_page_html(settings, "llm-model-substitution")
+
+    @public_html_route("/confidential-inference-verification")
+    def seo_confidential_inference_verification() -> str:
+        return public_page_html(settings, "confidential-inference-verification")
+
+    @public_html_route("/compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry")
+    def seo_cloud_inference_hub() -> str:
+        return public_page_html(settings, "compare/bedrock-vs-vertex-ai-vs-azure-ai-foundry")
+
+    @public_html_route("/multi-cloud-llm-api")
+    def seo_multi_cloud_llm_api() -> str:
+        return public_page_html(settings, "multi-cloud-llm-api")
+
+    @public_html_route("/bedrock-throttling-quota-guide")
+    def seo_bedrock_quota_guide() -> str:
+        return public_page_html(settings, "bedrock-throttling-quota-guide")
 
     @public_html_route("/claude-api-privacy")
     def seo_claude_api_privacy() -> str:
@@ -2163,7 +2201,14 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return public_blog_index_html(settings)
 
     @public_html_route("/blog/{slug}")
-    def blog_post(slug: str) -> Any:
+    def blog_post(slug: str, request: Request) -> Any:
+        # Only former blog URLs with a published, same-topic Notes successor.
+        if slug in {
+            "local-llm-embeddings", "local-llm-model-license", "local-llm-offline",
+            "local-llm-ollama-or-llama-cpp", "local-llm-quantization", "local-llm-tool-use",
+        }:
+            suffix = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse(f"/notes/{slug}{suffix}", status_code=301)
         if slug == "trustedrouter-mcp-llm-advisor-ai-iq":
             return RedirectResponse(url="/blog/trustedrouter-mcp-llm-advisor", status_code=301)
         if slug == "models-we-have-not-verified":
@@ -2459,19 +2504,32 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def oauth_authorization_server_metadata(request: Request) -> JSONResponse:
         """Describe the delegated API-key authorization flow to public clients."""
         origin = f"https://{request_control_domain(request, settings)}"
+        payload: dict[str, Any] = {
+            "issuer": origin,
+            "authorization_endpoint": f"{origin}/oauth/authorize",
+            "token_endpoint": f"{origin}/oauth/token",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "service_documentation": f"{origin}/sign-in-with-trustedrouter",
+            "scopes_supported": sorted(KNOWN_SCOPES),
+        }
+        if settings.agent_login_public:
+            payload["agent_auth_documentation"] = f"{origin}/auth.md"
         return JSONResponse(
-            {
-                "issuer": origin,
-                "authorization_endpoint": f"{origin}/oauth/authorize",
-                "token_endpoint": f"{origin}/oauth/token",
-                "response_types_supported": ["code"],
-                "grant_types_supported": ["authorization_code"],
-                "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": ["none"],
-                "service_documentation": f"{origin}/sign-in-with-trustedrouter",
-                "scopes_supported": sorted(KNOWN_SCOPES),
-            },
+            payload,
             headers={"cache-control": "public, max-age=300, s-maxage=3600"},
+        )
+
+    @app.api_route("/auth.md", methods=["GET", "HEAD"], include_in_schema=False)
+    def agent_auth_markdown() -> Response:
+        if not settings.agent_login_public:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return Response(
+            content=agent_auth_md(settings),
+            media_type=MARKDOWN_CONTENT_TYPE,
+            headers=public_document_headers("/auth.md"),
         )
 
     @app.api_route("/llms.txt", methods=["GET", "HEAD"], response_class=PlainTextResponse)
@@ -2553,16 +2611,41 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             ).encode(),
         )
 
+    @app.get("/leaderboard/ultrafast/nominees.json", include_in_schema=False)
+    async def ultrafast_nominees(background_tasks: BackgroundTasks) -> Response:
+        def build() -> bytes:
+            from trusted_router.synthetic import fast_routes
+
+            # Reuse the published regular-probe snapshot, never a new analytics query.
+            snapshot = current_public_analytics_snapshot(
+                "leaderboard_evidence", reader=lambda _: _leaderboard_evidence_snapshot(settings),
+            )
+            pool = fast_routes.text_pool()
+            leaders = fast_routes.observed_leaders(
+                row for row in (snapshot or {}).get("models", [])
+                if (row.get("provider"), row.get("model")) in pool
+            )
+            return _json_body({"routes": leaders})
+
+        return await _cached_public_response(
+            settings, key="leaderboard:ultrafast:nominees:v1", media_type="application/json",
+            ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS, stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
+            background_tasks=background_tasks, build=build,
+        )
+
     @public_html_route("/leaderboard/ultrafast")
-    async def ultrafast_page(background_tasks: BackgroundTasks) -> Response:
+    async def ultrafast_page(request: Request, background_tasks: BackgroundTasks) -> Response:
+        metric = request.query_params.get("metric", "generation")
+        if metric not in {"generation", "answer"}:
+            metric = "generation"
         return await _cached_public_response(
             settings,
-            key="leaderboard:ultrafast:page",
+            key=f"leaderboard:ultrafast:{metric}",
             media_type="text/html",
             ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS,
             stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
             background_tasks=background_tasks,
-            build=lambda: public_ultrafast_html(settings).encode(),
+            build=lambda: public_ultrafast_html(settings, metric=metric).encode(),
         )
 
     @public_html_route("/leaderboard/video")
@@ -2733,7 +2816,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return HTMLResponse(body)
 
     @public_html_route("/providers/{provider_slug}")
-    def provider_detail(provider_slug: str) -> Response:
+    def provider_detail(provider_slug: str, request: Request) -> Response:
+        if provider_slug == "vercel-ai-gateway" and provider_slug not in PROVIDERS:
+            query = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse("/compare/vercel-ai-gateway" + query, status_code=301)
         requested = provider_slug.strip()
         canonical = _canonical_public_provider_slug(requested)
         if redirect := provider_redirect(requested, canonical):
@@ -2766,6 +2852,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
 
     @public_html_route("/compare/models/{left_author}/{left_slug}/vs/{right_author}/{right_slug}")
     def model_compare(
+        request: Request,
         left_author: str,
         left_slug: str,
         right_author: str,
@@ -2775,18 +2862,33 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         requested_right_id = f"{right_author.strip()}/{right_slug.strip()}"
         left_id = _canonical_public_model_id(requested_left_id)
         right_id = _canonical_public_model_id(requested_right_id)
+        query = f"?{request.url.query}" if request.url.query else ""
+        if left_id == right_id and requested_left_id != requested_right_id:
+            single = MODELS.get(left_id)
+            if single is not None and is_publicly_listed(single):
+                return RedirectResponse(f"/models/{single.id}{query}", status_code=301)
+        # Match the temporary handoff on the preview's detail page. Never
+        # substitute a different release or change inference routing.
+        preview_id = "stepfun-ai/step-5-preview"
+        if preview_id in (left_id, right_id) and preview_id not in MODELS:
+            preview = MODELS.get("stepfun/step-5-preview")
+            peer = MODELS.get(right_id if left_id == preview_id else left_id)
+            if preview and peer and is_publicly_listed(preview) and is_publicly_listed(peer):
+                target = canonical_model_comparison_path(preview.id, peer.id)
+                if target:
+                    return RedirectResponse(target + query, status_code=302, headers={"Cache-Control": "no-store"})
         canonical_path = canonical_model_comparison_path(left_id, right_id)
         if canonical_path is not None:
             requested_path = f"/compare/models/{requested_left_id}/vs/{requested_right_id}"
             if requested_path != canonical_path:
-                return RedirectResponse(url=canonical_path, status_code=301)
+                return RedirectResponse(url=canonical_path + query, status_code=301)
         if canonical_path is None:
             ordered = tuple(sorted((left_id, right_id), key=str.casefold))
             archive = public_model_history_html(settings, ordered)
             if archive:
                 path = "/compare/models/" + "/vs/".join(ordered)
                 if path != f"/compare/models/{requested_left_id}/vs/{requested_right_id}":
-                    return RedirectResponse(url=path, status_code=301)
+                    return RedirectResponse(url=path + query, status_code=301)
                 return HTMLResponse(archive)
         body = public_model_compare_html(settings, left_id, right_id)
         if body is None:
@@ -2855,7 +2957,8 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             return RedirectResponse(url=section_redirect, status_code=301)
         if model_history(canonical_model_id):
             if cleaned != canonical_model_id:
-                return RedirectResponse(url=f"/models/{canonical_model_id}", status_code=301)
+                query = f"?{request.url.query}" if request.url.query else ""
+                return RedirectResponse(url=f"/models/{canonical_model_id}{query}", status_code=301)
             archive = public_model_history_html(settings, (canonical_model_id,))
             if archive:
                 return HTMLResponse(archive)
@@ -2864,11 +2967,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 f"/{maybe_section}" if separator and maybe_section in MODEL_SEO_SECTIONS else ""
             )
             return RedirectResponse(
-                url=f"/models/{canonical_model_id}{section_suffix}",
+                url=f"/models/{canonical_model_id}{section_suffix}" + (
+                    f"?{request.url.query}" if request.url.query else ""
+                ),
                 status_code=301,
             )
         if separator and maybe_section in MODEL_SEO_SECTIONS:
             body = public_model_section_html(settings, maybe_base_model_id, maybe_section)
+            if body is None and cleaned == "trustedrouter/polyphemus-1.0/performance":
+                model = MODELS.get(maybe_base_model_id)
+                if model and is_publicly_listed(model):
+                    query = f"?{request.url.query}" if request.url.query else ""
+                    return RedirectResponse(f"/models/{model.id}{query}", status_code=302)
             if body is None:
                 return HTMLResponse(
                     public_model_not_found_html(settings, cleaned),
@@ -3505,6 +3615,7 @@ def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[st
 
 
 def _leaderboard_payload(samples: list[ProviderBenchmarkSample]) -> dict[str, Any]:
+    samples = current_leaderboard_samples(samples)
     payload = aggregate_leaderboard(
         samples,
         min_samples=LEADERBOARD_MIN_SAMPLES,

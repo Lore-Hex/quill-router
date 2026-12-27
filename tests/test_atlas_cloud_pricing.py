@@ -13,11 +13,12 @@ from scripts.check_price_spike import _load_provider_manifests
 from scripts.pricing.base import PriceTier
 from scripts.pricing.openai_catalog import discover_openai_chat_catalog
 from scripts.pricing.providers import atlas_cloud
+from trusted_router import refreshed_data
 
 ROOT = Path(__file__).resolve().parents[1]
 # https://api.atlascloud.ai/v1/models on 2026-11-19, trimmed to seven rows.
 FIXTURE = ROOT / "tests" / "fixtures" / "pricing" / "atlas_cloud_models_2026-11-19.json"
-COMMITTED = ROOT / "src" / "trusted_router" / "data" / "provider_models" / "atlas-cloud.json"
+COMMITTED = refreshed_data.PROVIDER_MODELS / "atlas-cloud.json"
 
 
 def _rows() -> list[dict]:

@@ -56,6 +56,7 @@ sys.path.insert(0, str(ROOT / "src"))
 # Settings must not take inputs from the shell that runs this.
 for _name in [name for name in os.environ if name.startswith("TR_")]:
     del os.environ[_name]
+os.environ["TR_TEST_CATALOG"] = "frozen"
 
 from trusted_router import storage_gcp_authorize  # noqa: E402
 from trusted_router.spend_windows import (  # noqa: E402

@@ -1,0 +1,206 @@
+> ## Documentation Index
+> Fetch the complete documentation index at: https://docs.typesafe.ai/llms.txt
+> Use this file to discover all available pages before exploring further.
+
+# Models
+
+Jev is TypeSafe's flagship model and the first [System One model](https://docs.typesafe.ai/concepts/system-one.md). Use the `model` field in [`POST /v1/systemone`](https://docs.typesafe.ai/api) to select a model.
+
+## Current models
+
+> [!NOTE]
+>
+> **50% off Jev 1.16 API usage through December 31, 2026 (UTC).**
+>
+> The introductory rate for `jev-1.16.0` is \$0.021 per million input tokens. The standard rate of \$0.042 per million input tokens applies automatically starting January 1, 2027 at 00:00 UTC. Output tokens remain free.
+
+| | Jev 1.16 | Jev 1.14 | Jev 1.13 |
+| :- | :- | :- | :- |
+| Model ID | `jev-1.16.0` | `jev-1.14.0` | `jev-1.13.0` |
+| Long-term support | [LTSafe](#long-term-support) (24 months) | — | — |
+| Standard price (per Btok / per Mtok) | \$42 / \$0.042 | \$42 / \$0.042 | \$42 / \$0.042 |
+| Context length | 64k per-request / 32k per-question | 64k per-request / 32k per-question | 64k per-request / 32k per-question |
+| Input | Text, images | Text, images | Text, images |
+| Question types | Choice, Score, Noul, Box | Choice, Score, Noul, Box | Choice, Score, Noul |
+
+* **Price:** You pay per input token. Output tokens are free. A Btok is a billion tokens and an Mtok is a million tokens.
+* **Context length:** Two limits, the per-request context and the per-question context. See [Context length](#context-length). To raise both, see [Long context](#long-context).
+* **Input:** Jev reads natural-language text, sent as a string, a JSON object, or an array of text values. It also reads PNG and JPEG [images](https://docs.typesafe.ai/images.md) anywhere in the request. It does not natively accept audio or video (yet). See [State](https://docs.typesafe.ai/concepts/state.md) for the shapes `state` accepts.
+* **Question types:** [Box](https://docs.typesafe.ai/primitives/box.md) questions require Jev 1.14 or later.
+
+## Long-term support
+
+**Jev 1.16** (`jev-1.16.0`) is our first **LTSafe** model. We guarantee a 24-month lifespan from its December 16, 2026 launch, through at least December 16, 2028.
+
+Additionally, we’ll give you at least **12 months’ notice** before retiring Jev 1.16 or any future LTSafe model.
+
+[Pin the model ID](#pinning-a-model-version) to keep using the same version when an alias moves. If you’ve tuned confidence thresholds, check them against your own data before switching versions.
+
+## Regional endpoints
+
+By default, `api.typesafe.ai` routes requests based on your location and current service load. Processing regions can vary between requests.
+
+For US-only processing, use `api.us.typesafe.ai`. Requests to this endpoint cost **1.1× the model’s rate**. See [Regional endpoints](https://docs.typesafe.ai/api/regional-endpoints.md) for configuration examples.
+
+## Context length
+
+Jev ingests the `state` once and evaluates every question against it in parallel. A request has to fit two context limits:
+
+* **Per-request context** (`per_request_context`): the `state` plus all questions combined.
+* **Per-question context** (`per_question_context`): the `state` plus any one question.
+
+There is no separate limit on the number of questions in a request. Any number of questions is allowed as long as the request fits both limits. See [Speculative fan-out](https://docs.typesafe.ai/patterns/fan-out.md) for packing many questions into one request, and [Model jaggedness](https://docs.typesafe.ai/model-jaggedness.md) for how accuracy shifts as the state grows.
+
+To raise both limits, see [Long context](#long-context).
+
+### Long context
+
+Long context is off by default and works on Jev 1.16, Jev 1.14, and Jev 1.13. It remains an opt-in Danger Zone feature. To turn it on, send the `TypeSafe-Danger-Zone-Long-Context: true` header with each request that needs it. With the header, the per-request context and the per-question context are both 262k tokens. Requests without the header keep the default limits in the table above.
+
+```bash theme={null}
+curl https://api.typesafe.ai/v1/systemone \
+  -H "Authorization: Bearer $TYPESAFE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "TypeSafe-Danger-Zone-Long-Context: true" \
+  -d '{
+    "model": "jev-latest",
+    "state": "<a long contract, transcript, or record>",
+    "questions": {
+      "has_termination_clause": {
+        "type": "noul",
+        "instructions": "Does the `state` include a clause that lets either party end the agreement early?"
+      }
+    }
+  }'
+```
+
+Long context costs the same per token as any other request. The header only raises the limits: a request that fits the default limits behaves the same with or without it. Jev 1.16 improves long-context handling, though Jev still gets slower and may become less accurate as a request gets longer.
+
+## Rate limits
+
+Rate limits are set per organization. Your organization's current limits are in the [developer console](https://console.typesafe.ai/rate-limits).
+
+Limits are measured in tokens per second and requests per second. A request over either limit returns `429 Too Many Requests`. Our [client SDKs](https://docs.typesafe.ai/sdk.md) retry these requests by default, waiting longer between each attempt, and follow the `retry-after` header when the response includes one. If you call the HTTP API directly, see [Handling rate limits](https://docs.typesafe.ai/api/errors.md#handling-rate-limits).
+
+Higher limits are available on custom and enterprise plans. To request a higher limit, fill out the [rate limit increase request form](https://support.typesafe.ai/forms/rate-limit-increase-request).
+
+## Aliases
+
+An alias is a model name that points to a versioned model ID. Send it in the `model` field the same way you send a model ID.
+
+| Alias | Points to | Meaning |
+| :- | :- | :- |
+| `jev-latest` | `jev-1.14.0` | The latest stable release and the default in our client SDKs. |
+| `jev-preview` | `jev-1.16.0` | The latest preview when available. Otherwise it tracks `jev-latest`. |
+
+Aliases move when TypeSafe updates the target release, so answers from an alias can change without any change to your code. Each response's `model` field returns the versioned ID that answered (for example, `jev-1.16.0`), so you can log which model produced each result. You can also call [`GET /v1/models`](#listing-models) to inspect the aliases available to your account.
+
+### Pinning a model version
+
+For production workloads, send a versioned model ID such as `jev-1.16.0` instead of an alias. This matters most when you have tuned probability or confidence thresholds against a specific release. Pinning keeps your code on the same model weights until you test a newer version on your own data and switch on your own schedule.
+
+```bash cURL theme={null}
+curl https://api.typesafe.ai/v1/systemone \
+  -H "Authorization: Bearer $TYPESAFE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "jev-1.16.0",
+    "state": "My card was charged twice.",
+    "questions": {
+      "billing": {
+        "type": "noul",
+        "instructions": "Is this message about billing?"
+      }
+    }
+  }'
+```
+
+```python Python theme={null}
+from typesafe_sdk import Noul, TypeSafeClient
+
+with TypeSafeClient(model="jev-1.16.0") as client:
+    response = client.system_one(
+        state="My card was charged twice.",
+        questions={
+            "billing": Noul(instructions="Is this message about billing?"),
+        },
+    )
+    print(response.model, response.nouls["billing"].noul)
+```
+
+```typescript JavaScript theme={null}
+import { noul, TypeSafeClient } from "@typesafe-ai/sdk";
+
+const client = new TypeSafeClient({ defaultModel: "jev-1.16.0" });
+const response = await client.systemOne({
+  state: "My card was charged twice.",
+  questions: {
+    billing: noul("Is this message about billing?"),
+  },
+});
+console.log(response.model, response.answers.billing.noul);
+```
+
+You can also set `TYPESAFE_DEFAULT_MODEL="jev-1.16.0"` in your environment to pin the default model for both the Python and JavaScript SDKs.
+
+## Customizing Jev
+
+Jev is not fine-tuned or LoRA-adapted with customer data. It is trained with [RLCD](https://docs.typesafe.ai/introduction/machine-learning-primer.md) to return calibrated decisions, and the same weights serve every account. You shape its answers to your domain through the request rather than through per-account weights:
+
+* Put your proprietary content, records, and reference material in the `state` field. See [State](https://docs.typesafe.ai/concepts/state.md).
+* Encode your domain rules and boundary cases in the `instructions` and `criteria` of each question. See [How to build with TypeSafe](https://docs.typesafe.ai/concepts/how-to-build-with-system-one.md) and [Advanced: structure](https://docs.typesafe.ai/primitives/advanced.md).
+* Decompose broad judgments into atomic questions and combine the outputs in code. See [Composite scoring](https://docs.typesafe.ai/patterns/composite-scoring.md) and the [AutoResearch cookbook](https://docs.typesafe.ai/cookbooks/autoresearch_feature_discovery.md) for training a downstream classical model on Jev's probabilities.
+
+## Data handling
+
+Jev is not trained on customer requests or responses. See [Legal](https://docs.typesafe.ai/legal.md) for the Data Processing Agreement, the Privacy Policy, and details on zero data retention (ZDR) for enterprise customers.
+
+## Listing models
+
+`GET /v1/models` returns the names your account can send in the `model` field, each with a description and a release date. It currently lists the aliases. Versioned IDs such as `jev-1.16.0` and `jev-1.14.0` are accepted by the `model` field whether or not they appear in the list.
+
+```bash cURL theme={null}
+curl https://api.typesafe.ai/v1/models \
+  -H "Authorization: Bearer $TYPESAFE_API_KEY"
+```
+
+```python Python theme={null}
+from typesafe_sdk import TypeSafeClient
+
+with TypeSafeClient() as client:
+    for model in client.models.list().models:
+        print(model.name, model.release_date, model.description)
+```
+
+```typescript JavaScript theme={null}
+import { TypeSafeClient } from "@typesafe-ai/sdk";
+
+const client = new TypeSafeClient();
+const models = await client.models.list();
+for (const model of models) {
+  console.log(model.name, model.release_date, model.description);
+}
+```
+
+**models** `array` *required*
+
+One entry per model or alias.
+
+**properties**
+
+**name** `string` *required*
+
+The model ID or alias, as accepted by the `model` field.
+
+**description** `string` *required*
+
+What the model is for.
+
+**release\_date** `string` *required*
+
+When the model or alias was released.
+
+See the [Python](https://docs.typesafe.ai/sdk/python/api/clients/sync.md#typesafe_sdk.Models.list) and [JavaScript](https://docs.typesafe.ai/sdk/javascript/api/interfaces/Models.md) SDK references for the full method signatures.
+
+
+This documentation is built and hosted on [Mintlify](https://mintlify.com), a developer documentation platform.

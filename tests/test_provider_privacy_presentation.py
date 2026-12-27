@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import timedelta
 from itertools import product
 
 import pytest
@@ -6,6 +7,7 @@ from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
+from trusted_router import provider_lifecycle
 from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.dashboard import _endpoint_provider_views, _provider_view
@@ -24,6 +26,10 @@ def no_phala_embedding(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def managed_text(monkeypatch: pytest.MonkeyPatch) -> ModelEndpoint:
+    # Confidential.ai retires this route on 2026-12-25; render the page on the
+    # near side of that cutover under every CI clock.
+    before = provider_lifecycle.CONFIDENTIAL_AI_FLASH_1017_RETIREMENT_AT - timedelta(minutes=1)
+    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: before)
     return serve_on_fixture_route(
         monkeypatch, CONFIDENTIAL_AI_MODEL, "confidential-ai", author="deepseek",
         upstream_id=CONFIDENTIAL_AI_NATIVE, input_modalities=("text",),

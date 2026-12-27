@@ -1,0 +1,61 @@
+{
+  "byte_price_unit": "microdollars_per_million_input_bytes",
+  "byte_prices": {
+    "fish-audio/drama-3": 50000000,
+    "fish-audio/s2-pro": 15000000,
+    "fish-audio/s2.1-pro": 15000000,
+    "fish-audio/s3-pro": 15000000
+  },
+  "checked_on": "2026-12-25",
+  "prices": {
+    "canopylabs/orpheus-3b-0.1-ft": 7000000,
+    "elevenlabs/eleven-flash-v2": 40000000,
+    "elevenlabs/eleven-flash-v2.5": 40000000,
+    "elevenlabs/eleven-multilingual-v2": 80000000,
+    "elevenlabs/eleven-turbo-v2.5": 40000000,
+    "elevenlabs/eleven-v3": 80000000,
+    "elevenlabs/eleven-v3-conversational": 40000000,
+    "elevenlabs/eleven-v4": 80000000,
+    "elevenlabs/eleven-v4-turbo": 40000000,
+    "hexgrad/kokoro-82m": 990000,
+    "inworld-ai/realtime-tts-2": 35000000,
+    "microsoft/mai-voice-2.1": 22000000,
+    "microsoft/mai-voice-2.1-flash": 15000000,
+    "minimax/speech-2.8-hd": 100000000,
+    "minimax/speech-2.8-turbo": 60000000,
+    "mistralai/voxtral-mini-tts-2603": 16000000,
+    "mistralai/voxtral-mini-tts-3": 13000000,
+    "resembleai/chatterbox-multilingual": 1000000,
+    "resembleai/chatterbox-turbo": 1000000,
+    "sesame/csm-1b": 7000000,
+    "x-ai/grok-voice-tts-1.0": 15000000
+  },
+  "request_price_unit": "microdollars_per_request",
+  "request_prices": {
+    "mistralai/voxtral-4b-tts-2603": 2000,
+    "qwen/qwen3-tts": 10000
+  },
+  "token_prices": {
+    "google/gemini-2.5-flash-tts": {
+      "input": 500000,
+      "output": 10000000
+    },
+    "google/gemini-2.5-pro-tts": {
+      "input": 1000000,
+      "output": 20000000
+    },
+    "google/gemini-3.1-flash-tts-preview": {
+      "input": 1000000,
+      "output": 20000000
+    },
+    "google/gemini-3.8-flash-lite-tts": {
+      "input": 500000,
+      "output": 6000000
+    },
+    "google/gemini-3.8-flash-tts": {
+      "input": 500000,
+      "output": 9000000
+    }
+  },
+  "unit": "microdollars_per_million_input_characters"
+}

@@ -8,7 +8,7 @@
     return Number.isInteger(level) && level > 0 && level <= 4 ? level : 0;
   }
 
-  const DISPLAY_NAMES = ["Unranked", "C: Efficient", "B: Professional", "A: Advanced", "AAA: Frontier"];
+  const DISPLAY_NAMES = ["Unranked", "C: Efficient", "B: Professional", "A: Advanced", "AAA: SOTA"];
   const CURVE = 0.24;
   const VERTICES = {
     quality: { x: 500, y: 74 },
@@ -19,7 +19,7 @@
     { key: "simple", label: "All tiers", detail: "Graded models", floor: 1 },
     { key: "balanced", label: "Balanced", detail: "Professional+", floor: 2 },
     { key: "smart", label: "Smart", detail: "Advanced+", floor: 3 },
-    { key: "frontier", label: "Frontier", detail: "Frontier only", floor: 4 },
+    { key: "frontier", label: "SOTA", detail: "SOTA only", floor: 4 },
   ];
   const METRICS = [
     { key: "ttlt", label: "Full answer", detail: "Est. TTLT · 1K tokens" },
@@ -60,7 +60,7 @@
   const PRIVACY_COPY = {
     4: {
       title: "Trusted operators only",
-      body: "Verified Confidential routes from operators reviewed for physical security and reliability.",
+      body: "Confidential routes from operators reviewed for physical security and reliability.",
     },
     0: {
       title: "Open upstream routing",
@@ -71,7 +71,7 @@
       body: "These providers commit to zero retention. That alone does not verify how they run inference.",
     },
     3: {
-      title: "Verified Confidential",
+      title: "Confidential",
       body: "Every displayed endpoint requires verified provider confidential compute, end-to-end encryption and explicit zero data retention.",
     },
   };
@@ -407,7 +407,7 @@
 
   function tierShortLabel(tier) {
     if (tier === 4) return "Trusted";
-    if (tier >= 3) return "Verified Confidential";
+    if (tier >= 3) return "Confidential";
     if (tier >= 2) return "ZDR policy";
     if (tier === 1) return "No-store";
     return "Open";
@@ -455,7 +455,7 @@
     const eci = model?.eci;
     const middle = [0, 145, 157, 165, 171][displayLevel];
     const offset = eci ? Math.max(-0.065, Math.min(0.065, (eci - middle) * 0.012)) : 0;
-    const quality = [0, 0.13, 0.38, 0.62, 0.855][displayLevel] + offset;
+    const quality = model?.client_test_only ? 0.04 : [0, 0.13, 0.38, 0.62, 0.855][displayLevel] + offset;
     const place = (q, side) => barycentricPoint({
       quality: q, cost: (1 - q - side) / 2, speed: (1 - q + side) / 2,
     });
@@ -463,7 +463,7 @@
     const home = barycentricPoint(DEFAULT_MIX);
     // Try nearby lanes within this grade. Never cross the curved boundary.
     for (let shift = 0; shift < 2; shift += 0.092) {
-      for (const delta of [0, -0.055, 0.055, -0.10, 0.10]) {
+      for (const delta of model?.client_test_only ? [0] : [0, -0.055, 0.055, -0.10, 0.10]) {
         const q = quality + delta;
         if (q < 0.035 || q > 0.94 || Math.abs(offset + delta) > 0.105) continue;
         const edge = Math.max(0, 1 - q - 0.055);
@@ -506,12 +506,16 @@
     }
   }
 
+  function gradeLabel(model) {
+    return model.client_test_only ? "Client test only · lowest assumed" : DISPLAY_NAMES[model.grade];
+  }
+
   // Only the route with the quoted price and qualifying time can earn a value marker.
   function comparisonRoute(facts) {
     const value = facts.fastest.endpoint.usage_type === "Credits"
       && facts.blendedPrice <= VALUE_PRICE_LIMIT && facts.fastest.ms <= speedLevels()[0].limit;
     const displayLevel = facts.model.grade;
-    const displayTier = DISPLAY_NAMES[displayLevel];
+    const displayTier = gradeLabel(facts.model);
     return { ...facts, value, displayLevel, displayTier };
   }
 
@@ -683,7 +687,7 @@
       // Compare like percentiles. Speed drives lateral position; price still
       // separates similarly fast models without pulling a bargain to the slow edge.
       route.balance = rankBalance(speedRank.get(-speed), cost.get(route.blendedPrice));
-      route.featured = routes.length <= 40 || route.displayLevel >= 3 || priority.has(route.model.id) || leaders.has(route);
+      route.featured = route.model.client_test_only || routes.length <= 40 || route.displayLevel >= 3 || priority.has(route.model.id) || leaders.has(route);
     }
     const byId = new Map(routes.map((facts) => [facts.model.id, facts]));
     state.comparison = { key, routes, byId, markers: [...fusionRows(), ...decisionRows()] };
@@ -764,9 +768,11 @@
     const timed = weighted.filter((facts) => facts.fastest);
     const routes = drawComparison(timed, metric);
     dom.catalogCoverage.textContent = state.catalog.coverage[state.metric];
-    const { positions, handle: preferencePoint, ranked } = layoutChat(weighted, routes);
+    // Client tests can be inspected, but never recommend one unless explicitly selected.
+    const candidates = weighted.filter(({ model }) => !model.client_test_only || model.id === state.selected);
+    const { positions, handle: preferencePoint, ranked } = layoutChat(candidates, routes);
     dom.chartSummary.textContent = `${positions.length} graded chat model${positions.length === 1 ? "" : "s"} plotted`;
-    dom.chartSummary.title = `${ranked.length - timed.length} without ${metric}`;
+    dom.chartSummary.title = `${weighted.length - timed.length} without ${metric}`;
     for (const route of routes) route.row.classList.toggle("active", state.byPosition && route.model.id === ranked[0]?.model.id);
     for (const point of positions) {
       const { facts } = point;
@@ -873,7 +879,7 @@
     const rankNode = htmlElement("div", "rank", rank === 0 ? "1" : String(rank + 1));
     const body = htmlElement("div", "model-body");
     const name = htmlElement("h3", "model-name", facts.model.name);
-    name.appendChild(htmlElement("span", "tier-label", DISPLAY_NAMES[facts.model.grade]));
+    name.appendChild(htmlElement("span", "tier-label", gradeLabel(facts.model)));
     name.appendChild(htmlElement("span", "reason-badge", reasonFor(facts, ranked)));
     body.append(name, htmlElement("div", "model-id", facts.model.id));
 
@@ -957,10 +963,10 @@
       "p",
       "",
       state.privacy === 2
-        ? "For more than a provider policy, use Verified Confidential or Trusted."
+        ? "For more than a provider policy, use Confidential or Trusted."
         : state.privacy
           ? "The gateway enforces your privacy floor on every attempt, including fallbacks."
-          : "These shortcuts have no upstream privacy floor. For privacy, choose Verified Confidential or Trusted.",
+          : "These shortcuts have no upstream privacy floor. For privacy, choose Confidential or Trusted.",
     ));
     for (const [index, route] of routes.entries()) {
       const card = htmlElement("div", `alias-card${index === 0 ? " primary" : ""}`);

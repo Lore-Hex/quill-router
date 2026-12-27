@@ -12,6 +12,7 @@ from scripts.pricing import base
 from scripts.pricing.parsers import openai as parser
 from scripts.pricing.providers import openai
 from tests.pinned_manifests import OPENAI_GPT_IMAGE_2_5, serve_manifest_rows
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
 from trusted_router.image_generation import OPENAI_IMAGE_MODEL_IDS
 from trusted_router.provider_contracts import (
@@ -169,7 +170,7 @@ def test_image_catalog_and_exact_cached_billing(client: TestClient, model: str) 
 def test_openai_serves_gpt_image_2_5(model: str) -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert f"{model}@openai/prepaid" in MODEL_ENDPOINTS
+    assert_still_served(f"{model}@openai/prepaid")
 
 
 @pytest.mark.usefixtures("image_routes")

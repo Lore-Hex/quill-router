@@ -222,7 +222,7 @@ def test_endpoints_refuse_bad_input_before_any_read(
     monkeypatch.setattr(InMemoryStore, "activity_tag_summary", no_read)
     monkeypatch.setattr(InMemoryStore, "activity_tag_events", no_read)
 
-    response = client.post(path, json=body)
+    response = client.post(path, headers={"Origin": "http://testserver"}, json=body)
 
     assert response.status_code == 400, response.text
     assert response.json()["error"]["message"] == message
@@ -248,7 +248,7 @@ def test_endpoints_take_a_body_and_ignore_the_query_string(
 
     assert client.get(TAGS).status_code == 405
     assert client.get(f"{REQUESTS}?tag_key=team").status_code == 405
-    response = client.post(f"{TAGS}?tag_key=team&tag_value=search&group_by=team", json={})
+    response = client.post(f"{TAGS}?tag_key=team&tag_value=search&group_by=team", headers={"Origin": "http://testserver"}, json={})
 
     assert response.status_code == 200
     assert response.json()["filter"] is None
@@ -266,7 +266,7 @@ def test_endpoints_require_the_console_session(path: str) -> None:
     anonymous = TestClient(_app())
 
     response = anonymous.post(
-        path, json={"range": "24h", "tag_key": "team"}, follow_redirects=False
+        path, headers={"Origin": "http://testserver"}, json={"range": "24h", "tag_key": "team"}, follow_redirects=False
     )
 
     # The same answer the page's other JSON endpoints give without a session.
@@ -276,7 +276,7 @@ def test_endpoints_require_the_console_session(path: str) -> None:
     assert "team" not in response.text
 
     anonymous.cookies.set("tr_session", "not-a-session")
-    assert anonymous.post(path, json={"tag_key": "team"}, follow_redirects=False).status_code == 302
+    assert anonymous.post(path, headers={"Origin": "http://testserver"}, json={"tag_key": "team"}, follow_redirects=False).status_code == 302
 
 
 def test_a_user_reads_only_their_own_workspaces_tags() -> None:
@@ -287,8 +287,8 @@ def test_a_user_reads_only_their_own_workspaces_tags() -> None:
     _add(alice_workspace, "alice-1", {"team": "search", "shared-key": "alice-only"})
     _add(bob_workspace, "bob-1", {"project": "apollo", "shared-key": "bob-only"})
 
-    alice_tags = alice.post(TAGS, json={"range": "24h"}).json()
-    bob_tags = bob.post(TAGS, json={"range": "24h", "group_by": "shared-key"}).json()
+    alice_tags = alice.post(TAGS, headers={"Origin": "http://testserver"}, json={"range": "24h"}).json()
+    bob_tags = bob.post(TAGS, headers={"Origin": "http://testserver"}, json={"range": "24h", "group_by": "shared-key"}).json()
 
     assert sorted(item["key"] for item in alice_tags["keys"]) == ["shared-key", "team"]
     assert sorted(item["key"] for item in bob_tags["keys"]) == ["project", "shared-key"]
@@ -296,7 +296,7 @@ def test_a_user_reads_only_their_own_workspaces_tags() -> None:
     # Asking by name for a key or value only the other workspace uses finds
     # nothing, in the summary and in the request list alike.
     probe = alice.post(
-        TAGS, json={"range": "24h", "group_by": "project", "tag_key": "project"}
+        TAGS, headers={"Origin": "http://testserver"}, json={"range": "24h", "group_by": "project", "tag_key": "project"}
     ).json()
     assert probe["group_by"] != "project"
     assert probe["filter"]["values"] == []
@@ -304,10 +304,10 @@ def test_a_user_reads_only_their_own_workspaces_tags() -> None:
         {"range": "24h", "tag_key": "project"},
         {"range": "24h", "tag_key": "shared-key", "tag_value": "bob-only"},
     ):
-        found = alice.post(REQUESTS, json=body)
+        found = alice.post(REQUESTS, headers={"Origin": "http://testserver"}, json=body)
         assert found.status_code == 200
         assert found.json()["data"] == []
-    own = alice.post(REQUESTS, json={"range": "24h", "tag_key": "shared-key"}).json()
+    own = alice.post(REQUESTS, headers={"Origin": "http://testserver"}, json={"range": "24h", "tag_key": "shared-key"}).json()
     assert [item["tags"]["shared-key"] for item in own["data"]] == ["alice-only"]
     for text in (alice.get("/console/activity").text, str(alice_tags), str(probe)):
         assert "apollo" not in text and "bob-only" not in text
@@ -340,17 +340,17 @@ def test_the_workspace_comes_from_the_session_and_cannot_be_named(
     for workspace, value in ((first.id, "search"), (second.id, "ads")):
         member, selected = _signed_in("tags-two@example.com", app=app, workspace_id=workspace)
         assert selected == workspace
-        tags = member.post(TAGS, json={"range": "24h"}).json()
+        tags = member.post(TAGS, headers={"Origin": "http://testserver"}, json={"range": "24h"}).json()
         assert [row["value"] for row in tags["breakdown"]] == [value]
-        found = member.post(REQUESTS, json={"range": "24h", "tag_key": "team"}).json()
+        found = member.post(REQUESTS, headers={"Origin": "http://testserver"}, json={"range": "24h", "tag_key": "team"}).json()
         assert [item["tags"] for item in found["data"]] == [{"team": value}]
 
     # A session cannot point either endpoint at a workspace: not one its user
     # belongs to, and not anyone else's.
     for body in ({"workspace_id": first.id}, {"workspace": first.id}, {"tenant_id": first.id}):
-        assert stranger.post(TAGS, json=body).status_code == 400
-        assert stranger.post(REQUESTS, json={"tag_key": "team", **body}).status_code == 400
-    assert stranger.post(TAGS, json={"range": "24h"}).json()["keys"] == []
+        assert stranger.post(TAGS, headers={"Origin": "http://testserver"}, json=body).status_code == 400
+        assert stranger.post(REQUESTS, headers={"Origin": "http://testserver"}, json={"tag_key": "team", **body}).status_code == 400
+    assert stranger.post(TAGS, headers={"Origin": "http://testserver"}, json={"range": "24h"}).json()["keys"] == []
 
     assert calls == [
         ("summary", first.id), ("events", first.id),
@@ -405,7 +405,7 @@ def test_page_and_endpoints_treat_tag_text_as_text() -> None:
     # never builds markup from it.
     assert "data-tag-chip>" in rows and 'data-tag-chip="' not in rows
 
-    tags = client.post(TAGS, json={"range": "24h"})
+    tags = client.post(TAGS, headers={"Origin": "http://testserver"}, json={"range": "24h"})
     assert tags.headers["content-type"] == "application/json"
     payload = tags.json()
     # Stored text comes back as JSON data, character for character, and the
@@ -413,10 +413,10 @@ def test_page_and_endpoints_treat_tag_text_as_text() -> None:
     assert [item["key"] for item in payload["keys"]] == [MARKUP_KEY, "team"]
     assert payload["group_by"] == MARKUP_KEY
     assert [row["value"] for row in payload["breakdown"]] == ["search"]
-    by_team = client.post(TAGS, json={"range": "24h", "group_by": "team"}).json()
+    by_team = client.post(TAGS, headers={"Origin": "http://testserver"}, json={"range": "24h", "group_by": "team"}).json()
     assert [row["value"] for row in by_team["breakdown"]] == [MARKUP_VALUE]
     # It cannot be used as a filter: it is outside what a tag may contain.
-    refused = client.post(REQUESTS, json={"range": "24h", "tag_key": "team",
+    refused = client.post(REQUESTS, headers={"Origin": "http://testserver"}, json={"range": "24h", "tag_key": "team",
                                           "tag_value": MARKUP_VALUE})
     assert refused.status_code == 400
     assert "img" not in refused.text
@@ -464,7 +464,7 @@ def test_request_list_shows_tags_and_the_filter_endpoint_returns_list_columns() 
     assert '<span class="tag-chip-more">+3 more</span>' in rows
 
     found = client.post(
-        REQUESTS, json={"range": "24h", "tag_key": "team", "tag_value": "search"}
+        REQUESTS, headers={"Origin": "http://testserver"}, json={"range": "24h", "tag_key": "team", "tag_value": "search"}
     ).json()
     assert found["truncated"] is False and found["limit"] == 50
     [item] = found["data"]  # the three-day-old request is outside the range
@@ -478,7 +478,7 @@ def test_request_list_shows_tags_and_the_filter_endpoint_returns_list_columns() 
         "cost_display": "$0.000001",
         "tags": {"team": "search", "environment": "production"},
     }
-    wider = client.post(REQUESTS, json={"range": "7d", "tag_key": "team", "tag_value": "search"})
+    wider = client.post(REQUESTS, headers={"Origin": "http://testserver"}, json={"range": "7d", "tag_key": "team", "tag_value": "search"})
     assert len(wider.json()["data"]) == 2
 
 
@@ -490,7 +490,7 @@ def test_summary_endpoint_shape() -> None:
     _add(workspace, "shape-4", {}, cost=7)
 
     payload = client.post(
-        TAGS, json={"range": "24h", "tag_key": "environment", "tag_value": "production"}
+        TAGS, headers={"Origin": "http://testserver"}, json={"range": "24h", "tag_key": "environment", "tag_value": "production"}
     ).json()
 
     assert payload["range"] == "24h"
@@ -518,7 +518,7 @@ def test_summary_endpoint_shape() -> None:
         "values_truncated": False,
         "values_approximate": False,
     }
-    unfiltered = client.post(TAGS, json={"range": "24h"}).json()
+    unfiltered = client.post(TAGS, headers={"Origin": "http://testserver"}, json={"range": "24h"}).json()
     assert [(row["kind"], row["value"], row["requests"]) for row in unfiltered["breakdown"]] == [
         ("value", "search", 2), ("value", "ads", 1), ("untagged", None, 1),
     ]
@@ -534,7 +534,7 @@ def test_a_key_with_too_many_values_gets_an_answer_not_an_error(
     monkeypatch.setattr(storage_activity_tags, "TAG_DISTINCT_LIMIT", 3)
 
     # Asked for by name, the key is answered for: refused, with the reason.
-    asked = client.post(TAGS, json={"range": "24h", "group_by": "request"})
+    asked = client.post(TAGS, headers={"Origin": "http://testserver"}, json={"range": "24h", "group_by": "request"})
     assert asked.status_code == 200
     payload = asked.json()
     assert (payload["group_by"], payload["breakdown"]) == ("request", [])
@@ -542,13 +542,13 @@ def test_a_key_with_too_many_values_gets_an_answer_not_an_error(
     assert payload["distinct_limit"] == 3
     # Not asked for, the next key is tried, so the first view is not a refusal
     # just because every request carries its own id.
-    default = client.post(TAGS, json={"range": "24h"}).json()
+    default = client.post(TAGS, headers={"Origin": "http://testserver"}, json={"range": "24h"}).json()
     assert [item["key"] for item in default["keys"]] == ["request", "team"]
     assert (default["group_by"], default["breakdown_too_many_values"]) == ("team", False)
     assert [row["value"] for row in default["breakdown"]] == ["search"]
     # Its values can still be filtered by, which needs no ranking.
     found = client.post(
-        REQUESTS, json={"range": "24h", "tag_key": "request", "tag_value": "req-2"}
+        REQUESTS, headers={"Origin": "http://testserver"}, json={"range": "24h", "tag_key": "request", "tag_value": "req-2"}
     ).json()
     assert [item["tags"]["request"] for item in found["data"]] == ["req-2"]
 
@@ -630,7 +630,7 @@ def test_an_analytics_outage_is_a_retryable_503_and_a_defect_stays_a_500(
         raise httpx.ConnectError("connection refused")
 
     monkeypatch.setattr(InMemoryStore, method, unreachable)
-    outage = client.post(path, json=body)
+    outage = client.post(path, headers={"Origin": "http://testserver"}, json=body)
     assert outage.status_code == 503
     assert outage.headers["retry-after"] == "30"
     assert outage.json()["error"]["message"] == "Tag data is temporarily unavailable; retry shortly."
@@ -639,7 +639,7 @@ def test_an_analytics_outage_is_a_retryable_503_and_a_defect_stays_a_500(
         raise RuntimeError("ClickHouse response did not contain data rows")
 
     monkeypatch.setattr(InMemoryStore, method, broken)
-    assert client.post(path, json=body).status_code == 500
+    assert client.post(path, headers={"Origin": "http://testserver"}, json=body).status_code == 500
 
 
 def test_no_application_log_record_carries_a_tag_key_or_value(
@@ -652,20 +652,20 @@ def test_no_application_log_record_carries_a_tag_key_or_value(
 
     with caplog.at_level(logging.DEBUG):
         assert client.get("/console/activity").status_code == 200
-        assert client.post(TAGS, json=body).status_code == 200
-        assert client.post(REQUESTS, json=body | {"group_by": None}).status_code == 400
+        assert client.post(TAGS, headers={"Origin": "http://testserver"}, json=body).status_code == 200
+        assert client.post(REQUESTS, headers={"Origin": "http://testserver"}, json=body | {"group_by": None}).status_code == 400
         assert client.post(
-            REQUESTS, json={"range": "24h", "tag_key": "zq-log-key", "tag_value": "zq-log-value"}
+            REQUESTS, headers={"Origin": "http://testserver"}, json={"range": "24h", "tag_key": "zq-log-key", "tag_value": "zq-log-value"}
         ).status_code == 200
         # Refused input, with the text the validator refused.
-        assert client.post(TAGS, json={"tag_key": "zq-log-key<", "tag_value": "x"}).status_code == 400
-        assert client.post(TAGS, json={"tag_key": "zq-log-key", "tag_value": 3}).status_code == 400
+        assert client.post(TAGS, headers={"Origin": "http://testserver"}, json={"tag_key": "zq-log-key<", "tag_value": "x"}).status_code == 400
+        assert client.post(TAGS, headers={"Origin": "http://testserver"}, json={"tag_key": "zq-log-key", "tag_value": 3}).status_code == 400
 
         def unreachable(*_args: Any, **_kwargs: Any) -> Any:
             raise httpx.ConnectError("connection refused")
 
         monkeypatch.setattr(InMemoryStore, "activity_tag_summary", unreachable)
-        assert client.post(TAGS, json=body).status_code == 503
+        assert client.post(TAGS, headers={"Origin": "http://testserver"}, json=body).status_code == 503
 
     assert any("operational_analytics.unavailable" in r.getMessage() for r in caplog.records)
     for record in caplog.records:

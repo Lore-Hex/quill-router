@@ -1,10 +1,11 @@
 import json
+from datetime import timedelta
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.parsers import fireworks as parser
 from scripts.pricing.providers import fireworks as fw
 from tests.pinned_manifests import build_manifest_rows
-from trusted_router import catalog_ingest
+from trusted_router import catalog_ingest, provider_lifecycle
 from trusted_router.model_kinds import model_kind
 from trusted_router.provider_contracts import (
     FIREWORKS_NATIVE_PROTOCOLS,
@@ -38,7 +39,13 @@ def test_no_invented_native_prices(monkeypatch):
 
 
 def test_refresh_protocols_and_gcp_eligibility(monkeypatch, tmp_path):
+    # Fireworks takes all three native-protocol models off serverless on
+    # 2027-01-19 (its December 23 notice). Build the catalog just before that
+    # cutover so the refresh contract stays covered under every CI clock.
+    before = provider_lifecycle.FIREWORKS_JANUARY_19_2027_RETIREMENT_AT - timedelta(minutes=1)
+    monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: before)
     rid = "fireworks/rune"
+    embedding = "qwen/qwen3-embedding-8b"
     linked = "| [Rune 26B-A4B](https://app.fireworks.ai/models/fireworks/rune) | $0.042 / $0.0084 / $0.00 | - |"
     parsed = parser.parse(linked)[rid]
     result = ProviderPricingResult(slug=fw.SLUG, source="api", prices={rid: ModelPrice(**parsed)})
@@ -66,7 +73,7 @@ def test_refresh_protocols_and_gcp_eligibility(monkeypatch, tmp_path):
     assert 0 < tier.prompt_cached_price_microdollars_per_million_tokens < tier.prompt_price_microdollars_per_million_tokens
     assert models[rid].supports_decide and not models[rid].supports_chat
     assert model_kind(models[rid]) == "decision"
-    assert "qwen/qwen3-embedding-8b@fireworks/prepaid" in eps
+    assert embedding + "@fireworks/prepaid" in eps
     assert not any(ep.endswith("/byok") for ep in eps)
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
     ranker = catalog_ingest._rerank_models()["fireworks/qwen3-reranker-8b"]

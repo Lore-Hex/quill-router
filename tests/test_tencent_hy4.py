@@ -38,6 +38,7 @@ def test_hy4_capabilities_and_identity_do_not_replace_preview() -> None:
     ]
 
 
+@pytest.mark.live_catalog
 def test_hy4_manifest_preserves_managed_canary_gate_and_privacy() -> None:
     from trusted_router.catalog import PROVIDERS, model_open_weights
 
@@ -136,8 +137,8 @@ def test_hy4_refresh_does_not_enable_unreviewed_scheduled_models() -> None:
     prices = tencent.parse_prices(html)
     assert "deepseek-v4.1-flash-1017" not in prices
     assert "hy4" in prices
-    with pytest.raises(ValueError, match="new scheduled model"):
-        tencent.parse_prices(html.replace('DeepSeek-V4.1-Flash-1017', 'unreviewed-model'))
+    # Any other new scheduled model stays unpriced too, and holds back no price.
+    assert tencent.parse_prices(html.replace('DeepSeek-V4.1-Flash-1017', 'unreviewed-model')) == prices
 
 
 @pytest.mark.parametrize("at,discounted", [

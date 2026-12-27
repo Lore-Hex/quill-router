@@ -14,11 +14,12 @@ import "fmt"
 
 // Bounds of a State, so that it is a small comparable value.
 const (
-	MaxAuths   = 2
-	MaxMembers = 2
-	MaxOut     = 4
-	MaxLog     = 7
-	MaxRows    = 4
+	MaxAuths     = 2
+	MaxMembers   = 2
+	MaxRefillers = 2
+	MaxOut       = 4
+	MaxLog       = 7
+	MaxRows      = 4
 )
 
 // Config is the spec's constants. Holder is the member Init's CHOOSE picks:
@@ -27,6 +28,7 @@ const (
 type Config struct {
 	Auths     []string
 	Members   []string
+	Refillers []string
 	Holder    int
 	MaxSeq    int
 	MaxSnap   int
@@ -62,6 +64,8 @@ func (c Config) Validate() error {
 	case len(c.Members) < 1 || len(c.Members) > MaxMembers:
 		// The spec assumes Members # {}.
 		return fmt.Errorf("%d members, not 1..%d", len(c.Members), MaxMembers)
+	case len(c.Refillers) > MaxRefillers:
+		return fmt.Errorf("%d refillers, more than %d", len(c.Refillers), MaxRefillers)
 	case c.Holder < 0 || c.Holder >= len(c.Members):
 		return fmt.Errorf("the holder %d is no member", c.Holder)
 	case c.MaxSeq > MaxOut:
@@ -71,7 +75,7 @@ func (c Config) Validate() error {
 	case c.MaxAppend+len(c.Auths) > MaxRows:
 		return fmt.Errorf("a drain log of %d rows is more than a State holds", c.MaxAppend+len(c.Auths))
 	}
-	for _, names := range [][]string{c.Auths, c.Members} {
+	for _, names := range [][]string{c.Auths, c.Members, c.Refillers} {
 		seen := map[string]bool{}
 		for _, name := range names {
 			if seen[name] {
@@ -157,49 +161,74 @@ func (c Config) Blank() Mem {
 	return m
 }
 
+// Ref is a refiller's loaded state and archive top.
+type Ref struct {
+	Active bool
+	Ver    int8
+	Prog   int8
+	Holds  [MaxAuths]int8
+	Win    [MaxAuths]Rec
+	Osum   int8
+	Top    int8
+}
+
+// NoRefill is a refiller's memory when idle.
+func (c Config) NoRefill() Ref {
+	r := Ref{}
+	for a := range c.Auths {
+		r.Holds[a] = NoHold
+		r.Win[a] = NoWin
+	}
+	return r
+}
+
 // State is the spec's variables. OwnerDone has bit a set for an
 // authorization with a terminal issued.
 type State struct {
-	Out       [MaxOut]Rec
-	OutLen    int8
-	NextSeq   int8
-	Osnap     [MaxAuths]int8
-	OwnerSum  int8
-	OwnerDone uint8
-	Log       [MaxLog]Rec
-	LogLen    int8
-	Dups      int8
-	Aheads    int8
-	Ticked    bool
-	Lates     int8
-	St        int8
-	Ver       int8
-	Prog      int8
-	Booked    int8
-	Alloc     int8
-	Holds     [MaxAuths]int8
-	Win       [MaxAuths]Rec
-	Osum      int8
-	Raised    int8
-	S         int8
-	Drain     [MaxRows]Rec
-	DrainLen  int8
-	Appends   int8
-	Holder    int8
-	Acked     int8
-	Assigns   int8
-	Mem       [MaxMembers]Mem
-	Pos       [MaxMembers]int8
-	Dpos      [MaxMembers]int8
-	Done      [MaxMembers]int8
-	Crashes   int8
-	Alert     bool
-	Gap       bool
+	Out        [MaxOut]Rec
+	OutLen     int8
+	NextSeq    int8
+	Osnap      [MaxAuths]int8
+	OwnerSum   int8
+	OwnerDone  uint8
+	Log        [MaxLog]Rec
+	LogLen     int8
+	Dups       int8
+	Aheads     int8
+	Ticked     bool
+	Lates      int8
+	St         int8
+	Ver        int8
+	Prog       int8
+	Booked     int8
+	Alloc      int8
+	Holds      [MaxAuths]int8
+	Win        [MaxAuths]Rec
+	Osum       int8
+	Raised     int8
+	S          int8
+	Drain      [MaxRows]Rec
+	DrainLen   int8
+	Appends    int8
+	Holder     int8
+	Acked      int8
+	Assigns    int8
+	Mem        [MaxMembers]Mem
+	Pos        [MaxMembers]int8
+	Dpos       [MaxMembers]int8
+	Done       [MaxMembers]int8
+	Crashes    int8
+	Ref        [MaxRefillers]Ref
+	GapSeq     int8
+	RefillProg int8
+	RefillTop  int8
+	Alert      bool
+	Gap        bool
 }
 
 // Init is the spec's Init, with Config.Holder as the member CHOOSE picks.
 func (c Config) Init() State {
-	s := State{NextSeq: 1, St: Open, Alloc: int8(c.Grant), S: NoS, Holder: int8(c.Holder)}
+	s := State{NextSeq: 1, St: Open, Alloc: int8(c.Grant), S: NoS, Holder: int8(c.Holder), RefillTop: NoS}
 	for a := range c.Auths {
 		s.Holds[a] = NoHold
 		s.Win[a] = NoWin
@@ -208,6 +237,9 @@ func (c Config) Init() State {
 		s.Mem[m] = c.Blank()
 		s.Pos[m] = 1
 		s.Dpos[m] = 1
+	}
+	for r := range c.Refillers {
+		s.Ref[r] = c.NoRefill()
 	}
 	return s
 }
@@ -293,6 +325,27 @@ func RowAppliedTo(m Mem, r Rec) Mem {
 	return out
 }
 
+// RefillMem builds a member memory from a refiller's loaded state so the
+// refill uses the member's own AppliedTo rules.
+func RefillMem(r Ref) Mem {
+	return Mem{
+		Loaded: true, Ver: r.Ver, Prog: r.Prog, Holds: r.Holds, Win: r.Win,
+		WL: true, Osum: r.Osum, S: NoS,
+	}
+}
+
+func applyRange(s *State, m Mem, lo, hi int8) Mem {
+	for seq := lo; seq <= hi; seq++ {
+		for i := int8(1); i <= s.LogLen; i++ {
+			if r := s.log(i); r.Seq == seq {
+				m = AppliedTo(m, r)
+				break
+			}
+		}
+	}
+	return m
+}
+
 // Next is every step the spec's Next allows from s.
 func (c Config) Next(s State) []Transition {
 	var out []Transition
@@ -341,11 +394,23 @@ func (c Config) Next(s State) []Transition {
 		add(c.Crash(s, m))
 		add(c.Close(s, m))
 	}
+	for r := range int8(len(c.Refillers)) {
+		add(c.RefillRead(s, r))
+		for k := 1; k <= c.MaxSeq; k++ {
+			add(c.RefillPartial(s, r, int8(k)))
+		}
+		add(c.RefillFinish(s, r))
+		add(c.RefillReread(s, r))
+	}
 	return out
 }
 
 func (c Config) memberLabel(action string, m int8) string {
 	return fmt.Sprintf("%s(%s)", action, c.Members[m])
+}
+
+func (c Config) refillerLabel(action string, r int8) string {
+	return fmt.Sprintf("%s(%s)", action, c.Refillers[r])
 }
 
 // --- The owner
@@ -568,7 +633,10 @@ func (c Config) Gap(s State, m int8) (string, bool, State) {
 	mem := s.Mem[m]
 	ok := m == s.Holder && mem.Loaded && !s.Gap && s.Pos[m] <= s.LogLen && mem.S == NoS &&
 		s.log(s.Pos[m]).Seq > mem.Prog+1 && !mem.Dirty && s.Ver == mem.Ver
-	s.Gap = true
+	if ok {
+		s.Gap = true
+		s.GapSeq = s.log(s.Pos[m]).Seq
+	}
 	return c.memberLabel("Gap", m), ok, s
 }
 
@@ -690,6 +758,120 @@ func (c Config) Close(s State, m int8) (string, bool, State) {
 	return c.memberLabel("Close", m), ok, s
 }
 
+// --- Operator refills
+
+func (s *State) archiveInfo() (hasTick, hasSeq bool, top int8, seqs map[int8]bool) {
+	seqs = map[int8]bool{}
+	for i := int8(1); i <= s.LogLen; i++ {
+		r := s.log(i)
+		if r.K == KTick {
+			hasTick = true
+			continue
+		}
+		seqs[r.Seq] = true
+		if !hasSeq || r.Seq > top {
+			hasSeq = true
+			top = r.Seq
+		}
+	}
+	return hasTick, hasSeq, top, seqs
+}
+
+// RefillRead: a refill loads the lease row and reads the archive, checking
+// completeness before writing anything.
+func (c Config) RefillRead(s State, r int8) (string, bool, State) {
+	ok := !s.Ref[r].Active && s.Gap && s.St == Draining && s.S == NoS
+	var top int8
+	if ok {
+		hasTick, hasSeq, hi, seqs := s.archiveInfo()
+		top = hi
+		ok = hasTick && hasSeq && top >= s.GapSeq
+		for seq := s.Prog + 1; ok && seq <= top; seq++ {
+			if !seqs[seq] {
+				ok = false
+			}
+		}
+	}
+	if ok {
+		s.Ref[r] = Ref{
+			Active: true, Ver: s.Ver, Prog: s.Prog, Holds: s.Holds, Win: s.Win, Osum: s.Osum, Top: top,
+		}
+	}
+	return c.refillerLabel("RefillRead", r), ok, s
+}
+
+// RefillPartial: a refill commits records (prog + 1)..k, conditional on the
+// version it read and on the gap standing, leaving the gap set and S unset.
+func (c Config) RefillPartial(s State, r, k int8) (string, bool, State) {
+	ref := s.Ref[r]
+	ok := ref.Active && s.Gap && s.St == Draining && s.S == NoS && s.Ver == ref.Ver &&
+		k > ref.Prog && k <= ref.Top
+	if ok {
+		m := applyRange(&s, RefillMem(ref), ref.Prog+1, k)
+		if m.Dirty {
+			s.Ver++
+		}
+		s.Prog = m.Prog
+		s.Booked += m.Dbooked
+		s.Alloc -= m.Dbooked
+		s.Holds = m.Holds
+		for a := range c.Auths {
+			if m.Win[a] != NoWin {
+				s.Win[a] = m.Win[a]
+			}
+		}
+		s.Osum = m.Osum
+		s.Alert = s.Alert || m.Fault
+		if m.Prog > s.RefillProg {
+			s.RefillProg = m.Prog
+		}
+		s.Ref[r] = c.NoRefill()
+	}
+	return fmt.Sprintf("RefillPartial(%s,%d)", c.Refillers[r], k), ok, s
+}
+
+// RefillFinish: a refill applies any remaining owner records up to its
+// archive's highest number and then the tick, stores S, and clears the gap
+// in the same transaction.
+func (c Config) RefillFinish(s State, r int8) (string, bool, State) {
+	ref := s.Ref[r]
+	ok := ref.Active && s.Gap && s.St == Draining && s.S == NoS && s.Ver == ref.Ver
+	if ok {
+		m := applyRange(&s, RefillMem(ref), ref.Prog+1, ref.Top)
+		s.Ver++
+		s.Prog = m.Prog
+		s.Booked += m.Dbooked
+		s.Alloc -= m.Dbooked
+		s.Holds = m.Holds
+		for a := range c.Auths {
+			if m.Win[a] != NoWin {
+				s.Win[a] = m.Win[a]
+			}
+		}
+		s.Osum = m.Osum
+		s.S = m.Prog
+		s.Alert = s.Alert || m.Fault
+		s.Gap = false
+		s.GapSeq = 0
+		if m.Prog > s.RefillProg {
+			s.RefillProg = m.Prog
+		}
+		s.RefillTop = ref.Top
+		s.Ref[r] = c.NoRefill()
+	}
+	return c.refillerLabel("RefillFinish", r), ok, s
+}
+
+// RefillReread: another refill committed since this one read the row, so it
+// drops what it read to run again.
+func (c Config) RefillReread(s State, r int8) (string, bool, State) {
+	ok := s.Ref[r].Active && s.Ver != s.Ref[r].Ver
+	if ok {
+		s.Ref[r] = c.NoRefill()
+	}
+	return c.refillerLabel("RefillReread", r), ok, s
+}
+
 // --- Claims
 
 // TickAt is the index of the fence tick in the log, or 0.
@@ -722,6 +904,24 @@ func (c Config) Bound(s *State) int8 {
 	return k
 }
 
+// EffectiveBound is the owner boundary for the records the claims cover:
+// before the fence tick, MaxSeq; once ticked, at least Bound, and higher
+// when a refill has applied or set S past Bound.
+func (c Config) EffectiveBound(s *State) int8 {
+	if !s.Ticked {
+		return int8(c.MaxSeq)
+	}
+	bound := c.Bound(s)
+	hi := s.RefillProg
+	if s.S != NoS {
+		hi = s.S
+	}
+	if hi > bound {
+		return hi
+	}
+	return bound
+}
+
 // logRange is the distinct records of the log: Range(log).
 func (s *State) logRange() []Rec {
 	var out []Rec
@@ -737,7 +937,7 @@ func (s *State) logRange() []Rec {
 
 func (c Config) ownerTerms(s *State, a int8) []Rec {
 	var out []Rec
-	bound := c.Bound(s)
+	bound := c.EffectiveBound(s)
 	for _, r := range s.logRange() {
 		if OwnerTerminal(r) && r.A == a && r.Seq <= bound {
 			out = append(out, r)
@@ -748,7 +948,7 @@ func (c Config) ownerTerms(s *State, a int8) []Rec {
 
 func (c Config) heartbeats(s *State, a int8) []Rec {
 	var out []Rec
-	bound := c.Bound(s)
+	bound := c.EffectiveBound(s)
 	for _, r := range s.logRange() {
 		if r.K == KHb && r.A == a && r.Seq <= bound {
 			out = append(out, r)
@@ -838,11 +1038,38 @@ func (c Config) TypeOK(s State) bool {
 			return false
 		}
 	}
+	if !in(s.GapSeq, 0, c.MaxSeq) || !in(s.RefillProg, 0, c.MaxSeq) ||
+		!(s.RefillTop == NoS || in(s.RefillTop, 0, c.MaxSeq)) {
+		return false
+	}
+	maxC := SettleCharge*n + c.MaxSnap + 1
+	for r := range len(c.Refillers) {
+		rf := s.Ref[r]
+		if !in(rf.Ver, 0, c.MaxVer()) || !in(rf.Prog, 0, c.MaxSeq) || !in(rf.Osum, 0, maxC) ||
+			!in(rf.Top, 0, c.MaxSeq) {
+			return false
+		}
+		for a := range n {
+			if !(rf.Holds[a] == NoHold || in(rf.Holds[a], 0, c.MaxSnap)) || !c.recTyped(rf.Win[a]) {
+				return false
+			}
+		}
+	}
 	return true
 }
 
-// BoundaryIsS: the stored S is the boundary the order of receipt defines.
-func (c Config) BoundaryIsS(s State) bool { return s.S == NoS || s.S == c.Bound(&s) }
+// BoundaryIsS: the stored S is Bound, or, on a lease that was refilled, the
+// highest number that the refill's archive had, at least Bound.
+func (c Config) BoundaryIsS(s State) bool {
+	if s.S == NoS {
+		return true
+	}
+	bound := c.Bound(&s)
+	if s.RefillTop == NoS {
+		return s.S == bound
+	}
+	return s.S == s.RefillTop && s.S >= bound
+}
 
 // StoredSFirst: S is stored before the drain log is reaped or booked.
 func (c Config) StoredSFirst(s State) bool {
@@ -1005,7 +1232,7 @@ func (c Config) AuditsEachCheckpoint(from, to State) bool {
 	}
 	if to.Prog != from.Prog {
 		want := from.Alert
-		bound := c.Bound(&from)
+		bound := c.EffectiveBound(&to)
 		for _, r := range from.logRange() {
 			if r.K == KCkpt && from.Prog < r.Seq && r.Seq <= to.Prog && r.Seq <= bound && c.badCheckpoint(&from, r) {
 				want = true

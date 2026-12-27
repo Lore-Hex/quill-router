@@ -1,7 +1,13 @@
 const { expect, test } = require("@playwright/test");
 
+// Each test has a page of its own and changes nothing on the server, so CI's
+// shards may divide them.
+test.describe.configure({ mode: "parallel" });
+
 test("model providers default to privacy and keep details paired when sorted", async ({ page }) => {
-  await page.goto("/models/deepseek/deepseek-v4.1-flash-1017");
+  // Confidential.ai's 1017 route retires on 2026-12-25; Maple's managed
+  // 1214 route is the confidential row that stays.
+  await page.goto("/models/deepseek/deepseek-v4.1-flash-1214");
   const control = page.getByRole("radiogroup", { name: "Sort providers" });
   const privacy = control.getByRole("radio", { name: "Privacy" });
   const price = control.getByRole("radio", { name: "Input price" });
@@ -16,13 +22,13 @@ test("model providers default to privacy and keep details paired when sorted", a
   const initial = await read();
   expect(new Set(initial.map((r) => r.privacy)).size).toBeGreaterThan(1);
   expect(initial).toEqual([...initial].sort((a, b) => b.privacy - a.privacy || a.price - b.price));
-  const selected = page.locator("#provider-confidential-ai");
+  const selected = page.locator("#provider-maple");
   await expect(selected).toHaveAttribute("data-sort-privacy", "3");
   await selected.locator(".md-toggle").click();
   await price.click();
   await expect(price).toBeChecked();
   expect(await read()).toEqual([...initial].sort((a, b) => a.input - b.input || a.price - b.price));
-  await expect(page.locator("#provider-confidential-ai + #provider-confidential-ai-details")).toBeVisible();
+  await expect(page.locator("#provider-maple + #provider-maple-details")).toBeVisible();
   await price.press("ArrowLeft");
   await expect(privacy).toBeChecked();
   expect(await read()).toEqual(initial);
@@ -295,7 +301,6 @@ for (const width of [1440, 390]) {
   // Every reload renders the entire catalog. Bound the number per test.
   for (const kinds of [['image', 'video', 'speech'], ['embeddings', 'decision', 'text']]) {
     test(`type filters for ${kinds.join(', ')} at ${width}px`, async ({ page }) => {
-      test.slow();
       await page.setViewportSize({width, height: 900});
       await page.goto('/models');
       const cards = page.locator('[data-model-card]:visible');
@@ -312,7 +317,6 @@ for (const width of [1440, 390]) {
   }
 
   test(`media prices at ${width}px`, async ({ page }) => {
-    test.slow();
     await page.setViewportSize({width, height: 900});
     const cards = page.locator('[data-model-card]:visible');
     for (const [kind, unit] of [['image', '/image'], ['video', '/sec']]) {
@@ -334,7 +338,6 @@ for (const width of [1440, 390]) {
 for (const width of [1440, 390]) {
   test(`privacy, origin and open-weights filters combine and live in the URL at ${width}px`, async ({ page }) => {
     // Two full loads of the 900-model page plus every filter change.
-    test.slow();
     await page.setViewportSize({width, height: 844});
     await page.goto('/models?makes=text&q=glm&sort=name');
     const phone = width <= 900;

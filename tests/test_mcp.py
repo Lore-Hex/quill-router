@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.patience import HANG, HOLD, async_until
 from trusted_router.catalog import MODELS
 from trusted_router.catalog_data import Model
 from trusted_router.mcp_metadata import MCP_SERVER_NAME, MCP_SERVER_TITLE
@@ -626,7 +627,7 @@ def test_mcp_rejects_invalid_chat_models_before_network(
 # The ordering in these tests is event-synchronized; the timeouts below only
 # bound a hang. Reaching the worker took over 3 s on a loaded CI runner
 # (test-post-cutover, PR #2482), so they are generous.
-HANG_SECONDS = 30.0
+HANG_SECONDS = HANG
 
 
 async def _wait_for_blocked_worker_and_heartbeat(started: threading.Event) -> None:
@@ -651,7 +652,7 @@ def test_mcp_credit_lookup_runs_off_the_event_loop(
     def blocking_summary(_workspace_id: str) -> dict[str, int]:
         worker_threads.append(threading.get_ident())
         started.set()
-        assert release.wait(timeout=HANG_SECONDS), "MCP credit worker was never released"
+        assert release.wait(timeout=HOLD), "MCP credit worker was never released"
         return {
             "total_credits": 10,
             "total_usage": 2,
@@ -712,7 +713,7 @@ def test_mcp_generation_lookup_runs_off_the_event_loop(
         assert generation_id == "gen-worker"
         worker_threads.append(threading.get_ident())
         started.set()
-        assert release.wait(timeout=HANG_SECONDS), "MCP generation worker was never released"
+        assert release.wait(timeout=HOLD), "MCP generation worker was never released"
         return FakeGeneration()
 
     monkeypatch.setattr(InMemoryStore, "get_generation", blocking_generation)
@@ -765,7 +766,7 @@ def test_mcp_storage_batch_keeps_heartbeats_and_uses_workers(
         worker_threads.append(threading.get_ident())
         if len(worker_threads) == 1:
             started.set()
-            assert release.wait(timeout=HANG_SECONDS), "MCP batch worker was never released"
+            assert release.wait(timeout=HOLD), "MCP batch worker was never released"
 
     def batch_summary(_workspace_id: str) -> dict[str, int]:
         maybe_block()
@@ -827,7 +828,7 @@ def test_mcp_authentication_runs_off_the_event_loop(
     def blocking_auth(self: InMemoryStore, raw: str):
         auth_thread["id"] = threading.get_ident()
         started.set()
-        assert release.wait(timeout=HANG_SECONDS), "MCP auth worker was never released"
+        assert release.wait(timeout=HOLD), "MCP auth worker was never released"
         return original_auth(self, raw)
 
     monkeypatch.setattr(InMemoryStore, "api_key_auth_context", blocking_auth)
@@ -849,10 +850,7 @@ def test_mcp_authentication_runs_off_the_event_loop(
                 )
             )
             try:
-                deadline = asyncio.get_running_loop().time() + HANG_SECONDS
-                while not started.is_set() and asyncio.get_running_loop().time() < deadline:
-                    await asyncio.sleep(0.005)
-                assert started.is_set(), "MCP authentication never reached its worker"
+                await async_until(started.is_set, "MCP authentication never reached its worker")
                 for _ in range(5):
                     await asyncio.sleep(0.005)
                 assert auth_thread["id"] != loop_thread

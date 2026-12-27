@@ -78,7 +78,7 @@ DEFAULT_SECONDARY_ENDPOINT_ID = "openai/gpt-5.6-terra@openai/prepaid"
 DEFAULT_PRIMARY_BYOK_ENDPOINT_ID = "openai/gpt-5.6-luna@openai/byok"
 DEFAULT_SECONDARY_BYOK_ENDPOINT_ID = "openai/gpt-5.6-terra@openai/byok"
 VIDEO_METERED_ENDPOINT_ID = "bytedance/seedance-2.0@byteplus/prepaid"
-VIDEO_FIXED_ENDPOINT_ID = "openai/sora-2@openai/prepaid"
+VIDEO_FIXED_ENDPOINT_ID = "runway/gen-4.5@runway/prepaid"
 DEFAULT_DESIGN_PROMPT_TOKENS = 100
 DEFAULT_DESIGN_COMPLETION_TOKENS = 50
 DEFAULT_DESIGN_COST_MICRODOLLARS = (
@@ -591,14 +591,13 @@ def default_replay_settings(
     service_surface: str = "combined",
     broadcast_inline_drain_enabled: bool = False,
 ) -> Settings:
-    """Isolated settings for older-wire replay (no shadow cohort, one-commit enabled)."""
+    """Isolated settings for older-wire replay (one-commit enabled)."""
     return Settings(
         environment="test",
         storage_backend="memory",
         service_surface=service_surface,
         settle_outbox_enabled=True,
         async_settle_enabled=False,
-        async_settle_shadow_workspace_ids="",
         broadcast_inline_drain_enabled=broadcast_inline_drain_enabled,
         sentry_dsn=None,
         internal_gateway_token=None,
@@ -919,7 +918,10 @@ def build_fixture(case: older.OlderCase, case_index: int) -> BuiltFixture:
             doc["fetch_upstream_cost_microdollars"] = FETCH_UPSTREAM_COST_MICRODOLLARS
             stage_d_reason = stage_d.FETCH_SNAPSHOT_REASON
         else:
-            stage_d_reason = "ok"
+            stage_d_reason = {
+                "speech": stage_d.SPEECH_SNAPSHOT_REASON,
+                "transcription": stage_d.TRANSCRIPTION_SNAPSHOT_REASON,
+            }.get(req.route_kind, "ok")
         pricing_snapshot_str = stage_d.canonical_pricing_snapshot(doc)
 
     if req.partner_mode == "top_level":

@@ -56,10 +56,11 @@ from trusted_router.gateway_confidential_routes import listing_provider
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
 from trusted_router.model_aliases import canonical_router_model_id, names_router_model
 from trusted_router.model_ranking import workload_ranks
-from trusted_router.provider_contracts import PEANUT_ID
+from trusted_router.provider_contracts import LOCAL_GATEWAY_MODELS
 from trusted_router.provider_ranking import measured_provider_rank
 from trusted_router.routing_state import Thresholds, parse_thresholds
 from trusted_router.speech import SPEECH_MODELS
+from trusted_router.standard_models import is_standard_model, is_standard_route
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 from trusted_router.types import ErrorType
 from trusted_router.video_billing import video_endpoint_for_resolution
@@ -101,6 +102,9 @@ class RoutePreferences:
     estimated_output_tokens: int = 512
     # Set by pool expansion, never by a caller's provider.min_privacy.
     measured_privacy_pool: bool = False
+    # The aligned-only API path. Set by the attested gateway, never by a
+    # provider option, and hard: no soft preference relaxes it.
+    aligned_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,7 +451,7 @@ def catalog_endpoint_candidates(
 
 def routing_pool_routes(
     model_id: str,
-    settings: Settings,
+    settings: Settings | None = None,
 ) -> list[tuple[Model, ModelEndpoint]]:
     """Every (model, route) a chat request naming `model_id` can reach when the
     caller sets no preferences of its own.
@@ -459,7 +463,7 @@ def routing_pool_routes(
     An empty pool has no routes.
     """
     try:
-        return list(chat_route_endpoint_candidates({"model": model_id}, settings))
+        return list(chat_route_endpoint_candidates({"model": model_id}, settings or _app_settings()))
     except HTTPException:
         return []
 
@@ -504,7 +508,7 @@ def routing_pool_discovery(
     routes_by_model: dict[str, list[ModelEndpoint]] = {}
     named: set[str] = set()
     modalities: dict[str, None] = {}
-    pool_routes = routing_pool_routes(model_id, settings or _app_settings())
+    pool_routes = routing_pool_routes(model_id, settings)
     # As _requested_model_ids sets it: the models routing chose, not the one named.
     pool_models = frozenset(model.id for model, _endpoint in pool_routes) - {model_id}
     declared_by_model: dict[str, frozenset[str]] = {}
@@ -602,9 +606,7 @@ def routing_pool_context_length(model_id: str, settings: Settings | None = None)
     (candidates_fitting_context), so a request up to this size has a model in
     the pool and a larger one has none."""
     return max(
-        (endpoint.effective_context_length(model) for model, endpoint in routing_pool_routes(
-            model_id, settings or _app_settings(),
-        )),
+        (endpoint.effective_context_length(model) for model, endpoint in routing_pool_routes(model_id, settings)),
         default=0,
     )
 
@@ -989,6 +991,7 @@ def provider_route_preferences(body: dict[str, Any]) -> RoutePreferences:
         input_modalities=_requested_input_modalities(body),
         max_prompt_price_microdollars_per_million_tokens=max_prompt_price,
         max_completion_price_microdollars_per_million_tokens=max_completion_price,
+        aligned_only=body.get("aligned_only") is True,
         preferred_max_latency=parse_thresholds(raw.get("preferred_max_latency"), "preferred_max_latency"),
         preferred_min_throughput=parse_thresholds(raw.get("preferred_min_throughput"), "preferred_min_throughput"),
     )
@@ -1102,9 +1105,9 @@ def _routing_for_body(
         include_fallback_models=prefs.allow_fallbacks,
     )
     # This is a request constraint, not a rewrite rule. The edge delegates
-    # Peanut to this check even when an alias resolves to the same model.
-    if PEANUT_ID in ids and (body.get("model") != PEANUT_ID or body.get("models") or ids != [PEANUT_ID]):
-        raise api_error(400, "Peanut requires a single exact model", ErrorType.BAD_REQUEST)
+    # local model IDs to this check even when an alias resolves to one.
+    if LOCAL_GATEWAY_MODELS.keys() & set(ids) and (body.get("model") != ids[0] or body.get("models") or len(ids) != 1):
+        raise api_error(400, "Local inference requires a single exact model", ErrorType.BAD_REQUEST)
     if "pool_model_ids" in overrides:
         prefs = dataclasses.replace(prefs, pool_model_ids=overrides["pool_model_ids"])
     if "sort" in overrides:
@@ -1481,6 +1484,8 @@ def _apply_provider_filters(candidates: list[Model], prefs: RoutePreferences) ->
     privacy_requirements = _required_privacy_postures(prefs)
     declared_by_model: dict[str, frozenset[str]] = {}
     for model in candidates:
+        if prefs.aligned_only and not is_standard_model(model):
+            continue
         provider = PROVIDERS[model.provider]
         if prefs.only and model.provider not in prefs.only:
             continue
@@ -1567,6 +1572,8 @@ def _apply_endpoint_provider_filters(
     privacy_requirements = _required_privacy_postures(prefs)
     declared_by_model: dict[str, frozenset[str]] = {}
     for model, endpoint in candidates:
+        if prefs.aligned_only and not is_standard_route(model, endpoint):
+            continue
         if not endpoint_matches_provider(endpoint, prefs, privacy_requirements):
             continue
         if prefs.data_collection == "deny" and endpoint_stores_content(endpoint):

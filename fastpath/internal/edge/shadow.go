@@ -927,6 +927,9 @@ func requestOf(body []byte, call *shadowCall) (req routingsnapshot.Request, affi
 	if _, ok := f["rampart_applied"]; ok {
 		return req, false, "de-identification pricing"
 	}
+	if _, ok := f["aligned_only"]; ok {
+		return req, false, "an aligned-only model rule"
+	}
 	if present("video_resolution") || call.videoProviders {
 		return req, false, "a video resolution or allowed providers"
 	}

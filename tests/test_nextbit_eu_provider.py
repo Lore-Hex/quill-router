@@ -151,6 +151,7 @@ GEMMA_3_27B = "google/gemma-3-27b-it"
 EU_CONTROL = "google/gemma-3-12b-it"
 
 
+@pytest.mark.live_catalog
 def test_eu_gemma_3_27b_is_held_while_the_provider_rate_limits_it():
     # Since 2026-11-22 every configured-route probe fails with HTTP 429
     # (Sentry QUILL-ROUTER-HT) and the 24h outage hold only deferred it.

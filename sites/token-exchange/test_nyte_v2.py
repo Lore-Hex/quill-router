@@ -170,6 +170,16 @@ class NyteV2Tests(unittest.TestCase):
         self.assertNotIn('supplier-art', page)
         self.assertNotIn('vsteps', page)
 
+    def test_supplier_page_matches_the_marketplace_requirements(self):
+        # trustedrouter.com/providers/marketplace is the source of truth for onboarding.
+        page = render_nyte('sup')
+        steps = page.split('Three steps to', 1)[1].split('</section>', 1)[0]
+        self.assertIn('https://trustedrouter.com/providers/marketplace', steps)
+        for requirement in ('at least one model on confidential compute', 'written approval',
+                            'One pull request', 'two independent AI reviews'):
+            self.assertIn(requirement, steps)
+        self.assertNotIn('A working model endpoint.', page)
+
     def test_supplier_stack_panel(self):
         page = render_nyte('sup')
         stack = page.split('id="open-stack"', 1)[1].split('</section>', 1)[0]

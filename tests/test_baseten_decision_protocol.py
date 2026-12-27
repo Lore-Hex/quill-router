@@ -314,6 +314,7 @@ def test_gateway_admission_is_explicit_per_model():
     assert provider_model_available_from_gateway_region("baseten", "moonshotai/kimi-k3", "uaenorth")
 
 
+@pytest.mark.live_catalog
 def test_committed_catalog_has_no_baseten_systemone_chat_routes():
     from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
 

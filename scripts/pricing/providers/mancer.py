@@ -2,22 +2,20 @@
 
 import re
 from decimal import ROUND_CEILING, Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, fetch_html, fetch_json
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "mancer"
 BASE_URL = "https://mancer.tech/oai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://mancer.tech/models"
 CREDIT_PACKS_URL = "https://mancer.tech/internal/api/get_pricing"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/mancer.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "mancer.json"
 MANIFEST_STALE_FALLBACK = True
 _CHECKPOINTS = {
     "magnum-72b-v4": "anthracite-org/magnum-v4-72b",

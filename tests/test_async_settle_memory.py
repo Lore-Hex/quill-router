@@ -17,6 +17,7 @@ from fastapi import FastAPI, HTTPException
 from google.api_core.exceptions import AlreadyExists, DeadlineExceeded
 from pydantic import ValidationError
 
+from tests.patience import HANG, HOLD, no_waiting
 from tests.test_async_settle_drain import healthy
 from tests.test_async_settle_handler import (
     NOW,
@@ -787,7 +788,7 @@ def test_shutdown_flushes_in_order_with_fresh_context(env, ram, monkeypatch, cap
         original_join(timeout)
     monkeypatch.setattr(writer.thread, "join", join)
     def enqueue(outbox, queued, deadline):
-        assert flush.wait(1)
+        assert flush.wait(HOLD)
         assert context.get() is None
         seen.append(queued.authorization_id)
     monkeypatch.setattr(handler, 'enqueue', enqueue)
@@ -814,27 +815,33 @@ def test_shutdown_bound_logs_remaining_once(env, ram, monkeypatch, caplog):
     entered, release = threading.Event(), threading.Event()
     def enqueue(*args):
         entered.set()
-        assert release.wait(2)
+        assert release.wait(HOLD)
     monkeypatch.setattr(handler, 'enqueue', enqueue)
     monkeypatch.setattr(memory, 'SHUTDOWN_SECONDS', .02)
     writer = memory.MemoryHandoff(outbox=lambda: SimpleNamespace())
     with writer.condition:
         writer.thread.start()
         writer.accept(row_for(env, body))
-    assert entered.wait(1)
-    start = time.monotonic()
+    assert entered.wait(HANG)
+    original_join, waits = writer.thread.join, []
+    def join(timeout=None):
+        waits.append(timeout)
+        original_join(timeout)
+    monkeypatch.setattr(writer.thread, "join", join)
     try:
         with caplog.at_level(logging.INFO):
-            writer.close()
-            assert time.monotonic() - start < .5
+            with no_waiting():  # for anything but its thread, which join() above sees
+                writer.close()
+            assert waits == [.02]
+            assert writer.thread.is_alive(), "close() waited for the stalled write"
             assert writer.lost == 1 and not writer.index
             release.set()
-            writer.thread.join(1)
+            original_join(HANG)
         assert caplog.text.count('outcome=lost') == 1
         assert 'outcome=committed' not in caplog.text
     finally:
         release.set()
-        writer.thread.join(1)
+        original_join(HANG)
 
 
 def test_memory_timing_fields(env, ram, monkeypatch, caplog):
@@ -978,8 +985,8 @@ def test_outbox_factory_failure_retries_on_real_writer_thread(env, monkeypatch):
         try:
             accepted = call(env, body)
             assert accepted.status_code == 202
-            assert first_failed.wait(2)
-            wait_until = time.monotonic() + 2.0
+            assert first_failed.wait(HANG)
+            wait_until = time.monotonic() + HANG
             while time.monotonic() < wait_until:
                 with writer.condition:
                     entry = next(iter(writer.index.values()), None)

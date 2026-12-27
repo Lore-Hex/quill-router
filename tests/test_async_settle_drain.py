@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.fakes.spanner import _FakeSnapshot, make_fake_store
+from tests.patience import HANG, HOLD
 from tests.test_settle_outbox_drain import _bare_authorization, _outbox, _row, fake_store
 from trusted_router.config import Settings
 from trusted_router.services import settle_outbox_drain as drain
@@ -775,14 +776,14 @@ def test_newer_health_observation_wins(fake_store, monkeypatch):
     def query(self, sql, **kwargs):
         if 'FORCE_INDEX=tr_settle_outbox_unresolved' in sql and clock[0] == 1000.:
             entered.set()
-            assert release.wait(10)
+            assert release.wait(HOLD)
         return original(self, sql, **kwargs)
     monkeypatch.setattr(time, 'time', lambda: clock[0])
     monkeypatch.setattr(_FakeSnapshot, 'execute_sql', query)
     with ThreadPoolExecutor(max_workers=1) as pool:
         old = pool.submit(publish_health, db)
         try:
-            assert entered.wait(10)
+            assert entered.wait(HANG)
             clock[0] = 1002.
             newer = publish_health(db)
         finally:
@@ -1017,6 +1018,7 @@ def read_spy(monkeypatch):
     ((30, 200, WAITING), False),             # parked, not yet due: the fast path's time
     ((3600, 250, WAITING), False),           # an owner gone for an hour
     ((3 * 3600 + 200, 100, WAITING), False), # parked just before three hours old, mid-park
+    ((3 * 3600 + 100, 200, drain._LEASED_UNDECIDED_EXPIRED_NOTE), True),  # its note counts from creation
     ((3 * 3600 + 302, 10, WAITING), True),   # older than the drain still parks
     ((30, -2, WAITING), False),              # due 2 s ago: the drain's lag in asking again
     ((30, -6, WAITING), True),               # due 6 s ago: drain lag over the limit
@@ -1027,8 +1029,9 @@ def read_spy(monkeypatch):
     ((30, 200, PARKED), True),               # any other park is drain lag, as before
     ((30, 200, None), True),                 # not parked at all
     ((30, 200, WAITING + ' '), True),        # the note exactly
-], ids=['parked', 'owner-gone', 'near-three-hours', 'past-three-hours', 'just-due', 'overdue', 'parked-too-long',
-        'due-before-creation', 'no-due-time', 'dead', 'other-park', 'no-note', 'other-note'])
+], ids=['parked', 'owner-gone', 'near-three-hours', 'undecided-over-three-hours', 'past-three-hours', 'just-due',
+        'overdue', 'parked-too-long', 'due-before-creation', 'no-due-time', 'dead', 'other-park', 'no-note',
+        'other-note'])
 def test_leased_wait_is_left_out_until_its_park_falls_due(fake_store, monkeypatch, spec, closed):
     db = wait_rows(fake_store, spec, frozen=monkeypatch)
     value = publish_health(db)
@@ -1216,6 +1219,42 @@ def test_leased_wait_reads_what_the_drain_parks(fake_store, monkeypatch):
     assert publish_health(db)['p95_age_seconds'] >= 3600
 
 
+def test_leased_wait_expired_note_counts_from_creation_after_resolve(fake_store, monkeypatch):
+    """A leased row put back past three hours gets the over-three-hours note, so
+    published health counts it from creation even inside the 3 h to 3 h 5 min window."""
+    from trusted_router import storage_gcp_settle_outbox
+    from trusted_router.services.settle_outbox_apply import (
+        ApplyOutcome,
+        LeasedUndecidedExpiredOutcome,
+    )
+
+    store, db = fake_store
+    box = seed(store, 1)
+    now = dt.datetime(2026, 10, 6, 4, 0, 0, tzinfo=dt.UTC)
+    now_iso = now.isoformat().replace('+00:00', 'Z')
+    age_seconds = 3 * 3600 + 10
+    monkeypatch.setattr(time, 'time', now.timestamp)
+    monkeypatch.setattr(storage_gcp_settle_outbox, '_iso_now', lambda: now_iso)
+    monkeypatch.setattr(drain, 'ops_alert', lambda *a, **kw: True)
+    db.settle_outbox[('fast-0', 'settle')].update(
+        created_at=(now - dt.timedelta(seconds=age_seconds)).isoformat().replace('+00:00', 'Z'),
+        last_error=WAITING,
+        next_attempt_at='2020-01-01T00:00:00Z',
+    )
+    row = box.get('fast-0', 'settle')
+    assert row is not None
+    drain._resolve_row(box, row, LeasedUndecidedExpiredOutcome(ApplyOutcome.ERROR), error_note=None)
+    after = box.get('fast-0', 'settle')
+    assert after is not None and after.status == 'pending' and after.attempts == 0
+    assert after.last_error == drain._LEASED_UNDECIDED_EXPIRED_NOTE
+
+    value = publish_health(db)
+    assert value['p95_age_seconds'] == pytest.approx(age_seconds)
+    assert value['oldest_unresolved_age_seconds'] == pytest.approx(age_seconds)
+    assert value['dead_count'] == 0
+    assert decode_health(read_health(db), now=time.monotonic(), wall=now.timestamp()) is None
+
+
 def test_admission_read_emits_no_workspace_diagnostic(monkeypatch, caplog):
     import logging
     from contextlib import nullcontext
@@ -1275,7 +1314,7 @@ def test_shutdown_after_claim_leaves_row_leased(fake_store, monkeypatch, concurr
     def slot(outbox, shard, lease, deadline, event, workspace_slots=1, surface=''):
         # Hold other slots at their entry until the first claim sets stop.
         if shard != 0:
-            assert stop.wait(2)
+            assert stop.wait(HOLD)
         return original_slot(outbox, shard, lease, deadline, event, workspace_slots, surface)
     monkeypatch.setattr(worker, '_apply_slot', slot)
     claims, applies = [], []
@@ -1288,9 +1327,21 @@ def test_shutdown_after_claim_leaves_row_leased(fake_store, monkeypatch, concurr
     monkeypatch.setattr(SpannerSettleOutbox, 'claim_candidates', claim)
     monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: applies.append(row) or ApplyOutcome.SETTLED_NOW)
     monkeypatch.setattr(worker, 'claim_health_publish', lambda *args: False)
-    started = time.monotonic()
-    worker.run_worker(settings(settle_outbox_worker_concurrency=concurrency), stop)
-    assert time.monotonic() - started < 2
+    # Once stopped, the worker only collects the slots that run: it waits for no time to pass.
+    others = set(threading.enumerate()) - {threading.current_thread()}
+    late = []
+    def watched(wait, timeout_at):
+        def waits(*args, **kwargs):
+            timeout = kwargs.get('timeout', args[timeout_at] if len(args) > timeout_at else None)
+            if stop.is_set() and timeout and threading.current_thread() not in others:
+                late.append((wait, timeout))
+            return wait(*args, **kwargs)
+        return waits
+    with monkeypatch.context() as watching:
+        watching.setattr(threading.Condition, 'wait', watched(threading.Condition.wait, timeout_at=1))
+        watching.setattr(time, 'sleep', watched(time.sleep, timeout_at=0))
+        worker.run_worker(settings(settle_outbox_worker_concurrency=concurrency), stop)
+    assert late == []
     assert len(claims) == 1 and applies == []
     record = db.settle_outbox[('fast-0', 'settle')]
     assert record['status'] == 'pending'
@@ -1409,7 +1460,7 @@ def test_shutdown_finishes_all_four_inflight_applies(fake_store, monkeypatch):
     ready = threading.Barrier(4)
     applied = []
     def apply(row):
-        ready.wait(timeout=3)
+        ready.wait(timeout=HANG)
         stop.set()
         applied.append(row.authorization_id)
         return ApplyOutcome.SETTLED_NOW

@@ -1090,14 +1090,15 @@ def test_needed_prints_only_github_output_lines_on_stdout(tmp_path: Path, monkey
 # ---------------------------------------------------------------- the heavy lane's footprint check
 
 HEAVY_FILE = "tests/test_heavy_lane.py"
-OWNER_STALL_CLOCK = "tests/test_async_settle_shadow_owner_stall.py:harness.<locals>.<lambda>"
+LEAK = "tests/leaky_helper.py:Plugin.report"  # what another module leaves behind in the shared process
 
 
-def test_heavy_footprint_is_the_tests_windows_fixtures_and_collection_not_shared_misses() -> None:
+def test_heavy_footprint_is_the_tests_windows_fixtures_and_collection_not_shared_misses(monkeypatch) -> None:
+    monkeypatch.setitem(tm.HEAVY_LEAKS, LEAK, "for this test")
     tmap = tm.TestMap(build_map(
-        {f"{HEAVY_FILE}::test_a": {"f": ["src/app/a.py:run", "tests/helper.py:make@memo", OWNER_STALL_CLOCK],
+        {f"{HEAVY_FILE}::test_a": {"f": ["src/app/a.py:run", "tests/helper.py:make@memo", LEAK],
                                    "o": ["tests/data.json"]},
-         f"{HEAVY_FILE}::test_b": {"f": ["src/app/b.py:run", "tests/shadow_observation_diagnostics.py:status"]},
+         f"{HEAVY_FILE}::test_b": {"f": ["src/app/b.py:run", "tests/leaky_helper.py:status"]},
          "tests/test_other.py::test_c": {"f": ["src/app/c.py:run"], "o": ["docs/c.md"]}},
         fixtures={f"{HEAVY_FILE}::test_b": [{"f": ["tests/conftest.py:client"]}]},
         collect={HEAVY_FILE: {"o": ["tests/collected.json"]}, "tests/test_other.py": {"o": ["docs/other.md"]}},
@@ -1106,14 +1107,14 @@ def test_heavy_footprint_is_the_tests_windows_fixtures_and_collection_not_shared
         cached={"tests/helper.py:make": {"f": ["tests/test_other.py:fake_source"]}},
         glob={"f": ["src/app/boot.py:boot"], "o": ["docs/global.md"]}))
     # A leaked function (HEAVY_LEAKS) does not count; the rest of a file a
-    # leak comes from does (diagnostics' status is no leak).
+    # leak comes from does (the helper's status is no leak).
     assert tm.heavy_footprint(tmap, [HEAVY_FILE]) == {
         "src/app/a.py", "tests/helper.py", "tests/data.json", "src/app/b.py", "tests/conftest.py",
-        "tests/collected.json", "tests/shadow_observation_diagnostics.py"}
+        "tests/collected.json", "tests/leaky_helper.py"}
 
 
 def test_the_heavy_check_names_each_file_outside_the_lane(tmp_path: Path, monkeypatch, capsys) -> None:
-    native = "tests/conformance/test_shadow_observation_native.py"
+    native = "tests/conformance/test_native.py"
     for path, text in {"tests/__init__.py": "", "tests/conftest.py": "", HEAVY_FILE: "import tests.helper\n",
                        "tests/helper.py": "", "tests/unrelated.py": "", "src/app/a.py": "", "docs/c.md": "x\n",
                        native: ""}.items():
@@ -1121,8 +1122,8 @@ def test_the_heavy_check_names_each_file_outside_the_lane(tmp_path: Path, monkey
         (tmp_path / path).write_text(text)
     monkeypatch.setattr(cs, "HEAVY_TESTS", (HEAVY_FILE,))
     monkeypatch.chdir(tmp_path)
-    leak = f"{native}:native_liveness.<locals>.Reports.pytest_runtest_makereport"
-    assert leak in tm.HEAVY_LEAKS
+    leak = f"{native}:fixture.<locals>.Reports.pytest_runtest_makereport"
+    monkeypatch.setitem(tm.HEAVY_LEAKS, leak, "for this test")
     footprint = {"f": ["src/app/a.py:run", "tests/helper.py:make", "tests/unrelated.py:leak", leak],
                  "o": ["docs/c.md", "relative-name-in-a-temporary-directory"]}
 
@@ -1142,13 +1143,13 @@ def test_the_heavy_check_names_each_file_outside_the_lane(tmp_path: Path, monkey
     report = (tmp_path / "report.md").read_text()
     assert "- tests/unrelated.py" in report and "- docs/c.md" in report and "HEAVY_LEAKS" in report
     # Another function of the leak's file is no leak.
-    footprint["f"].append(f"{native}:shadow_emulator_resources")
+    footprint["f"].append(f"{native}:emulator_resources")
     write_map(footprint)
     assert tm.main(["heavy", "--map", "map.json.gz"]) == 1
     assert f"{native} is in a heavy test's footprint" in capsys.readouterr().out
     # Once the lane names the document and imports the modules, it passes.
     (tmp_path / HEAVY_FILE).write_text("import tests.helper\nimport tests.unrelated\nDOC = 'docs/c.md'\n"
-                                       "import tests.conformance.test_shadow_observation_native\n")
+                                       "import tests.conformance.test_native\n")
     assert tm.main(["heavy", "--map", "map.json.gz", "--report", "report.md"]) == 0
     assert "outside the lane's scope: 0" in (tmp_path / "report.md").read_text()
     # A map that is not main's own is refused.

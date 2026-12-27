@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 
+from tests.patience import HANG, HOLD
 from trusted_router.storage import InMemoryStore
 
 
@@ -27,7 +28,7 @@ class _PausingEvents(set[str]):
         if item == self._watched and not self._parked_once:
             self._parked_once = True
             self._parked.set()
-            self._resume.wait(timeout=30)
+            self._resume.wait(timeout=HOLD)
         return super().__contains__(item)
 
 
@@ -64,7 +65,7 @@ def test_second_caller_cannot_decide_while_the_first_is_between_check_and_write(
     second_thread = threading.Thread(target=second)
     first_thread.start()
     try:
-        assert parked.wait(timeout=30), "the first caller never reached the event-id check"
+        assert parked.wait(timeout=HANG), "the first caller never reached the event-id check"
         second_thread.start()
         # The first caller holds the lock while parked, so the second cannot
         # finish. Without the lock it finishes at once, accepted.
@@ -73,9 +74,9 @@ def test_second_caller_cannot_decide_while_the_first_is_between_check_and_write(
         )
     finally:
         resume.set()
-        first_thread.join(timeout=30)
+        first_thread.join(timeout=HANG)
         if second_thread.ident is not None:
-            second_thread.join(timeout=30)
+            second_thread.join(timeout=HANG)
     assert not first_thread.is_alive() and not second_thread.is_alive()
 
     assert answers == {"first": "refused", "second": "refused"}

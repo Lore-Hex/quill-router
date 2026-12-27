@@ -9,8 +9,8 @@ path does.
 from __future__ import annotations
 
 import threading
-import time
 
+from tests.patience import HANG, HOLD, no_waiting, until
 from trusted_router.analytics_sink import (
     ClickHouseAnalyticsSink,
     NullAnalyticsSink,
@@ -44,14 +44,9 @@ def _sample(**overrides: object) -> ProviderBenchmarkSample:
     return ProviderBenchmarkSample(**kwargs)  # type: ignore[arg-type]
 
 
-def _drain_sink(sink: ClickHouseAnalyticsSink, *, predicate, timeout: float = 3.0) -> None:
+def _drain_sink(sink: ClickHouseAnalyticsSink, *, predicate) -> None:
     """Wait for the worker thread to reach a state, without a fixed sleep."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if predicate(sink.stats()):
-            return
-        time.sleep(0.01)
-    raise AssertionError(f"sink never reached expected state; stats={sink.stats()}")
+    until(lambda: predicate(sink.stats()), "the sink never reached the expected state")
 
 
 # --------------------------------------------------------------------------
@@ -87,22 +82,29 @@ def test_null_sink_accepts_anything_silently() -> None:
 def test_enqueue_returns_immediately_even_when_the_transport_hangs() -> None:
     """A hung ClickHouse must not stall settle.
 
-    The worker is blocked for the whole test; the producer still returns.
+    The worker is blocked for the whole test; the producer never waits, also not
+    for the first write.
     """
-    release = threading.Event()
+    blocked, release = threading.Event(), threading.Event()
+    gave_up = []
 
     def hanging_transport(_payload: bytes) -> None:
-        release.wait(timeout=5.0)
+        blocked.set()
+        if not release.wait(timeout=HOLD):
+            gave_up.append(True)
 
     sink = ClickHouseAnalyticsSink(
         url=_UNUSED_URL, user=_UNUSED_USER, password=_UNUSED_PASSWORD, transport=hanging_transport
     )
     try:
-        started = time.perf_counter()
-        for _ in range(50):
+        with no_waiting():
             sink.record_benchmark_sample(_sample())
-        elapsed = time.perf_counter() - started
-        assert elapsed < 0.5, f"producer blocked for {elapsed:.2f}s"
+        assert blocked.wait(HANG)
+        with no_waiting():
+            for _ in range(50):
+                sink.record_benchmark_sample(_sample())
+        assert sink.stats()["enqueued"] == 51
+        assert not gave_up, "the producer waited for the transport"
     finally:
         release.set()
         sink.close()
@@ -133,7 +135,7 @@ def test_full_queue_drops_rather_than_blocking() -> None:
     release = threading.Event()
 
     def hanging_transport(_payload: bytes) -> None:
-        release.wait(timeout=5.0)
+        release.wait(timeout=HOLD)
 
     sink = ClickHouseAnalyticsSink(
         url=_UNUSED_URL,

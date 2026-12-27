@@ -127,7 +127,8 @@ def test_legacy_combined_rollout_requires_and_emits_the_workflow_opt_in() -> Non
         '"TR_ALLOW_DEPLOYED_COMBINED_SURFACE=${ALLOW_DEPLOYED_COMBINED_SURFACE}"'
         in env_vars
     )
-    assert '"TR_RATE_LIMIT_ENABLED=false"' in env_vars
+    assert '"TR_RATE_LIMIT_ENABLED=true"' in env_vars
+    assert '"TR_RATE_LIMIT_CLIENT_IP_MODE=ingress_edge_header"' in env_vars
     assert 'TR_ALLOW_DEPLOYED_COMBINED_SURFACE: "true"' in workflow
     assert "#712" in rollout
     assert "#712" in workflow

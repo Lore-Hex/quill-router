@@ -343,6 +343,24 @@ def test_bad_nvidia_hour_holds_live_routes_through_both_mass_prune_guards(
     assert guarded is after_rows
 
 
+def test_nvidia_routes_leave_sale_together_only_at_the_third_bad_refresh(monkeypatch, tmp_path) -> None:
+    from scripts.pricing import refresh
+
+    rows = [{"id": f"vendor/model-{index}", "object": "model"} for index in range(12)]
+    _install_catalog(monkeypatch, rows)
+    manifest = tmp_path / "nvidia-nim.json"
+    _write_manifest(manifest, [{"id": row["id"], "upstream_id": row["id"], "model_type": "chat"} for row in rows])
+    monkeypatch.setenv("NVIDIA_NIM_API_KEY", "nim-test-key")
+    monkeypatch.setattr(nvidia_nim, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(nvidia_nim, "probe_openai_chat", lambda **_kwargs: False)
+
+    on_sale = []
+    for _refresh in range(3):
+        assert refresh._write_provider_manifests({"nvidia_nim": nvidia_nim.fetch()})[1] == []
+        on_sale.append(sum(row.get("routable") is not False for row in json.loads(manifest.read_text())["models"]))
+    assert on_sale == [12, 12, 0]
+
+
 def test_nvidia_mass_prune_evidence_covers_only_routes_that_failed_this_run(
     monkeypatch, tmp_path
 ) -> None:
@@ -453,13 +471,12 @@ def test_nvidia_nim_is_a_standard_prepaid_provider() -> None:
     assert provider.provider_zero_data_retention is False
 
 
+@pytest.mark.live_catalog
 def test_routable_nvidia_manifest_rows_create_prepaid_endpoints() -> None:
     # Each routable chat row is routed once, at its exact upstream id. What a
     # route bills is test_an_nvidia_route_bills_its_row_price_plus_markup, on a
     # pinned row; what today's routes bill is
     # test_routable_nvidia_routes_bill_the_conservative_price.
-    from trusted_router.catalog import endpoints_for_model
-
     built = catalog_vehicles.registry_endpoints()
     raw = json.loads(nvidia_nim.MANIFEST_PATH.read_text())
     routable = [
@@ -480,31 +497,22 @@ def test_routable_nvidia_manifest_rows_create_prepaid_endpoints() -> None:
             continue
         endpoints = [
             endpoint
-            for endpoint in endpoints_for_model(row["id"])
-            if endpoint.provider == "nvidia-nim"
-            and str(endpoint.usage_type) == "Credits"
-            and endpoint.id in built
+            for endpoint in catalog_vehicles.registry_routes(row["id"], "nvidia-nim")
+            if str(endpoint.usage_type) == "Credits"
         ]
         assert len(endpoints) == 1
         assert endpoints[0].upstream_id == row["upstream_id"]
 
-    assert not any(
-        endpoint.provider == "nvidia-nim" and endpoint.id in built
-        for endpoint in endpoints_for_model(DEEPSEEK_V4_PRO_0813_MODEL_ID)
-    )
+    assert not catalog_vehicles.registry_routes(DEEPSEEK_V4_PRO_0813_MODEL_ID, "nvidia-nim")
 
     unroutable_ids = {
         row["id"]
         for row in raw["models"]
         if row.get("model_type") == "chat" and row.get("routable") is False
     }
-    assert all(
-        not any(
-            endpoint.provider == "nvidia-nim" and endpoint.id in built
-            for endpoint in endpoints_for_model(model_id)
-        )
-        for model_id in unroutable_ids
-    )
+    assert not [
+        model_id for model_id in unroutable_ids if catalog_vehicles.registry_routes(model_id, "nvidia-nim")
+    ]
 
 
 def test_an_nvidia_route_bills_its_row_price_plus_markup(monkeypatch, tmp_path) -> None:
@@ -522,6 +530,7 @@ def test_an_nvidia_route_bills_its_row_price_plus_markup(monkeypatch, tmp_path) 
     assert endpoint.completion_price_microdollars_per_million_tokens == 10_550_000
 
 
+@pytest.mark.live_catalog
 @pytest.mark.provider_health
 def test_routable_nvidia_routes_bill_the_conservative_price() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and

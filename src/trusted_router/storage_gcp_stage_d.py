@@ -13,6 +13,7 @@ from trusted_router.catalog import endpoint_provider_and_model
 from trusted_router.pricing import signed_receipt_price_microdollars
 from trusted_router.provider_contracts import provider_input_excludes_cache
 from trusted_router.stage_d import (
+    NOT_STREAMING_SNAPSHOT_REASON,
     billing_pricing_snapshot,
     endpoint_cost_microdollars_from_document,
     parse_pricing_snapshot,
@@ -69,7 +70,11 @@ def evaluate_heartbeat_pure(
     the prompt-overrun ceiling."""
     if authorization.settled:
         return HeartbeatResult(accepted=False, reason="already_terminal")
-    if authorization.pricing_snapshot is None or not stream:
+    if (
+        authorization.pricing_snapshot is None
+        or authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+        or not stream
+    ):
         return HeartbeatResult(accepted=False, reason="out_of_cohort")
     if type(seq) is not int or not 1 <= seq <= _INT64_MAX:
         return HeartbeatResult(accepted=False, reason="endpoint_mismatch")
@@ -158,7 +163,11 @@ def heartbeat_gateway_atomic(
         _reservation_id, _credit_reserved_micro, reservation_settled, expires_at = rows[0]
         if authorization.settled or bool(reservation_settled):
             return reject("already_terminal")
-        if authorization.pricing_snapshot is None or not stream:
+        if (
+            authorization.pricing_snapshot is None
+            or authorization.stage_d_reason == NOT_STREAMING_SNAPSHOT_REASON
+            or not stream
+        ):
             return reject("out_of_cohort")
 
         stored_seq = int(authorization.heartbeat_seq or 0)
@@ -227,11 +236,21 @@ def heartbeat_gateway_atomic(
         cap_micro = _cap_micro(authorization)
         if running_micro > ceiling_micro:
             return reject("usage_exceeds_cap", held_seq=stored_seq)
+        confirm_open = False
+        if stored_seq == 1 and authorization.started_at is None and seq > 1:
+            from trusted_router.peanut_open import opening_hash
+            from trusted_router.provider_contracts import PEANUT_ENDPOINT, PEANUT_ID
+
+            if (selected_endpoint_id == PEANUT_ENDPOINT and authorization.fastpath_envelope is None
+                    and selected_endpoint_identity(authorization, selected_endpoint_id) == ("trustedrouter", PEANUT_ID)):
+                if authorization.heartbeat_hash != opening_hash(authorization, _epoch_millis(started_at)):
+                    return reject("stale_seq", held_seq=stored_seq)
+                confirm_open = True
         updated = transaction.execute_update(
             "UPDATE tr_gateway_authorization SET heartbeat_seq=@seq, "
             "heartbeat_at=@heartbeat_at, heartbeat_hash=@heartbeat_hash, "
             "delivered_usage=@delivered_usage, "
-            "started_at=IF(@seq=1 AND started_at IS NULL,@started_at,started_at), "
+            "started_at=IF((@seq=1 OR @confirm_open) AND started_at IS NULL,@started_at,started_at), "
             "selected_endpoint_id=IF(@seq=1 AND selected_endpoint_id IS NULL,"
             "@selected_endpoint_id,selected_endpoint_id) "
             "WHERE authorization_id=@authorization_id AND settled=false "
@@ -243,6 +262,7 @@ def heartbeat_gateway_atomic(
                 "heartbeat_hash": heartbeat_hash,
                 "delivered_usage": delivered_usage,
                 "started_at": _utc(started_at),
+                "confirm_open": confirm_open,
                 "selected_endpoint_id": selected_endpoint_id,
             },
             param_types={
@@ -252,6 +272,7 @@ def heartbeat_gateway_atomic(
                 "heartbeat_hash": param_types.STRING,
                 "delivered_usage": param_types.STRING,
                 "started_at": param_types.TIMESTAMP,
+                "confirm_open": param_types.BOOL,
                 "selected_endpoint_id": param_types.STRING,
             },
         )

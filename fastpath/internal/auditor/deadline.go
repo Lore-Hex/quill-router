@@ -266,6 +266,12 @@ func (s boundStore) StopForGap(ctx context.Context, ref store.LeaseRef, readVers
 	})
 }
 
+func (s boundStore) StopForAge(ctx context.Context, ref store.LeaseRef, readVersion int64) (bool, time.Time, error) {
+	return call2(s.bound, ctx, "stop for age", ref.LeaseID, func(ctx context.Context) (bool, time.Time, error) {
+		return s.s.StopForAge(ctx, ref, readVersion)
+	})
+}
+
 func (s boundStore) ReadDrainSince(ctx context.Context, ref store.LeaseRef, cursor time.Time) ([]store.DrainRow, time.Time, error) {
 	return call2(s.bound, ctx, "read drain", ref.LeaseID, func(ctx context.Context) ([]store.DrainRow, time.Time, error) {
 		return s.s.ReadDrainSince(ctx, ref, cursor)
@@ -304,9 +310,9 @@ type boundTickStore struct {
 	bound
 }
 
-func (s boundTickStore) ScanExpired(ctx context.Context, now time.Time, limit int) ([]store.Expired, time.Time, error) {
+func (s boundTickStore) ScanExpired(ctx context.Context, region string, now time.Time, limit int) ([]store.Expired, time.Time, error) {
 	return call2(s.bound, ctx, "scan expired", "", func(ctx context.Context) ([]store.Expired, time.Time, error) {
-		return s.s.ScanExpired(ctx, now, limit)
+		return s.s.ScanExpired(ctx, region, now, limit)
 	})
 }
 

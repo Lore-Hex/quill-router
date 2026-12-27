@@ -350,6 +350,9 @@ class GatewayBootCapabilities(BaseModel):
     # terminals and redelivers them until the control plane answers. Stored
     # and exposed on the authorize boot context; nothing gates on it yet.
     settle_outbox: StrictBool = False
+    # Step 15. The enclave implements the /v1/messages heartbeat and settlement
+    # contract. Stored only in increment 1; nothing gates on it yet.
+    messages_heartbeat: StrictBool = False
 
 
 class GatewayBootRegistrationRequest(_Strict):
@@ -420,6 +423,8 @@ class RequestBillingResponse(BaseModel):
 
 
 class GatewayAuthorizeRequest(_Lenient):
+    # Per-invocation offer in the boot-signed body, not request identity.
+    peanut_open_ms: int | None = Field(default=None, strict=True, ge=1, le=2**63-1, exclude=True)
     speech_input_characters: int | None = Field(default=None, ge=1, le=60_000)
     speech_input_bytes: int | None = Field(default=None, strict=True, ge=1, le=1024)
     transcription_duration_ms: int | None = Field(default=None, ge=1, le=600_000, strict=True)
@@ -473,6 +478,10 @@ class GatewayAuthorizeRequest(_Lenient):
     # The control plane freezes the resulting total fee on the authorization.
     inference_receipt: bool = False
     rampart_applied: bool = Field(default=False, strict=True, exclude_if=lambda applied: not applied)
+    # Set only by the attested gateway for its /v1/standard path, which was
+    # named /v1/aligned at first; the field keeps that name. It is part of
+    # the idempotency fingerprint, so a key cannot be replayed across the two.
+    aligned_only: bool = Field(default=False, strict=True, exclude_if=lambda only: not only)
     # Attested hosted tools may reserve a bounded non-token cost on the same
     # atomic hold as their planner model call. This is internal-only and is
     # accepted only for enclave-owned hosted tools and asynchronous media.
@@ -491,6 +500,9 @@ class GatewayAuthorizeRequest(_Lenient):
 
     @model_validator(mode="after")
     def key_identifier_required(self) -> GatewayAuthorizeRequest:
+        limits = (self.max_tokens, self.max_completion_tokens, self.max_output_tokens)
+        if len({limit for limit in limits if limit is not None}) > 1:
+            raise ValueError("output token limits must agree")
         if not self.api_key_hash and not self.api_key_lookup_hash:
             raise ValueError("api_key_hash or api_key_lookup_hash is required")
         self.model = canonical_router_model_id(self.model)

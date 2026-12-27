@@ -12,11 +12,17 @@
  */
 function requestedSigninTarget() {
     const value = new URLSearchParams(location.search).get("next");
-    if (!value || !value.startsWith("/") || value.startsWith("//") || value.includes("\\")) {
+    if (!value || value.length > 2048 || !value.startsWith("/") || value.startsWith("//") ||
+        value.includes("\\") || Array.from(value).some(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) {
+        return null;
+    }
+    const path = value.split(/[?#]/, 1)[0];
+    if (/%(?:25|2f|5c|0[0-9a-f]|1[0-9a-f]|7f)/i.test(path) ||
+        path.replace(/%2e/gi, ".").split("/").some(part => part === "." || part === "..")) {
         return null;
     }
     const target = new URL(value, location.origin);
-    if (target.origin !== location.origin)
+    if (target.origin !== location.origin || target.pathname.startsWith("//"))
         return null;
     return `${target.pathname}${target.search}${target.hash}`;
 }

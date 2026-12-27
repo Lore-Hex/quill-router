@@ -50,6 +50,7 @@ def test_provider_record_and_plumbing_are_gone() -> None:
     assert _SLUG not in PROVIDER_BRANDS
 
 
+@pytest.mark.live_catalog
 def test_no_route_or_archive_names_openrouter() -> None:
     for registry in (MODEL_ENDPOINTS, CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS, HELD_PREPAID_SETTLEMENT_ENDPOINTS):
         assert not [endpoint.id for endpoint in registry.values() if endpoint.provider == _SLUG]

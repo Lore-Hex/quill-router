@@ -187,8 +187,10 @@ def next_step(store, io, seed, now, *, frozen=None):
 
 
 def catch_up(store, io, seed, *, emit, clock=time.monotonic, utcnow=lambda: dt.datetime.now(dt.UTC)):
-    deadline = clock() + 155
-    frozen = {}
+    # The next scheduled run begins after 300 seconds, and of two at the same cut one
+    # fails: another step begins only if one as long as the longest still ends before.
+    begun = last = clock()
+    longest, frozen = 0, {}
     for _ in range(12):
         try:
             result = next_step(store, io, seed, utcnow(), frozen=frozen)
@@ -198,7 +200,9 @@ def catch_up(store, io, seed, *, emit, clock=time.monotonic, utcnow=lambda: dt.d
         emit(result)
         if result['event'] == 'growth.trial_seed_blocked':
             return 2
-        if clock() >= deadline or result.get('full_writer_parity'):
+        now = clock()
+        longest, last = max(longest, now - last), now
+        if now - begun + longest > 240 or result.get('full_writer_parity'):
             break
     return 0
 
