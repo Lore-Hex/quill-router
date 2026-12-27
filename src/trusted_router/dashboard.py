@@ -6440,7 +6440,10 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             "running inside TrustedRouter's GCP gateway."
         )
     if model.id == WALNUT_ID:
-        description = "Try Hixtube Walnut, the 8-bit Superintelligence 1 text model running inside TrustedRouter's GCP gateway."
+        description = (
+            "Test chat and streaming with Hixtube Walnut, the 8-bit Superintelligence 1 text model "
+            "running inside TrustedRouter's attested GCP gateway."
+        )
     if model.id == FETCH_MODEL_ID:
         title = "DeepSeek Fetch API for Web Pages | Pricing and Examples"
         description = (
