@@ -143,12 +143,15 @@ def code_of(script: str) -> str:
         check=True, capture_output=True, text=True, encoding="utf-8").stdout
 
 
+ARRAY = re.compile(r"^ *(?:(?:declare|readonly|typeset)(?: -\w+)* )?ENV_VARS=(\(.*\));?$", re.M)
+
+
 @functools.cache
 def env_vars_of(rollout: str) -> tuple[tuple[str, str], ...]:
     """The settings of rollout.sh's ENV_VARS, each name with its value, as Bash
     itself reads them, however the script lays them out, quotes them or remarks
     on them. What a shell would put in is as it is written: `${NAME}`."""
-    [array] = re.findall(r"^ *(?:(?:declare|readonly|typeset)(?: -\w+)* )?ENV_VARS=(\(.*\));?$", code_of(rollout), re.M)
+    [array] = ARRAY.findall(code_of(rollout))
     kept = {"$": "\ue000", "`": "\ue001"}  # so that nothing of it is put in, or runs
     for mark, stand_in in kept.items():
         array = array.replace(mark, stand_in)
@@ -173,6 +176,8 @@ def test_the_settings_are_read_as_bash_reads_them(written: str) -> None:
     around = "#!/usr/bin/env bash\n# ENV_VARS=(NO=5)\nset -euo pipefail\n" + written + 'deploy "${ENV_VARS[@]}"  # NO=6\n'
     assert env_vars_of(around) == (("A", "1"), ("B", "${B}"), ("C", "https://c.test/#d"), ("D", '{"e": [1, 2]}'))
     assert "NO=" not in code_of(around)
+    again = _in_other_words(around, "(  # NO=7\n", '  "{name}"="{value}"  # NO=8\n')
+    assert '  "B"="${B}"  # NO=8\n' in again and "NO=" not in code_of(again)
 
 
 def _every_region() -> dict[str, str]:
@@ -190,20 +195,27 @@ def _every_region() -> dict[str, str]:
     return deployed
 
 
-@pytest.fixture(params=["", "a name in quotes of its own", "the array on a line of its own"])
+def _in_other_words(rollout: str, start: str, one: str) -> str:
+    """The script with the same settings in an array that begins so and has each
+    of them so, however the script itself has them."""
+    quoted = [(name, re.sub(r'(["\\])', r"\\\1", value)) for name, value in env_vars_of(rollout)]
+    array = f"ENV_VARS={start}" + "".join(one.format(name=name, value=value) for name, value in quoted) + ")"
+    respelled, arrays = ARRAY.subn(lambda _: array, code_of(rollout))
+    assert arrays == 1 and env_vars_of(respelled) == env_vars_of(rollout)
+    return respelled
+
+
+@pytest.fixture(params=["", "each name in quotes of its own, among remarks", "the array on a line of its own"])
 def rollout(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     """rollout.sh, and as Bash would read it no other way: what these tests hold
     is what a router gets, not how the script spells it."""
     text = ROLLOUT.read_text(encoding="utf-8")
     if request.param:
-        plain, other = {
-            "a name in quotes of its own": ('"TR_FASTPATH_EDGE_HEARTBEATS=true"', '"TR_FASTPATH_EDGE_HEARTBEATS"=true'),
-            "the array on a line of its own": ("ENV_VARS=(\n", "ENV_VARS=\\\n(\n"),
-        }[request.param]
-        assert text.count(plain) == 1
-        respelled = text.replace(plain, other)
-        assert env_vars_of(respelled) == env_vars_of(text)
-        text = respelled
+        text = _in_other_words(text, *{
+            "each name in quotes of its own, among remarks":
+                ("(  # what a router gets\n", '  "{name}"="{value}"  # and not "{name}=0"\n'),
+            "the array on a line of its own": ("\\\n(", ' "{name}={value}"'),
+        }[request.param])
         (tmp_path / "rollout.sh").write_text(text, encoding="utf-8")
         monkeypatch.setitem(globals(), "ROLLOUT", tmp_path / "rollout.sh")
     return text
@@ -541,7 +553,8 @@ def test_every_script_sources_the_lists_and_renders_each_from_its_variable(scrip
         assert not re.search(rf"^\s*{name}=", text, flags=re.MULTILINE), (script.name, name)
     # Sourced before the environment array that renders it.
     array = "ENV_VARS=(" if script == ROLLOUT else "env_vars=("
-    assert text.index('source "${SCRIPT_DIR}/fastpath_lists.sh"') < text.index(array)
+    code = code_of(text)
+    assert code.index('source "${SCRIPT_DIR}/fastpath_lists.sh"') < code.index(array)
 
 
 def test_rollout_renders_all_mode_as_a_literal_true() -> None:

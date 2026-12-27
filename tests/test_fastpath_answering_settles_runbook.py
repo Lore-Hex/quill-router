@@ -61,25 +61,35 @@ def _look_at_the_routers(
     tmp_path: Path, env: str, *, elsewhere: dict[str, str] | None = None, fails: str = "", block: str = "",
 ) -> subprocess.CompletedProcess[str]:
     """Run the look with a gcloud that answers the ten reads of SERVES, whole, as
-    the real one would, and no other. Each revision has the settings `env`, or
-    those that `elsewhere` has for its place. A read whose words have `fails` in
-    them exits 1 after its answer."""
-    cases = ""
-    for n, (at, revision) in enumerate(SERVES.items()):
+    the real one would, and no other: a command, what it is of, and each flag
+    once, wherever it stands, with its value after a `=` or as the next word. Each
+    revision has the settings `env`, or those that `elsewhere` has for its place.
+    A read whose words have `fails` in them exits 1 after its answer."""
+    answers = {}
+    for at, revision in SERVES.items():
         service, _, region = at.partition("/")
         for of, name, said in (
             ("services", service, json.dumps({"status": {"traffic": [{"revisionName": revision, "percent": 100}]}})),
             ("revisions", revision, (elsewhere or {}).get(at, env)),
         ):
-            (tmp_path / f"{of}{n}.json").write_text(said, encoding="utf-8")
-            words = ["run", of, "describe", name, f"--region={region}", "--project=quill-cloud-proxy", "--format=json"]
-            cases += f"{shlex.quote('|'.join(words) + '|')}) cat {shlex.quote(str(tmp_path / f'{of}{n}.json'))};;\n"
+            answers[f"run {of} describe {name} --format=json --project=quill-cloud-proxy --region={region}"] = said
     gcloud = tmp_path / "gcloud"
-    gcloud.write_text(
-        f"""#!/bin/sh\ncase "$(printf '%s|' "$@")" in\n{cases}*) echo "no such read: $*" >&2; exit 64;;\nesac\n"""
-        + (f'case "$*" in *"{fails}"*) exit 1;; esac\n' if fails else ""),
-        encoding="utf-8",
-    )
+    gcloud.write_text(f"""#!{sys.executable} -IS
+import sys
+words, flags = [], []
+given = iter(sys.argv[1:])
+for word in given:
+    if word.startswith("--"):
+        flags.append(word if "=" in word else f"{{word}}={{next(given, '')}}")
+    else:
+        words.append(word)
+read = " ".join([*words, *sorted(flags)])
+answers = {answers!r}
+if read not in answers:
+    sys.exit(f"no such read: {{read}}")
+print(answers[read])
+sys.exit({fails!r} != "" and {fails!r} in read)
+""", encoding="utf-8")
     gcloud.chmod(0o755)
     path = os.pathsep.join([str(tmp_path), str(Path(sys.executable).parent), "/usr/bin", "/bin"])
     return subprocess.run(  # noqa: S603
@@ -95,13 +105,17 @@ def _look_at_the_routers(
         ({"TR_READ_ONLY": "on", "TR_FASTPATH_EDGE_SETTLE_PERCENT": "10"}, "[['on'], ['true'], [], ['10']]"),
         # A router's settings read a name in any case.
         ({"tr_fastpath_edge_settle_workspaces": "one"}, "[[], ['true'], ['one'], []]"),
-        ({"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", "tr_fastpath_edge_settle_percent": "10"},
-         "[[], ['true'], [], ['0', '10']]"),
+        *(({name: "0", name.lower(): "10"}, f"[{', '.join(shown)}]") for name, shown in (
+            ("TR_READ_ONLY", ("['0', '10']", "['true']", "[]", "[]")),
+            ("TR_FASTPATH_EDGE_SETTLES", ("[]", "['0', '10']", "[]", "[]")),
+            ("TR_FASTPATH_EDGE_SETTLE_WORKSPACES", ("[]", "['true']", "['0', '10']", "[]")),
+            ("TR_FASTPATH_EDGE_SETTLE_PERCENT", ("[]", "['true']", "[]", "['0', '10']")),
+        )),
     ],
 )
 def test_the_look_at_the_routers_shows_what_each_publishes(tmp_path: Path, env: dict[str, str], shown: str) -> None:
     """A read-only router names nobody, so that it is one shows before a size."""
-    done = _look_at_the_routers(tmp_path, _env_of(TR_FASTPATH_EDGE_SETTLES="true", **env))
+    done = _look_at_the_routers(tmp_path, _env_of(**{"TR_FASTPATH_EDGE_SETTLES": "true", **env}))
     assert done.returncode == 0 and not done.stderr, done
     assert done.stdout.splitlines() == [f"{region} {revision} {shown}" for region, revision in ROUTERS.items()]
     if not env:
@@ -117,11 +131,36 @@ def test_the_look_shows_the_one_region_that_is_not_as_the_others(tmp_path: Path,
         f"{at} {revision} [[], ['true'], [], ['{'10' if at == region else '0'}']]" for at, revision in ROUTERS.items()]
 
 
-@pytest.mark.parametrize("name", ["TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES"])
-def test_the_look_at_the_routers_shows_a_setting_that_is_read_from_a_secret(tmp_path: Path, name: str) -> None:
-    """Its value stands elsewhere. Shown as none, it would name workspaces unseen."""
-    done = _look_at_the_routers(tmp_path, _env_of(name, TR_FASTPATH_EDGE_SETTLES="true"))
-    assert done.returncode == 0 and all("secretKeyRef" in line for line in done.stdout.splitlines()), done
+@pytest.mark.parametrize("name", [
+    "TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES", "TR_FASTPATH_EDGE_SETTLE_PERCENT",
+])
+@pytest.mark.parametrize("literal", [False, True])
+def test_the_look_at_the_routers_shows_a_setting_that_is_read_from_a_secret(
+    tmp_path: Path, name: str, literal: bool,
+) -> None:
+    """Its value stands elsewhere. Shown as none, or as a literal alone that is
+    there too, it would name workspaces unseen."""
+    done = _look_at_the_routers(tmp_path, _env_of(name.lower(), **({name: "0"} if literal else {})))
+    lines = done.stdout.splitlines()
+    assert done.returncode == 0 and len(lines) == len(ROUTERS), done
+    shown = f"[{'0'!r}, " if literal else "["
+    assert all(shown + "{'secretKeyRef': {'name': 'one', 'key': 'latest'}}]" in line for line in lines), done
+
+
+@pytest.mark.parametrize("written", [
+    '--region="$region" --project=quill-cloud-proxy', "--region $region --project quill-cloud-proxy",
+    '--project=quill-cloud-proxy --region="$region"',
+])
+def test_a_read_may_have_its_flags_in_any_order_and_no_other_place(tmp_path: Path, written: str) -> None:
+    """How the stand-in for gcloud reads a command: what it asks and of what, not how that is written."""
+    def read(flags: str) -> subprocess.CompletedProcess[str]:
+        return _look_at_the_routers(tmp_path, "the settings", block=(
+            f"region=us-east4; gcloud run revisions {flags} describe trusted-router-00012-def --format json"))
+
+    done = read(written)
+    assert (done.returncode, done.stdout) == (0, "the settings\n"), done
+    for elsewhere in ("quill-cloud-proxy2", "quill-cloud-proxy --region=us-central1", "quill-cloud-proxy --quiet"):
+        assert read(written.replace("quill-cloud-proxy", elsewhere)).returncode != 0
 
 
 def test_a_stop_is_seen_by_the_same_look(tmp_path: Path) -> None:

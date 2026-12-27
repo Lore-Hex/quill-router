@@ -83,13 +83,41 @@ def _read_of(*names: str) -> list[str]:
     ({"TR_READ_ONLY": "on", "tr_max_request_body_bytes": "1", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS": "2",
       "TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES": "one", "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT": "10"},
      "[['on'], ['1'], ['2'], ['true'], ['one'], ['10']]"),
+    # A router reads a name in any case, and takes one of the two.
+    *(({name: "0", name.lower(): "100"}, f"[{', '.join(shown)}]") for name, shown in (
+        ("TR_READ_ONLY", ("['0', '100']", "[]", "[]", "['true']", "[]", "[]")),
+        ("TR_MAX_REQUEST_BODY_BYTES", ("[]", "['0', '100']", "[]", "['true']", "[]", "[]")),
+        ("TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", ("[]", "[]", "['0', '100']", "['true']", "[]", "[]")),
+        ("TR_FASTPATH_EDGE_HEARTBEATS", ("[]", "[]", "[]", "['0', '100']", "[]", "[]")),
+        ("TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES", ("[]", "[]", "[]", "['true']", "['0', '100']", "[]")),
+        ("TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", ("[]", "[]", "[]", "['true']", "[]", "['0', '100']")),
+    )),
 ])
 def test_the_look_at_the_routers_shows_what_each_publishes(tmp_path: Path, env: dict[str, str], shown: str) -> None:
-    done = _look_at_the_routers(tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true", **env), block=_block("TR_READ_ONLY"))
+    done = _look_at_the_routers(
+        tmp_path, _env_of(**{"TR_FASTPATH_EDGE_HEARTBEATS": "true", **env}), block=_block("TR_READ_ONLY"))
     assert done.returncode == 0 and not done.stderr, done
     assert done.stdout.splitlines() == [f"{region} {revision} {shown}" for region, revision in ROUTERS.items()]
     if not env:
         assert f"each of the four regions prints `{shown}`" in TEXT
+
+
+@pytest.mark.parametrize("name", [
+    "TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "TR_FASTPATH_EDGE_HEARTBEATS",
+    "TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES", "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT",
+])
+@pytest.mark.parametrize("literal", [False, True])
+def test_the_look_at_the_routers_shows_a_setting_that_is_read_from_a_secret(
+    tmp_path: Path, name: str, literal: bool,
+) -> None:
+    """Its value stands elsewhere. Shown as none, or as a literal alone that is
+    there too, the edge would answer unseen, or withhold its answers."""
+    done = _look_at_the_routers(
+        tmp_path, _env_of(name.lower(), **({name: "0"} if literal else {})), block=_block("TR_READ_ONLY"))
+    lines = done.stdout.splitlines()
+    assert done.returncode == 0 and len(lines) == len(ROUTERS), done
+    shown = f"[{'0'!r}, " if literal else "["
+    assert all(shown + "{'secretKeyRef': {'name': 'one', 'key': 'latest'}}]" in line for line in lines), done
 
 
 @pytest.mark.parametrize("region", ROUTERS)
@@ -326,8 +354,10 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
     # Of a window longer than a day, by the parts that the section has for one:
     # they have every hour of it, so a fault in any is in one's answer.
     times = [[comparison_day.milliseconds(one[one.index(flag) + 1]) for flag in ("--start", "--end")] for one in parts]
-    late = times[-1][1]
-    assert times[0][0] == start and late - start > comparison_day.DAY_MS
+    [of_which] = re.findall(r"Of the 25 hours from `([^`]+)` to `([^`]+)`, they are:", TEXT)
+    first, late = map(comparison_day.milliseconds, of_which)
+    assert first == start and late - first == 25 * 60 * MINUTE
+    assert times[0][0] == first and times[-1][1] == late
     assert all(later[0] <= earlier[1] for earlier, later in zip(times, times[1:], strict=False))
     write_exports(end=late)
     whole = [*words[2:]]
@@ -337,8 +367,12 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
     for hour in (0, 12, 22, (late - start) // (60 * MINUTE) - 1):
         at = start + hour * 60 * MINUTE + 30 * MINUTE
         write_exports(end=late, quiet_extra={"differs": 1}, since=at)
-        seen = [int(first <= at < last) for first, last in times]
-        assert sum(seen) and [run(one[2:]).returncode for one in parts] == seen, hour
+        found_by = [run(one[2:]).returncode for one in parts]
+        assert 1 in found_by, hour
+        for (first, last), code in zip(times, found_by, strict=True):
+            # Of a fault within ten minutes of its ends a part may tell or not.
+            if first <= at < last or not first - 10 * MINUTE <= at <= last + 10 * MINUTE:
+                assert code == (first <= at < last), (hour, first, last)
 
 
 def test_the_stop_names_both_files_that_have_the_size() -> None:

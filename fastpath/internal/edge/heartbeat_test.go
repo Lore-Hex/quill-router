@@ -3,6 +3,7 @@ package edge
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
@@ -10029,62 +10030,54 @@ func (c checkedGo) text(expr ast.Expr) (string, bool) {
 // endGivers are the functions whose callers name the end that they pass on.
 var endGivers = []string{"finish", "finishWithReason", "passObservedHeartbeat"}
 
-// begins gives what a string expression is worth, or what it is known to begin
-// with: of a sum, however its parts are grouped, what they are worth up to the
-// first that is not known before it runs, and of a variable, what each value
-// that the file gives it does. A parameter of endGivers has its callers' values,
-// and what (*heartbeats).answer returned has those of its returns: they are read
-// there. A word that is made in another way is an error.
-func (c checkedGo) begins(t *testing.T, file *ast.File, expr ast.Expr, value func(text string, whole bool)) {
+// word is what a string expression can be worth: its text, whole, or what it
+// begins with and whose words come after that.
+type word struct{ text, then string }
+
+// givenElsewhere is what a parameter of endGivers has, whose values are its
+// callers', and what (*heartbeats).answer returned: both are read there.
+const givenElsewhere = "given elsewhere"
+
+// words gives everything that a string expression can be worth: of a sum each
+// way to put its parts together, and of a variable each value that the file
+// gives it. What is known only as it runs is named by where it comes from: a
+// type of words of its own, or a struct's field. A word that is made in another
+// way is an error, so that none is missed.
+func (c checkedGo) words(t *testing.T, file *ast.File, expr ast.Expr) []word {
 	t.Helper()
-	read := map[types.Object]bool{} // so that x = x + "y" ends
-	var from func(ast.Expr, func(string, bool))
-	from = func(expr ast.Expr, value func(string, bool)) {
-		parts := []ast.Expr{ast.Unparen(expr)}
-		for i := 0; i < len(parts); {
-			if sum, ok := parts[i].(*ast.BinaryExpr); ok {
-				parts = slices.Replace(parts, i, i+1, ast.Unparen(sum.X), ast.Unparen(sum.Y))
-			} else {
-				i++
-			}
+	open := map[types.Object]bool{}
+	named := func(of ast.Expr) string {
+		typ := c.info.Types[of].Type
+		if pointer, ok := typ.(*types.Pointer); ok {
+			typ = pointer.Elem()
 		}
-		begin, isSum := "", len(parts) > 1
-		for len(parts) > 0 {
-			text, ok := c.text(parts[0])
-			if !ok {
-				break
-			}
-			begin, parts = begin+text, parts[1:]
+		if name, ok := typ.(*types.Named); ok {
+			return name.Obj().Name()
 		}
-		if begin != "" || len(parts) == 0 {
-			value(begin, len(parts) == 0)
-			return
-		}
-		if isSum {
-			from(parts[0], func(text string, _ bool) { value(text, false) })
-			return
-		}
-		id, ok := parts[0].(*ast.Ident)
-		if !ok {
-			t.Errorf("an end's word is made in a way that is not read here: %T", parts[0])
-			return
-		}
+		return ""
+	}
+	var from func(ast.Expr) []word
+	variable := func(id *ast.Ident) []word {
 		of := c.info.ObjectOf(id)
-		if read[of] {
-			return
+		if open[of] {
+			t.Errorf("%s is made of itself, which is not read here", id.Name)
+			return nil
 		}
-		read[of] = true
-		known := false
-		is := func(name ast.Expr) bool {
+		open[of] = true
+		defer delete(open, of)
+		is := func(name ast.Node) bool {
 			id, ok := name.(*ast.Ident)
 			return ok && c.info.ObjectOf(id) == of
 		}
+		var out []word
 		ast.Inspect(file, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.FuncDecl:
 				for _, field := range x.Type.Params.List {
 					for _, name := range field.Names {
-						known = known || is(name) && slices.Contains(endGivers, x.Name.Name)
+						if is(name) && slices.Contains(endGivers, x.Name.Name) {
+							out = append(out, word{then: givenElsewhere})
+						}
 					}
 				}
 			case *ast.AssignStmt:
@@ -10092,28 +10085,77 @@ func (c checkedGo) begins(t *testing.T, file *ast.File, expr ast.Expr, value fun
 					if !is(name) {
 						continue
 					}
-					known = true
-					if len(x.Rhs) == len(x.Lhs) {
-						from(x.Rhs[i], value)
-					} else if call, ok := x.Rhs[0].(*ast.CallExpr); !ok || !isCallOf(call, "answer") {
+					call, called := x.Rhs[0].(*ast.CallExpr)
+					switch {
+					case x.Tok != gotoken.ASSIGN && x.Tok != gotoken.DEFINE:
+						t.Errorf("%s is changed by %s, which is not read here", id.Name, x.Tok)
+					case len(x.Rhs) == len(x.Lhs):
+						out = append(out, from(x.Rhs[i])...)
+					case called && isCallOf(call, "answer"):
+						out = append(out, word{then: givenElsewhere})
+					case named(id) != "":
+						out = append(out, word{then: named(id)})
+					default:
 						t.Errorf("%s is one of several values that are not read here", id.Name)
 					}
 				}
 			case *ast.ValueSpec:
 				for i, name := range x.Names {
 					if is(name) && len(x.Values) == len(x.Names) {
-						known = true
-						from(x.Values[i], value)
+						out = append(out, from(x.Values[i])...)
 					}
+				}
+			case *ast.RangeStmt:
+				if x.Key != nil && is(x.Key) || x.Value != nil && is(x.Value) {
+					t.Errorf("%s is one of a range, which is not read here", id.Name)
+				}
+			case *ast.UnaryExpr:
+				if x.Op == gotoken.AND && is(ast.Unparen(x.X)) {
+					t.Errorf("%s can be changed through its address, which is not read here", id.Name)
 				}
 			}
 			return true
 		})
-		if !known {
+		if len(out) == 0 {
 			t.Errorf("no value of %s is read here", id.Name)
 		}
+		return out
 	}
-	from(expr, value)
+	from = func(expr ast.Expr) []word {
+		expr = ast.Unparen(expr)
+		if text, ok := c.text(expr); ok {
+			return []word{{text: text}}
+		}
+		switch x := expr.(type) {
+		case *ast.BinaryExpr:
+			var out []word
+			for _, first := range from(x.X) {
+				if first.then != "" {
+					t.Errorf("a word goes on after its %s, which is not read here", first.then)
+				}
+				for _, last := range from(x.Y) {
+					out = append(out, word{first.text + last.text, last.then})
+				}
+			}
+			return out
+		case *ast.Ident:
+			return variable(x)
+		case *ast.SelectorExpr:
+			if of := named(x); of != "" {
+				return []word{{then: of}}
+			}
+			if of := named(x.X); of != "" {
+				return []word{{then: of + "." + x.Sel.Name}}
+			}
+		case *ast.CallExpr:
+			if c.info.Types[x.Fun].IsType() && len(x.Args) == 1 {
+				return from(x.Args[0])
+			}
+		}
+		t.Errorf("an end's word is made in a way that is not read here: %T", expr)
+		return nil
+	}
+	return from(expr)
 }
 
 func isCallOf(call *ast.CallExpr, method string) bool {
@@ -10450,9 +10492,15 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 			setup        func(*testing.T, *hbHarness) string
 			pyStatus     int
 			pyBody       string
+			pyBy         string // who refused, when it is not Python itself
 			wantOwner    int
 			wantUpstream int
 			wantHeldBack map[string]int64
+		}
+		heldRow := func(t *testing.T, h *hbHarness) string {
+			r, body := makeRow(t, baseRow, heldID, baseRow.WorkspaceID)
+			h.rows.by[heldID] = r
+			return body
 		}
 		cases := []hbCase{
 			{
@@ -10571,6 +10619,25 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 			},
 		}
 
+		// Each other answer that Python can give one of the hundredth has a word of
+		// its own in the counts: none of these is a comparison that agreed.
+		for end, py := range map[string]struct {
+			status   int
+			body, by string
+		}{
+			"owner_refused": {http.StatusConflict, pythonRefusalBody(http.StatusConflict, ownerRuleStaleSeq), "owner"},
+			"owner_retry":   {http.StatusServiceUnavailable, pythonOwnerRetryBody(), "owner"},
+			"retry":         {http.StatusServiceUnavailable, pythonOwnerRetryBody(), "python"},
+			"unanswered":    {http.StatusBadGateway, "", "python"},
+			"differs":       {http.StatusOK, "{}", ""},
+		} {
+			cases = append(cases, hbCase{
+				name: "held_back_" + end + "_counts_as_such", authID: heldID, setup: heldRow,
+				pyStatus: py.status, pyBody: py.body, pyBy: py.by, wantUpstream: 1,
+				wantHeldBack: map[string]int64{end: 1},
+			})
+		}
+
 		// The workspaces that the edge answers are named, or have a share, which is
 		// what production gives: the least share that has this one.
 		ways := []struct {
@@ -10596,7 +10663,7 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 					h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 						w.Header().Set("Content-Type", "application/json")
 						if tc.pyStatus != http.StatusOK {
-							w.Header().Set(heartbeatRefusalByHeader, "python")
+							w.Header().Set(heartbeatRefusalByHeader, cmp.Or(tc.pyBy, "python"))
 						}
 						w.WriteHeader(tc.pyStatus)
 						_, _ = w.Write([]byte(tc.pyBody))
@@ -10656,18 +10723,41 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		delete(preOwner, "PassNone")
 		ownerRules := edge.strings(t, "ownerRule", "")
 
-		collectEnds := func(file *ast.File, node ast.Node) (literals map[string]bool, prefixes map[string]bool) {
-			literals = map[string]bool{}
-			prefixes = map[string]bool{}
+		// What is known only as the edge runs: whose words come after which text.
+		const (
+			fromTheRow   = "passed."
+			fromTheRules = "answered."
+			fromTheOwner = "answered.owner_"
+			fromAnAnswer = "asked."
+		)
+		whose := map[word][]string{
+			{fromTheRow, "PassCause"}:            slices.Collect(maps.Values(preOwner)),
+			{fromTheRules, "Verdict.Reason"}:     slices.Collect(maps.Values(refused)),
+			{fromTheOwner, "HeartbeatHold.Rule"}: slices.Collect(maps.Values(ownerRules)),
+			{fromAnAnswer, "Status"}:             nil,
+		}
+		for _, status := range frontdoor.HeartbeatStatuses {
+			whose[word{fromAnAnswer, "Status"}] = append(whose[word{fromAnAnswer, "Status"}], string(status))
+		}
+		collectEnds := func(file *ast.File, node ast.Node) (ends map[string]bool, used map[word]bool) {
+			ends, used = map[string]bool{}, map[word]bool{}
 			recordExpr := func(expr ast.Expr) {
-				edge.begins(t, file, expr, func(text string, whole bool) {
+				for _, w := range edge.words(t, file, expr) {
 					switch {
-					case !whole:
-						prefixes[text] = true
-					case text != "":
-						literals[text] = true
+					case w == word{then: givenElsewhere}:
+					case w.then != "":
+						after, ok := whose[w]
+						if !ok {
+							t.Errorf("no words are known for an end %q and then a %s", w.text, w.then)
+						}
+						used[w] = true
+						for _, last := range after {
+							ends[w.text+last] = true
+						}
+					case w.text != "":
+						ends[w.text] = true
 					}
-				})
+				}
 			}
 			ast.Inspect(node, func(n ast.Node) bool {
 				switch x := n.(type) {
@@ -10694,7 +10784,7 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				}
 				return true
 			})
-			return literals, prefixes
+			return ends, used
 		}
 
 		findFunc := func(file *ast.File, name string) *ast.FuncDecl {
@@ -10707,57 +10797,38 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 			return nil
 		}
 
-		allLits := map[string]bool{"arrived": true}
-		allPrefs := map[string]bool{}
+		allEnds, allUsed := map[string]bool{"arrived": true}, map[word]bool{}
 		for _, f := range []*ast.File{hbFile, cmpFile} {
-			lits, prefs := collectEnds(f, f)
-			maps.Copy(allLits, lits)
-			maps.Copy(allPrefs, prefs)
+			ends, used := collectEnds(f, f)
+			maps.Copy(allEnds, ends)
+			maps.Copy(allUsed, used)
 		}
-		wantPrefs := map[string]bool{"passed.": true, "answered.": true, "answered.owner_": true, "asked.": true}
-		if !maps.Equal(allPrefs, wantPrefs) {
-			t.Fatalf("dynamic end prefixes = %v, want %v", allPrefs, wantPrefs)
+		if len(allUsed) != len(whose) {
+			t.Fatalf("ends of %v, and of no other of %v", allUsed, whose)
 		}
-		for _, v := range refused {
-			allLits["answered."+v] = true
-		}
-		for _, v := range preOwner {
-			allLits["passed."+v] = true
-		}
-		for _, v := range ownerRules {
-			allLits["answered.owner_"+v] = true
-		}
-		for _, st := range frontdoor.HeartbeatStatuses {
-			allLits["asked."+string(st)] = true
-		}
-		allLits["asked.unknown"] = true
 
-		if got := sortedKeys(allLits); !slices.Equal(got, want.Totals) {
+		if got := sortedKeys(allEnds); !slices.Equal(got, want.Totals) {
 			t.Fatalf("AST totals = %v, want %v", got, want.Totals)
 		}
 
 		// Held-back ends are the ends reachable from compare and compareVerdict
 		// for an already-read eligible open second-marked row.
-		cmpLits, cmpPrefs := collectEnds(cmpFile, findFunc(cmpFile, "compare"))
-		cvLits, cvPrefs := collectEnds(cmpFile, findFunc(cmpFile, "compareVerdict"))
-		maps.Copy(cmpLits, cvLits)
-		maps.Copy(cmpPrefs, cvPrefs)
-		if !maps.Equal(cmpPrefs, map[string]bool{"passed.": true}) {
-			t.Fatalf("compare dynamic prefixes = %v, want passed.", cmpPrefs)
-		}
-		for _, v := range preOwner {
-			cmpLits["passed."+v] = true
+		cmpEnds, cmpUsed := collectEnds(cmpFile, findFunc(cmpFile, "compare"))
+		cvEnds, cvUsed := collectEnds(cmpFile, findFunc(cmpFile, "compareVerdict"))
+		maps.Copy(cmpEnds, cvEnds)
+		if !maps.Equal(cmpUsed, map[word]bool{{fromTheRow, "PassCause"}: true}) || len(cvUsed) != 0 {
+			t.Fatalf("the comparison's ends are of %v and %v", cmpUsed, cvUsed)
 		}
 		for _, preRow := range []string{
 			"gap.body", "passed.body", "passed.row_canceled", "passed.row_unread",
 			"passed.not_marked", "passed.row_unreadable",
 		} {
-			if !cmpLits[preRow] {
+			if !cmpEnds[preRow] {
 				t.Fatalf("expected pre-row end %q in compare", preRow)
 			}
-			delete(cmpLits, preRow)
+			delete(cmpEnds, preRow)
 		}
-		if got := sortedKeys(cmpLits); !slices.Equal(got, want.HeldBack) {
+		if got := sortedKeys(cmpEnds); !slices.Equal(got, want.HeldBack) {
 			t.Fatalf("AST held_back = %v, want %v", got, want.HeldBack)
 		}
 	})
