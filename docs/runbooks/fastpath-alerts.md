@@ -608,11 +608,12 @@ stop").
 **TR Fast path: no settle compared** or **no heartbeat compared**. The edge
 counts a settle or a heartbeat that it compared as `same` or `differs` among the
 `ends` of its minute line, and for about twelve hours Monitoring has had no point of
-such a line. Read the lines of the route that the mail names (`heartbeats` in the place of
-`settles` for a heartbeat), one a minute from each node. First the last ten minutes:
+such a line from a node of the region that the balancer sends to. Read the lines of the
+route that the mail names (`heartbeats` in the place of `settles` for a heartbeat), one a
+minute from each node. First the last ten minutes:
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: "' \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-central1-" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: "' \
   --project=quill-cloud-proxy --freshness=10m \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
@@ -620,7 +621,7 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 Then the last minute in which the edge compared one:
 
 ```bash
-gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: .* ends=[{][^}]*\"(same|differs)\":[1-9]"' \
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND resource.labels.zone:"us-central1-" AND labels.unit="fastpath.service" AND jsonPayload.MESSAGE=~"^([0-9/]+ [0-9:.]+ )?fastpath edge settles: .* ends=[{][^}]*\"(same|differs)\":[1-9]"' \
   --project=quill-cloud-proxy --freshness=3d --limit=1 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```

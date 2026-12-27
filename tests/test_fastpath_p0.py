@@ -17,9 +17,10 @@ def test_startup_script_gives_the_node_every_flag_it_needs() -> None:
     for flag in ("roles", "address", "region", "database", "project", "key-secret", "topics", "subscriptions"):
         assert f'"{flag}"' in main, flag
         assert re.search(rf"^\s*-{flag} ", script, re.M), flag
-    # The topics and subscriptions the script names are the ones Terraform creates.
+    # The topics and subscriptions that the script is given are the ones Terraform
+    # creates (tests/test_fastpath_second_region.py has which).
     tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
-    assert "-topics settle-log,records" in script and "-subscriptions auditor,stager" in script
+    assert "-topics ${topics} " in script and "-subscriptions ${subscriptions} " in script
     for name in ("settle-log", "records", "auditor", "stager"):
         assert f'name                       = "{name}"' in tf or f'name = "{name}"' in tf, name
     # A node with no release stays stopped rather than failing the unit.
@@ -31,10 +32,10 @@ def test_release_workflow_uploads_only_ci_passed_main_commits() -> None:
     assert "workflow_run:" in workflow and 'workflows: ["CI"]' in workflow and "branches: [main]" in workflow
     assert "github.event.workflow_run.conclusion == 'success'" in workflow
     assert "ref: ${{ github.event.workflow_run.head_sha }}" in workflow
-    assert "gs://$BUCKET/fastpath/$COMMIT/" in workflow
+    assert 'object="$bucket/fastpath/$COMMIT/$file"' in workflow
     tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
     assert 'fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"' in tf
-    assert "BUCKET: tr-fastpath-releases-quill-cloud-proxy" in workflow
+    assert "BUCKETS: tr-fastpath-releases-quill-cloud-proxy tr-fp-releases-us-east4-quill-cloud-proxy\n" in workflow
     wif = (ROOT / "infra" / "gcp_wif.tf").read_text(encoding="utf-8")
     assert "workflows/fastpath-release.yml@refs/heads/main" in wif
 
