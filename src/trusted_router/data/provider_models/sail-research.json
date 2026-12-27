@@ -427,7 +427,7 @@
   ],
   "source": "https://api.sailresearch.com/v1/models",
   "pricing_source": "https://api.sailresearch.com/v1/models",
-  "generated_at": "2026-12-27T14:46:26Z",
+  "generated_at": "2026-12-27T15:47:51Z",
   "price_scale": "microdollars_per_million",
   "model_count": 17
 }
