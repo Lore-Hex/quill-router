@@ -161,7 +161,12 @@ func parseBody(body []byte, h Headers) (Request, pyjson.Object, Pass) {
 		return Request{}, nil, passFor(ReasonUnparseable)
 	}
 	for _, field := range object {
-		if field.Key == "rampart_applied" || field.Key == "aligned_only" {
+		switch field.Key {
+		case "peanut_delivery_v1":
+			// Only the control plane can issue delivery without a hold.
+			// Do not turn this opt-in into a reserve or fingerprint it.
+			return Request{}, nil, passFor(ReasonPricedExtra)
+		case "rampart_applied", "aligned_only":
 			// The control plane prices and reserves both BYOK amounts, and
 			// it alone knows which models the aligned-only path may serve.
 			return Request{}, nil, passFor(ReasonPricedExtra)
@@ -273,6 +278,7 @@ var requestLogID = regexp.MustCompile(`^rlog_[0-9a-f]{32}$`)
 
 // declared is every field of schemas.GatewayAuthorizeRequest.
 var declared = map[string]field{
+	"peanut_delivery_v1":        {kind: kindBool, strict: true, exclude: true},
 	"peanut_open_ms":            {kind: kindInt, optional: true, bounded: true, min: 1, max: math.MaxInt64, strict: true, exclude: true},
 	"speech_input_characters":   {kind: kindInt, optional: true, bounded: true, min: 1, max: 60_000},
 	"speech_input_bytes":        {kind: kindInt, optional: true, bounded: true, min: 1, max: 1024, strict: true},
