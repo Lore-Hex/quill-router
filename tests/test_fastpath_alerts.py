@@ -188,7 +188,7 @@ def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
     # A policy per kind, each matching all three parts at once: the log, its
     # kind's label and the severity, so an ordinary entry of the same log, or
     # another kind's, does not match.
-    assert "for_each = local.fastpath_alert_kinds" in tf
+    assert re.findall(r"^ *for_each *= *(.*)$", tf, re.M) == ["local.fastpath_alert_kinds"]
     assert tf.count("filter = join(") == 1 and 'filter = join(" AND ", [' in tf
     assert " OR " not in tf
     assert '"labels.fastpath_alert=\\"${each.key}\\""' in tf
@@ -242,9 +242,9 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     # Each kind its own policy, so a kind that keeps firing cannot use up
     # another's daily notifications.
     policies = _tf(POLICIES)
-    listed = re.search(r"fastpath_alert_kinds = toset\(\[(.*?)\]\)", policies, re.S)
-    assert listed
-    assert sorted(re.findall(r'"(\w+)"', listed.group(1))) == sorted([*kinds, "other"])
+    first, *listed, last = _local(policies, "fastpath_alert_kinds")
+    assert (first, last) == ("toset([", "])")
+    assert sorted(listed) == sorted(f'"{kind}",' for kind in [*kinds, "other"])
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     for kind in [*kinds, "other"]:
         assert re.search(rf"^\| `{kind}` \| ", runbook, re.M), kind
@@ -457,9 +457,9 @@ def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
         'google_pubsub_subscription.fastpath_second_archive["records"].name',
     ]
     assert not re.search(r'fastpath_archive\["[^"]+"\]\.id\b', tf)
-    for name, expected_threshold, expected_severity, expected_auto_close in (
-        ("fastpath_record_lag_one_hour", 3600, "ERROR", 86400),
-        ("fastpath_record_lag_seven_days", 604800, "CRITICAL", 604800),
+    for name, expected_name, expected_threshold, expected_severity, expected_auto_close in (
+        ("fastpath_record_lag_one_hour", "one hour", 3600, "ERROR", 86400),
+        ("fastpath_record_lag_seven_days", "seven days", 604800, "CRITICAL", 604800),
     ):
         assert tf.count(f'resource "google_monitoring_alert_policy" "{name}" {{') == 1, name
         policy = _resource(tf, "google_monitoring_alert_policy", name)
@@ -469,6 +469,11 @@ def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
         assert re.findall(r"\benabled\s*=\s*(\S+)", policy) == ["true"], name
         assert re.search(r"^  enabled\s*=\s*true$", policy, re.M), name
         assert _condition(policy) == _lag_condition("fastpath_record_lag_subscriptions", expected_threshold, "300s")
+        assert _around_the_condition(policy) == [
+            "project = local.gcp_project_id", f'display_name = "TR Fast path: record subscription lag, {expected_name}"',
+            'combiner = "OR"', f'severity = "{expected_severity}"', "alert_strategy {", f'auto_close = "{expected_auto_close}s"', "}",
+            "documentation {", 'mime_type = "text/markdown"', "}", "notification_channels = local.fastpath_alert_channels",
+        ]
         assert "fastpath_lag_subscriptions" not in policy
         assert "fastpath_auditor" not in policy
         assert "settle-log" not in policy
@@ -610,7 +615,7 @@ def test_the_commit_budget_alerts_are_notifying_and_documented() -> None:
     assert not (set(_COMMIT_BUDGET_ALERT_KINDS) & unnotified_kinds)
 
     policy = _resource(policies, "google_monitoring_alert_policy", "fastpath_alert")
-    assert "for_each = local.fastpath_alert_kinds" in policy
+    assert re.findall(r"^ *for_each *= *(.*)$", policy, re.M) == ["local.fastpath_alert_kinds"]
     assert "condition_matched_log {" in policy
 
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")

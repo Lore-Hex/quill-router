@@ -52,6 +52,28 @@ OWN = {
     f"{GRANT}.fastpath_second_releases_writer": [f"bucket = {RELEASES}.name"],
     f"{GRANT}.fastpath_second_releases_reader": [f"bucket = {RELEASES}.name"],
 }
+# And the same lines of the first region's, each of which one of the second's is
+# compared with: a topic's messages go to its own subscriptions and bucket.
+LOG, RECORDS = "google_pubsub_topic.fastpath_settle_log", "google_pubsub_topic.fastpath_records"
+FIRST_ARCHIVES, FIRST_ARCHIVE = "google_storage_bucket.fastpath_archive", "google_pubsub_subscription.fastpath_archive"
+FIRST_OWN = {
+    LOG: ['name = "settle-log"'],
+    RECORDS: ['name = "records"'],
+    "google_pubsub_subscription.fastpath_auditor": ['name = "auditor"', f"topic = {LOG}.id"],
+    "google_pubsub_subscription.fastpath_stager": ['name = "stager"', f"topic = {RECORDS}.id"],
+    FIRST_ARCHIVES: ['for_each = toset(["settle-log", "records"])', 'name = "tr-fastpath-archive-${each.key}-${local.gcp_project_id}"'],
+    f"{GRANT}.fastpath_settle_log_archive_reader": [f'bucket = {FIRST_ARCHIVES}["settle-log"].name'],
+    FIRST_ARCHIVE: [
+        f'for_each = {{ "settle-log" = {{ topic = {LOG}.id, retention = "2678400s" }} '
+        f'"records" = {{ topic = {RECORDS}.id, retention = "2678400s" }} }}',
+        'name = "${each.key}-archive"', "topic = each.value.topic", f"bucket = {FIRST_ARCHIVES}[each.key].name",
+        f"depends_on = [{GRANT}.fastpath_archive_writer]"],
+    f"{OF_TOPIC}.fastpath_node_publisher": [
+        f'for_each = {{ "settle-log" = {LOG}.name "records" = {RECORDS}.name }}', "topic = each.value"],
+    "google_storage_bucket.fastpath_releases": ["name = local.fastpath_release_bucket"],
+    f"{GRANT}.fastpath_releases_writer": ["bucket = google_storage_bucket.fastpath_releases.name"],
+    f"{GRANT}.fastpath_releases_reader": ["bucket = google_storage_bucket.fastpath_releases.name"],
+}
 
 
 def _split(tf: str, resource: str) -> tuple[list[str], list[str]]:
@@ -67,15 +89,17 @@ def _split(tf: str, resource: str) -> tuple[list[str], list[str]]:
 
 
 def _said(tf: str, resource: str, **values: str) -> list[str]:
-    """What a resource says besides, each.* and the second region's local given their values."""
+    """What a resource says besides, each.* given its values, and in the second
+    region's file that region's local the first's: the first may not name it."""
     lines = _split(tf, resource)[1]
-    for expression, value in {"local.fastpath_second_region": "local.fastpath_region", **values}.items():
+    region = {"local.fastpath_second_region": "local.fastpath_region"} if tf == SECOND else {}
+    for expression, value in {**region, **values}.items():
         lines = [line.replace(expression, value) for line in lines]
     return lines
 
 
 def _name(resource: str, **values: str) -> str:
-    (name,) = [line for line in OWN[resource] if line.startswith("name = ")]
+    (name,) = [line for line in {**FIRST_OWN, **OWN}[resource] if line.startswith("name = ")]
     name = name.removeprefix('name = "').removesuffix('"')
     for expression, value in {"local.fastpath_second_region": "us-east4", "local.gcp_project_id": PROJECT, **values}.items():
         name = name.replace("${" + expression + "}", value)
@@ -92,6 +116,22 @@ def test_the_file_holds_these_resources_and_nothing_else() -> None:
     # The first region is named nowhere: _said takes one region's local for the other's.
     assert "local.fastpath_region" not in SECOND and "us-central1" not in SECOND
     assert {name: _split(SECOND, name)[0] for name in OWN} == OWN
+
+
+def test_the_first_regions_names_are_the_ones_that_the_code_gives_it() -> None:
+    """And each of its archives is of the topic and in the bucket of its own name."""
+    assert {name: _split(FIRST, name)[0] for name in FIRST_OWN} == FIRST_OWN
+    (own,) = [case for case in NAMES["regions"] if case["region"] == "us-central1"]
+    assert re.findall(r'^ *fastpath_region *= *(.+)$', FIRST, re.M) == ['"us-central1"']
+    assert {key: _name(f"google_pubsub_{key}") for key in (
+        "topic.fastpath_settle_log", "topic.fastpath_records", "subscription.fastpath_auditor", "subscription.fastpath_stager",
+    )} == {"topic.fastpath_settle_log": own["settle_topic"], "topic.fastpath_records": own["record_topic"],
+           "subscription.fastpath_auditor": own["auditor"], "subscription.fastpath_stager": own["stager"]}
+    archive, bucket = ({key: _name(resource, **{"each.key": key}) for key in ("settle-log", "records")}
+                       for resource in (FIRST_ARCHIVE, FIRST_ARCHIVES))
+    assert archive == {"settle-log": own["archive"], "records": "records-archive"}
+    assert bucket == {"settle-log": own["archive_bucket"].removesuffix("p") + PROJECT,
+                      "records": f"tr-fastpath-archive-records-{PROJECT}"}
 
 
 def test_the_names_are_the_ones_that_the_code_gives_the_region() -> None:
@@ -161,11 +201,17 @@ def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
 
 # Each says what it was asked, a call a line with a tab after each argument, and
 # answers with the number of its call, as a refusal in what a metric is asked for.
+# The refill waits for what is typed, and the call of the number FAILS fails.
 STUB = """#!/usr/bin/env bash
 [ "${0##*/}/$#/$1/$2" = "gcloud/2/auth/print-access-token" ] && echo a-token && exit
 { printf '%s\\t' "${0##*/}" "$@"; echo; } >>"$ASKED"
 N=$(( $(wc -l <"$ASKED") ))
-case "${0##*/}" in curl) echo "{\\"error\\": {\\"message\\": \\"answer $N\\"}}" ;; *) echo "answer $N" ;; esac
+case "${0##*/}" in
+  curl) echo "{\\"error\\": {\\"message\\": \\"answer $N\\"}}" ;;
+  fastpathctl) read -r TYPED; echo "answer $N to $TYPED" ;;
+  *) echo "answer $N" ;;
+esac
+[ "$N" != "$FAILS" ]
 """
 
 
@@ -188,10 +234,11 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
     (tmp_path / "date").chmod(0o755)
     asked = tmp_path / "asked"
 
-    def run(script: str) -> subprocess.CompletedProcess[str]:
+    def run(script: str, fails: int = 0) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=tmp_path,  # noqa: S603, S607
+                              input="what a person types\nand more\n",
                               env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "ASKED": str(asked), "DB": "the database",
-                                   "TOPIC": "left over", "ARCHIVE": "left over", "BUCKET": "left over"})
+                                   "FAILS": str(fails), "TOPIC": "left over", "ARCHIVE": "left over", "BUCKET": "left over"})
 
     # As it stands, and for a region with no names, no read of step 5 goes out.
     for unnamed in (names, names.replace("REGION", "us-west1")):
@@ -207,16 +254,22 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
                      _name(ARCHIVES, **{"each.value.name": "settle-log-us-east4"})),
     }[region]
     # All in the one shell, as step 1 says. Whoever runs them sees what each was
-    # answered, the reason of a refusal among it, and that each went through.
-    done = run("".join(f"{block}\necho exit $?\n" for block in (lease, names.replace("REGION", region), refill, *reads)))
-    assert done.stderr == ""
-    assert done.stdout.splitlines() == [
-        "answer 1", "exit 0", "exit 0",  # The lease, and the names, which say nothing.
-        *(line for n in range(2, 8) for line in (f"answer {n}", "exit 0")),
-        "subscription/seek_request_count:", "answer 8", "subscription/config_updates_count:", "answer 9",
-        "topic/config_updates_count:", "answer 10", "exit 0",
-        *(line for n in (11, 12) for line in (f"answer {n}", "exit 0")),
-    ]
+    # answered, the reason of a refusal among it, and that each went through, or
+    # which one did not. Nobody but them answers what the refill asks.
+    script = "".join(f"{block}\necho exit $?\n" for block in (lease, names.replace("REGION", region), refill, *reads))
+    for fails in (*range(1, 13), 0):
+        asked.unlink(missing_ok=True)
+        done = run(script, fails)
+        assert done.stderr == ""
+        assert done.stdout.splitlines() == [
+            "answer 1", f"exit {int(fails == 1)}", "exit 0",  # The lease, and the names, which say nothing.
+            "answer 2 to what a person types", f"exit {int(fails == 2)}",
+            *(line for n in range(3, 8) for line in (f"answer {n}", f"exit {int(fails == n)}")),
+            *(line for n, name in ((8, "subscription/seek_request_count"), (9, "subscription/config_updates_count"),
+                                   (10, "topic/config_updates_count"))
+              for line in (f"{name}:", f"answer {n}", *["incomplete"][: fails == n])), "exit 0",
+            *(line for n in (11, 12) for line in (f"answer {n}", f"exit {int(fails == n)}")),
+        ], fails
     log, of_topic, of_archive = 'logName:"cloudaudit.googleapis.com', f"projects/{PROJECT}/topics/{topic}", f"projects/{PROJECT}/subscriptions/{archive}"
     of = f"--project={PROJECT}"
 
