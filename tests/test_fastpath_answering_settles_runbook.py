@@ -5,6 +5,7 @@ the nodes and the routers have."""
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -47,15 +48,21 @@ def _apart(words: list[str]) -> list[str]:
 
 
 def _flags_apart(words: list[str]) -> tuple[list[str], list[str]]:
-    """What a command is of, in its order, and its flags with their values,
-    which may stand anywhere among it."""
-    of, flags = [], []
+    """What a gcloud command is of, in its order, and its flags with their values.
+    gcloud takes a flag once it has the word that the flag belongs to: its own
+    anywhere, a region from the group on, any other after the command itself."""
+    of: list[str] = []
+    flags: list[str] = []
     given = iter(words)
     for word in given:
         if not word.startswith("--"):
             of.append(word)
-        else:
-            flags.append(word if "=" in word else f"{word}={next(given, '')}")
+            continue
+        name = word.partition("=")[0]
+        belongs_to = {"--project": (), "--format": (), "--region": ("services", "revisions")}.get(name, ("describe", "update-traffic"))
+        if belongs_to and not set(belongs_to) & set(of):
+            raise ValueError(f"gcloud does not know {name} there")
+        flags.append(word if "=" in word else f"{word}={next(given, '')}")
     return of, sorted(flags)
 
 
@@ -138,7 +145,7 @@ def _look_at_the_routers(
 ) -> subprocess.CompletedProcess[str]:
     """Run the look with a gcloud that answers the ten reads of SERVES, whole, as
     the real one would, and no other: a command, what it is of, and each flag
-    once, wherever it stands, with its value after a `=` or as the next word. Two
+    once, wherever gcloud takes it, with its value after a `=` or as the next word. Two
     words that the shell gives as one are one word here, and no such read. Each
     revision has the settings `env`, or those that `elsewhere` has for its place.
     Before the one that serves stands one that a tag alone leads to; at the place
@@ -156,14 +163,9 @@ def _look_at_the_routers(
         ):
             answers["run", of, "describe", name, "--format=json", "--project=quill-cloud-proxy", f"--region={region}"] = said
     (tmp_path / "gcloud.py").write_text(f"""import sys
-words, flags = [], []
-given = iter(sys.argv[1:])
-for word in given:
-    if word.startswith("--"):
-        flags.append(word if "=" in word else f"{{word}}={{next(given, '')}}")
-    else:
-        words.append(word)
-read = (*words, *sorted(flags))
+{inspect.getsource(_flags_apart)}
+words, flags = _flags_apart(sys.argv[1:])
+read = (*words, *flags)
 answers = {answers!r}
 if read not in answers:
     sys.exit(f"no such read: {{read}}")
