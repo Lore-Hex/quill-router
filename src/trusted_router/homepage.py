@@ -339,6 +339,7 @@ def homepage_context(
         # The skyline is drawn in the NYTE theme's colours.
         "skyline_models": skyline_models() if show_skyline and brand_theme() == "nyte" else (),
         "skyline_description": content["hero"]["skyline_subtitle"].format(breadth=breadth[0].upper() + breadth[1:]),
+        "skyline_description_phone": content["hero"]["skyline_subtitle_phone"].format(breadth=breadth[0].upper() + breadth[1:]),
         "newest_models": _newest_models(public_ids, datetime.now(UTC).date()) if show_newest_models else [],
         # The product's own name for this level, so a rename in the catalog reaches the badge.
         "verified_label": PRIVACY_TIER_LABELS[PRIVACY_TIER_CONFIDENTIAL],

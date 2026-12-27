@@ -128,7 +128,10 @@ def test_the_skyline_swaps_the_hero_and_nothing_a_search_engine_reads(monkeypatc
     page = BeautifulSoup(dashboard.dashboard_html(settings, show_skyline=True), "html.parser")
     hero = page.select_one("#top")
     assert hero is not None and hero.h1.get_text() == HEADLINE
-    assert "1,000+ models through one OpenAI-compatible API." in hero.select_one(".sub").get_text()
+    assert hero.select_one(".sub .sky-wide").get_text().startswith("1,000+ models through one OpenAI-compatible API. ")
+    assert hero.select_one(".sub .sky-phone").get_text() == (
+        "1,000+ models through one OpenAI-compatible API, with end-to-end encrypted routes for sensitive work."
+    )
     assert json.loads(hero.select_one("#skyline-data").string) == STREET
     assert [button.get_text() for button in hero.select(".sky-filter button")] == ["All models", "ZDR", "Confidential", "Trusted"]
     assert "Free" not in hero.get_text() and not hero.select("[data-search-model]")

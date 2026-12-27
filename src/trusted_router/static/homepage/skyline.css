@@ -37,6 +37,7 @@
 .sky-card small{display:block;padding-top:7px;border-top:1px solid #d8d2c8;color:#5a534a;font-size:12px}
 
 @media(min-width:700px){
+ #top.skyline .sky-phone{display:none}
  :root[data-brand="nyte"] #top.skyline .sub{width:730px;max-width:730px;text-wrap:balance}
 }
 /* Buildings rise beside the copy, so the copy lines up with the logo. Same breakpoint as skyline.js. */
@@ -58,7 +59,7 @@
  .sky-controls{top:calc(100% + 14px)}
  .sky-filter button{padding:0 9px}
  .sky-filter i{width:8px;height:12px;margin-right:5px}
- .sky-filter .sky-long{display:none}
+ .sky-filter .sky-long,#top.skyline .sky-wide{display:none}
  .sky-key{margin-top:4px;font-size:13px;line-height:17px}
  .sky-card{width:calc(100vw - 24px)}
 }
