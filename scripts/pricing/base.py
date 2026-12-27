@@ -882,6 +882,9 @@ def reconcile_manifest_tombstones(
     discovery_managed_reasons = {
         "account-unfunded",
         "awaiting-canary",
+        # River's reader sets this on every priced model it does not know. Once
+        # the model is added there, a live test decides, as for a new model.
+        "awaiting-gateway-support",
         "awaiting-price",
         "delisted-upstream",
         "price-unavailable",
@@ -1007,6 +1010,7 @@ def reconcile_manifest_tombstones(
             and reason not in discovery_managed_reasons
         )
         classified_hold = row.get("routable") is False and reason in {
+            "awaiting-gateway-support",
             "provider-canary-failed", "vertex-metadata-unavailable",
             "vertex-price-context-incomplete", "unsupported-vertex-api",
             VOXTRAL_HOLD,

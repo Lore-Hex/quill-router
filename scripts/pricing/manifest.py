@@ -623,7 +623,10 @@ def models_requiring_canary(
         for model_id in discovered_model_ids
         if model_id not in existing
         or existing[model_id].get("routable_reason")
-        in {failure_reason, "delisted-upstream", "awaiting-price", "awaiting-canary"}
+        in {
+            failure_reason, "delisted-upstream", "awaiting-price", "awaiting-canary",
+            "awaiting-gateway-support",
+        }
     )
 
 
