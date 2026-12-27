@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.conformance import spanner_ddl
 from tests.patience import HANG
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,50 +69,56 @@ project="${FAKE_PROJECT:?}"
 instance="${FAKE_INSTANCE:?}"
 database="${FAKE_DATABASE:?}"
 
-[ $# -ge 4 ] || refuse "too few arguments: $*"
-[ "$1" = "--project" ] && [ "$2" = "$project" ] || refuse "project flags: $*"
+# Each flag once, as --flag=value or --flag value, wherever it stands; the rest is the command.
+command=""
+seen=" "
+sql=""
+ddl=""
+format=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --*=*) flag="${1%%=*}"; value="${1#*=}"; shift ;;
+    --*)
+      [ $# -ge 2 ] || refuse "no value: $1"
+      flag="$1"; value="$2"; shift 2
+      ;;
+    *) command="$command$1 "; shift; continue ;;
+  esac
+  case "$seen" in *" $flag "*) refuse "duplicate $flag" ;; esac
+  seen="$seen$flag "
+  case "$flag" in
+    --project) [ "$value" = "$project" ] || refuse "project: $value" ;;
+    --instance) [ "$value" = "$instance" ] || refuse "instance: $value" ;;
+    --sql) sql="$value" ;;
+    --ddl) ddl="$value" ;;
+    --format) format="$value" ;;
+    *) refuse "unknown flag: $flag" ;;
+  esac
+done
 
-if [ "$3" = "projects" ] && [ "$4" = "describe" ]; then
-  [ $# -eq 6 ] && [ "$5" = "$project" ] && [ "$6" = "--format=value(projectNumber)" ] || refuse "projects describe: $*"
+# Exactly these flags, in any order.
+flags_are() {
+  local name count=0
+  for name in $seen; do count=$((count + 1)); done
+  [ "$count" -eq $# ] || refuse "flags of $command:$seen"
+  for name in "$@"; do
+    case "$seen" in *" $name "*) ;; *) refuse "no $name: $command" ;; esac
+  done
+}
+
+if [ "$command" = "projects describe $project " ]; then
+  flags_are --project --format
+  [ "$format" = "value(projectNumber)" ] || refuse "unsupported format: $format"
   printf '123456789012\n'
   exit 0
 fi
 
-if [ "$3" = "spanner" ] && [ "$4" = "databases" ] && [ "${5:-}" = "execute-sql" ]; then
-  [ $# -eq 9 ] || refuse "execute-sql arity: $*"
-  [ "$6" = "$database" ] || refuse "database: $6"
-  sql=""
-  format=""
-  seen_instance=0
-  seen_sql=0
-  seen_format=0
-  for flag in "$7" "$8" "$9"; do
-    case "$flag" in
-      --instance=*)
-        [ "$seen_instance" -eq 0 ] || refuse "duplicate --instance"
-        [ "${flag#--instance=}" = "$instance" ] || refuse "instance: $flag"
-        seen_instance=1
-        ;;
-      --sql=*)
-        [ "$seen_sql" -eq 0 ] || refuse "duplicate --sql"
-        sql="${flag#--sql=}"
-        seen_sql=1
-        ;;
-      --format=*)
-        [ "$seen_format" -eq 0 ] || refuse "duplicate --format"
-        format="${flag#--format=}"
-        seen_format=1
-        ;;
-      *)
-        refuse "unknown execute-sql flag: $flag"
-        ;;
-    esac
-  done
-  [ "$seen_instance" -eq 1 ] && [ "$seen_sql" -eq 1 ] && [ "$seen_format" -eq 1 ] || refuse "missing execute-sql flags: $*"
+if [ "$command" = "spanner databases execute-sql $database " ]; then
+  flags_are --project --instance --sql --format
   [ "$format" = "value(rows[0])" ] || refuse "unsupported format: $format"
 
   # Words in any letter case and spacing; what stands in quotes is a name as Spanner has it.
-  norm="$(printf '%s' "$sql" | tr '\n\t' '  ' | awk -F"'" -v OFS="'" '{for (i = 1; i <= NF; i += 2) $i = toupper($i)} 1' | sed 's/  */ /g; s/ *= */=/g; s/^ //; s/ $//')"
+  norm="$(printf '%s' "$sql" | tr '\n\t' '  ' | awk -F"'" -v OFS="'" '{for (i = 1; i <= NF; i += 2) $i = toupper($i)} 1' | sed 's/  */ /g; s/ *= */=/g; s/ *( */(/g; s/ *)/)/g; s/^ //; s/ $//')"
   case "$norm" in
     "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='tr_generation'")
       [ "${FAKE_FAIL_QUERY:-}" != "table" ] || { printf 'ERROR: table query failed\n' >&2; exit 1; }
@@ -165,30 +172,8 @@ if [ "$3" = "spanner" ] && [ "$4" = "databases" ] && [ "${5:-}" = "execute-sql" 
   exit 0
 fi
 
-if [ "$3" = "spanner" ] && [ "$4" = "databases" ] && [ "${5:-}" = "ddl" ] && [ "${6:-}" = "update" ]; then
-  [ $# -eq 9 ] || refuse "ddl update arity: $*"
-  [ "$7" = "$database" ] || refuse "database: $7"
-  ddl=""
-  seen_instance=0
-  seen_ddl=0
-  for flag in "$8" "$9"; do
-    case "$flag" in
-      --instance=*)
-        [ "$seen_instance" -eq 0 ] || refuse "duplicate --instance"
-        [ "${flag#--instance=}" = "$instance" ] || refuse "instance: $flag"
-        seen_instance=1
-        ;;
-      --ddl=*)
-        [ "$seen_ddl" -eq 0 ] || refuse "duplicate --ddl"
-        ddl="${flag#--ddl=}"
-        seen_ddl=1
-        ;;
-      *)
-        refuse "unknown ddl update flag: $flag"
-        ;;
-    esac
-  done
-  [ "$seen_instance" -eq 1 ] && [ "$seen_ddl" -eq 1 ] || refuse "missing ddl update flags: $*"
+if [ "$command" = "spanner databases ddl update $database " ]; then
+  flags_are --project --instance --ddl
 
   norm="$(printf '%s' "$ddl" | tr '\n\t' '  ' | sed 's/  */ /g; s/^ //; s/ $//')"
   case "$norm" in
@@ -229,7 +214,7 @@ if [ "$3" = "spanner" ] && [ "$4" = "databases" ] && [ "${5:-}" = "ddl" ] && [ "
   exit 0
 fi
 
-refuse "unknown gcloud command: $*"
+refuse "unknown gcloud command: $command"
 """
 
 _FAKE_SLEEP = """#!/usr/bin/env bash
@@ -251,12 +236,20 @@ class MigrationRun:
 
     @property
     def ddl_statements(self) -> list[str]:
-        statements: list[str] = []
-        for argv in self.argvs:
-            if len(argv) >= 6 and argv[2:6] == ["spanner", "databases", "ddl", "update"]:
-                raw = next(arg.removeprefix("--ddl=") for arg in argv if arg.startswith("--ddl="))
-                statements.append(_words(raw))
-        return statements
+        calls = [_command_and_flags(argv) for argv in self.argvs]
+        return [_words(flags["--ddl"]) for command, flags in calls if command[:4] == ["spanner", "databases", "ddl", "update"]]
+
+
+def _command_and_flags(argv: list[str]) -> tuple[list[str], dict[str, str]]:
+    """As the stand-in reads them, which has refused a flag without a value and one given twice."""
+    command, flags, rest = [], {}, iter(argv)
+    for arg in rest:
+        name, equals, value = arg.partition("=")
+        if not arg.startswith("--"):
+            command.append(arg)
+        else:
+            flags[name] = value if equals else next(rest)
+    return command, flags
 
 
 def _parse_argvs(path: Path) -> list[list[str]]:
@@ -276,6 +269,7 @@ def _run_migration(
     tmp_path: Path,
     *,
     apply: bool = True,
+    arguments: list[str] | None = None,
     present: tuple[str, ...] = (),
     not_ready: str = "WRITE_ONLY",
     not_ready_polls: int | str | None = None,
@@ -326,7 +320,9 @@ def _run_migration(
         "FAKE_NOT_READY": not_ready,
         "FAKE_BACKFILL_ON_CREATE": "" if backfill_on_create is None else str(backfill_on_create),
     }
-    args = ["/bin/bash", str(SCRIPT), *(["--apply"] if apply else [])]
+    if arguments is None:
+        arguments = ["--apply"] if apply else []
+    args = ["/bin/bash", str(SCRIPT), *arguments]
     completed = subprocess.run(  # noqa: S603 - fixed repository script with local stubs
         args,
         cwd=ROOT,
@@ -350,22 +346,46 @@ def _run_migration(
     )
 
 
-def test_the_go_tests_schema_is_what_the_script_makes() -> None:
-    """fastpath.sql has the table as the script makes it, but for the policy that
-    deletes rows, and the index by end; and a table that was there gets the same
-    column. The tests below hold that the script sends these statements."""
+def _statements(sql: str) -> list[str]:
+    """What stands between the semicolons, without the comments: `--`, `#` and `/* */`,
+    none of which begins one inside quotes."""
+    pieces = re.compile(r"""('[^']*'|"[^"]*"|`[^`]*`)|--[^\r\n]*|#[^\r\n]*|/\*.*?\*/|;""", flags=re.S)
+    code = pieces.sub(lambda found: found[1] or ("\0" if found[0] == ";" else " "), sql)
+    return [_words(one) for one in code.split("\0") if one.strip()]
+
+
+def test_the_go_tests_schema_is_production_s() -> None:
+    """fastpath.sql has all that production's schema says of the table, whichever
+    script says it, but for the policy that deletes rows and the index by
+    terminal_at alone; and a table that was there gets the same column. The tests
+    below hold that the script sends these statements."""
+    of_generations = re.compile(r"(?:(?:CREATE|ALTER|DROP) (?:\w+ )*?|.*? ON )tr_generation\b", flags=re.I)
+    made = [one for one in map(_words, spanner_ddl.DDL) if of_generations.match(one)]
+    assert made == [EXPECTED_TABLE_DDL, EXPECTED_OLD_INDEX_DDL, EXPECTED_END_INDEX_DDL]
     policy = " , ROW DELETION POLICY ( OLDER_THAN ( terminal_at , INTERVAL 30 DAY ) )"
     assert EXPECTED_TABLE_DDL.endswith(policy)
     table = EXPECTED_TABLE_DDL.removesuffix(policy)
-    code = re.sub(r"--[^\n]*", "", (ROOT / "fastpath/schema/fastpath.sql").read_text(encoding="utf-8"))
-    of_generations = re.compile(r"(?:(?:CREATE|ALTER|DROP) (?:\w+ )*?|.*? ON )tr_generation\b")
-    assert [one for one in map(_words, code.split(";")) if of_generations.match(one)] == [table, EXPECTED_END_INDEX_DDL]
+    there = _statements((ROOT / "fastpath/schema/fastpath.sql").read_text(encoding="utf-8"))
+    assert [one for one in there if of_generations.match(one)] == [table, EXPECTED_END_INDEX_DDL]
     assert f" {EXPECTED_COLUMN_DDL.removeprefix('ALTER TABLE tr_generation ADD COLUMN ')} , " in table
-    # Nor does another file change the table. The list has each line of a script that could.
+    # A change of a table that is there is no part of a fresh schema: such lines are on a list.
     reviewed = json.loads((ROOT / "tests/conformance/spanner_ddl_exemptions.json").read_text(encoding="utf-8"))
     changes = {path for path, lines in reviewed["lines"].items() for line in lines
                if re.search(r"(?i)(?:alter|ensure_column|add\s+column).*\btr_generation\b|\btr_generation\b.*(?:ensure_column|add\s+column)", line)}
     assert changes == {str(SCRIPT.relative_to(ROOT))}
+
+
+@pytest.mark.parametrize("comment", ["-- one; two\n", "# one; two\n", "/* one;\n two */"])
+def test_comments_are_no_part_of_a_statement(comment: str) -> None:
+    assert _statements(f"CREATE a {comment} b ;{comment}\nDROP c;\n") == ["CREATE a b", "DROP c"]
+    assert _statements(f"CREATE a DEFAULT ('{comment}');") == [_words(f"CREATE a DEFAULT ('{comment}')")]
+
+
+@pytest.mark.parametrize("argument", ["", "apply", "--dry-run", "--apply=false", "--Apply", "-a"])
+def test_any_other_argument_changes_nothing(tmp_path: Path, argument: str) -> None:
+    run = _run_migration(tmp_path, arguments=[argument])
+    assert run.returncode not in (0, 4), run.stderr
+    assert run.ddl_statements == [] and run.state_polls == 0
 
 
 def test_fake_gcloud_refuses_unknown_flags(tmp_path: Path) -> None:
@@ -396,7 +416,7 @@ def test_fake_gcloud_refuses_unknown_flags(tmp_path: Path) -> None:
         check=False,
     )
     assert res.returncode == 4
-    assert "unknown ddl update flag" in res.stderr
+    assert "unknown flag: --unknown-flag" in res.stderr
 
 
 def test_nothing_there_creates_table_with_column_both_indexes_and_waits(tmp_path: Path) -> None:
@@ -410,12 +430,10 @@ def test_nothing_there_creates_table_with_column_both_indexes_and_waits(tmp_path
     assert run.state_polls == 1
     assert run.sleeps == []
     # Every recorded call carried the configured project and database.
-    spanner_calls = [argv for argv in run.argvs if len(argv) > 2 and argv[2] == "spanner"]
+    spanner_calls = [(command, flags) for command, flags in map(_command_and_flags, run.argvs) if command[0] == "spanner"]
     assert spanner_calls
-    for argv in spanner_calls:
-        assert argv[:2] == ["--project", PROJECT]
-        assert f"--instance={INSTANCE}" in argv
-        assert DATABASE in argv
+    for command, flags in spanner_calls:
+        assert command[-1] == DATABASE and (flags["--project"], flags["--instance"]) == (PROJECT, INSTANCE)
 
 
 @pytest.mark.parametrize("old_index_present", [False, True], ids=["without-old-index", "with-old-index"])
