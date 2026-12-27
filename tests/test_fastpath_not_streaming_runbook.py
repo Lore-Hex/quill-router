@@ -5,7 +5,9 @@ are parsed from its own text."""
 
 from __future__ import annotations
 
+import ast
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -168,13 +170,12 @@ def test_the_look_before_the_first_size_is_as_the_text_has_it(tmp_path: Path) ->
                    elsewhere={"trusted-router-settle-drain/us-central1": _env_of(**drain)})
     routers, [of_the_drain] = set(list(shown.values())[:4]), list(shown.values())[4:]
     [of_a_router] = routers
+    # Images that were turned off again are as good.
+    [images_off] = set(_shown(tmp_path, _block(LOOK), {**ON, PERCENT: "0", ANSWERS: "false", IMAGES: "false"}).values())
+    assert images_off == of_a_router.removesuffix("[]]") + "['false']]"
+    # The text has these lines and no other, nor a place of one by itself.
     fourth = _items("**Before the first size**")[3]
-    # Once for the look, and once for the same after the older revisions have gone.
-    assert _lines_in(fourth) == [of_a_router, of_the_drain] * 2
-    # Images that were turned off again are as good, and the text says so.
-    off = _shown(tmp_path, _block(LOOK), {**ON, PERCENT: "0", ANSWERS: "false", IMAGES: "false"})
-    assert set(off.values()) == {of_a_router.removesuffix("[]]") + "['false']]"}
-    assert {"['false']", "[]"} <= set(_places_in(fourth))
+    assert _lines_in(fourth) == [of_a_router, images_off, of_the_drain] and not _places_in(fourth)
 
 
 def _lines_in(text: str) -> list[str]:
@@ -187,10 +188,14 @@ def _places_in(text: str) -> list[str]:
     return re.findall(r"`(\[(?:'\w+')?\])`", text)
 
 
-def _sentence_of(text: str, *has: str) -> str:
-    """The one sentence of a text with these words. Two that a colon or a
-    semicolon joins are one, and so is one that a file's name has a dot in."""
-    [found] = [one for one in re.split(r"(?<=[.)])\s+(?=[A-Z`])", " ".join(text.split())) if all(word in one for word in has)]
+def _table(heading: str) -> dict[str, dict[str, str]]:
+    """A part's one table: what each row has under each column's name, by its first cell."""
+    part = SECTION.split(heading, 1)[1].split("\n**", 1)[0]
+    head, under, *rows = [[cell.strip() for cell in line.strip().strip("|").split("|")]
+                          for line in part.splitlines() if line.startswith("|")]
+    assert all(set(cell) == {"-"} for cell in under) and all(len(row) == len(head) for row in rows)
+    found = {row[0]: dict(zip(head[1:], row[1:], strict=True)) for row in rows}
+    assert len(found) == len(rows)
     return found
 
 
@@ -388,7 +393,7 @@ def test_the_hundredth_is_read_by_the_command_as_it_is_written(tmp_path: Path) -
         assert f"`{why}`" in fourth and f"`{why}`" in marking
 
 
-def test_each_setting_is_told_with_its_file_in_the_order_of_the_design(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_each_setting_is_told_with_its_file_in_the_order_of_the_design(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The percent, then images, then the answers; and each part turns on its own
     alone, on top of what is on by then, as settings that a router starts with
     and that tell the edge what the part says."""
@@ -412,6 +417,8 @@ def test_each_setting_is_told_with_its_file_in_the_order_of_the_design(monkeypat
     # text adds, which goes where the text says; it is there already once this was done.
     images = _part("**Then images**")
     assert _told(images.split("```", 1)[0], PERCENT) == ["100"]
+    shown = {"TR_FASTPATH_SETTLE_MARK_PERCENT": "100", PERCENT: "100"}
+    assert _lines_in(images) == _lines_of(tmp_path, {**LIVE, **shown, IMAGES: "true"}) and not _places_in(images)
     [line] = re.findall(r"^```text\n(.*?)^```$", SECTION, flags=re.M | re.S)
     deployed = "".join(one for one in rollout.read_text(encoding="utf-8").splitlines(keepends=True) if IMAGES not in one)
     beside = '"TR_ASYNC_SETTLE_DECIDE_ROUTE=true"'
@@ -429,19 +436,13 @@ def test_each_setting_is_told_with_its_file_in_the_order_of_the_design(monkeypat
 
 
 ALL_ON = {PERCENT: "100", IMAGES: "true", ANSWERS: "true"}
-
-
-def _stops() -> dict[str, str]:
-    said = dict(re.findall(r"- \*\*([\w-]+) stop\*\*(.*?)(?=- \*\*|\Z)", _part("**To stop**")))
-    assert list(said) == ["Answers-only", "Full"]
-    return {**said, "Images": _part("**Then images**").split("To turn images back off", 1)[1]}
-
-
-STOPS = {
-    "Images": {IMAGES: "false"},
-    "Answers-only": {PERCENT: "100", ANSWERS: "false"},
-    "Full": {PERCENT: "0", IMAGES: "false", ANSWERS: "false"},
+# What each stop sets, of a setting whose place in the look its table gives. Images may have no line as well.
+STOPS: dict[str, dict[str, str]] = {
+    "images": {IMAGES: "false"},
+    "answers": {ANSWERS: "false"},
+    "full": {PERCENT: "0", ANSWERS: "false", IMAGES: "false"},
 }
+STEP_11_STOPPED = {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: "false"}
 
 
 def _lines_of(tmp_path: Path, settings: dict[str, str]) -> list[str]:
@@ -459,70 +460,62 @@ def _ci_refuses(settings: dict[str, str]) -> list[str]:
                   (ROOT / "fastpath/internal/routingsnapshot/edgepolicy.go").read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize(("which", "left"), [
-    ("Images", {"fastpath_not_streaming_percent": 100, "fastpath_edge_settle_not_streaming": True}),
-    ("Answers-only", {"fastpath_not_streaming_percent": 100, "image_input": True}),
-    ("Full", {}),
-])
-def test_a_stop_as_it_is_written_is_seen_by_the_looks_and_by_the_edge(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str, left: dict[str, Any],
+def test_the_table_of_the_stops_is_what_each_sets() -> None:
+    table = _table("**To stop**")
+    shown = {IMAGES: "`['false']` or `[]`", ANSWERS: "`['false']`", PERCENT: "`['0']`"}
+    assert {stop: {name: row[f"`{name}`"] for name in ALL_ON} for stop, row in table.items()} == {
+        stop: {name: shown[name] if name in values else "as it was" for name in ALL_ON} for stop, values in STOPS.items()}
+    # The one place that has whole lines, or a place of one, is the table.
+    prose = SECTION.split("**To stop**", 1)[1].split("**The releases do not go back.**", 1)[0]
+    prose = "\n".join(line for line in prose.splitlines() if not line.startswith("|"))
+    assert not _lines_in(prose) and set(_places_in(prose)) <= {"['0']", "[]"}
+
+
+@pytest.mark.parametrize("before", [
+    {}, STOPS["images"], STOPS["answers"], {**STOPS["images"], **STOPS["answers"]}, STEP_11_STOPPED, {**STEP_11_STOPPED, **STOPS["images"]},
+], ids=["all-on", "images-off", "answers-off", "both-off", "step-11-stopped", "step-11-stopped-and-images-off"])
+@pytest.mark.parametrize("stop", STOPS)
+@pytest.mark.parametrize("line_out", [False, True], ids=["images-false", "images-no-line"])
+def test_a_stop_ends_as_its_table_has_it_whatever_was_stopped_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str, before: dict[str, str], line_out: bool,
 ) -> None:
-    """Its settings are taken from its text, put on routers that have all three
-    on, and read back by the looks, whose words the text has."""
-    text, values = _stops()[which], STOPS[which]
-    told = {name: _told(text, name) for name in ALL_ON}
-    assert {name: said[0] for name, said in told.items() if said} == values
-    assert all(len(set(said)) <= 1 for said in told.values()), told
-    settings = {**LIVE, **ALL_ON, **values}
-    assert _published(_start_settings(monkeypatch, **settings)) == left and not _ci_refuses(settings)
-
-    # Its line may be taken out as well, which is the same to a router.
-    without = {name: value for name, value in settings.items() if name != IMAGES}
-    if which == "Images":
-        # Of the sixth place alone, for the answers may be on or off by then.
-        assert set(_places_in(_sentence_of(text, "sixth"))) == {"['false']", "[]"}
-        assert not _lines_in(text)
-    else:
-        assert _lines_in(text) == _lines_of(tmp_path, settings)
-        assert "`scripts/deploy/rollout.sh`" in text and "`tests/test_fastpath_lists.py`" in text
-    if IMAGES in values:
-        assert _published(_start_settings(monkeypatch, **without)) == left and not _ci_refuses(without)
-        assert _lines_of(tmp_path, without)[0] == _lines_of(tmp_path, settings)[0].removesuffix("['false']]") + "[]]"
-        assert "[]" in _places_in(_sentence_of(text, "sixth"))
-    if which == "Answers-only":
-        # Images are as they were, which may be off, by a line or by none.
-        assert set(_places_in(_sentence_of(text, "sixth"))) == {"['false']", "[]"}
-        for off in ({**settings, IMAGES: "false"}, without):
-            assert _lines_of(tmp_path, off)[0].endswith(f"['false'], {'[]' if off is without else str(['false'])}]")
-            assert _published(_start_settings(monkeypatch, **off)) == {"fastpath_not_streaming_percent": 100}
-    if which == "Full":
-        assert "`scripts/deploy/fastpath_lists.sh`" in text
+    """Its values are put on routers that have the rest on, or some of it off
+    already. A router starts with them, CI takes them, the edge is told of what is
+    left alone, and the look shows the table's values in their places and the
+    other places as they were."""
+    was = {**LIVE, **ALL_ON, **before}
+    _start_settings(monkeypatch, **was)
+    now = {**was, **STOPS[stop]}
+    if line_out and now[IMAGES] == "false":
+        del now[IMAGES]
+    published = _published(_start_settings(monkeypatch, **now))
+    assert not _ci_refuses(was) and not _ci_refuses(now)
+    assert published == {member: value for member, value, on in (
+        ("fastpath_not_streaming_percent", 100, now[PERCENT] == "100"),
+        ("image_input", True, now.get(IMAGES) == "true"),
+        ("fastpath_edge_settle_not_streaming", True, now[ANSWERS] == "true"),
+    ) if on}
+    (router, drain), (router_was, drain_was) = (map(ast.literal_eval, _lines_of(tmp_path, one)) for one in (now, was))
+    row = _table("**To stop**")[stop]
+    for name, shown, shown_was in zip(NAMED, router, router_was, strict=True):
+        said = _places_in(row.get(f"`{name}`", ""))
+        if name in STOPS[stop]:
+            assert str(shown) in said, name
+        elif not (name == IMAGES and line_out and shown_was == ["false"]):
+            assert not said and shown == shown_was, name
+    percent = NAMED.index(PERCENT)
+    assert drain[percent] == router[percent] and [*drain[:percent], *drain[percent + 1:]] == [*drain_was[:percent], *drain_was[percent + 1:]]
 
 
-def test_the_full_stop_is_one_deploy_from_whatever_was_stopped_before(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """All three settings are in one change, so that no deploy has images on
-    with the marks off, which CI refuses; and it ends the same after each other
-    stop, step 11's among them, whose own setting it leaves off."""
-    text = _stops()["Full"]
-    change, after = text.split("Deploy every region.", 1)
-    assert "one change" in change and all(name in change and name not in after for name in ALL_ON)
-    assert not re.search(r"\bdeploy (?:every|each|all)", change)
-    assert _ci_refuses({**ALL_ON, PERCENT: "0", ANSWERS: "false"}) == ["some workspace is not marked"]
-
-    step_11 = {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: "false"}
-    whole = _lines_in(text)[0]
-    [third] = _places_in(_sentence_of(text, "third"))
-    for before in ({}, STOPS["Images"], STOPS["Answers-only"], step_11, {**step_11, **STOPS["Images"]}):
-        settings = {**LIVE, **ALL_ON, **before}
-        _start_settings(monkeypatch, **settings)
-        assert not _ci_refuses(settings), before
-        settings |= STOPS["Full"]
-        assert _published(_start_settings(monkeypatch, **settings)) == {} and not _ci_refuses(settings), before
-        shown = whole
-        if "TR_FASTPATH_EDGE_SETTLE_PERCENT" in before:
-            head, marks, _, rest = whole.split(", ", 3)
-            shown = ", ".join([head, marks, third, rest])
-        assert _lines_of(tmp_path, settings) == [shown, _lines_in(text)[1]], before
+def test_ci_refuses_a_full_stop_that_has_images_on_with_the_marks_off() -> None:
+    """Of all orders in which a full stop could be more than one deploy."""
+    for first in itertools.permutations(STOPS["full"]):
+        settings, refused = {**ALL_ON}, []
+        for name in first:
+            settings[name] = STOPS["full"][name]
+            refused += _ci_refuses(settings)
+        assert refused == ["some workspace is not marked"] * (first.index(PERCENT) < first.index(IMAGES)) * (
+            first.index(IMAGES) - first.index(PERCENT)), first
 
 
 def test_the_older_steps_stops_name_what_a_router_would_not_start_with(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -540,10 +533,11 @@ def test_the_older_steps_stops_name_what_a_router_would_not_start_with(monkeypat
     assert _published(_start_settings(monkeypatch, **{
         **ALL_ON, "TR_FASTPATH_SETTLE_MARK_PERCENT": "0", **{name: said for name, [said] in stopped.items()}})) == {}
     assert _told(settles, "TR_FASTPATH_EDGE_SETTLE_PERCENT") == ["0"]
-    there = _sentence_of(settles, f"`{ANSWERS}`")
-    on, answers = re.findall(r"`(true|false)`", there)
-    assert (on, answers) == ("true", "false") and "same change" in there
-    assert _published(_start_settings(monkeypatch, **{**ALL_ON, "TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: answers})) == {
+    # Where it is on, it goes off.
+    on, answers = re.findall(r"`(true|false)`", settles.split(f"`{ANSWERS}`", 1)[1])[:2]
+    assert (on, answers) == ("true", "false")
+    assert {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: answers} == STEP_11_STOPPED
+    assert _published(_start_settings(monkeypatch, **{**ALL_ON, **STEP_11_STOPPED})) == {
         "fastpath_not_streaming_percent": 100, "image_input": True}
 
 
@@ -588,28 +582,40 @@ def test_what_the_section_points_to_is_there() -> None:
     assert "issued_at=%d" in written
 
 
-def _floor_of(text: str) -> tuple[str | None, set[str]]:
-    """The percent above which a text's floor holds, and what it is a floor of."""
-    above = re.search(rf"`{PERCENT}` has been above `(\d+)`", text)
-    return above and above[1], {part for part in ("router", "node", "drain") if re.search(rf"\b{part}s?\b", text)}
-
-
-def test_the_older_ways_back_have_this_steps_release_floors() -> None:
+def test_the_older_ways_back_point_to_this_steps_release_floors() -> None:
     """A row of this step's outlives the setting, and an older step's stop leaves
     this one's settings on, so each older way back that ends with an older release
-    points here."""
+    points to the table here."""
     heartbeats = RUNBOOK.split("\n### Stopping heartbeat marks, and going back\n", 1)[1].split("\n## ", 1)[0]
     route = RUNBOOK.split("\n### 6. The way back\n", 1)[1].split("\n### ", 1)[0].split("\n## ", 1)[0]
     settles = RUNBOOK.split("\n## Answering settles\n", 1)[1].split("\n## ", 1)[0].split("**To stop**", 1)[1]
     [sixth] = re.findall(r"^6\. (.*?)(?=^\d+\. |\Z)", heartbeats, flags=re.M | re.S)
     for text in (sixth, route, settles):
-        there = _sentence_of(text, '"The releases do not go back" in "Requests that do not stream"')
-        assert _floor_of(there) == ("0", {"router", "node", "drain"}), there
-        # The second floor has a stop of its own, which a reader of these has not made.
-        assert "second" in there and "stop of its own first" in there, there
+        text = " ".join(text.split())
+        assert '"The releases do not go back"' in text and '"Requests that do not stream"' in text, text
     # And before the release is pinned, for whoever reads no further.
     route = " ".join(route.split())
     assert route.index("The releases do not go back") < route.index('("Pinning a release")')
+
+
+def test_the_table_of_the_floors_is_what_each_asks() -> None:
+    """Cell by cell, for each is a rule: of what, from when, to when, and by
+    which command, which the tests here run. The words around it are free."""
+    assert _table("**The releases do not go back.**") == {
+        "1. The rows": {
+            "Of": "every router, every node and the settle drain",
+            "From": f"the first deploy with `{PERCENT}` above `0`",
+            "To": "no end",
+            "An older release passes": "the command of 1 below",
+        },
+        "2. The policy": {
+            "Of": "every node",
+            "From": "the first deploy with any one of this step's three settings on",
+            "To": "the full stop with its look, and then in the log of every node `outcome=installed` with an `issued_at` "
+                  "later than the end of that stop's last deploy",
+            "An older release passes": 'the command of 3 of "Before the first size"',
+        },
+    }
 
 
 def test_a_release_goes_back_only_by_what_its_source_reads(tmp_path: Path) -> None:
@@ -617,16 +623,7 @@ def test_a_release_goes_back_only_by_what_its_source_reads(tmp_path: Path) -> No
     reads this step's rows in both languages, and no other. The second is the
     command of the first size, for whatever a stop leaves the edge told of."""
     first, second = _items("**The releases do not go back.**")
-    # What each is of, and when, stands before its colon. The first has no end.
-    of, _ = first.split(":", 1)
-    assert _floor_of(of) == ("0", {"router", "node", "drain"})
-    assert not re.search(r"\b(?:until|while|hours?|days?|weeks?|months?)\b", of), of
-    of, asks = second.split(":", 1)
-    assert _floor_of(of) == (None, {"node"}) and re.search(r"\b(?:any|one)\b[^,]* three settings\b", of), of
-    assert '3 of "Before the first size"' in asks
-    # An older release is pinned after the stop, and after every node has the policy of it.
-    places = [asks.index(one) for one in ("full stop", "`outcome=installed`", '"Pinning a release"')]
-    assert places == sorted(places) and [asks.count(one) for one in ("full stop", "`outcome=installed`", '"Pinning a release"')] == [1, 1, 1]
+    assert first.count("git grep") == 2 and not second.count("git grep")
     assert _items("**Before the first size**")[2].count("git grep") == 1
     command = _block("leased_not_streaming")
     files = ("src/trusted_router/stage_d.py", "fastpath/internal/gwauth/stage_d.go")
@@ -662,8 +659,7 @@ def test_a_release_goes_back_only_by_what_its_source_reads(tmp_path: Path) -> No
 
 def test_a_stop_of_step_11_leaves_the_edge_told_of_this_step(monkeypatch: pytest.MonkeyPatch) -> None:
     """Which is why the second floor has a stop of its own first."""
-    stopped = {**ALL_ON, "TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", ANSWERS: "false"}
-    assert _published(_start_settings(monkeypatch, **stopped)) == {"fastpath_not_streaming_percent": 100, "image_input": True}
+    assert _published(_start_settings(monkeypatch, **ALL_ON | STEP_11_STOPPED)) == {"fastpath_not_streaming_percent": 100, "image_input": True}
 
 
 def test_no_workspace_is_named_in_the_section() -> None:

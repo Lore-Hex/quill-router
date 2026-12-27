@@ -127,7 +127,8 @@ each in production before the next, and none before step 11 answers for all:
 
 1. a tenth, a half, all of the percent, the edge comparing every settle that has a
    ticket;
-2. images get tickets. Not before 1 is at all: a settle with a ticket that is not
+2. images get tickets, and the edge answers a marked stream's with one from then on,
+   since step 11 does. Not before 1 is at all: a settle with a ticket that is not
    marked costs Python more commits than one on the older wire, and a marked one
    costs none either way;
 3. the edge answers.

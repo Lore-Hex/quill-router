@@ -752,7 +752,7 @@ def test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch: pytest
     # What stands before each file is what is set in it.
     text, file, others, other_file, *_ = re.split(r"`scripts/deploy/([\w.]+)`", paragraph)
     assert (file, other_file) == (LISTS.name, ROLLOUT.name)
-    switches = dict(re.findall(r"`(TR_\w+)`\s+goes\s+to\s+`(\w+)`", others))
+    switches = dict(re.findall(r"`(TR_\w+)`(?:\s+\w+){1,4}\s+`(\w+)`", others))
     assert switches == {"TR_ASYNC_SETTLE_IMAGE_INPUT": "false", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "false"}
     stopped = {name: value for names, value in re.findall(r'(.*?)\sto\s`"(\d*)"`', text, re.S)
                for name in re.findall(r"`(TR_\w+)`", names)}
