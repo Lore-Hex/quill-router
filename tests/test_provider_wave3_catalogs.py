@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -56,6 +57,7 @@ from trusted_router.catalog_ingest import (
     _provider_manifest_valid_until,
 )
 from trusted_router.pricing import (
+    _customer_price,
     provider_manifest_price_profile_is_valid,
     provider_manifest_price_tiers_are_valid,
 )
@@ -406,12 +408,25 @@ def _sail_row(native_id: object, asap: object, **more: object) -> dict[str, obje
     return {"id": native_id, "pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX, "asap": asap, "balanced": _SAIL_BALANCED}, **more}
 
 
+def _paid(*costs: int) -> tuple[int, ...]:
+    return tuple(_customer_price(cost) for cost in costs)
+
+
 class _Sail:
-    """Sail's own reader, with what it published last time and what the canary asks."""
+    """Sail's own reader as the refresh runs it, with what it published last time
+    and what the canary asks."""
+
+    catalog = sail_research.CATALOG
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, manifest: Path) -> None:
         self.rows: list[dict[str, object]] = []
         self.manifest, self.asked, self.refuses = manifest, [], ""
+        self.monkeypatch = monkeypatch
+        monkeypatch.setattr(sail_research, "MANIFEST_PATH", manifest)
+        monkeypatch.setattr(self.catalog, "manifest_path", manifest)
+        for state in ("upstream_id_map", "discovered_rows", "_fetched", "_ended"):
+            monkeypatch.setattr(self.catalog, state, getattr(self.catalog, state))
+        monkeypatch.setattr(self.catalog, "_prices", {}, raising=False)
         self.probed: list[tuple[str, str]] = []
         self.refuses_all = False
         monkeypatch.setenv("SAIL_RESEARCH_API_KEY", "test-secret")
@@ -432,14 +447,31 @@ class _Sail:
         return self.refresh(rows)
 
     def refresh(self, rows: list[dict[str, object]]) -> ProviderPricingResult:
-        """The next hour's, by the manifest as it stands."""
+        """The next hour's, by the manifest as it stands and a process of its own."""
         self.rows, self.probed = rows, []
-        self.catalog = type(sail_research.CATALOG)(sail_research.CATALOG.spec, manifest_path=self.manifest)
-        return self.catalog.fetch()
+        anew = type(self.catalog)(self.catalog.spec, manifest_path=self.manifest)
+        for state in ("upstream_id_map", "discovered_rows", "_fetched", "_ended"):
+            setattr(self.catalog, state, getattr(anew, state))
+        return sail_research.fetch()
 
-    def publish(self, rows: list[dict[str, object]]) -> None:
+    def publish(self, rows: list[dict[str, object]]) -> ProviderPricingResult:
         result = self.refresh(rows)
-        self.catalog.write_provider_manifest(result)
+        assert refresh._write_provider_manifests({"sail_research": result})[1] == []
+        return result
+
+    def on_sale(self) -> dict[str, tuple[int | None, ...]]:
+        """What a router with this manifest sells of Sail's, at what a customer pays:
+        input, cached input and output."""
+        self.monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", self.manifest.parent)
+        _models, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints()
+        out = {}
+        for one in endpoints.values():
+            if one.provider == "sail-research" and one.usage_type == "Credits":
+                [tier] = one.published_price_tiers
+                out[one.model_id] = (tier.prompt_price_microdollars_per_million_tokens,
+                                     tier.prompt_cached_price_microdollars_per_million_tokens,
+                                     tier.completion_price_microdollars_per_million_tokens)
+        return out
 
     def models(self) -> dict[str, dict[str, object]]:
         return {row["id"]: row for row in json.loads(self.manifest.read_text(encoding="utf-8"))["models"]}
@@ -467,9 +499,9 @@ def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int)
                   max_output_tokens=4_096, input_modalities=["text", "image"], output_modalities=["text", "audio"]),
         # As text, to the half of a millionth of a dollar.
         _sail_row("zai-org/GLM-5.3", _sail_rates("0.98", "0.18", "3.0800005")),
-        # A cache that costs what the rest does, and one to the half of a millionth.
+        # A cache that costs what the rest does, and one that costs little, to the half of a millionth.
         _sail_row("zai-org/GLM-97.4", _sail_rates(0.5, "0.5", 0.5)),
-        _sail_row("zai-org/GLM-97.5", _sail_rates(1, "0.0000995", 2)),
+        _sail_row("zai-org/GLM-97.5", _sail_rates("0.0900005", "0.0000995", 2)),
         # The default tier and the slowest one alone.
         {"id": "zai-org/GLM-97.6", "pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX, "asap": _sail_rates(2, 1, 3)}},
         # A cache that costs nothing, and the most that a rate may be.
@@ -484,7 +516,7 @@ def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int)
         "z-ai/glm-97.2": ModelPrice(1_000_000_000, 1_000_000_000, prompt_cached_micro_per_m=0),
         "z-ai/glm-97.3": ModelPrice(1_000_000, 2_500_000, prompt_cached_micro_per_m=10),
         "z-ai/glm-97.4": ModelPrice(500_000, 500_000, prompt_cached_micro_per_m=500_000),
-        "z-ai/glm-97.5": ModelPrice(1_000_000, 2_000_000, prompt_cached_micro_per_m=100),
+        "z-ai/glm-97.5": ModelPrice(90_001, 2_000_000, prompt_cached_micro_per_m=100),
         "z-ai/glm-97.6": ModelPrice(2_000_000, 3_000_000, prompt_cached_micro_per_m=1_000_000),
     }
     row = sail.catalog.discovered_rows["deepseek/deepseek-v4-flash-0731"]
@@ -495,6 +527,91 @@ def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int)
         "deepseek-ai/DeepSeek-V4-Flash-0731", *(f"zai-org/GLM-97.{n}" for n in range(2, 7)))]
     assert {model_id: row.get("routable") for model_id, row in sail.catalog.discovered_rows.items()} == {
         "deepseek/deepseek-v4-flash-0731": True, "z-ai/glm-5.3": None, **{f"z-ai/glm-97.{n}": True for n in range(2, 7)}}
+
+
+def test_sail_next_list_changes_what_is_sold_at_every_rate(sail: _Sail) -> None:
+    """Through the refresh's own steps to the snapshot, and to what a router reads."""
+    listed = {"models": [{"id": model_id, "name": model_id, "context_length": 1_000, "endpoints": []}
+                         for model_id in ("z-ai/glm-5.2", "deepseek/deepseek-v4-flash-0731")]}
+
+    def published(*rows: dict[str, object]) -> tuple[dict[str, tuple[int | None, ...]], dict[str, dict[str, str]]]:
+        result = sail.publish(list(rows))
+        snapshot = refresh._merge_snapshot(
+            listed, refresh._index_provider_prices({"sail_research": result}), set(), refresh._manifest_held_routes())
+        return sail.on_sale(), {row["id"]: {name: row["endpoints"][0]["pricing"][name] for name in (
+            "prompt", "input_cache_read", "completion")} for row in snapshot["models"] if len(row["endpoints"]) == 1}
+
+    sail.manifest.write_text('{"models": []}', encoding="utf-8")
+    other = _sail_row("deepseek-ai/DeepSeek-V4-Flash-0731", _SAIL_RATES)
+    was = _paid(90_000, 20_000, 180_000), {"prompt": "0.00000009", "input_cache_read": "0.00000002", "completion": "0.00000018"}
+    manifest, snapshot = published(_sail_row("zai-org/GLM-5.2", _sail_rates(0.98, 0.18, 3.08)), other)
+    assert manifest == {"z-ai/glm-5.2": _paid(980_000, 180_000, 3_080_000), "deepseek/deepseek-v4-flash-0731": was[0]}
+    assert snapshot == {"z-ai/glm-5.2": {"prompt": "0.00000098", "input_cache_read": "0.00000018", "completion": "0.00000308"},
+                        "deepseek/deepseek-v4-flash-0731": was[1]}
+    manifest, snapshot = published(_sail_row("zai-org/GLM-5.2", _sail_rates(0.97, 0.19, 3.01)), other)
+    assert sail.probed == []
+    assert manifest == {"z-ai/glm-5.2": _paid(970_000, 190_000, 3_010_000), "deepseek/deepseek-v4-flash-0731": was[0]}
+    assert snapshot == {"z-ai/glm-5.2": {"prompt": "0.00000097", "input_cache_read": "0.00000019", "completion": "0.00000301"},
+                        "deepseek/deepseek-v4-flash-0731": was[1]}
+
+
+@pytest.mark.parametrize("native_id", sorted(sail_research.EXPLICIT_MODEL_MAP))
+@pytest.mark.parametrize("written", [str.casefold, str.upper, str.swapcase])
+def test_sail_name_in_another_case_is_the_same_model(sail: _Sail, native_id: str, written: Callable[[str], str]) -> None:
+    """Of which there is one route, at one price, and which is asked for as Sail writes it."""
+    model_id, again = sail_research.EXPLICIT_MODEL_MAP[native_id], written(native_id)
+    for rows in ((native_id, again), (again, native_id)):
+        with pytest.raises(RuntimeError, match=f"conflicting prices for {model_id}"):
+            sail.fetch([_sail_row(name, _sail_rates(0.09, 0.02, 0.18 + n)) for n, name in enumerate(rows)])
+        sail.manifest.write_text('{"models": []}', encoding="utf-8")
+        sail.publish([_sail_row(name, _SAIL_RATES) for name in rows])
+        [row] = sail.models().values()
+        assert (row["id"], row["routable"], row["output_token_price_per_m"]) == (model_id, True, 180_000)
+        assert [name for _url, name in sail.probed] == [rows[0]] == [row["upstream_id"]]
+
+
+def test_sail_model_at_other_tiers_alone_leaves_sale_at_once(sail: _Sail) -> None:
+    """A request of ours would be of a tier that Sail does not sell it at. One
+    that is not in the list at all may be back in the next."""
+    kept = [_sail_row(f"zai-org/GLM-97.{n}", _SAIL_RATES) for n in range(1, 4)]
+    names = [str(row["id"]).replace("zai-org", "z-ai").casefold() for row in kept]
+    sail.manifest.write_text('{"models": []}', encoding="utf-8")
+    now, gone, never = (f"zai-org/GLM-5.{n}" for n in (2, 3, 4))
+    slow = {"pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX, "asap": None}}
+    sail.publish([*kept, _sail_row(now, _SAIL_RATES), _sail_row(gone, _SAIL_RATES)])
+    assert sorted(sail.on_sale()) == ["z-ai/glm-5.2", "z-ai/glm-5.3", *names]
+    sail.publish([*kept, {"id": now, **slow}, {"id": never, **slow}])
+    assert sorted(sail.on_sale()) == ["z-ai/glm-5.3", *names] and "z-ai/glm-5.4" not in sail.models()
+    sail.publish([*kept, {"id": now, **slow}])
+    assert sorted(sail.on_sale()) == names
+    # Each is asked before it is sold again, and one that fails is not.
+    sail.refuses = gone
+    sail.publish([*kept, _sail_row(now, _SAIL_RATES), _sail_row(gone, _SAIL_RATES)])
+    assert sorted(name for _url, name in sail.probed) == [now, gone]
+    assert sorted(sail.on_sale()) == ["z-ai/glm-5.2", *names]
+    # The one that is back in the very next list is asked too.
+    sail.publish([*kept, {"id": now, **slow}])
+    assert sorted(sail.on_sale()) == names
+    sail.publish([*kept, _sail_row(now, _SAIL_RATES)])
+    assert [name for _url, name in sail.probed] == [now] and "z-ai/glm-5.2" in sail.on_sale()
+    # With another offer of it that has our tier, it is still sold.
+    sail.publish([*kept, {"id": now, **slow}, _sail_row(f"{now}-FP8", _SAIL_RATES)])
+    assert "z-ai/glm-5.2" in sail.on_sale() and sail.models()["z-ai/glm-5.2"]["upstream_id"] == f"{now}-FP8"
+
+
+def test_sail_model_taken_off_sale_by_hand_stays_so_at_other_tiers(sail: _Sail) -> None:
+    """Its hold says why, and the end of its price does not say it another way."""
+    names = [f"zai-org/GLM-97.{n}" for n in range(1, 5)]
+    sail.manifest.write_text('{"models": []}', encoding="utf-8")
+    sail.publish([_sail_row(name, _SAIL_RATES) for name in names])
+    book = json.loads(sail.manifest.read_text(encoding="utf-8"))
+    [held] = [row for row in book["models"] if row["id"] == "z-ai/glm-97.4"]
+    held.update(routable=False, routable_reason="operator-hold")
+    sail.manifest.write_text(json.dumps(book), encoding="utf-8")
+    slow = {"id": names[3], "pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX}}
+    sail.publish([*(_sail_row(name, _SAIL_RATES) for name in names[:3]), slow])
+    row = sail.models()["z-ai/glm-97.4"]
+    assert (row["routable"], row["routable_reason"]) == (False, "operator-hold")
 
 
 @pytest.mark.parametrize("without", [
@@ -608,19 +725,14 @@ def test_sail_list_that_would_end_most_routes_sells_nothing_new(sail: _Sail, mon
     """Its prices wait with the manifest that the mass-prune guard kept: that one
     does not say which of the new offers failed the canary."""
     names = [f"zai-org/GLM-97.{n}" for n in range(1, 11)]
-    sail.fetch([_sail_row(name, _SAIL_RATES) for name in names])
-    monkeypatch.setattr(sail_research, "MANIFEST_PATH", sail.manifest)
-
-    def written(result: ProviderPricingResult) -> tuple[list[str], list[tuple[str, str]]]:
-        monkeypatch.setattr(sail_research, "write_provider_manifest", sail.catalog.write_provider_manifest)
-        return refresh._write_provider_manifests({"sail_research": result})
-
-    assert written(sail.refresh([_sail_row(name, _SAIL_RATES) for name in names]))[1] == []
+    sail.manifest.write_text('{"models": []}', encoding="utf-8")
+    sail.publish([_sail_row(name, _SAIL_RATES) for name in names])
     before = sail.manifest.read_bytes()
     assert [row["routable"] for row in sail.models().values()] == [True] * 10
     renamed = [_sail_row(name.casefold(), _sail_rates(0.08, 0.02, 0.18)) for name in names]
     monkeypatch.setattr(sail, "refuses_all", True)
-    [(slug, why)] = written(sail.refresh([*renamed, _sail_row("Qwen/Qwen97", _SAIL_RATES)]))[1]
+    result = sail.refresh([*renamed, _sail_row("Qwen/Qwen97", _SAIL_RATES)])
+    [(slug, why)] = refresh._write_provider_manifests({"sail_research": result})[1]
     assert len(sail.probed) == 11 and slug == "sail_research" and "stage=manifest" in why
     assert sail.manifest.read_bytes() == before
 

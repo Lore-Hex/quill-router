@@ -24,6 +24,7 @@ EXPLICIT_MODEL_MAP = {
     "google/gemma-4-31B-it": "google/gemma-4-31b-it",
     "nvidia/Gemma-4-31B-IT-NVFP4": "google/gemma-4-31b-it-nvfp4",
 }
+_MODELS = {native_id.casefold(): model_id for native_id, model_id in EXPLICIT_MODEL_MAP.items()}
 # Sail's default service tier, and the slowest one, which some models have alone.
 # In the others a request can wait for minutes or an hour before it starts, so an
 # ordinary one is never billed at their discount.
@@ -60,6 +61,12 @@ def _default_price(tiers: object) -> ModelPrice | None:
 
 class SailCatalog(DirectOpenAIProvider):
     _prices: dict[str, ModelPrice]
+    # On sale until now, and in the list without a price of the default tier.
+    _ended: frozenset[str] = frozenset()
+
+    def model_id(self, native_id: str) -> str | None:
+        """One name of Sail's is one model of ours, in whatever case it is written."""
+        return _MODELS.get(native_id.strip().casefold()) or super().model_id(native_id)
 
     def _price_rows(
         self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
@@ -71,6 +78,7 @@ class SailCatalog(DirectOpenAIProvider):
         manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         published = {row["id"]: row.get("upstream_id") for row in manifest["models"]}
         offers: dict[str, tuple[ModelPrice, dict[str, Any]]] = {}
+        without = set()
         for row in rows:
             native_id, tiers = row.get("id"), row.get("pricing_usd_per_million_tokens")
             if tiers is None or not _supports_text_output(row):
@@ -79,9 +87,10 @@ class SailCatalog(DirectOpenAIProvider):
                 price = _default_price(tiers)
             except ValueError as exc:
                 raise RuntimeError(f"sail-research: malformed prices for {native_id!r} ({exc})") from exc
-            if price is None:
-                continue
             model_id = self.model_id(native_id) if isinstance(native_id, str) else None
+            if price is None:
+                without.add(model_id)
+                continue
             if model_id is None:
                 raise RuntimeError(f"sail-research: prices for no model that we can name ({native_id!r})")
             if model_id in offers and offers[model_id][0] != price:
@@ -90,12 +99,19 @@ class SailCatalog(DirectOpenAIProvider):
                 offers[model_id] = price, row
         if not offers:
             raise RuntimeError(f"sail-research: the model list has no {TIER} price")
+        self._ended = frozenset(row["id"] for row in manifest["models"]
+                                if row["id"] in without - offers.keys() and row.get("routable") is not False)
         self._prices = {model_id: price for model_id, (price, _) in offers.items()}
         self.upstream_id_map.update({model_id: row["id"] for model_id, (_, row) in offers.items()})
         return super()._price_rows(api_key, catalog_url, [row for _, row in offers.values()])
 
     def _joined_prices(self) -> dict[str, ModelPrice]:
         return self._prices
+
+    def _operator_holds(self, prices: dict[str, ModelPrice]) -> dict[str, str]:
+        """A model that the list has without our tier leaves sale at once. One that
+        the list does not have at all does at the second such list, as anywhere."""
+        return {**dict.fromkeys(self._ended, "delisted-upstream"), **super()._operator_holds(prices)}
 
     def write_provider_manifest(self, result: ProviderPricingResult, **kwargs: Any) -> list[str]:
         """A manifest kept as it was has none of what this refresh's tests
