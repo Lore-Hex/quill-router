@@ -62,6 +62,7 @@ FIRST_OWN = {
     "google_pubsub_subscription.fastpath_auditor": ['name = "auditor"', f"topic = {LOG}.id"],
     "google_pubsub_subscription.fastpath_stager": ['name = "stager"', f"topic = {RECORDS}.id"],
     FIRST_ARCHIVES: ['for_each = toset(["settle-log", "records"])', 'name = "tr-fastpath-archive-${each.key}-${local.gcp_project_id}"'],
+    f"{GRANT}.fastpath_archive_writer": [f"for_each = {FIRST_ARCHIVES}", "bucket = each.value.name"],
     f"{GRANT}.fastpath_settle_log_archive_reader": [f'bucket = {FIRST_ARCHIVES}["settle-log"].name'],
     FIRST_ARCHIVE: [
         f'for_each = {{ "settle-log" = {{ topic = {LOG}.id, retention = "2678400s" }} '
@@ -191,6 +192,9 @@ def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
     for grant, role in (("writer", "objectCreator"), ("bucket_reader", "legacyBucketReader")):
         assert _said(SECOND, f"{GRANT}.fastpath_second_archive_{grant}") == [
             f'role = "roles/storage.{role}"', "member = local.fastpath_pubsub_agent"]
+    assert _said(FIRST, f"{GRANT}.fastpath_archive_writer") == ['role = "roles/storage.admin"', "member = local.fastpath_pubsub_agent"]
+    assert re.findall(r"^\s*fastpath_pubsub_agent\s*=\s*(.*?)\s*$", FIRST + SECOND, re.M) == [
+        '"serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"']
     # A node with its region's range does not start unless it may ask what each of the two reads (settlelog.Reads).
     viewer, subscriber = (_split(FIRST, f"{OF_READER}.fastpath_node_{name}") for name in ("subscription_viewer", "subscriber"))
     assert viewer[0] == subscriber[0]

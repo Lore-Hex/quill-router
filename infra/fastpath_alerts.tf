@@ -44,9 +44,9 @@ locals {
     [for subscription in google_pubsub_subscription.fastpath_second_archive : subscription.name],
   )
   # The two of each region that hold a confirmed settle's published record until
-  # the stager stages it or the archive writes it (and, once Stage A's marked
-  # settles run, the full record the auditor writes generation records and key
-  # usage from; docs/design/fast-admission-terminals.md section 4.3): the
+  # the stager stages it or the archive writes it, which is the full record that
+  # the auditor writes a marked settle's generation record and key usage from
+  # (docs/design/fast-admission-terminals.md section 4.3): the
   # stager's and the records archive's, not the settle log's archive or the
   # auditor's.
   fastpath_record_lag_subscriptions = [
@@ -201,15 +201,15 @@ resource "google_monitoring_alert_policy" "fastpath_record_lag_one_hour" {
   enabled      = true
 
   # docs/design/fast-admission-terminals.md section 4.3: the first of the two
-  # pages watching stager and records-archive (31-day retention). Today the
-  # router writes production generation records and key usage itself in
-  # typed_finalize_leased_result; stager stages full records for unretired
+  # pages watching stager and records-archive (31-day retention). The auditor
+  # writes a marked settle's production generation record and key usage from the
+  # staged full record; of a settle that has no mark the router writes both
+  # itself (typed_finalize_leased_result). stager stages full records for unretired
   # leases so pending packs with settle or reap winners can write the
   # tr_lease_record generation and activity stand-ins (outcome messages and
   # retired leases need no staging, and refunds and releases need no staged
   # body), while records-archive copies every topic message to Cloud Storage.
-  # Once Stage A's marked settles run, the auditor will write their production
-  # generation record and key usage from the staged full record. On a stalled
+  # On a stalled
   # subscription whose oldest message ages steadily with continuous telemetry,
   # the ten-minute policy fires about fifty minutes earlier, though a backlog
   # can sit above ten minutes for hours before reaching one hour (and a gap in
@@ -316,13 +316,12 @@ resource "google_monitoring_alert_policy" "fastpath_record_lag_seven_days" {
   # dropping a message from stager sticks a pack only when it is a full record
   # matching an active settle or reap winner (blocking its tr_lease_record
   # generation and activity stand-in writes in fastpath/internal/store/records.go,
-  # outcome publishes and lease retirement, while today the router still writes
-  # production generation records and key usage in
-  # typed_finalize_leased_result); dropping a message from records-archive
-  # alone loses only its archived Avro copy without sticking packs. Once Stage
-  # A's marked settles run, a confirmed marked settle's production generation
-  # record and key usage are lost only if both stager and records-archive lose
-  # its winning full record. Once a sample at or below 604,800 s arrives, Cloud
+  # outcome publishes and lease retirement, and, of a marked settle, its
+  # production generation record and key usage); dropping a message from
+  # records-archive alone loses only its archived Avro copy without sticking
+  # packs. A confirmed marked settle's production generation record and key
+  # usage are lost only if both stager and records-archive lose its winning full
+  # record. Once a sample at or below 604,800 s arrives, Cloud
   # Monitoring closes the incident.
   alert_strategy {
     auto_close = "604800s"

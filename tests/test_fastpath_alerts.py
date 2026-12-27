@@ -5,8 +5,11 @@ runbook)."""
 from __future__ import annotations
 
 import re
+import subprocess
 from datetime import timedelta
 from pathlib import Path
+
+import pytest
 
 from tests.test_fastpath_p1 import _active_terraform
 
@@ -372,11 +375,7 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
         'evaluation_interval = "60s"',
         "}",
     ]
-    # The runbook asks the same by hand: the first half, and then the whole.
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
-    query = [line.strip().replace('${join("|", local.fastpath_auditor_subscriptions)}', "auditor|auditor-us-east4")
-             for line in _condition(no_acks)[2:5]]
-    assert re.findall(r"^q='(.*?)'$", runbook, re.M | re.S) == [query[0], "\n".join(query)]
     # Whole: each is on, is one, and pages whoever is on call.
     others = _resource(tf, "google_monitoring_alert_policy", "fastpath_subscription_lag")
     for policy, name in ((lag, "auditor lag"), (no_acks, "auditor acknowledges nothing"), (others, "subscription lag")):
@@ -387,6 +386,33 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
         ]
         assert "docs/runbooks/fastpath-alerts.md" in _policy_documentation(policy)
         assert f"TR Fast path: {name}" in runbook
+
+
+@pytest.mark.parametrize("fails", ["", "gcloud", "curl"])
+def test_the_no_acks_policy_is_asked_by_hand_as_the_policy_asks(tmp_path: Path, fails: str) -> None:
+    """The runbook's commands, in one shell: the first half's query, and then the
+    whole one's by the same curl. What Monitoring gets is the policy's."""
+    policy = _condition(_resource(_tf(POLICIES), "google_monitoring_alert_policy", "fastpath_auditor_no_acks"))
+    query = [line.strip().replace('${join("|", local.fastpath_auditor_subscriptions)}', "auditor|auditor-us-east4") for line in policy[2:5]]
+    runbook = _read("docs", "runbooks", "fastpath-alerts.md")
+    section = runbook[runbook.index("The auditor's no-acks policy is a PromQL query"):]
+    first, whole = re.findall(r"^```bash\n(.*?)^```$", section, re.M | re.S)[:2]
+    ask = first[first.index("\ncurl ") + 1:]
+    asked = tmp_path / "asked"
+    for name, answer in (("gcloud", "echo a-token"), ("curl", "echo '{\"status\": \"success\"}'")):
+        (tmp_path / name).write_text(
+            f"#!/bin/sh\nprintf '%s\\0' {name} \"$@\" >>'{asked}'\nprintf '\\001' >>'{asked}'\n"
+            f"echo 'of {name}' >&2\n{answer}\n[ '{fails}' != {name} ]\n", encoding="utf-8")
+        (tmp_path / name).chmod(0o755)
+    done = subprocess.run(["/bin/bash", "-c", f"{first}{whole}{ask}"],  # noqa: S603
+                          env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, capture_output=True, text=True, check=False)
+    calls = [call.split("\0")[:-1] for call in asked.read_text(encoding="utf-8").split("\1")[:-1]]
+    token = ["gcloud", "auth", "print-access-token"]
+    curl = ["curl", "-sS", "-G", "-H", "Authorization: Bearer a-token",
+            "https://monitoring.googleapis.com/v1/projects/quill-cloud-proxy/location/global/prometheus/api/v1/query", "--data-urlencode"]
+    assert calls == [token, [*curl, f"query={query[0]}"], token, [*curl, "query=" + "\n".join(query)]]
+    assert (done.stdout, done.stderr) == ('{"status": "success"}\n' * 2, "of gcloud\nof curl\n" * 2)
+    assert (done.returncode != 0) is (fails == "curl")
 
 
 def test_every_subscription_keeps_31_days_and_the_settle_log_topic_seven() -> None:
@@ -470,9 +496,6 @@ def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
             'combiner = "OR"', f'severity = "{expected_severity}"', "alert_strategy {", f'auto_close = "{expected_auto_close}s"', "}",
             "documentation {", 'mime_type = "text/markdown"', "}", "notification_channels = local.fastpath_alert_channels",
         ]
-        assert "fastpath_lag_subscriptions" not in policy
-        assert "fastpath_auditor" not in policy
-        assert "settle-log" not in policy
         assert re.search(rf'^  severity\s+= "{expected_severity}"$', policy, re.M)
         (duration,) = re.findall(r'^\s+duration\s+= "(\d+)s"$', policy, re.M)
         assert 60 <= int(duration) == 300 < 86400

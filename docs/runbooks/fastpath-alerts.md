@@ -25,9 +25,8 @@ policy opens an incident at `WARNING` and notifies no one:
   telemetry, though a backlog can sit above ten minutes for hours before
   reaching one hour (and a gap in the metric can delay either page), on the
   two subscriptions that hold a settled request's published record until the
-  stager stages it or the archive writes it (and, once Stage A's marked
-  settles run, the full record the auditor writes generation records and key
-  usage from). See
+  stager stages it or the archive writes it. The auditor writes a marked
+  settle's generation record and key usage from it. See
   [Record subscription lag at one hour](#record-subscription-lag-at-one-hour).
 - **TR Fast path: record subscription lag, seven days**, when the stager's or
   the records archive's oldest unacked message stays over seven days old for
