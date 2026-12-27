@@ -509,7 +509,7 @@ def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int)
             tiers = {tier: tiers[tier] for tier in list(itertools.permutations(tiers))[order]}
         axes = list(itertools.permutations(_SAIL_RATES))[order]
         return {**row, "pricing_usd_per_million_tokens": {
-            tier: {axis: rates[axis] for axis in axes} for tier, rates in tiers.items()}}
+            tier: rates and {axis: rates[axis] for axis in axes} for tier, rates in tiers.items()}}
 
     result = sail.fetch([ordered(row) for row in (
         _sail_row("deepseek-ai/DeepSeek-V4-Flash-0731", _sail_rates(0.09, 0.02, 0.18), context_window=163_840,
@@ -519,8 +519,12 @@ def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int)
         # A cache that costs what the rest does, and one that costs little, to the half of a millionth.
         _sail_row("zai-org/GLM-97.4", _sail_rates(0.5, "0.5", 0.5)),
         _sail_row("zai-org/GLM-97.5", _sail_rates("0.0900005", "0.0000995", 2)),
-        # The default tier and the slowest one alone.
+        # The same halves as numbers, and a rate as text by its power of ten.
+        _sail_row("zai-org/GLM-97.7", _sail_rates(0.0900005, 0.0000025, 0.1800005)),
+        _sail_row("zai-org/GLM-97.8", _sail_rates("9E-2", "2.5e-3", "18e-02")),
+        # The default tier and the slowest one alone, or another by any name and none in the slowest, a little above a whole millionth.
         {"id": "zai-org/GLM-97.6", "pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX, "asap": _sail_rates(2, 1, 3)}},
+        {"id": "zai-org/GLM-97.9", "pricing_usd_per_million_tokens": {"flex": None, "asap": _sail_rates(4.0000004, 2.0000004, 6.0000004), "priority": _SAIL_BALANCED}},
         # A cache that costs nothing, and the most that a rate may be.
         _sail_row("zai-org/GLM-97.2", _sail_rates(1000, 0, "1000.0000004")),
         # One that we have never sold, which has the default tier alone.
@@ -535,15 +539,18 @@ def test_sail_prices_are_its_lists_for_the_default_tier(sail: _Sail, order: int)
         "z-ai/glm-97.4": ModelPrice(500_000, 500_000, prompt_cached_micro_per_m=500_000),
         "z-ai/glm-97.5": ModelPrice(90_001, 2_000_000, prompt_cached_micro_per_m=100),
         "z-ai/glm-97.6": ModelPrice(2_000_000, 3_000_000, prompt_cached_micro_per_m=1_000_000),
+        "z-ai/glm-97.7": ModelPrice(90_001, 180_001, prompt_cached_micro_per_m=3),
+        "z-ai/glm-97.8": ModelPrice(90_000, 180_000, prompt_cached_micro_per_m=2_500),
+        "z-ai/glm-97.9": ModelPrice(4_000_000, 6_000_000, prompt_cached_micro_per_m=2_000_000),
     }
     row = sail.catalog.discovered_rows["deepseek/deepseek-v4-flash-0731"]
     assert (row["upstream_id"], row["context_length"], row["max_output_tokens"], row["input_modalities"], row["output_modalities"]) == (
         "deepseek-ai/DeepSeek-V4-Flash-0731", 163_840, 4_096, ["text", "image"], ["text", "audio"])
     # What was not on sale is asked for once, by the name that a customer's request will have.
     assert sorted(sail.probed) == [("https://api.sailresearch.com/v1", name) for name in (
-        "deepseek-ai/DeepSeek-V4-Flash-0731", *(f"zai-org/GLM-97.{n}" for n in range(2, 7)))]
+        "deepseek-ai/DeepSeek-V4-Flash-0731", *(f"zai-org/GLM-97.{n}" for n in range(2, 10)))]
     assert {model_id: row.get("routable") for model_id, row in sail.catalog.discovered_rows.items()} == {
-        "deepseek/deepseek-v4-flash-0731": True, "z-ai/glm-5.3": None, **{f"z-ai/glm-97.{n}": True for n in range(2, 7)}}
+        "deepseek/deepseek-v4-flash-0731": True, "z-ai/glm-5.3": None, **{f"z-ai/glm-97.{n}": True for n in range(2, 10)}}
 
 
 def test_sail_next_list_changes_what_is_sold_at_every_rate(sail: _Sail) -> None:
@@ -570,13 +577,33 @@ def test_sail_next_list_changes_what_is_sold_at_every_rate(sail: _Sail) -> None:
     assert manifest == {"z-ai/glm-5.2": _paid(970_000, 190_000, 3_010_000), "deepseek/deepseek-v4-flash-0731": was[0]}
     assert snapshot == {"z-ai/glm-5.2": {"prompt": "0.00000097", "input_cache_read": "0.00000019", "completion": "0.00000301"},
                         "deepseek/deepseek-v4-flash-0731": was[1]}
-    # The cache alone, and one that is free, which costs a customer the least there is and not what the input does.
+    # The cache alone.
     manifest, snapshot = published(_sail_row("zai-org/GLM-5.2", _sail_rates(0.97, 0.2, 3.01)), other)
     assert manifest["z-ai/glm-5.2"] == _paid(970_000, 200_000, 3_010_000)
     assert snapshot["z-ai/glm-5.2"] == {"prompt": "0.00000097", "input_cache_read": "0.0000002", "completion": "0.00000301"}
+    # One whose cache is free from the first costs a customer the least there is for it, and not what the
+    # input does. (That a rate that was something is nothing now waits for a person: check_price_spike.py.)
+    sail.manifest.write_text('{"models": []}', encoding="utf-8")
     manifest, snapshot = published(_sail_row("zai-org/GLM-5.2", _sail_rates(0.97, 0, 3.01)), other)
     assert manifest["z-ai/glm-5.2"] == (1_023_350, 10_000, 3_175_550)
     assert Decimal(snapshot["z-ai/glm-5.2"]["input_cache_read"]) == 0
+
+
+def test_sail_new_model_is_sold_once_it_answers(sail: _Sail) -> None:
+    """In its first list as in any other, and the others do not wait for it."""
+    kept = [_sail_row(f"zai-org/GLM-97.{n}", _SAIL_RATES) for n in range(1, 4)]
+    names = [f"z-ai/glm-97.{n}" for n in range(1, 4)]
+    sail.manifest.write_text('{"models": []}', encoding="utf-8")
+    for first in (True, False):
+        if not first:
+            sail.manifest.write_text('{"models": []}', encoding="utf-8")
+            sail.publish(kept)
+        new = "zai-org/GLM-5.2"
+        for sail.refuses in (new, new, ""):
+            sail.publish([_SAIL_GONE, *kept])
+            assert new in [name for _url, name in sail.probed]
+            assert sorted(sail.on_sale()) == (names if sail.refuses else ["z-ai/glm-5.2", *names])
+            assert sail.models()["z-ai/glm-5.2"]["routable"] is not bool(sail.refuses)
 
 
 # Sail's names that do not say our model's by the usual rule, by hand from its list.
@@ -608,13 +635,26 @@ def test_sail_names_are_the_models_that_they_say(sail: _Sail) -> None:
 
 
 @pytest.mark.parametrize("order", [1, -1])
-def test_sail_two_reviewed_names_of_a_model_are_one(sail: _Sail, order: int) -> None:
-    """As the catalog's list of equal models has it: one route, and no two prices."""
-    names = ["deepseek-ai/DeepSeek-V4.1-Flash-1214", "deepseek-ai/DeepSeek-V4-1-Flash-1214"][::order]
-    with pytest.raises(RuntimeError, match="conflicting prices for deepseek/deepseek-v4.1-flash-1214"):
+@pytest.mark.parametrize(("model_id", "names"), [
+    # As the catalog's list of equal models has it.
+    ("deepseek/deepseek-v4.1-flash-1214", ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "deepseek-ai/DeepSeek-V4-1-Flash-1214")),
+    # And as the names have it that a customer's request may give a model.
+    ("amazon/ergo", ("Amazon-FMR/Ergo", "amazon/ergo-1.0")),
+    ("mistralai/mistral-large-4", ("mistralai/Mistral-Large-4", "mistralai/Mistral-Large-4-0")),
+])
+def test_sail_two_reviewed_names_of_a_model_are_one(sail: _Sail, model_id: str, names: tuple[str, str], order: int) -> None:
+    """One route, and no two prices, and sold on by the one that stays."""
+    names = names[::order]
+    with pytest.raises(RuntimeError, match=f"conflicting prices for {model_id}"):
         sail.fetch([_sail_row(name, _sail_rates(0.09 + n / 100, 0.02, 0.18)) for n, name in enumerate(names)])
-    assert list(sail.fetch([_sail_row(name, _SAIL_RATES) for name in names]).prices) == ["deepseek/deepseek-v4.1-flash-1214"]
-    assert sail.catalog.discovered_rows["deepseek/deepseek-v4.1-flash-1214"]["upstream_id"] == names[0]
+    kept = [_sail_row(f"zai-org/GLM-97.{n}", _SAIL_RATES) for n in range(1, 4)]
+    sail.manifest.write_text('{"models": []}', encoding="utf-8")
+    sail.publish([*kept, *(_sail_row(name, _SAIL_RATES) for name in names)])
+    assert len(sail.on_sale()) == 4 and sail.routes()[model_id][1].upstream_id == names[0]
+    for _refresh in range(2):
+        sail.publish([*kept, _sail_row(names[1], _sail_rates(0.1, 0.03, 0.2))])
+        assert len(sail.on_sale()) == 4 and sail.on_sale()[model_id] == _paid(100_000, 30_000, 200_000)
+        assert sail.routes()[model_id][1].upstream_id == names[1]
 
 
 @pytest.mark.parametrize("name", ["context_length", "max_context_length", "context_window"])
@@ -675,6 +715,8 @@ def test_sail_name_in_another_case_is_the_same_model(sail: _Sail, native_id: str
 
 @pytest.mark.parametrize("slow", [
     *({"pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX, **none}} for none in ({}, {"asap": None}, {"balanced": None})),
+    # Or at none that has a price.
+    *({"pricing_usd_per_million_tokens": none} for none in ({}, {"asap": None}, dict.fromkeys(("asap", "balanced", "flex")))),
     # Or as another kind of model altogether, whatever it costs then.
     *({"output_modalities": ["audio"], **prices} for prices in (
         {}, {"pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX}}, {"pricing_usd_per_million_tokens": {"asap": _SAIL_RATES}},
@@ -801,7 +843,7 @@ def test_sail_offer_without_the_default_tier_is_not_sold(sail: _Sail, without: d
     {"asap": None, "balanced": _SAIL_RATES}, {"asap": 0.09}, {"asap": []}, {"asap": ""},
     # Nor is the slowest one's a price, alone or not, if it cannot be read.
     *({**asap, "flex": flex} for asap in ({}, {"asap": _SAIL_RATES}) for flex in (
-        0.09, {}, {"input": "bad"}, _sail_rates(0.09, 0.02, 0), _sail_rates(1001, 0.02, 0.18), _sail_rates(0.09, 0.02, 1001),
+        0.09, {}, {"input": "bad"}, {"input": 0.09, "output": 0.18}, _sail_rates(0.09, 0.02, 0), _sail_rates(1001, 0.02, 0.18), _sail_rates(0.09, 0.02, 1001),
         _sail_rates(0.09, None, 0.18), _sail_rates(0.09, "bad", 0.18), _sail_rates(0.09, 0.090001, 0.18))),
     {"flex": _SAIL_FLEX, "more": {}},
     [_SAIL_RATES], [], 0.09, 0, "", False,
@@ -827,6 +869,10 @@ def test_sail_malformed_prices_hold_the_whole_list(sail: _Sail, prices: object, 
     None, 7, "zai-org/GLM-5.2", [_SAIL_GONE], [], {}, {**_SAIL_GONE, "id": None}, {**_SAIL_GONE, "id": ""}, {**_SAIL_GONE, "id": " "},
     {**_SAIL_GONE, "id": 7}, {**_SAIL_GONE, "id": ["zai-org/GLM-5.2"]}, {"name": "zai-org/GLM-5.2"},
     {"id": None, "pricing_usd_per_million_tokens": {"flex": _SAIL_FLEX}}, {"id": None, "output_modalities": ["audio"]},
+    # Or whose kinds are no names: it may give text, and it may not.
+    *({**_SAIL_GONE, f"{way}_modalities": kinds} for way in ("input", "output") for kinds in (
+        [None], "audio", "text", "", [], {}, {"text": True}, [""], [" text"], ["text", None], [["text"]], ["text,audio"], 0, True)),
+    {"id": "zai-org/GLM-5.2", "output_modalities": [None]},
 ])
 @pytest.mark.parametrize("at", [0, 1, 2])
 def test_sail_entry_that_is_no_model_holds_the_whole_list(sail: _Sail, entry: object, at: int) -> None:
@@ -874,11 +920,59 @@ def test_sail_list_in_pages_is_read_whole(sail: _Sail, next_page: dict[str, Any]
 
 @pytest.mark.parametrize("part", [
     {"status": 206}, {"total": 2}, {"total_count": 2}, {"has_more": True}, {"next_cursor": 7}, {"next": "https://example.com/v1/models?page=2"},
+    # A count that says nothing for certain, also the right one.
+    *({name: count} for name in ("total", "total_count", "total_items") for count in ("2", "1", 1.0, 2.5, True, "", [1], {})),
+    *({block: {"total_count": "1"}} for block in ("pagination", "meta", "result_info")),
 ])
 def test_sail_part_of_a_list_holds_what_was_published(sail: _Sail, part: dict[str, Any]) -> None:
     sail.serve = lambda _request: sail.answer(sail.rows, **part)
     with pytest.raises(ValueError, match="catalog"):
         sail.fetch([_sail_row("zai-org/GLM-5.3", _SAIL_RATES)], ("z-ai/glm-5.2", "zai-org/GLM-5.2"))
+
+
+@pytest.mark.parametrize("said", [{"total_count": 1}, {"total": None, "pagination": None}, {"meta": {"total_items": 1}}])
+def test_sail_whole_list_that_says_so_is_read(sail: _Sail, said: dict[str, Any]) -> None:
+    sail.serve = lambda _request: sail.answer(sail.rows, **said)
+    assert list(sail.fetch([_SAIL_GONE]).prices) == ["z-ai/glm-5.2"]
+
+
+@pytest.mark.parametrize(("written", "twice"), [
+    ('"input": 0.09', '"input": 0.1'), ('"output": 0.18', '"output": 0.2'), ('"cached_input": 0.02', '"cached_input": 0.02'),
+    ('"asap": {', '"asap": null'), ('"id": "zai-org/GLM-5.2"', '"id": "zai-org/GLM-5.4"'), ('"object": "list"', '"object": "list"'),
+])
+@pytest.mark.parametrize("page", [1, 2])
+@pytest.mark.parametrize("before", [True, False])
+def test_sail_field_that_is_there_twice_holds_what_was_published(
+    sail: _Sail, written: str, twice: str, page: int, before: bool,
+) -> None:
+    """In the answer's own bytes, on any page: nobody can say which one Sail means."""
+    sail.manifest.write_text('{"models": []}', encoding="utf-8")
+    row = {"id": "zai-org/GLM-5.2", "pricing_usd_per_million_tokens": {"asap": _SAIL_RATES}}
+    other = _sail_row("zai-org/GLM-5.3", _sail_rates(1, 1, 1))
+    sail.publish([row, other])
+    was = sail.manifest.read_bytes()
+    text = json.dumps({"object": "list", "data": [row]})
+    assert text.count(written) == 1
+    # Before the one that was written, or as the last of its object.
+    spoiled = text.replace(written, f"{twice}, {written}")
+    if not before:
+        at, depth = text.index(written) + len(written), written.count("{")
+        while depth or text[at] != "}":
+            depth += {"{": 1, "}": -1}.get(text[at], 0)
+            at += 1
+        spoiled = f"{text[:at]}, {twice}{text[at:]}"
+    assert json.loads(spoiled).keys() == {"object", "data"}
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if page == 2 and not request.url.query:
+            return sail.answer([other], next_cursor="2")
+        return httpx.Response(200, content=spoiled)
+
+    sail.serve = serve
+    for _refresh in range(2):
+        with pytest.raises(ValueError, match="names a field twice"):
+            sail.publish([])
+    assert sail.manifest.read_bytes() == was and len(sail.asked) == 1 + 2 * page
 
 
 @pytest.mark.parametrize("native_id", ["zai-org/", "/GLM-5.3"])

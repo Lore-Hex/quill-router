@@ -715,6 +715,7 @@ def fetch_json(
     follow_redirects: bool | None = None,
     single_page: bool = False,
     _catalog: bool = False,
+    _strict: bool = False,
 ) -> Any:
     """Fetch a provider JSON API (e.g., Together's /v1/models). The
     only providers that bypass the parser tier are those with a real
@@ -747,15 +748,18 @@ def fetch_json(
                     client, target, headers, sensitive_request=sensitive_request, allow_redirects=False,
                 )
 
-            return collect_catalog(url, response, next_response)[0]
+            return collect_catalog(url, response, next_response, strict=_strict)[0]
         return response.json()
 
 
 def fetch_catalog_json(
     url: str, *, extra_headers: dict[str, str] | None = None, follow_redirects: bool | None = None,
+    strict: bool = False,
 ) -> Any:
-    """Read the full model inventory; signed documents and other JSON use fetch_json instead."""
-    return fetch_json(url, extra_headers=extra_headers, follow_redirects=follow_redirects, _catalog=True)
+    """Read the full model inventory; signed documents and other JSON use fetch_json instead.
+
+    ``strict`` as in catalog_pages.collect_catalog."""
+    return fetch_json(url, extra_headers=extra_headers, follow_redirects=follow_redirects, _catalog=True, _strict=strict)
 
 
 # ----------------------------------------------------------------------

@@ -38,6 +38,16 @@ def test_full_catalog(first: dict[str, Any], last: dict[str, Any], query: str) -
     assert query in str(seen[1].url)
 
 
+def test_only_a_strict_reader_refuses_a_field_that_is_there_twice_or_a_count_as_text() -> None:
+    """The other lists are read as they were: one that has long said such a thing is not held for it."""
+    twice, count = b'{"data": [{"id": "one", "owner": 1, "owner": 2}]}', b'{"total_count": "5", "data": [{"id": "one", "owner": 2}]}'
+    for body, why in ((twice, "names a field twice"), (count, "count cannot be read")):
+        with httpx.Client(transport=httpx.MockTransport(lambda _req, body=body: httpx.Response(200, content=body))) as client:
+            assert catalog_get(client, URL).json()["data"] == [{"id": "one", "owner": 2}]
+            with pytest.raises(ValueError, match=why):
+                catalog_pages.collect_catalog(URL, client.get(URL), client.get, strict=True)
+
+
 @pytest.mark.parametrize("link", [
     "https://elsewhere.example/v1/models?plan=paid", "/v1/account?plan=paid",
     "?plan=free&page=2", "?plan=paid&page=2&key=other", "http://inventory.example/v1/models",

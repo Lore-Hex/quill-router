@@ -215,10 +215,20 @@ def _say_price_fields(host: str | None, names: tuple[str, ...]) -> None:
     log.info("pricing.list host=%s price_fields=%s", host, ",".join(names) or "none")
 
 
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len(out := dict(pairs)) != len(pairs):
+        raise ValueError("catalog reply names a field twice")
+    return out
+
+
 def collect_catalog(
-    url: str, first: httpx.Response, get_next: Callable[[str], httpx.Response],
+    url: str, first: httpx.Response, get_next: Callable[[str], httpx.Response], *, strict: bool = False,
 ) -> tuple[Any, bool]:
-    """Return a complete list or raise. A partial read must never feed the manifest writer."""
+    """Return a complete list or raise. A partial read must never feed the manifest writer.
+
+    ``strict`` also raises for a field that an object has twice, of which a plain
+    reader silently takes the last, and for a declared row count that is no whole number.
+    """
     response = first
     seen_urls = {url}
     seen_pages: set[bytes] = set()
@@ -231,7 +241,7 @@ def collect_catalog(
         response.raise_for_status()
         if getattr(response, "status_code", 200) == 206:
             raise ValueError("catalog reply is only part of the list")
-        payload = response.json()
+        payload = json.loads(response.content, object_pairs_hook=_unique) if strict else response.json()
         if page == 1:
             # So that a person can see which lists carry prices that we still read from a page.
             _say_price_fields(urlsplit(url).hostname, tuple(price_fields(payload)))
@@ -246,7 +256,10 @@ def collect_catalog(
             counts = []
             for block in (payload, payload.get("result_info"), payload.get("pagination"), payload.get("meta")):
                 if isinstance(block, dict):
-                    counts.extend(block[k] for k in ("total_count", "total_items", "total") if type(block.get(k)) is int)
+                    declared = [block[k] for k in ("total_count", "total_items", "total") if block.get(k) is not None]
+                    counts.extend(count for count in declared if type(count) is int)
+                    if strict and any(type(count) is not int for count in declared):
+                        raise ValueError("catalog row count cannot be read")
             if counts:
                 if len(set(counts)) != 1 or counts[0] < 0 or (expected_count is not None and expected_count != counts[0]):
                     raise ValueError("catalog row count changed during pagination")

@@ -16,6 +16,7 @@ from scripts.pricing.openai_catalog import _supports_text_output
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from trusted_router import refreshed_data
 from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
+from trusted_router.model_aliases import canonical_router_model_id
 
 SLUG = "sail-research"
 BASE_URL = "https://api.sailresearch.com/v1"
@@ -37,11 +38,13 @@ _MODELS = {native_id.casefold(): model_id for native_id, model_id in EXPLICIT_MO
 TIER = "asap"
 SLOWEST_TIER = "flex"
 _NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?([eE]-[0-9]+)?")
+_KIND = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
 
 def _model_list(api_key: str) -> list[dict[str, Any]]:
-    """Each of its models by a name, on every page. An entry that is none could be any model that we sell."""
-    payload = fetch_catalog_json(URL, extra_headers={"Authorization": f"Bearer {api_key}"})
+    """Each of its models by a name, on every page, and the kinds that it says it
+    takes and gives as names too. Another entry could be any model that we sell."""
+    payload = fetch_catalog_json(URL, extra_headers={"Authorization": f"Bearer {api_key}"}, strict=True)
     rows = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
         raise RuntimeError("sail-research: malformed model list")
@@ -49,6 +52,10 @@ def _model_list(api_key: str) -> list[dict[str, Any]]:
         native_id = row.get("id") if isinstance(row, dict) else None
         if not isinstance(native_id, str) or not native_id.strip():
             raise RuntimeError("sail-research: malformed model list (an entry without a name)")
+        for kinds in (row.get("input_modalities"), row.get("output_modalities")):
+            if kinds is not None and not (isinstance(kinds, list) and kinds and all(
+                    isinstance(kind, str) and _KIND.fullmatch(kind) for kind in kinds)):
+                raise RuntimeError(f"sail-research: malformed model list (the kinds of {native_id!r})")
     return rows
 
 
@@ -85,9 +92,10 @@ class SailCatalog(DirectOpenAIProvider):
 
     def model_id(self, native_id: str) -> str | None:
         """One name of Sail's is one model of ours, in whatever case it is written,
-        and so are two that were reviewed to be of one model."""
+        and so are two that were reviewed to be of one model, or that a customer's
+        request may have for one."""
         model_id = _MODELS.get(native_id.strip().casefold()) or super().model_id(native_id)
-        return MODEL_LISTING_ALIASES.get(model_id, model_id) if model_id else None
+        return canonical_router_model_id(MODEL_LISTING_ALIASES.get(model_id, model_id)) if model_id else None
 
     def _price_rows(
         self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
