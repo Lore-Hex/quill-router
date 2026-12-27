@@ -112,7 +112,7 @@ from trusted_router.catalog_privacy import (
 )
 from trusted_router.catalog_registry import MODEL_ENDPOINTS, MODELS
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
-from trusted_router.provider_contracts import PEANUT_ID, TASK_INPUT_PROVIDER_MODELS
+from trusted_router.provider_contracts import LOCAL_GATEWAY_MODELS, TASK_INPUT_PROVIDER_MODELS
 from trusted_router.provider_lifecycle import provider_model_retired
 
 # Compatibility re-export. Privacy remains the leaf implementation; older
@@ -633,7 +633,7 @@ def _meta_route_kind(model_id: str) -> str:
 def _is_regular_chat_model(model: Model) -> bool:
     return (
         model.id not in META_MODEL_IDS
-        and model.id != PEANUT_ID
+        and model.id not in LOCAL_GATEWAY_MODELS
         and not model.internal_only
         and offers_chat(model)
         and (model.provider, model.id) not in TASK_INPUT_PROVIDER_MODELS

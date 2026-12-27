@@ -167,9 +167,11 @@ def test_catalog_and_snapshot_publish_the_same_trusted_contract() -> None:
 def test_all_catalog_trusted_endpoints_are_also_confidential() -> None:
     for endpoint in MODEL_ENDPOINTS.values():
         reviewed = endpoint.provider in TRUSTED_PROVIDER_SLUGS or (
-            endpoint.id == "hixtube/peanut@trustedrouter/prepaid"
-            and endpoint.upstream_id == "vertex-0.6-15m-instruct-q4-0"
-            and endpoint.model_id == "hixtube/peanut" and endpoint.provider == "trustedrouter"
+            (endpoint.id, endpoint.upstream_id, endpoint.model_id) in {
+                ("hixtube/peanut@trustedrouter/prepaid", "vertex-0.6-15m-instruct-q4-0", "hixtube/peanut"),
+                ("hixtube/walnut@trustedrouter/prepaid", "nkthebass/tinybrainbot-53m-a9m-hybrid-instruct-pure-q4-0", "hixtube/walnut"),
+            }
+            and endpoint.provider == "trustedrouter"
             and endpoint.usage_type == "Credits" and endpoint.input_modalities == ("text",)
         )
         expected = reviewed and endpoint_meets_privacy_requirement(
