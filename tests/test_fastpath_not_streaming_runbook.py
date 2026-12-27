@@ -481,7 +481,8 @@ def test_the_table_of_the_stops_is_what_each_sets() -> None:
         stop: {name: shown[name] if name in values else "as it was" for name in shown} for stop, values in STOPS.items()}
     prose = SECTION.split("**To stop**", 1)[1].split("**The releases do not go back.**", 1)[0]
     prose = "\n".join(line for line in prose.splitlines() if not line.startswith("|"))
-    assert not re.search(r"`[^`]*\[[^`]*`|\[\]|\['", prose)
+    spans, words = re.findall(r"`([^`]*)`", prose), re.sub(r"`[^`]*`", " ", prose)
+    assert not [span for span in spans if "[" in span] and "[]" not in words and "['" not in words
 
 
 @pytest.mark.parametrize("before", [
