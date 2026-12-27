@@ -47,7 +47,10 @@ request was admitted. Of each process the last line before E is taken, and of
 that the hours that began ten minutes or more after S: the lease let such a
 settle win after it admitted the request, so it is in a window of the size's,
 though a router's clock be minutes off. With every line there the sum is no
-more than were held back in the size. A record that Python sent short was not
+more than were held back in the size. Each process that reports in the window
+must report at least once every ten minutes (comparison_day.SILENT) until it
+ends cleanly with last=1 or the window ends, and the window itself may have no
+ten-minute span with no process reporting. A record that Python sent short was not
 compared, and no line says whose it was, a held-back settle's or another's:
 `--short` is how many Python sent short (the `python_short` that `windows`
 prints), each is taken off, and what is left is the least that were held back
@@ -92,25 +95,31 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 if TYPE_CHECKING:
     from comparison_day import (
         BOUNDARY_PRECISION_ERROR,
+        SILENT,
         parse_boundary_utc,
         parse_rfc3339,
     )
+    from comparison_day import gap_faults as _report_gap_faults
 else:
     try:
         from scripts.fastpath.comparison_day import (
             BOUNDARY_PRECISION_ERROR,
+            SILENT,
             parse_boundary_utc,
             parse_rfc3339,
         )
+        from scripts.fastpath.comparison_day import gap_faults as _report_gap_faults
     except ImportError:  # pragma: no cover - direct script or spec_from_file_location
         _sibling_dir = str(Path(__file__).resolve().parent)
         if _sibling_dir not in sys.path:
             sys.path.insert(0, _sibling_dir)
         from comparison_day import (
             BOUNDARY_PRECISION_ERROR,
+            SILENT,
             parse_boundary_utc,
             parse_rfc3339,
         )
+        from comparison_day import gap_faults as _report_gap_faults
 
 WINDOW_SECONDS = 600
 # fastpath/internal/service/service.go, Compare: the comparer reads a window
@@ -727,8 +736,8 @@ def _held_back_order(name: str) -> tuple[str, str]:
     return name.partition(" admitted=")[2], name
 
 
-def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, int]]]]:
-    """Each process's lines, as (its time, its totals by the hour of admission), by time."""
+def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, bool, dict[str, int]]]]:
+    """Each process's lines, as (its time, last, its totals by the hour of admission), by time."""
     processes: dict[str, set[tuple[int, bool, str]]] = {}
     for number, raw in enumerate(lines, 1):
         line = raw.rstrip("\n")
@@ -752,7 +761,7 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, 
         processes.setdefault(found["process"], set()).add(
             (int(found["at_ms"]), found["last"] == "1", json.dumps(totals, sort_keys=True))
         )
-    out: dict[str, list[tuple[int, dict[str, int]]]] = {}
+    out: dict[str, list[tuple[int, bool, dict[str, int]]]] = {}
     for process, seen in processes.items():
         # RunningTotals(keep=HELD_BACK_KEEP) only grows each kept count and
         # evicts strictly older names once full at HELD_BACK_KEEP. last_lines
@@ -786,12 +795,12 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, 
                     raise Refused(
                         f"process {process}: totals that fall or drop an hour before {HELD_BACK_KEEP} later ones"
                     )
-        out[process] = [(at, totals) for at, _, totals in ordered]
+        out[process] = ordered
     return out
 
 
 def close_held_back(
-    processes: dict[str, list[tuple[int, dict[str, int]]]],
+    processes: dict[str, list[tuple[int, bool, dict[str, int]]]],
     *,
     start: dt.datetime,
     end: dt.datetime,
@@ -808,13 +817,16 @@ def close_held_back(
     # The first hour that began a clock's error or more after the size did.
     guarded = int((start + dt.timedelta(seconds=CLOCK_SECONDS)).timestamp())
     first = dt.datetime.fromtimestamp(guarded + -guarded % 3600, tz=dt.UTC)
+    start_ms = (start - _EPOCH) // dt.timedelta(milliseconds=1)
     last_ms = (end - _EPOCH) // dt.timedelta(milliseconds=1)
     step = HELD_BACK_NOT_STREAMING_STEP if not_streaming else HELD_BACK_STEP
     held = counted = 0
-    for lines in processes.values():
+    gap_faults: list[str] = []
+    in_window_times: list[int] = []
+    for process, lines in sorted(processes.items()):
         # A line's time is cut to the millisecond, so one of the end's own
         # millisecond may be of after it.
-        before = [totals for at, totals in lines if at < last_ms]
+        before = [totals for at, _, totals in lines if at < last_ms]
         if before:
             counted += 1
             # Compare parsed admission hours as instants: no request was
@@ -823,8 +835,26 @@ def close_held_back(
                 its_step, hour = _held_back_hour(name)
                 if its_step == step and first <= hour < end:
                     held += count
+        if not lines:
+            continue
+        # A process that had not begun before the window ended, or had ended
+        # cleanly before the window began, had no part in it.
+        if lines[0][0] >= last_ms or (lines[-1][0] < start_ms and lines[-1][1]):
+            continue
+        times = [at for at, _, _ in lines]
+        in_window_times.extend(at for at in times if start_ms <= at < last_ms)
+        # Unless the process ended cleanly with last=1, silence until window end counts too.
+        checked_times = times if lines[-1][1] else [*times, last_ms]
+        gap_faults.extend(_report_gap_faults(process, checked_times, start_ms, last_ms))
+    if in_window_times:
+        in_window_times.sort()
+        for one, after in zip([start_ms, *in_window_times], [*in_window_times, last_ms], strict=True):
+            if after - one > SILENT:
+                gap_faults.append(f"no process reports from {one} to {after}")
     compared = held - short
-    faults = [] if compared >= need else [f"{compared} held back and compared at least, of {need} needed"]
+    faults = [*gap_faults]
+    if compared < need:
+        faults.append(f"{compared} held back and compared at least, of {need} needed")
     return {
         "from": _stamp(start),
         "to": _stamp(end),

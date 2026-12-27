@@ -362,6 +362,7 @@ class Line(NamedTuple):
     instance: str = ""
     held_back: Mapping[str, int] = _EMPTY_COUNTS
     not_streaming: Mapping[str, int] = _EMPTY_COUNTS
+    has_not_streaming: bool = False
 
     @property
     def open(self) -> int:
@@ -823,7 +824,9 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     continue
                 cleaned_not_streaming = by_ns
             proc_instances[process].add(instance)
-            parsed_lines.append(Line(at, last, cleaned, instance, cleaned_held, cleaned_not_streaming))
+            parsed_lines.append(
+                Line(at, last, cleaned, instance, cleaned_held, cleaned_not_streaming, bool(raw_not_streaming))
+            )
         if parsed_lines:
             deduped: list[Line] = []
             seen_parsed: set[
@@ -832,6 +835,7 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     bool,
                     tuple[tuple[str, int], ...],
                     tuple[tuple[str, int], ...],
+                    bool,
                     tuple[tuple[str, int], ...],
                     str,
                 ]
@@ -842,6 +846,7 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     one.last,
                     tuple(sorted(one.totals.items())),
                     tuple(sorted(one.held_back.items())),
+                    one.has_not_streaming,
                     tuple(sorted(one.not_streaming.items())),
                     one.instance,
                 )
@@ -857,6 +862,7 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     sorted(one.totals.items()),
                     sum(one.held_back.values()),
                     sorted(one.held_back.items()),
+                    one.has_not_streaming,
                     sum(one.not_streaming.values()),
                     sorted(one.not_streaming.items()),
                     one.instance,
@@ -913,8 +919,9 @@ def surely_within(
     """How many ends of `words` from the window's own requests ended between
     the first and the last of its lines within [start, end): those in flight by
     the first are left out, since they may have arrived before. With
-    `not_streaming`, of the settles that do not stream."""
-    within = [line for line in lines if start <= line.at < end]
+    `not_streaming`, lines without the member are not read as zero: the count
+    starts at the first in-window line that carries it."""
+    within = [line for line in lines if start <= line.at < end and (not not_streaming or line.has_not_streaming)]
     if not within:
         return 0
     first, last = within[0], within[-1]
@@ -953,23 +960,41 @@ def surely_within_held_back(
     return max(0, delta - first.open)
 
 
-def surely_held_back_not_streaming(lines: list[Line], start: int, end: int) -> tuple[int, int]:
-    """Between the first and the last of its lines within [start, end): how many
-    settles that do not stream it surely compared as of the hundredth, and how
-    many of any kind it surely compared that were not of it. Its lines count the
-    hundredth and those that do not stream each apart, and not what is in both,
-    so what was compared beside the hundredth is taken off the second."""
-    within = [line for line in lines if start <= line.at < end]
+def _compared_more(had: Mapping[str, int], has: Mapping[str, int]) -> int:
+    return sum(has.get(word, 0) - had.get(word, 0) for word in COMPARED)
+
+
+def surely_held_back_not_streaming(lines: list[Line], start: int, end: int) -> int:
+    """Between the first of its lines within [start, end) that carries
+    not_streaming and the last of them: how many settles that do not stream it
+    surely compared as of the hundredth. Its lines count the hundredth and
+    those that do not stream each apart, and not what is in both, so what was
+    compared beside the hundredth is taken off the second."""
+    within = [line for line in lines if start <= line.at < end and line.has_not_streaming]
     if not within:
-        return 0, 0
+        return 0
     first, last = within[0], within[-1]
+    beside = _compared_more(first.totals, last.totals) - _compared_more(first.held_back, last.held_back)
+    held = _compared_more(first.not_streaming, last.not_streaming) - beside
+    return max(0, held - first.open)
 
-    def more(had: Mapping[str, int], has: Mapping[str, int]) -> int:
-        return sum(has.get(word, 0) - had.get(word, 0) for word in COMPARED)
 
-    beside = more(first.totals, last.totals) - more(first.held_back, last.held_back)
-    held = more(first.not_streaming, last.not_streaming) - beside
-    return max(0, held - first.open), max(0, beside - first.open)
+def compared_beside_the_hundredth(before: Line | None, close: Line) -> int:
+    """How many comparisons from a process's last line before the window (or
+    from none if it has none) to its closing line are not explained by its
+    held_back counts."""
+    had = before.totals if before is not None else _EMPTY_COUNTS
+    had_held = before.held_back if before is not None else _EMPTY_COUNTS
+    return max(0, _compared_more(had, close.totals) - _compared_more(had_held, close.held_back))
+
+
+def gap_faults(process: str, times: Sequence[int], start: int, end: int) -> list[str]:
+    """Gaps over SILENT between consecutive reports overlapping (start, end)."""
+    return [
+        f"process {process} says nothing from {one} to {after}"
+        for one, after in itertools.pairwise(times)
+        if after - one > SILENT and after > start and one < end
+    ]
 
 
 def last_line_faults(process: str, lines: list[Line]) -> list[str]:
@@ -1033,8 +1058,8 @@ def faults_of(
                         f"process {process} held_back increment for {word} at {after.at} "
                         f"exceeds totals increment since {one.at}"
                     )
-        if gaps and after.at - one.at > SILENT and after.at > start and one.at < end:
-            found.append(f"process {process} says nothing from {one.at} to {after.at}")
+        if gaps:
+            found.extend(gap_faults(process, (one.at, after.at), start, end))
     return found
 
 
@@ -1191,9 +1216,8 @@ def day(
         if not_streaming:
             size_served += surely_within(said, start, end, words=NOT_STREAMING[not_streaming], not_streaming=True)
             if not_streaming == "answered":
-                its_held, beside = surely_held_back_not_streaming(said, start, end)
-                size_held_back_compared += its_held
-                beside_the_hundredth += beside
+                size_held_back_compared += surely_held_back_not_streaming(said, start, end)
+                beside_the_hundredth += compared_beside_the_hundredth(before_line, close)
             had_ns = before_line.not_streaming if before_line is not None else {}
             not_streaming_ends.update({
                 word: n - had_ns.get(word, 0) for word, n in close.not_streaming.items() if n > had_ns.get(word, 0)

@@ -10,6 +10,7 @@ import os
 import re
 import runpy
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -150,22 +151,42 @@ def _every_region() -> dict[str, str]:
 
 
 def _every_region_with_the_plan_on() -> dict[str, str]:
-    """As once steps 9 to 14 and 17 have all, whichever of the switches is off now: a
-    way back starts from there."""
-    return _every_region() | {f"TR_FASTPATH_{name}": "true" for name in (
-        "FULL_RECORD", "HEARTBEAT_FIELDS", "HEARTBEAT_RULES", "MARKED_SETTLES", "SETTLE_FOLLOWUPS",
-        "MARKED_HEARTBEATS", "EDGE_SETTLES", "EDGE_HEARTBEATS", "EDGE_SETTLE_NOT_STREAMING",
-    )} | {f"TR_FASTPATH_EDGE_{of}_PERCENT": "100" for of in ("SETTLE", "HEARTBEAT")}
+    """As once steps 8 to 14 and 17 have all, whichever size or switch is
+    deployed now: a way back or a later step starts from there."""
+    return (
+        _every_region()
+        | {f"TR_FASTPATH_{name}": "true" for name in (
+            "FULL_RECORD", "HEARTBEAT_FIELDS", "HEARTBEAT_RULES", "MARKED_SETTLES", "SETTLE_FOLLOWUPS",
+            "MARKED_HEARTBEATS", "EDGE_SETTLES", "EDGE_HEARTBEATS", "EDGE_SETTLE_NOT_STREAMING",
+        )}
+        | {
+            "TR_FASTPATH_SETTLE_MARK_WORKSPACES": "",
+            "TR_FASTPATH_SETTLE_MARK_PERCENT": "100",
+            "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "",
+            "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100",
+            "TR_FASTPATH_NOT_STREAMING_PERCENT": "100",
+            "TR_FASTPATH_EDGE_SETTLE_PERCENT": "100",
+            "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT": "100",
+        }
+    )
 
 
-def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The switches that a mark needs are on in every region, literals, whoever is
-    marked, and together with the lists they are settings that a router starts with:
-    each workspace marked is one that the pilot covers and async settle does not
-    shadow (docs/design/fast-admission-terminals.md section 4.1)."""
-    for name in list(os.environ):
-        if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
-            monkeypatch.delenv(name)
+def _start_with(monkeypatch: pytest.MonkeyPatch, values: dict[str, str]) -> Settings:
+    """Start Settings from an explicit fast-path environment, independent of host env."""
+    with monkeypatch.context() as patch:
+        for name in list(os.environ):
+            if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
+                patch.delenv(name)
+        for name, value in values.items():
+            patch.setenv(name, value)
+        for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
+            patch.setenv(name, "true")
+        return Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+
+
+def _check_deployed_marks_and_step_sizes(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, str], Settings]:
+    """Size-independent checks of rollout.sh and fastpath_lists.sh, and of each
+    step's own sizes starting from its own baseline."""
     deployed = _every_region()
     lists = _assignments()
     # Each list reaches a router as it is written, and so does whom async settle shadows.
@@ -186,11 +207,7 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
         "TR_FASTPATH_MARKED_HEARTBEATS",
     ):
         assert deployed[name] == "true", name
-    # Step 11: the edge prices marked settles beside Python, and answers those of
-    # a half of the workspaces, none of them by name.
     assert deployed["TR_FASTPATH_EDGE_SETTLES"] == "true"
-    assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "50"
-    assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
     assert "TR_FASTPATH_EDGE_SETTLE_WORKSPACES" not in deployed
     # Nor anywhere else in the script, in any quoting or case.
     uncommented = "\n".join(
@@ -203,8 +220,7 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     # own or by a line added to the list later: what is read here is what a
     # router gets. And no line of the script makes a setting of these kinds
     # from anything but its own name.
-    script = "\n".join(
-        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
+    script = uncommented
     for name in deployed:
         assert len(re.findall(rf"(?<![A-Za-z0-9_]){name}=", script, re.I)) == 1, name
     # And each is named by one line alone, its own element of the array: a line
@@ -218,19 +234,17 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert not re.findall(r"^\s*ENV_VARS\+=.*(?:TR_FASTPATH_|TR_ASYNC_SETTLE_)", script, re.I | re.M)
     added = re.findall(r"^\s*ENV_VARS\+=\(\n(.*?)^\s*\)$", script, re.M | re.S)
     assert not [block for block in added if re.search(r"TR_FASTPATH_|TR_ASYNC_SETTLE_", block, re.I)]
-    for name, value in deployed.items():
-        monkeypatch.setenv(name, value)
     # The edge's settles need async settle admitted, as every region has it.
     [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", ROLLOUT.read_text(encoding="utf-8"), re.M | re.S)
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
         [value] = re.findall(rf'^ *"{name}=(.*)"$', array, re.M)
         assert value == "true", name
-        monkeypatch.setenv(name, value)
-    settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+    settings = _start_with(monkeypatch, deployed)
     assert settings.fastpath_marked_settles and settings.fastpath_settle_followups
     assert settings.fastpath_heartbeat_rules and settings.fastpath_marked_heartbeats
     assert settings.fastpath_edge_settles and settings.async_settle_admission_enabled
-    assert not settings.fastpath_edge_settle_workspace_ids and settings.fastpath_edge_settle_percent == 50
+    assert not settings.fastpath_edge_settle_workspace_ids
+    assert str(settings.fastpath_edge_settle_percent) == deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"]
     assert settings.fastpath_edge_heartbeats
     assert not settings.fastpath_edge_heartbeat_workspace_ids and settings.fastpath_edge_heartbeat_percent == 0
     assert str(settings.fastpath_settle_mark_percent) == lists["TR_FASTPATH_SETTLE_MARK_PERCENT"]
@@ -240,32 +254,64 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert settings.fastpath_heartbeat_mark_workspace_ids == frozenset(
         part.strip() for part in lists["TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES"].split(",") if part.strip())
     assert str(settings.fastpath_not_streaming_percent) == lists["TR_FASTPATH_NOT_STREAMING_PERCENT"]
-    assert not settings.fastpath_edge_settle_not_streaming
+    assert settings.fastpath_edge_settle_not_streaming is (deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "true")
     assert settings.async_settle_shadow_workspace_ids == frozenset(
         part.strip() for part in deployed[SHADOWED].split(",") if part.strip())
     for workspace in settings.fastpath_settle_mark_workspace_ids:
         assert settings.fastpath_covers(workspace)
     for workspace in settings.fastpath_heartbeat_mark_workspace_ids:
         assert settings.fastpath_covers(workspace) and settings.fastpath_marks_settles_of(workspace)
-    # Step 17's sizes are a change of one number, and a router starts with them while
-    # every workspace's settles are marked: a stop of the marks changes the lists alone.
-    monkeypatch.setenv("TR_FASTPATH_SETTLE_MARK_PERCENT", "100")
-    for percent in (10, 50, 100):
-        monkeypatch.setenv("TR_FASTPATH_NOT_STREAMING_PERCENT", str(percent))
-        ns_sized = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
-        assert ns_sized.fastpath_not_streaming_percent == percent
-    for name in ("TR_FASTPATH_NOT_STREAMING_PERCENT", "TR_FASTPATH_SETTLE_MARK_PERCENT"):
-        monkeypatch.setenv(name, lists[name])
-    # Step 11's sizes are a change of one line, and a router with it starts
+    # Step 8's sizes: set step 8 and every later step's settings explicitly.
+    step_8_base = deployed | {
+        "TR_FASTPATH_SETTLE_MARK_WORKSPACES": "",
+        "TR_FASTPATH_EDGE_SETTLE_PERCENT": "0",
+        "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "",
+        "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "0",
+        "TR_FASTPATH_NOT_STREAMING_PERCENT": "0",
+        "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "false",
+    }
+    for percent in (0, 10, 50, 100):
+        s8 = _start_with(monkeypatch, step_8_base | {"TR_FASTPATH_SETTLE_MARK_PERCENT": str(percent)})
+        assert s8.fastpath_settle_mark_percent == percent and not s8.fastpath_settle_mark_workspace_ids
+    # Step 11's sizes: set step 11 and every later step's settings explicitly
     # (docs/runbooks/fastpath-deploy.md, "Answering settles").
-    for percent in (10, 50, 100):
-        monkeypatch.setenv("TR_FASTPATH_EDGE_SETTLE_PERCENT", str(percent))
-        sized = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+    step_11_base = deployed | {
+        "TR_FASTPATH_SETTLE_MARK_WORKSPACES": "",
+        "TR_FASTPATH_SETTLE_MARK_PERCENT": "100",
+        "TR_FASTPATH_EDGE_SETTLES": "true",
+        "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "",
+        "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "0",
+        "TR_FASTPATH_NOT_STREAMING_PERCENT": "0",
+        "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "false",
+    }
+    for percent in (0, 10, 50, 100):
+        sized = _start_with(monkeypatch, step_11_base | {"TR_FASTPATH_EDGE_SETTLE_PERCENT": str(percent)})
         assert sized.fastpath_edge_settle_percent == percent and not sized.fastpath_edge_settle_workspace_ids
-    # Step 17's edge answering flag starts when step 11 is at 100.
-    monkeypatch.setenv("TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING", "true")
-    ns_answering = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
-    assert ns_answering.fastpath_edge_settle_not_streaming
+    # Step 17's sizes and answers: set step 8 and step 11 at 100 and step 17 explicitly.
+    step_17_base = step_11_base | {"TR_FASTPATH_EDGE_SETTLE_PERCENT": "100"}
+    for percent in (0, 10, 50, 100):
+        ns_sized = _start_with(monkeypatch, step_17_base | {"TR_FASTPATH_NOT_STREAMING_PERCENT": str(percent)})
+        assert ns_sized.fastpath_not_streaming_percent == percent and not ns_sized.fastpath_edge_settle_not_streaming
+    ns_answering = _start_with(
+        monkeypatch,
+        step_17_base | {"TR_FASTPATH_NOT_STREAMING_PERCENT": "100", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING": "true"},
+    )
+    assert ns_answering.fastpath_not_streaming_percent == 100 and ns_answering.fastpath_edge_settle_not_streaming
+    return deployed, settings
+
+
+def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The switches that a mark needs are on in every region, literals, whoever is
+    marked, and together with the lists they are settings that a router starts with:
+    each workspace marked is one that the pilot covers and async settle does not
+    shadow (docs/design/fast-admission-terminals.md section 4.1)."""
+    deployed, settings = _check_deployed_marks_and_step_sizes(monkeypatch)
+    # Step 11: the edge prices marked settles beside Python, and answers those of
+    # a half of the workspaces, none of them by name.
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == "50"
+    assert settings.fastpath_edge_settle_percent == 50
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == "false"
+    assert not settings.fastpath_edge_settle_not_streaming
 
 
 @pytest.mark.parametrize("percent", [10, 50, 100])
@@ -307,17 +353,29 @@ def test_a_size_of_step_14_is_published_with_the_settings_that_a_deploy_gives(
         "fastpath_edge_heartbeats": {"answer_percent": percent}}
 
 
-@pytest.mark.parametrize(
-    ("step", "marks", "refused"),
-    [
-        (r"^4\. Set `TR_FASTPATH_MARKED_HEARTBEATS=false`.*?(?=^5\. )", ("HEARTBEAT",), ("TR_FASTPATH_EDGE_HEARTBEATS",)),
-        (r"^5\. A router does not start with.*?(?=\s+in `scripts/deploy/rollout\.sh`)", ("HEARTBEAT", "SETTLE"),
-         ("TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_MARKED_HEARTBEATS")),
-    ],
-    ids=["step-12", "step-8"],
-)
+WAY_BACK_CASES = [
+    (
+        r"^4\. Set `TR_FASTPATH_MARKED_HEARTBEATS=false`.*?(?=^5\. )",
+        {"TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "", "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "0"},
+        ("TR_FASTPATH_EDGE_HEARTBEATS",),
+    ),
+    (
+        r"^5\. A router does not start with.*?(?=\s+in `scripts/deploy/rollout\.sh`)",
+        {
+            "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES": "",
+            "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "0",
+            "TR_FASTPATH_SETTLE_MARK_WORKSPACES": "",
+            "TR_FASTPATH_SETTLE_MARK_PERCENT": "0",
+            "TR_FASTPATH_NOT_STREAMING_PERCENT": "0",
+        },
+        ("TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_MARKED_HEARTBEATS", "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"),
+    ),
+]
+
+
+@pytest.mark.parametrize(("step", "cleared_marks", "refused"), WAY_BACK_CASES, ids=["step-12", "step-8"])
 def test_a_way_back_leaves_settings_that_a_router_starts_with(
-    monkeypatch: pytest.MonkeyPatch, step: str, marks: tuple[str, ...], refused: tuple[str, ...],
+    monkeypatch: pytest.MonkeyPatch, step: str, cleared_marks: dict[str, str], refused: tuple[str, ...],
 ) -> None:
     """The runbook names every switch that goes off with the marks, or before
     them: one left on is refused at the start, in every region."""
@@ -338,9 +396,8 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
         monkeypatch.setenv(name, stopped.get(name, "false") if name in off else value)
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
         monkeypatch.setenv(name, "true")
-    for mark in marks:
-        monkeypatch.setenv(f"TR_FASTPATH_{mark}_MARK_WORKSPACES", "")
-        monkeypatch.setenv(f"TR_FASTPATH_{mark}_MARK_PERCENT", "0")
+    for name, value in cleared_marks.items():
+        monkeypatch.setenv(name, value)
 
     def start() -> Settings:
         return Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
@@ -348,9 +405,86 @@ def test_a_way_back_leaves_settings_that_a_router_starts_with(
     start()
     for name in refused:
         monkeypatch.setenv(name, "true")
-        with pytest.raises(ValueError, match="require fastpath_"):
+        with pytest.raises(ValueError, match="requires? fastpath_"):
             start()
         monkeypatch.setenv(name, "false")
+
+
+@pytest.mark.parametrize(
+    ("step_8", "step_11", "step_17", "answers"),
+    [
+        ("0", "0", "0", "false"),
+        ("10", "0", "0", "false"),
+        ("100", "10", "0", "false"),
+        ("100", "50", "0", "false"),
+        ("100", "100", "0", "false"),
+        ("100", "100", "10", "false"),
+        ("100", "100", "50", "false"),
+        ("100", "100", "100", "false"),
+        ("100", "100", "100", "true"),
+    ],
+    ids=[
+        "step8-0", "step8-10", "step11-10", "step11-50", "step11-100",
+        "step17-10", "step17-50", "step17-100-off", "step17-100-on",
+    ],
+)
+def test_the_checks_pass_at_every_deployed_size_of_steps_8_11_and_17(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step_8: str,
+    step_11: str,
+    step_17: str,
+    answers: str,
+) -> None:
+    """Changing the deploy files' own texts to any size that the runbook takes
+    the fleet through must keep every step-settings check green."""
+    lists_text = LISTS.read_text(encoding="utf-8")
+    rollout_text = ROLLOUT.read_text(encoding="utf-8")
+    lists_text, n1 = re.subn(
+        r'^TR_FASTPATH_SETTLE_MARK_PERCENT="[0-9]+"$',
+        f'TR_FASTPATH_SETTLE_MARK_PERCENT="{step_8}"',
+        lists_text,
+        flags=re.M,
+    )
+    lists_text, n2 = re.subn(
+        r'^TR_FASTPATH_NOT_STREAMING_PERCENT="[0-9]+"$',
+        f'TR_FASTPATH_NOT_STREAMING_PERCENT="{step_17}"',
+        lists_text,
+        flags=re.M,
+    )
+    rollout_text, n3 = re.subn(
+        r'^  "TR_FASTPATH_EDGE_SETTLE_PERCENT=[0-9]+"$',
+        f'  "TR_FASTPATH_EDGE_SETTLE_PERCENT={step_11}"',
+        rollout_text,
+        flags=re.M,
+    )
+    rollout_text, n4 = re.subn(
+        r'^  "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=(?:true|false)"$',
+        f'  "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING={answers}"',
+        rollout_text,
+        flags=re.M,
+    )
+    assert (n1, n2, n3, n4) == (1, 1, 1, 1)
+    tmp_lists = tmp_path / "fastpath_lists.sh"
+    tmp_rollout = tmp_path / "rollout.sh"
+    tmp_lists.write_text(lists_text, encoding="utf-8")
+    tmp_rollout.write_text(rollout_text, encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "LISTS", tmp_lists)
+    monkeypatch.setattr(sys.modules[__name__], "ROLLOUT", tmp_rollout)
+
+    deployed, settings = _check_deployed_marks_and_step_sizes(monkeypatch)
+    assert deployed["TR_FASTPATH_SETTLE_MARK_PERCENT"] == step_8
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_PERCENT"] == step_11
+    assert deployed["TR_FASTPATH_NOT_STREAMING_PERCENT"] == step_17
+    assert deployed["TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING"] == answers
+    assert str(settings.fastpath_not_streaming_percent) == step_17
+    assert settings.fastpath_edge_settle_not_streaming is (answers == "true")
+    test_each_list_is_one_the_settings_accept()
+    test_the_deployed_marks_are_in_the_one_spelling_that_the_worker_copies()
+    test_a_size_of_step_14_is_published_with_the_settings_that_a_deploy_gives(monkeypatch, 10)
+    for step_re, cleared_marks, refused in WAY_BACK_CASES:
+        test_a_way_back_leaves_settings_that_a_router_starts_with(monkeypatch, step_re, cleared_marks, refused)
+    test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch)
 
 
 def test_stopping_the_settle_marks_stops_what_needs_them_too(monkeypatch: pytest.MonkeyPatch) -> None:

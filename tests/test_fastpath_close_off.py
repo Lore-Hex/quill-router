@@ -770,6 +770,25 @@ def _held(lines: list[str], **options: Any) -> dict[str, Any]:
     return close_off.close_held_back(close_off.read_held_back(lines), start=S, end=E, **options)
 
 
+def _steady(
+    process: str,
+    counts: dict[int, int] | None = None,
+    *,
+    minutes: int = 720,
+    step: int = 8,
+    step_17: dict[int, int] | None = None,
+) -> list[str]:
+    """One process reporting every ten minutes across [0, minutes) with `counts` by the end."""
+    prefix = [_totals(process, m) for m in range(5, minutes - 5, 10)]
+    if step_17 is not None:
+        return [*prefix, _of_both_steps(minutes - 5, counts or {}, step_17, process=process)]
+    if step != 8:
+        names = {_hour(h, step): n for h, n in (counts or {}).items()}
+        final = _totals(process, minutes - 5).replace("totals={}", f"totals={json.dumps(names, separators=(',', ':'))}")
+        return [*prefix, final]
+    return [*prefix, _totals(process, minutes - 5, counts)]
+
+
 def test_the_reader_takes_the_routers_line_as_the_router_writes_it(monkeypatch: pytest.MonkeyPatch) -> None:
     written: list[str] = []
     monkeypatch.setattr(shape_counts, "emit", lambda text: written.append(text) or len(text))
@@ -786,7 +805,7 @@ def test_the_reader_takes_the_routers_line_as_the_router_writes_it(monkeypatch: 
     (process, lines), = close_off.read_held_back(written).items()
     assert process == shape_counts.PROCESS
     # Two lines of one millisecond are in the order that their totals grew in.
-    assert lines == [(1_788_307_200_123, {}), (1_788_307_200_123, {_hour(1): 2})]
+    assert lines == [(1_788_307_200_123, False, {}), (1_788_307_200_123, True, {_hour(1): 2})]
 
 
 def test_a_sizes_count_is_each_processs_last_line_before_its_end_and_the_hours_after_its_start() -> None:
@@ -798,14 +817,16 @@ def test_a_sizes_count_is_each_processs_last_line_before_its_end_and_the_hours_a
     assert (S, E) == (dt.datetime(2026, 12, 19, 10, 30, tzinfo=dt.UTC), dt.datetime(2026, 12, 19, 22, 30, tzinfo=dt.UTC))
     lines = [
         # Hour 0 is 10:00, in which the size began: left out. 11:00 to 22:00 count.
-        _totals(A, 5, {0: 40}), _totals(A, 300, {0: 41, 1: 3, 4: 2}), _totals(A, 719, {0: 41, 1: 3, 4: 2, 12: 2}),
+        *(_totals(A, m, {0: 40}) for m in range(5, 300, 10)),
+        *(_totals(A, m, {0: 41, 1: 3, 4: 2}) for m in range(300, 715, 10)),
+        _totals(A, 719, {0: 41, 1: 3, 4: 2, 12: 2}),
         # A line at the end or after it may have what was written after the end.
         _totals(A, 720, {0: 41, 1: 3, 4: 2, 12: 9}), _totals(A, 800, {0: 41, 1: 3, 4: 2, 12: 9, 13: 5}),
         # Started within the size; its one line is enough, since its totals are from its start.
         _totals(B, 102.5, {2: 4}, last=True),
         # An hour that begins at the end or after it: no request was admitted in it before the end.
-        _totals(C, 700, {5: 1, 13: 30}),
-        _totals("d" * 16, 10), _totals("d" * 16, 11),
+        _totals(C, 715, {5: 1, 13: 30}),
+        _totals("d" * 16, 10), _totals("d" * 16, 11, last=True),
     ]
     closed = _held(lines)
     assert closed["hours_from"] == "2026-12-19T11:00:00Z"
@@ -842,7 +863,7 @@ def test_the_hours_that_count_begin_ten_minutes_or_more_after_the_size(start: in
 
 
 def test_ten_are_needed_after_the_short_ones_are_taken_off() -> None:
-    lines = [_totals(A, 700, {1: 11})]
+    lines = _steady(A, {1: 11})
     assert _held(lines)["faults"] == []
     # A record too large to send whole is not compared: each such, whosever it was, is taken off.
     closed = _held(lines, short=2)
@@ -851,24 +872,101 @@ def test_ten_are_needed_after_the_short_ones_are_taken_off() -> None:
     assert _held(lines, short=2, need=9)["faults"] == []
     assert _held([])["faults"] == ["0 held back and compared at least, of 10 needed"]
     # Ten of the hour in which the size began are none.
-    assert _held([_totals(A, 700, {0: 10})])["faults"] == ["0 held back and compared at least, of 10 needed"]
+    assert _held(_steady(A, {0: 10}))["faults"] == ["0 held back and compared at least, of 10 needed"]
 
 
-def _of_both_steps(minutes: float, counts: dict[int, int], step_17: dict[int, int], *, last: bool = False) -> str:
+def _of_both_steps(
+    minutes: float, counts: dict[int, int], step_17: dict[int, int], *, last: bool = False, process: str = A,
+) -> str:
     """A line with the hundredths of steps 8 and 17, whose names the router drops by their hour."""
     names = {**{_hour(h): n for h, n in counts.items()}, **{_hour(h, 17): n for h, n in step_17.items()}}
-    return _totals(A, minutes, last=last).replace("totals={}", f"totals={json.dumps(names, separators=(',', ':'))}")
+    return _totals(process, minutes, last=last).replace("totals={}", f"totals={json.dumps(names, separators=(',', ':'))}")
 
 
 def test_each_steps_hundredth_is_read_by_itself() -> None:
-    lines = [_of_both_steps(700, {0: 9, 1: 11, 13: 5}, {0: 30, 2: 12, 13: 7})]
+    lines = _steady(A, {0: 9, 1: 11, 13: 5}, step_17={0: 30, 2: 12, 13: 7})
     streams, not_streaming = _held(lines), _held(lines, not_streaming=True)
     # Without the word the answer is as it was, and names no step.
     assert "of" not in streams and (streams["held_back_at_least"], streams["faults"]) == (11, [])
     assert (not_streaming["of"], not_streaming["held_back_at_least"], not_streaming["faults"]) == ("step=17", 12, [])
     # Neither has the other's ten.
-    assert _held([_of_both_steps(700, {1: 50}, {1: 9})], not_streaming=True)["compared_at_least"] == 9
-    assert _held([_of_both_steps(700, {1: 9}, {1: 50})])["compared_at_least"] == 9
+    assert _held(_steady(A, {1: 50}, step_17={1: 9}), not_streaming=True)["compared_at_least"] == 9
+    assert _held(_steady(A, {1: 9}, step_17={1: 50}))["compared_at_least"] == 9
+
+
+@pytest.mark.parametrize("not_streaming", [False, True], ids=["step-8", "step-17"])
+def test_held_back_requires_continuous_ten_minute_reporting_for_both_steps(not_streaming: bool) -> None:
+    """Every process that reports in the window must report at least once every
+    SILENT ms until it ends cleanly with last=1 or the window ends, and the
+    window may have no silent span over SILENT ms with no process reporting."""
+    step = 17 if not_streaming else 8
+    end = _at(240)  # four-hour size
+    base_ms = int(S.timestamp() * 1000)
+
+    def line(process: str, ms_offset: int, counts: dict[int, int] | None = None, *, last: bool = False) -> str:
+        names = {_hour(h, step): n for h, n in (counts or {}).items()}
+        return (
+            f"{HEAD}process={process} last={int(last)} at_ms={base_ms + ms_offset} "
+            f"totals={json.dumps(names, separators=(',', ':'))}"
+        )
+
+    def judge(lines: list[str]) -> dict[str, Any]:
+        return close_off.close_held_back(
+            close_off.read_held_back(lines), start=S, end=end, not_streaming=not_streaming,
+        )
+
+    # Healthy continuous process across the four-hour window passes.
+    healthy = [*(line(A, m * 60_000) for m in range(5, 240, 10)), line(A, 239 * 60_000, {1: 10})]
+    assert judge(healthy)["faults"] == []
+
+    # Reviewer reproducer 1: report at +5m and ten settles at +239m (234-minute gap) fails.
+    gap_234m = judge([line(A, 5 * 60_000), line(A, 239 * 60_000, {1: 10})])
+    assert gap_234m["compared_at_least"] == 10
+    assert any(f"process {A} says nothing from" in f for f in gap_234m["faults"]), gap_234m
+
+    # Reviewer reproducer 2: a single final report (last=0 or last=1) fails.
+    for is_last in (False, True):
+        single_final = judge([line(A, 239 * 60_000, {1: 10}, last=is_last)])
+        assert single_final["compared_at_least"] == 10
+        assert any("no process reports from" in f for f in single_final["faults"]), single_final
+
+    # Process stopping without last=1 more than 10m before end fails even beside a healthy process.
+    stopped_abrupt = judge([*healthy, line(B, 5 * 60_000), line(B, 229 * 60_000 - 1)])
+    assert any(f"process {B} says nothing from" in f for f in stopped_abrupt["faults"]), stopped_abrupt
+    # Stopping exactly SILENT (10m) before end without last=1 passes; 1ms more fails.
+    stopped_exact = judge([*healthy, *(line(B, m * 60_000) for m in range(5, 230, 10)), line(B, 230 * 60_000)])
+    assert stopped_exact["faults"] == [], stopped_exact
+    # Ending cleanly with last=1 mid-window passes, as does starting mid-window.
+    ended_clean = judge([*healthy, line(B, 5 * 60_000), line(B, 10 * 60_000, last=True)])
+    assert ended_clean["faults"] == [], ended_clean
+    started_late = judge([*healthy, *(line(B, m * 60_000) for m in range(120, 240, 10)), line(B, 239 * 60_000)])
+    assert started_late["faults"] == [], started_late
+    # Ended cleanly before window start, or started at/after window end: ignored.
+    outside = judge([*healthy, line(B, -5 * 60_000, last=True), line(C, 240 * 60_000)])
+    assert outside["faults"] == [], outside
+
+    # Exact SILENT (600,000 ms) internal boundary: 600,000 ms passes, 600,001 ms fails.
+    at_limit = [
+        line(A, 0),
+        *(line(A, m * 60_000) for m in range(10, 240, 10)),
+        line(A, 239 * 60_000, {1: 10}),
+    ]
+    assert judge(at_limit)["faults"] == []
+    over_limit = [
+        line(A, 0),
+        line(A, close_off.SILENT + 1),
+        *(line(A, m * 60_000) for m in range(20, 240, 10)),
+        line(A, 239 * 60_000, {1: 10}),
+    ]
+    assert any(f"process {A} says nothing from" in f for f in judge(over_limit)["faults"])
+
+    # Gaps wholly before start or wholly after end do not fail; gaps straddling start or end do.
+    before_and_after = [line(A, -60 * 60_000), line(A, -2 * 60_000), *healthy, line(A, 242 * 60_000, {1: 10}), line(A, 300 * 60_000, {1: 10})]
+    assert judge(before_and_after)["faults"] == []
+    straddle_start = [line(A, -2 * 60_000), line(A, 9 * 60_000), *healthy[1:]]
+    assert any(f"process {A} says nothing from" in f for f in judge(straddle_start)["faults"])
+    straddle_end = [*healthy[:-1], line(A, 235 * 60_000, {1: 10}), line(A, 246 * 60_000, {1: 10})]
+    assert any(f"process {A} says nothing from" in f for f in judge(straddle_end)["faults"])
 
 
 def test_with_both_steps_a_process_drops_the_oldest_hours_name_whichever_steps_it_is(
@@ -887,7 +985,7 @@ def test_with_both_steps_a_process_drops_the_oldest_hours_name_whichever_steps_i
             held.flush()
     assert len(held.totals()) == close_off.HELD_BACK_KEEP
     (_, lines), = close_off.read_held_back(written[::-1]).items()
-    assert [totals for _, totals in lines] == [json.loads(line.split("totals=")[1]) for line in written]
+    assert [totals for _, _, totals in lines] == [json.loads(line.split("totals=")[1]) for line in written]
     # One that goes though an older one stays was not the router's to drop.
     hours = close_off.HELD_BACK_KEEP // 2
     both = {hour: 1 for hour in range(hours)}
@@ -983,7 +1081,7 @@ def test_equal_millisecond_evictions_are_ordered_by_valid_transition() -> None:
     # Valid in every input order.
     for order in ([line1, line2], [line2, line1], [line3, line1, line2]):
         parsed = close_off.read_held_back(order)[A]
-        assert [totals for _, totals in parsed] == [
+        assert [totals for _, _, totals in parsed] == [
             {_hour(h): c for h, c in snap.items()}
             for snap in ([snap1, snap2] if len(order) == 2 else [snap1, snap2, snap3])
         ]
@@ -1491,7 +1589,7 @@ def test_non_ascii_digits_are_refused_in_every_wire_grammar(tmp_path: Path) -> N
     # Direct close_held_back call also refuses non-ASCII admission hours.
     with pytest.raises(close_off.Refused, match="hour of admission"):
         close_off.close_held_back(
-            {A: [(int(_at(700).timestamp() * 1000), {"step=8 admitted=\uff12\uff10\uff12\uff15-01-01T00": 10})]},
+            {A: [(int(_at(700).timestamp() * 1000), False, {"step=8 admitted=\uff12\uff10\uff12\uff15-01-01T00": 10})]},
             start=S, end=E,
         )
     # Non-ASCII digits in held-back at_ms, leading zero in at_ms, and Arabic-Indic hour digits.
@@ -1629,7 +1727,7 @@ def test_the_command_says_what_it_read_and_how_it_ended(
     capsys.readouterr()
 
     totals = tmp_path / "totals.txt"
-    totals.write_text("\n".join([_totals(A, 1), _totals(A, 700, {1: 11}), ""]), encoding="utf-8")
+    totals.write_text("\n".join([*_steady(A, {1: 11}), ""]), encoding="utf-8")
     span = ["--from", _z(S), "--to", _z(E)]
     assert close_off.main(["held-back", *span, str(totals)]) == 0
     assert json.loads(capsys.readouterr().out)["compared_at_least"] == 11
@@ -2658,7 +2756,13 @@ def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
     # Step 17's size reads its own of the same file, over the same kind of times.
     [again] = [block for block in held if "--not-streaming" in block]
     held.remove(again)
-    assert "gcloud" not in again and "--from 2026-12-28T14:00:00Z" in again and "of a `held.txt` taken so, and with one word more" in flat
+    assert (
+        "gcloud" not in again
+        and "--freshness" not in again
+        and re.search(r"--from \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", again)
+        and re.search(r"--to \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", again)
+        and "held.txt" in again
+    )
     assert len(held) == 1 and 'timestamp>="' in held[0] and 'timestamp<="' in held[0]
     assert "--freshness" not in held[0]
     # A short record is allowed only if a service named it as too large within the windows that count.
@@ -8035,11 +8139,13 @@ def test_size_commands_accept_fractional_millisecond_boundaries_consistently(
 
     # 3. close_off.py held-back --to accepts 16:30:00.123Z and respects the
     # exact millisecond boundary.
+    hb_start_ms = int((dt.datetime(2026, 12, 28, 10, 30, tzinfo=dt.UTC) - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(milliseconds=1))
     end_ms = int((dt.datetime(2026, 12, 28, 16, 30, 0, 123_000, tzinfo=dt.UTC) - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(milliseconds=1))
     hb_file = tmp_path / "held_ms.txt"
     hb_file.write_text(
-        f'{HEAD}process={A} last=0 at_ms={end_ms - 1} totals={{"step=8 admitted=2026-12-28T11":10}}\n'
-        f'{HEAD}process={A} last=0 at_ms={end_ms} totals={{"step=8 admitted=2026-12-28T11":25}}\n',
+        "".join(f"{HEAD}process={A} last=0 at_ms={hb_start_ms + m * 60_000} totals={{}}\n" for m in range(5, 360, 10))
+        + f'{HEAD}process={A} last=0 at_ms={end_ms - 1} totals={{"step=8 admitted=2026-12-28T11":10}}\n'
+        + f'{HEAD}process={A} last=0 at_ms={end_ms} totals={{"step=8 admitted=2026-12-28T11":25}}\n',
         encoding="utf-8",
     )
     assert close_off.main(["held-back", "--from", "2026-12-28T10:30:00Z", "--to", end, str(hb_file)]) == 0

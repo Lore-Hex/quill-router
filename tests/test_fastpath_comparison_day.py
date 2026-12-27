@@ -3628,18 +3628,65 @@ def test_a_settle_that_does_not_stream_and_is_answered_too_soon_stops_the_size(e
 
 
 @pytest.mark.parametrize(("compared", "held", "first_open", "wrong", "hundredth"), [
-    (1000, 1000, 0, 0, 1000), (1000, 0, 0, 1000, 0), (1000, 999, 0, 1, 999), (1000, 999, 1, 0, 998),
+    (1000, 1000, 0, 0, 1000), (1000, 0, 0, 1000, 0), (1000, 999, 0, 1, 999), (1000, 999, 1, 1, 998),
 ])
 def test_what_the_edge_compares_beside_its_hundredth_stops_the_size_of_the_answers(
     compared: int, held: int, first_open: int, wrong: int, hundredth: int,
 ) -> None:
     """A router that has the setting off yet, or a node that has its policy: there
     the edge answers none, and what it compares is not the hundredth. The lines do
-    not say whether such a one was a stream's, so it is taken off as if it was not."""
+    not say whether such a one was a stream's, so it is taken off as if it was not.
+    An open request at the first line lowers the least count and never hides a
+    forbidden comparison."""
     found = _read_step_17(_step_17(2000, compared, held=held, first_open=first_open), "answered")
     assert found["whole"] and found["held_back_compared"] == hundredth, found
     assert found["wrong"] == ({"compared_beside_the_hundredth": wrong} if wrong else {})
     assert found["counts"] is (not wrong)
+
+
+def test_a_forbidden_comparison_on_first_line_or_boundary_stops_answered_size() -> None:
+    """Forbidden comparisons are counted from the last line before the window (or
+    from none) to the closing line, apart from the least counts."""
+    base = _step_17(1000, 10, held=10)
+    assert _read_step_17(base, "answered")["counts"]
+
+    # Restarted process whose first report already carries one forbidden comparison.
+    restarted_bad = [
+        _line(at, "b2", of="settle", instance="inst-b2", held_back={}, not_streaming={"same": 1}, same=1)
+        for at in range(START + 10 * MINUTE, SETTLE_SIZE_END + 11 * MINUTE, 5 * MINUTE)
+    ]
+    found_restart = _read_step_17([*base, *restarted_bad], "answered")
+    assert found_restart["whole"] and not found_restart["counts"], found_restart
+    assert found_restart["wrong"] == {"compared_beside_the_hundredth": 1}
+    assert found_restart["not_streaming_ends"] == {"answered": 1000, "same": 11}
+
+    # Same restarted process, with its first comparison explained by held_back.
+    restarted_ok = [
+        _line(at, "b2", of="settle", instance="inst-b2", held_back={"same": 1}, not_streaming={"same": 1}, same=1)
+        for at in range(START + 10 * MINUTE, SETTLE_SIZE_END + 11 * MINUTE, 5 * MINUTE)
+    ]
+    found_ok = _read_step_17([*base, *restarted_ok], "answered")
+    assert found_ok["whole"] and found_ok["wrong"] == {} and found_ok["counts"], found_ok
+
+    # Forbidden comparison between the pre-window baseline and the first in-window line.
+    across_start = list(base)
+    across_start[2] = _line(
+        START + MINUTE, of="settle", held_back={"same": 4}, not_streaming={"answered": 7, "same": 41},
+        answered=57, same=51,
+    )
+    for idx in range(3, len(across_start)):
+        across_start[idx] = across_start[idx].replace('"same":120', '"same":121').replace('"same":50', '"same":51').replace('"arrived":6177', '"arrived":6178')
+    found_start = _read_step_17(across_start, "answered")
+    assert found_start["whole"] and not found_start["counts"], found_start
+    assert found_start["wrong"] == {"compared_beside_the_hundredth": 1}
+
+    # Forbidden comparison between the last in-window line and the closing line.
+    across_end = list(base)
+    for idx in (-2, -1):
+        across_end[idx] = across_end[idx].replace('"same":120', '"same":121').replace('"same":50', '"same":51').replace('"arrived":6177', '"arrived":6178')
+    found_end = _read_step_17(across_end, "answered")
+    assert found_end["whole"] and not found_end["counts"], found_end
+    assert found_end["wrong"] == {"compared_beside_the_hundredth": 1}
 
 
 def test_a_tenth_of_step_17_needs_a_hundred_that_do_not_stream(capsys: pytest.CaptureFixture[str]) -> None:
@@ -3675,12 +3722,61 @@ def test_counts_of_what_does_not_stream_only_grow_and_no_more_than_the_totals(at
 
 
 def test_a_process_that_had_none_that_does_not_stream_has_no_such_member() -> None:
-    """The edge writes the member with its first one."""
+    """The edge writes the member with its first one; lines without it are not
+    read as zero for the least counts, which begin at the first line that has it."""
     lines = _step_17(0, 1000)
     lines[:3] = [line.split(" not_streaming=")[0] + "\n" for line in lines[:3]]
     lines[3:] = [line.replace('{"answered":7,"same":1040}', '{"same":1000}') for line in lines[3:]]
-    found = _read_step_17(lines, "compared")
-    assert found["whole"] and found["served"] == 1000, found
+    # Every line carrying not_streaming has the same count, so nothing is proved in between.
+    flat = _read_step_17(lines, "compared")
+    assert flat["whole"] and flat["served"] == 0 and not flat["counts"], flat
+    # Once the first line carrying not_streaming has 1 and later lines grow by 1000, it counts.
+    grown = _step_17(0, 1001)
+    grown[:3] = [line.split(" not_streaming=")[0] + "\n" for line in grown[:3]]
+    grown[3] = _line(
+        START + 5 * MINUTE, of="settle", held_back={"same": 64}, not_streaming={"same": 1},
+        answered=5057, same=111,
+    )
+    grown[4:] = [line.replace('{"answered":7,"same":1041}', '{"same":1001}') for line in grown[4:]]
+    found = _read_step_17(grown, "compared")
+    assert found["whole"] and found["served"] == 1000 and found["counts"], found
+
+
+def test_truncated_first_not_streaming_member_cannot_inflate_minimum() -> None:
+    """Cutting a line right before not_streaming= with accompanying stream traffic
+    cannot turn 999 served (or 9 held back) into 1000 (or 10)."""
+    # Compared mode: 1 pre-window comparison truncated on the first in-window line, 999 in window.
+    compared_lines = _step_17(0, 999)
+    compared_lines[:3] = [line.split(" not_streaming=")[0] + "\n" for line in compared_lines[:3]]
+    compared_lines[3:] = [line.replace('{"answered":7,"same":1039}', '{"same":1000}') for line in compared_lines[3:]]
+    found_cmp = _read_step_17(compared_lines, "compared")
+    assert found_cmp["whole"] and found_cmp["served"] == 0 and not found_cmp["counts"], found_cmp
+    # Even with a baseline of 1 at the first line carrying not_streaming, only 999 are counted.
+    compared_lines[3] = _line(
+        START + 5 * MINUTE, of="settle", held_back={"same": 64}, not_streaming={"same": 1},
+        answered=5057, same=110,
+    )
+    found_cmp2 = _read_step_17(compared_lines, "compared")
+    assert found_cmp2["whole"] and found_cmp2["served"] == 999 and not found_cmp2["counts"], found_cmp2
+
+    # Answered mode: 999 answered and 9 held-back compared with 1 pre-window truncated cannot pass.
+    ans_lines = _step_17(999, 9, held=9)
+    ans_lines[:3] = [line.split(" not_streaming=")[0] + "\n" for line in ans_lines[:3]]
+    ans_lines[3:] = [line.replace('{"answered":1006,"same":49}', '{"answered":1000,"same":10}') for line in ans_lines[3:]]
+    found_ans = _read_step_17(ans_lines, "answered")
+    assert found_ans["whole"] and found_ans["served"] == 0 and found_ans["held_back_compared"] == 0 and not found_ans["counts"], found_ans
+    # With 1000 answered after the first not_streaming line, 9 held-back still cannot reach 10.
+    ans_lines2 = _step_17(1001, 10, held=10)
+    ans_lines2[:3] = [line.split(" not_streaming=")[0] + "\n" for line in ans_lines2[:3]]
+    ans_lines2[3] = _line(
+        START + 5 * MINUTE, of="settle", held_back={"same": 65}, not_streaming={"answered": 1, "same": 1},
+        answered=5058, same=111,
+    )
+    ans_lines2[4:] = [
+        line.replace('{"answered":1008,"same":50}', '{"answered":1001,"same":10}') for line in ans_lines2[4:]
+    ]
+    found_ans2 = _read_step_17(ans_lines2, "answered")
+    assert found_ans2["whole"] and found_ans2["served"] == 1000 and found_ans2["held_back_compared"] == 9 and not found_ans2["counts"], found_ans2
 
 
 @pytest.mark.parametrize("words", [
