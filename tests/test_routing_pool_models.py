@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from trusted_router import choose_catalog, routing_candidates
+from trusted_router import catalog, choose_catalog, routing_candidates
 from trusted_router.authorize_candidates import available_from_gateway
 from trusted_router.catalog import (
     MODEL_ENDPOINTS,
@@ -65,7 +65,7 @@ def _dearest(endpoints: Iterable[ModelEndpoint]) -> int:
 # --- cheap --------------------------------------------------------------------
 
 
-@pytest.mark.catalog_as_built
+@pytest.mark.provider_health
 def test_cheap_is_eight_graded_models_of_eight_labs_by_price() -> None:
     ids = [model.id for model in cheap_candidate_models()]
     assert len(ids) == 8
@@ -79,8 +79,12 @@ def test_cheap_is_eight_graded_models_of_eight_labs_by_price() -> None:
     assert min(MODELS[model_id].context_length for model_id in ids) >= MODELS[CHEAP_MODEL_ID].context_length
     advertised = model_to_openrouter_shape(MODELS[CHEAP_MODEL_ID])
     assert advertised["trustedrouter"]["auto_candidates"] == ids
-    # 8,192 tokens fit in the credit of a new account.
-    assert _dearest(route for model_id in ids for route in _routes(model_id)) * 8_192 < 30_000 * 1_000_000
+    # The credit of a new account holds 4,000 tokens in and 8,192 out at any host.
+    assert max(
+        endpoint.prompt_price_microdollars_per_million_tokens * 4_000
+        + endpoint.completion_price_microdollars_per_million_tokens * 8_192
+        for model_id in ids for endpoint in _routes(model_id)
+    ) < 30_000 * 1_000_000
 
 
 @pytest.fixture
@@ -147,6 +151,34 @@ def test_cheap_leaves_out_what_cannot_serve_a_new_account(
 def test_cheap_leaves_out_a_model_with_one_dear_host(two_labs: Callable[..., None]) -> None:
     two_labs(("a/one", 1, 1), ("a/one", 1, 10_550_000), ("b/one", 40, 40))
     assert _cheap() == ["b/one"]
+
+
+def test_cheap_ranks_by_the_price_of_the_hour(
+    two_labs: Callable[..., None], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def at_peak(endpoint: ModelEndpoint) -> ModelEndpoint:
+        if endpoint.model_id != "a/one":
+            return endpoint
+        return replace(endpoint, completion_price_microdollars_per_million_tokens=90)
+
+    two_labs(("a/one", 1, 1), ("b/one", 40, 40))
+    assert _cheap() == ["a/one", "b/one"]
+    monkeypatch.setattr(catalog, "effective_endpoint", at_peak)
+    assert _cheap() == ["b/one", "a/one"]
+
+
+def test_cheap_takes_no_host_for_a_lab(two_labs: Callable[..., None]) -> None:
+    two_labs(("openai/gpt-oss-20b", 1, 1), ("cerebras/gpt-oss-120b", 2, 2), ("b/one", 40, 40))
+    assert _cheap() == ["openai/gpt-oss-20b", "b/one"]
+
+
+@pytest.mark.catalog_as_built
+def test_cheap_publishes_the_prices_of_its_dearest_and_cheapest_host() -> None:
+    routes = [route for model in cheap_candidate_models() for route in _routes(model.id)]
+    prices = [route.completion_price_microdollars_per_million_tokens for route in routes]
+    assert catalog._meta_price_range(
+        CHEAP_MODEL_ID, attr="completion_price_microdollars_per_million_tokens"
+    ) == (min(price for price in prices if price), max(prices))
 
 
 def test_cheap_leaves_out_free_and_ungraded_models(two_labs: Callable[..., None]) -> None:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from trusted_router.catalog_data import (
     ADVISOR_CATALOG_MODEL_ORDERS,
+    AUTHORS_NAMING_NO_MAKER,
     AUTO_MODEL_ID,
     CHEAP_MODEL_ID,
     DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,
@@ -178,6 +179,8 @@ def free_candidate_models(limit: int = 16) -> list[Model]:
 
 # The dearest route of a pool sets the credit hold of every request
 # (authorize_candidates.py), and new accounts start in `cheap` with a few cents.
+# The higher prices some hosts ask for very long prompts do not count: at
+# that length the prompt alone costs about as much as such an account holds.
 CHEAP_MAX_COMPLETION_MICRODOLLARS_PER_MILLION = 2_000_000
 
 
@@ -187,9 +190,11 @@ def cheap_candidate_models(limit: int = 8) -> list[Model]:
 
     Price alone picks free previews that promise nothing about retention, tiny
     old models and models for one task. The index grades what people use, every
-    day; the prices are those of the routes on sale, refreshed hourly. A model
-    with a dear route is left out.
+    day; the prices are those a request would pay now. A model with a dear
+    route is left out.
     """
+    from trusted_router.catalog import effective_endpoint  # it imports this module
+
     window = MODELS[CHEAP_MODEL_ID].context_length
     graded = {member for grade in GRADE_MEMBERS.values() for member in grade}
     routes: dict[str, list[ModelEndpoint]] = {}
@@ -200,11 +205,18 @@ def cheap_candidate_models(limit: int = 8) -> list[Model]:
             and endpoint.catalog_is_current()
             and not provider_model_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id)
         ):
-            routes.setdefault(endpoint.model_id, []).append(endpoint)
+            routes.setdefault(endpoint.model_id, []).append(effective_endpoint(endpoint))
     by_lab: dict[str, tuple[int, str]] = {}
     for model_id, offers in routes.items():
         model = MODELS.get(model_id)
-        if model is None or model_id.endswith(":free") or not _is_regular_chat_model(model):
+        lab = model_id.split("/", 1)[0]
+        if (
+            model is None
+            or model_id.endswith(":free")
+            or not _is_regular_chat_model(model)
+            # cerebras/gpt-oss-120b is OpenAI's: a host is not a lab.
+            or lab in AUTHORS_NAMING_NO_MAKER
+        ):
             continue
         dearest = max(offer.completion_price_microdollars_per_million_tokens for offer in offers)
         prices = [
@@ -215,7 +227,7 @@ def cheap_candidate_models(limit: int = 8) -> list[Model]:
         ]
         if dearest > CHEAP_MAX_COMPLETION_MICRODOLLARS_PER_MILLION or not any(prices):
             continue
-        lab, offer_price = model_id.split("/", 1)[0], min(price for price in prices if price)
+        offer_price = min(price for price in prices if price)
         by_lab[lab] = min(by_lab.get(lab, (offer_price, model_id)), (offer_price, model_id))
     return [MODELS[model_id] for _price, model_id in sorted(by_lab.values())[: max(0, limit)]]
 

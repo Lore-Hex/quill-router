@@ -1221,7 +1221,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Is TrustedRouter as fast as Groq?",
-                "For a single request on a model Groq serves, Groq's LPU hardware is very fast. TrustedRouter's claim is about production: the trustedrouter/fast meta-route sends each request to the fastest measured provider for that model, gpt-oss-120b runs on a Cerebras-served fast route, and the latency numbers are published from real routed requests. When a provider goes down, requests roll over automatically.",
+                "For a single request on a model Groq serves, Groq's LPU hardware is very fast. TrustedRouter's claim is about production: the trustedrouter/fast meta-route tries a short list of models in order of measured output speed, starting on Cerebras hardware, and the latency numbers are published from real routed requests. When a provider goes down, requests roll over automatically.",
             ),
             (
                 "How do I migrate from Groq to TrustedRouter?",
