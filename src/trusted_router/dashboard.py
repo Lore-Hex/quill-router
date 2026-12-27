@@ -7542,7 +7542,7 @@ LLMS_CHECK_A_KEY = (
     "is public and returns 200 whatever key is sent. On api.trustedrouter.com, GET /v1/models/{id}, "
     "/v1/models/count, /v1/endpoints and /v1/providers need a key and answer 401 "
     '"Invalid API key" when none is sent.\n'
-    "- Disable an exposed key: POST https://trustedrouter.com/v1/key/disable with that "
+    "- Disable an exposed key: POST https://trustedrouter.com/v1/keys/self/disable with that "
     "key as the bearer token, no body or query parameters. Only that key is disabled. "
     "Never use this operation to check whether a key works."
 )

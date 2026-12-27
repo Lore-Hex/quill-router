@@ -110,7 +110,7 @@ def register_key_routes(router: APIRouter) -> None:
         return {"data": self_key_shape(principal.api_key)}
 
     @router.post(
-        "/key/disable",
+        "/keys/self/disable",
         responses={
             400: {"description": "Send one Authorization header, no query parameters and no body."},
             401: {"description": "Missing, invalid, expired or already disabled key."},

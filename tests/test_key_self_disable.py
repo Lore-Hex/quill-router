@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from trusted_router.storage import STORE, InMemoryStore
 
-DISABLE = "/v1/key/disable"
+DISABLE = "/v1/keys/self/disable"
 
 
 @pytest.mark.parametrize("options", [{}, {"management": True}, {"scopes": ["balance:read"]}])
@@ -79,4 +79,4 @@ def test_disable_docs_and_auth_contract(client: TestClient):
     assert operation["security"] == [{"BearerAuth": []}]
     assert operation["servers"] == [{"url": "https://trustedrouter.com"}]
     assert "requestBody" not in operation
-    assert "https://trustedrouter.com/v1/key/disable" in client.get("/docs").text
+    assert f"https://trustedrouter.com{DISABLE}" in client.get("/docs").text
