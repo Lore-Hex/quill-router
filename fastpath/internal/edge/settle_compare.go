@@ -280,10 +280,23 @@ func decodeSettleBody(encoding string, raw []byte) ([]byte, bool) {
 func (s *settles) compare(job *settleJob) {
 	defer s.inflight.Done()
 	defer job.slot.release()
-	var authID string
+	var (
+		authID string
+		parsed *asyncsettle.Settle
+		marked bool
+	)
+	note := func() { // once the row was read
+		if marked && !parsed.Streamed {
+			job.req.notStreaming = true
+			if !job.pol.AnswersNotStreamingSettles() {
+				job.req.heldBack = false // the edge answers none of these, so it holds none back
+			}
+		}
+	}
 	defer func() {
 		if recover() != nil {
 			job.abandon()
+			note()
 			job.req.finish(authID, "failed.panic")
 		}
 	}()
@@ -300,10 +313,7 @@ func (s *settles) compare(job *settleJob) {
 		snap = job.snapshot.snapshot
 	}
 
-	var (
-		parsed     *asyncsettle.Settle
-		readReason asyncsettle.Reason
-	)
+	var readReason asyncsettle.Reason
 	if job.preRead {
 		parsed, readReason = job.settle, job.readReason
 	} else {
@@ -315,19 +325,13 @@ func (s *settles) compare(job *settleJob) {
 		ask    *asyncsettle.Ask
 		reason string
 		failed string
-		marked bool
 	)
 	if readReason != asyncsettle.ReasonNone {
 		reason = string(readReason)
 	} else {
 		authID = parsed.AuthorizationID
-		ask, reason, failed, marked = s.prepare(context.Background(), parsed, job.pol, snap, job.admitter)
-		if !parsed.Streamed && marked {
-			job.req.notStreaming = true
-			if !job.pol.AnswersNotStreamingSettles() {
-				job.req.heldBack = false // the edge answers none of these, so it holds none back
-			}
-		}
+		ask, reason, failed = s.prepare(context.Background(), parsed, job.pol, snap, job.admitter, &marked)
+		note()
 	}
 
 	if failed != "" {

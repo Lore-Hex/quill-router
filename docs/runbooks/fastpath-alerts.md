@@ -1607,8 +1607,8 @@ A question deaf to its deadline trips the watch of the parts' start instead, and
 the line is `the process had not started within its limit, a Spanner call's
 deadline notwithstanding`. That line names Spanner whatever held the start: with
 `-region-range` it can be Pub/Sub too. Compare with what a person's own login is
-told, for the region's `auditor` and `stager` (their names are in
-`infra/fastpath.tf` and `infra/fastpath_second_region.tf`):
+told, for the region's `auditor` and `stager` (in `us-central1` those are their
+names; in any other region they end in its name, as `auditor-REGION`):
 
 ```bash
 gcloud pubsub subscriptions describe SUBSCRIPTION --project=quill-cloud-proxy --format='yaml(name,topic,enableMessageOrdering)'

@@ -2,6 +2,7 @@ package settlelog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -46,9 +47,9 @@ func (r *reach) begin() int {
 }
 
 // ended notes how a call for key ended, which began when so many had been
-// answered.
+// answered. One that was never made says nothing.
 func (r *reach) ended(key string, answers int, err error) {
-	if r == nil {
+	if r == nil || errors.Is(err, ErrDeadline) || errors.Is(err, ErrTooLarge) {
 		return
 	}
 	r.mu.Lock()

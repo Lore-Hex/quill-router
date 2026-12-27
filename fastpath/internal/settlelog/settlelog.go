@@ -387,9 +387,7 @@ func (l *Log) send(lease string, k *key) {
 		reach := l.reach.Load()
 		began := reach.begin()
 		ids, err := l.sendBatch(batch)
-		if !errors.Is(err, ErrDeadline) && !errors.Is(err, ErrTooLarge) { // which made no call
-			reach.ended(lease, began, err)
-		}
+		reach.ended(lease, began, err)
 		if err == nil {
 			for i, p := range batch {
 				p.finish(ids[i], nil)
@@ -424,6 +422,25 @@ func sendable(size int, deadline, now time.Time) error {
 		return ErrTooLarge
 	}
 	return nil
+}
+
+// publishBy makes a call with ctx, which ends at deadline, and returns a message
+// ID for each of its records, or its error. A deadline that has passed, as after
+// a pause of this process, leaves it unmade (ErrDeadline).
+func publishBy(ctx context.Context, publish publishFunc, req *pubsubpb.PublishRequest, deadline time.Time,
+	clock func() time.Time) ([]string, error) {
+	if !clock().Before(deadline) || ctx.Err() != nil {
+		return nil, ErrDeadline
+	}
+	resp, err := publish(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	ids := resp.GetMessageIds()
+	if len(ids) != len(req.Messages) {
+		return nil, fmt.Errorf("settlelog: %d message IDs for %d records", len(ids), len(req.Messages))
+	}
+	return ids, nil
 }
 
 // takeBatch takes records from the front of queue, within Pub/Sub's limits.
@@ -487,11 +504,8 @@ func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 			// request while its call runs, and the first call may still.
 			r = proto.CloneOf(req)
 		}
-		resp, err := l.publish(ctx, r)
-		if err == nil && len(resp.GetMessageIds()) != len(batch) {
-			err = fmt.Errorf("settlelog: %d message IDs for %d records", len(resp.GetMessageIds()), len(batch))
-		}
-		answers <- answer{ids: resp.GetMessageIds(), err: err, hedge: hedge}
+		ids, err := publishBy(ctx, l.publish, r, deadline, l.clock)
+		answers <- answer{ids: ids, err: err, hedge: hedge}
 	}
 	l.calls.sent()
 	go call(false)
@@ -515,7 +529,7 @@ func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 				}
 				return a.ids, nil
 			}
-			if failed == nil {
+			if failed == nil || errors.Is(failed, ErrDeadline) { // a call that was made says more
 				failed = a.err
 			}
 			if under == 0 {
@@ -621,16 +635,14 @@ func (r *Records) PublishWithOrigin(authorization, kind, origin string, data []b
 		defer cancel()
 		reach := r.reach.Load()
 		began := reach.begin()
-		resp, err := r.publish(ctx, &pubsubpb.PublishRequest{Topic: r.topic, Messages: []*pubsubpb.PubsubMessage{p.msg}})
-		if err == nil && len(resp.GetMessageIds()) != 1 {
-			err = fmt.Errorf("settlelog: %d message IDs for one record", len(resp.GetMessageIds()))
-		}
+		ids, err := publishBy(ctx, r.publish,
+			&pubsubpb.PublishRequest{Topic: r.topic, Messages: []*pubsubpb.PubsubMessage{p.msg}}, p.deadline, r.clock)
 		reach.ended(authorization, began, err)
 		if err != nil {
 			p.finish("", err)
 			return
 		}
-		p.finish(resp.GetMessageIds()[0], nil)
+		p.finish(ids[0], nil)
 	}()
 	return p
 }

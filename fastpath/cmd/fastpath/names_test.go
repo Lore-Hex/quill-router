@@ -131,7 +131,9 @@ func TestTheNodeRefusesNamesThatAreNotTwo(t *testing.T) {
 		}
 	}
 	for _, flags := range [][]string{{"-topics", "settle-log,"}, {"-topics", ",records"}, {"-topics", "settle-log, records"},
-		{"-topics", "projects/p/topics/settle-log,records"}, {"-subscriptions", "auditor,"}} {
+		{"-topics", "projects/p/topics/settle-log,records"}, {"-subscriptions", "auditor,"},
+		{"-topics", "googlog,records"}, {"-topics", "settle-log,goog-records"},
+		{"-subscriptions", "google,stager"}, {"-subscriptions", "auditor,googstage"}} {
 		if err := runWith(t, append(slices.Clone(args), flags...)...); err == nil || !strings.Contains(err.Error(), "is no name that Pub/Sub takes") {
 			t.Errorf("%q: %v, want it refused", flags, err)
 		}

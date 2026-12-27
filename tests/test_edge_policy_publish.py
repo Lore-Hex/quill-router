@@ -2770,10 +2770,14 @@ def test_strict_streams_is_off_by_default_and_in_every_deploy(monkeypatch: pytes
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is False  # type: ignore[call-arg]
     monkeypatch.setenv("TR_FASTPATH_STRICT_STREAMS", "true")
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_strict_streams is True  # type: ignore[call-arg]
-    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
-    given = {name.upper() for line in rollout.splitlines() if not line.lstrip().startswith("#")
-             for name in re.findall(r"\b(tr_\w+)=", line, re.I)}
-    assert "TR_FASTPATH_EDGE_SETTLES" in given and "TR_FASTPATH_STRICT_STREAMS" not in given
+    # The deploy's own files do not name it, whichever way it would be written:
+    # only a line that is all a remark may.
+    given = {}
+    for path in (*sorted((ROOT / "scripts" / "deploy").glob("*.*")), *sorted((ROOT / ".github" / "workflows").glob("*.yml"))):
+        lines = [line for line in path.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#")]
+        given[path.name] = re.sub(r"[\"'\\]", "", "\n".join(lines)).upper()
+    assert "TR_FASTPATH_EDGE_SETTLES=" in given["rollout.sh"] and "deploy.yml" in given
+    assert [name for name, text in given.items() if "FASTPATH_STRICT_STREAMS" in text] == []
 
 
 # ------------------------------------------------- the settle marks' two members --

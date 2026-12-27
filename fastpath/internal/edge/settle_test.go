@@ -6372,6 +6372,15 @@ func TestSettleTryPostReturnsErrorThroughChannel(t *testing.T) {
 	})
 }
 
+// panicAtEndpoints has each lookup of an endpoint panic from now on: which a
+// settle's work does once its row was read.
+func (h *settleHarness) panicAtEndpoints() {
+	held := *h.edge.poller.current.Load()
+	snap := *held.snapshot
+	snap.Endpoints, held.snapshot = nil, &snap // its index has them still
+	h.edge.poller.current.Store(&held)
+}
+
 // TestSettleNotStreamingAnsweringAndTotals verifies Decision 6 of step 17:
 //   - Streams and unmarked non-streaming settles keep not_streaming omitted from
 //     the totals line (byte-for-byte identical to today).
@@ -6383,8 +6392,9 @@ func TestSettleTryPostReturnsErrorThroughChannel(t *testing.T) {
 //   - With fastpath_edge_settle_not_streaming and answer_percent 100, marked
 //     non-streaming settles are answered by the edge (counted in totals and
 //     not_streaming), except step 11's hundredth which compares and is counted
-//     in totals, held_back and not_streaming. One whose answer panics once its
-//     row is read is in not_streaming too.
+//     in totals, held_back and not_streaming.
+//   - One whose work panics once its row is read counts as it would have
+//     without, whether the edge answers it or compares it.
 func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 	var heldID, heldUnmarkedID, normalID, unmarkedID, streamID string
 	for i := 0; heldID == "" || heldUnmarkedID == "" || normalID == "" || unmarkedID == "" || streamID == ""; i++ {
@@ -6490,11 +6500,16 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 				h.post(t, c.Body, nil)
 			}
 			h.waitInflight()
+			h.panicAtEndpoints()
+			for _, c := range []settleVectorCase{nsNormal, nsHeld} {
+				h.post(t, c.Body, nil)
+			}
+			h.waitInflight()
 			if sCalls, _ := h.admitter.counts(); sCalls != 0 {
 				t.Fatalf("flag off called SettleByOwner %d times, want 0", sCalls)
 			}
-			if len(h.pyRequests()) != 2 {
-				t.Fatalf("flag off forwarded %d requests to python, want 2", len(h.pyRequests()))
+			if len(h.pyRequests()) != 4 {
+				t.Fatalf("flag off forwarded %d requests to python, want 4", len(h.pyRequests()))
 			}
 			h.edge.WaitSettles(context.Background())
 
@@ -6502,7 +6517,7 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 			lastLine := lines[len(lines)-1]
 			wantLine := settlesTotalPrefix + "process=" + h.edge.settles.process + " last=1 at_ms=" +
 				strconv.FormatInt(now*1000, 10) +
-				` totals={"arrived":2,"same":2} held_back={} not_streaming={"same":2}`
+				` totals={"arrived":4,"failed.panic":2,"same":2} held_back={} not_streaming={"failed.panic":2,"same":2}`
 			if lastLine != wantLine {
 				t.Fatalf("got:  %s\nwant: %s", lastLine, wantLine)
 			}
@@ -6569,10 +6584,17 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 			// Python, and still one of those that do not stream.
 			h.admitter.settleFn = func(context.Context, frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) { panic("boom") }
 			h.post(t, nsNormal.Body, nil)
+			h.waitInflight()
+
+			// 5. The same, and the held-back one, when the lookup after their
+			// rows' reads panics.
+			h.panicAtEndpoints()
+			h.post(t, nsNormal.Body, nil)
+			h.post(t, nsHeld.Body, nil)
 
 			h.waitInflight()
-			if len(h.pyRequests()) != 4 {
-				t.Fatalf("python forwarded count = %d, want 4 (held-back, two unmarked and the panic)", len(h.pyRequests()))
+			if len(h.pyRequests()) != 6 {
+				t.Fatalf("python forwarded count = %d, want 6 (held-back, two unmarked and three panics)", len(h.pyRequests()))
 			}
 			h.edge.WaitSettles(context.Background())
 
@@ -6580,8 +6602,9 @@ func TestSettleNotStreamingAnsweringAndTotals(t *testing.T) {
 			lastLine := lines[len(lines)-1]
 			wantLine := settlesTotalPrefix + "process=" + h.edge.settles.process + " last=1 at_ms=" +
 				strconv.FormatInt(now*1000, 10) +
-				` totals={"answered":1,"arrived":5,"failed.panic":1,"passed.not_marked":2,"same":1}` +
-				` held_back={"passed.not_marked":1,"same":1} not_streaming={"answered":1,"failed.panic":1,"same":1}`
+				` totals={"answered":1,"arrived":7,"failed.panic":3,"passed.not_marked":2,"same":1}` +
+				` held_back={"failed.panic":1,"passed.not_marked":1,"same":1}` +
+				` not_streaming={"answered":1,"failed.panic":3,"same":1}`
 			if lastLine != wantLine {
 				t.Fatalf("got:  %s\nwant: %s", lastLine, wantLine)
 			}

@@ -219,9 +219,10 @@ has it.
    the record topic, each by its own calls: a topic is lost once the calls of two
    leases, or of two requests, have failed that both began after the last call
    that was answered. A record too large for a request is not sent, and counts for
-   neither. While a topic is lost the node publishes a marked message to it, the
-   next two seconds after the last at the earliest, and only once that one has
-   been answered or has failed, which takes up to five seconds. Both
+   neither, nor is one whose time was over before its call. While a topic is lost
+   the node publishes a marked message to it every two seconds, one at a time:
+   one that is not answered may take five seconds to fail, and the next follows
+   at once. Both
    subscriptions acknowledge it and hand it to no one, and an answer brings it back.
    So the balancer and Python both leave the node, and the others give its
    shards to owners that can publish. Until they have, its own owner answers

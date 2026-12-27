@@ -3,6 +3,7 @@ package settlelog
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -22,7 +23,7 @@ import (
 type lostTopic struct {
 	err  error
 	call func(ctx context.Context) error // if set, a call's error
-	mute bool                            // it answers with no message's ID
+	more int                             // how many message IDs too many it answers with
 }
 
 func (l *lostTopic) publish(ctx context.Context, req *pubsubpb.PublishRequest) (*pubsubpb.PublishResponse, error) {
@@ -33,10 +34,11 @@ func (l *lostTopic) publish(ctx context.Context, req *pubsubpb.PublishRequest) (
 	if err != nil {
 		return nil, err
 	}
-	if l.mute {
-		return &pubsubpb.PublishResponse{}, nil
+	ids := make([]string, len(req.Messages)+l.more)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("m%d", i+1)
 	}
-	return &pubsubpb.PublishResponse{MessageIds: make([]string, len(req.Messages))}, nil
+	return &pubsubpb.PublishResponse{MessageIds: ids}, nil
 }
 
 // watched is a topic's own publisher, of either kind, watched: say has it
@@ -287,6 +289,105 @@ func TestARecordNeverSentSaysNothing(t *testing.T) {
 	})
 }
 
+// TestAPauseBeforeACallSaysNothing: this process stood still once it had found
+// a record in time, and no call was made with the time that was left.
+func TestAPauseBeforeACallSaysNothing(t *testing.T) {
+	for _, tc := range []struct {
+		at    int64 // which asking for the time the pause comes after
+		pause time.Duration
+		want  error
+	}{
+		{2, settings.Deadline - 1, nil}, {2, settings.Deadline + 1, ErrDeadline},
+		{3, settings.Deadline - 1, nil}, {3, settings.Deadline + 1, ErrDeadline},
+	} {
+		bubble.Test(t, func(t *testing.T) {
+			var asked, calls atomic.Int64
+			// The time is asked for as a record is handed over, to see that it is
+			// in time, and once more just before its call.
+			pausing := func() time.Time {
+				now := time.Now()
+				if asked.Add(1) == tc.at {
+					time.Sleep(tc.pause)
+				}
+				return now
+			}
+			topic := &lostTopic{call: func(ctx context.Context) error {
+				calls.Add(1)
+				return ctx.Err()
+			}}
+			log, err := openLog(topic.publish, "settle-log", settings, pausing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer log.Stop()
+			records, err := openRecords(topic.publish, "records", settings, pausing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer records.Stop()
+			log.Watch(func() { t.Error("the log turned") })
+			records.Watch(func() { t.Error("the record topic turned") })
+			for _, key := range []string{"a", "b"} {
+				asked.Store(0)
+				if err := wait(t, log.Publish(key, []byte("x"), nil)); !errors.Is(err, tc.want) || log.Lost() != nil {
+					t.Errorf("%s, after %v at %d: %v, lost %v; want %v, and the log not lost", key, tc.pause, tc.at, err, log.Lost(), tc.want)
+				}
+				asked.Store(0)
+				if err := wait(t, records.Publish(key, FullRecord, []byte("x"))); !errors.Is(err, tc.want) || records.Lost() != nil {
+					t.Errorf("%s, after %v at %d: %v, lost %v; want %v, and the record topic not lost", key, tc.pause, tc.at, err, records.Lost(), tc.want)
+				}
+			}
+			made := int64(4)
+			if tc.want != nil {
+				made = 0
+			}
+			if calls.Load() != made {
+				t.Errorf("after %v at %d: %d calls, want %d", tc.pause, tc.at, calls.Load(), made)
+			}
+		})
+	}
+}
+
+// TestAHedgeThatIsNotMadeHidesNoFailure: a batch's first call fails, and the
+// one beside it found no time left. The topic failed the first.
+func TestAHedgeThatIsNotMadeHidesNoFailure(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		down := errors.New("no answer")
+		topic := &lostTopic{call: func(ctx context.Context) error {
+			<-ctx.Done()
+			time.Sleep(hedging.Deadline) // so the batch hears first of the call that was not made
+			return down
+		}}
+		// The clock is asked as a record is handed over, before its batch,
+		// before its first call, before a hedge, and before the hedge's call,
+		// which it finds too late.
+		var asked, late atomic.Int64
+		clock := func() time.Time {
+			now := time.Now()
+			if asked.Add(1) == 5 {
+				late.Add(1)
+				time.Sleep(hedging.Deadline)
+			}
+			return now
+		}
+		log, err := openLog(topic.publish, "settle-log", hedging, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer log.Stop()
+		log.Watch(func() {})
+		for _, key := range []string{"a", "b"} {
+			asked.Store(0)
+			if err := wait(t, log.Publish(key, []byte("x"), nil)); !errors.Is(err, down) {
+				t.Errorf("%s: %v, want its call's own failure", key, err)
+			}
+		}
+		if late.Load() != 2 || log.Lost() == nil {
+			t.Errorf("%d hedges found no time left, want 2; lost %v, want it lost", late.Load(), log.Lost())
+		}
+	})
+}
+
 // TestABatchThatAHedgeSavesIsNoFailure: the first calls of two leases fail, and
 // the calls beside them are answered. A batch is one call of its lease's here.
 func TestABatchThatAHedgeSavesIsNoFailure(t *testing.T) {
@@ -326,12 +427,18 @@ func TestAProbeBringsATopicBack(t *testing.T) {
 			if err := w.Probe(context.Background()); !errors.Is(err, down) || w.Lost() == nil {
 				t.Errorf("%s: a lost topic's probe: %v, lost %v; want it lost still", w.name, err, w.Lost())
 			}
-			// An answer that names no message is none, as a record's.
-			w.topic.err, w.topic.mute = nil, true
-			if err := w.Probe(context.Background()); err == nil || w.Lost() == nil {
-				t.Errorf("%s: a probe with no message's ID: %v, lost %v; want it lost still", w.name, err, w.Lost())
+			// An answer that does not name one message is none, as a record's.
+			w.topic.err = nil
+			for _, more := range []int{-1, 1} {
+				w.topic.more = more
+				if err := w.Probe(context.Background()); err == nil || w.Lost() == nil {
+					t.Errorf("%s: a probe with %d message IDs: %v, lost %v; want it lost still", w.name, 1+more, err, w.Lost())
+				}
+				if err := w.send("c", []byte("x")); err == nil || w.Lost() == nil {
+					t.Errorf("%s: a record with %d message IDs: %v, lost %v; want it lost still", w.name, 1+more, err, w.Lost())
+				}
 			}
-			w.topic.mute = false
+			w.topic.more = 0
 			// Answered just before a record's deadline.
 			w.topic.call = func(ctx context.Context) error {
 				select {

@@ -531,13 +531,14 @@ func TestANodeWithARangeReadsWhatItPublishes(t *testing.T) {
 		for _, node := range []struct {
 			name                       string
 			ranged, admission, auditor bool
-			end                        string // of its region's names
+			region, end                string // its region, and the end of that one's names
 		}{
-			{"an auditor", true, false, true, ""},
-			{"both roles", true, true, true, ""}, // as each node runs
-			{"both roles of the second region", true, true, true, "-us-east4"},
-			{"no range", false, true, true, ""},
-			{"no auditor", true, true, false, ""},
+			{"an auditor", true, false, true, "us-central1", ""},
+			{"both roles", true, true, true, "us-central1", ""}, // as each node runs
+			{"both roles of the second region", true, true, true, "us-east4", "-us-east4"},
+			{"no range", false, true, true, "us-central1", ""},
+			{"no range in the second region", false, true, true, "us-east4", "-us-east4"},
+			{"no auditor", true, true, false, "us-central1", ""},
 		} {
 			t.Run(tc.name+"/"+node.name, func(t *testing.T) {
 				named := func(name string) string { // as the second region has it
@@ -557,7 +558,7 @@ func TestANodeWithARangeReadsWhatItPublishes(t *testing.T) {
 					return &pubsubpb.Subscription{Name: subscription, Topic: named(is.topic), EnableMessageOrdering: is.ordered}, is.err
 				})
 				cfg := rangedConfig(t, &stallingRing{failJoin: past})
-				cfg.startDeadline = hang
+				cfg.startDeadline, cfg.Region = hang, node.region
 				cfg.SettleTopic, cfg.RecordTopic = named(cfg.SettleTopic), named(cfg.RecordTopic)
 				cfg.SettleSubscription, cfg.RecordSubscription = named(cfg.SettleSubscription), named(cfg.RecordSubscription)
 				if !node.ranged {
@@ -620,17 +621,19 @@ func TestAStartStoppedAsItAsksPubSubEndsCleanly(t *testing.T) {
 }
 
 // TestAnAskOfPubSubIsBounded: Pub/Sub's two answers are waited for until one
-// StartDeadline, of which the first has here taken most, and a call that is
-// deaf to it fails the process at StartStall, which exits within FailStop.
+// StartDeadline, whichever does not come. The second has what the first, which
+// takes most of it here, has left. A call that is deaf to it fails the process
+// at StartStall, which exits within FailStop.
 func TestAnAskOfPubSubIsBounded(t *testing.T) {
-	for _, deaf := range []bool{false, true} {
-		t.Run(fmt.Sprintf("deaf %v", deaf), func(t *testing.T) {
+	for _, tc := range []struct{ first, deaf bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		first, deaf := tc.first, tc.deaf
+		t.Run(fmt.Sprintf("the first %v, deaf %v", first, deaf), func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
 				release := make(chan struct{})
 				openRelease := sync.OnceFunc(func() { close(release) })
 				cfg := rangedConfig(t, &stallingRing{failJoin: errors.New("past the subscriptions")})
 				client := asksPubSub(t, func(ctx context.Context, subscription string) (*pubsubpb.Subscription, error) {
-					if subscription == cfg.SettleSubscription {
+					if subscription == cfg.SettleSubscription && !first {
 						time.Sleep(cfg.startDeadline * 3 / 4)
 						return &pubsubpb.Subscription{Topic: cfg.SettleTopic, EnableMessageOrdering: true}, nil
 					}

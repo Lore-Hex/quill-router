@@ -17005,7 +17005,7 @@ def test_the_heartbeat_routes_steps_are_the_settle_routes_with_its_own_names(tmp
 
 def _journal_filter_takes(query: str, zone: str) -> list[str]:
     """Which of a node's lines a read of the journal takes, had they come from one in `zone`."""
-    at = re.findall(r'timestamp>="([^"]+)"', query)[0]
+    at = re.findall(r'timestamp\s*>=\s*"([^"]+)"', query)[0]
     lines = [{"labels": {"unit": "fastpath.service"}, "jsonPayload": {"MESSAGE": message}} for message in (
         "fastpath edge settle pass total: metric=x", "fastpath edge heartbeat pass total: metric=x",
         "fastpath edge settles total: metric=edge_settles x", "fastpath edge heartbeats total: metric=edge_heartbeats x",

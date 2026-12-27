@@ -280,7 +280,8 @@ func logFlags(fs *flag.FlagSet) (*string, func(cfg *service.Config) error) {
 	return project, func(cfg *service.Config) error { return nameLogs(cfg, *project, *topics, *subs) }
 }
 
-// pubsubName is the name of a topic or a subscription, without its project.
+// pubsubName is the name of a topic or a subscription, without its project. One
+// that begins with "goog" is Google's own.
 var pubsubName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._~+%-]{2,254}$`)
 
 // nameLogs gives cfg its topics and subscriptions: the region's own, or the
@@ -300,7 +301,7 @@ func nameLogs(cfg *service.Config, project, topics, subs string) error {
 		return errors.New("-topics and -subscriptions name two each")
 	}
 	for _, name := range slices.Concat(topicNames, subNames) {
-		if !pubsubName.MatchString(name) {
+		if !pubsubName.MatchString(name) || strings.HasPrefix(name, "goog") {
 			return fmt.Errorf("-topics and -subscriptions: %q is no name that Pub/Sub takes", name)
 		}
 	}
