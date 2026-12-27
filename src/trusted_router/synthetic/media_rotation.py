@@ -1,12 +1,12 @@
-"""The other image models and the audio models, one at a time on a schedule.
+"""Every image model and every audio model on sale, one at a time.
 
-The image job starts every six hours. Each run draws with the next image model
-in turn; every second run (twelve hours apart) also tries the next speech or
-transcription model. So every image model gets its turn in about two weeks and
-every audio model in about four.
+An image model has its turn every six hours, a speech or transcription model
+every four, so each image model is tried about every two weeks and each audio
+model about every nine days.
 
-These results feed no public status row. The image job's own fixed model does
-that; one small provider's bad day must not turn that row red until the next run.
+The image turns also feed the public "Image Generation" status row. One small
+provider's bad day must not turn that row red, so when a model fails, another
+provider's model is tried and the row takes that result. Audio feeds no row.
 """
 
 from __future__ import annotations
@@ -14,7 +14,8 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, datetime
 
 import httpx
 
@@ -28,26 +29,21 @@ from trusted_router.synthetic.media_probes import (
 from trusted_router.synthetic.media_routes import MediaRoute, audio_routes, image_routes
 from trusted_router.synthetic.probes import SyntheticTarget
 
-RUN_INTERVAL = timedelta(hours=6)
-AUDIO_EVERY_RUNS = 2
+# The job's schedule (MEDIA_CHECK_SCHEDULE in scripts/deploy/_lib.sh) starts it
+# in every hour of the day (UTC) that either of these divides.
+IMAGE_EVERY_HOURS = 6
+AUDIO_EVERY_HOURS = 4
 _TIMEOUT_SECONDS = {"image": 120.0, "speech": 60.0, "transcription": 30.0}
 # Long enough to outlast a momentary overload at the provider.
 _RETRY_DELAY_SECONDS = 20.0
 
 
-def routes_due(now: datetime, *, fixed_image_model: str) -> dict[str, MediaRoute]:
-    """The routes whose turn it is in this six-hour slot, by kind."""
-    run = int(now.timestamp() // RUN_INTERVAL.total_seconds())
-    due = {}
-    # The fixed check already covers its model on every run.
-    images = [route for route in image_routes() if route.model != fixed_image_model]
-    if images:
-        due["image"] = images[run % len(images)]
-    audio = audio_routes()
-    if audio and run % AUDIO_EVERY_RUNS == 0:
-        route = audio[run // AUDIO_EVERY_RUNS % len(audio)]
-        due["speech" if route.model in SPEECH_MODELS else "transcription"] = route
-    return due
+def in_turn(routes: list[MediaRoute], now: datetime, *, every_hours: int) -> list[MediaRoute]:
+    """The list starting with the route whose turn it is; empty when none is due."""
+    if not routes or now.astimezone(UTC).hour % every_hours:
+        return []
+    first = int(now.timestamp() // (every_hours * 3600)) % len(routes)
+    return routes[first:] + routes[:first]
 
 
 async def run_media_rotation(
@@ -55,15 +51,13 @@ async def run_media_rotation(
     target: SyntheticTarget,
     *,
     now: datetime,
-    fixed_image_model: str,
     monitor_region: str,
     api_key: str,
     ingest: Callable[[list[SyntheticProbeSample]], Awaitable[int]],
     retry_delay_seconds: float = _RETRY_DELAY_SECONDS,
 ) -> bool:
-    """Check what this slot owes, a failed route a second time after a pause.
-    True when every result was stored; a broken route is reported by its stored
-    result, not by this return value."""
+    """Check what is due in this hour. True when every result was stored; a
+    broken route is reported by its stored result, not by this return value."""
     probes: dict[str, Callable[..., Awaitable[SyntheticProbeSample]]] = {
         "image": image_route_probe,
         "speech": speech_route_probe,
@@ -71,6 +65,8 @@ async def run_media_rotation(
     }
 
     async def check(kind: str, route: MediaRoute) -> list[SyntheticProbeSample]:
+        """Try a route, and a second time after a pause when it failed."""
+
         async def attempt() -> SyntheticProbeSample:
             return await probes[kind](
                 client=client, target=target, route=route, monitor_region=monitor_region,
@@ -83,22 +79,43 @@ async def run_media_rotation(
             samples.append(await attempt())
         return samples
 
-    due = routes_due(now, fixed_image_model=fixed_image_model)
-    if not due:
+    async def check_image() -> list[list[SyntheticProbeSample]]:
+        routes = in_turn(image_routes(), now, every_hours=IMAGE_EVERY_HOURS)
+        if not routes:
+            return []
+        checked = [await check("image", routes[0])]
+        other = next((route for route in routes if route.provider != routes[0].provider), None)
+        if checked[0][-1].status != "up" and other is not None:
+            checked.append(await check("image", other))
+        checked[-1] = [replace(sample, probe_type="image_generation") for sample in checked[-1]]
+        return checked
+
+    async def check_audio() -> list[list[SyntheticProbeSample]]:
+        routes = in_turn(audio_routes(), now, every_hours=AUDIO_EVERY_HOURS)
+        if not routes:
+            return []
+        kind = "speech" if routes[0].model in SPEECH_MODELS else "transcription"
+        return [await check(kind, routes[0])]
+
+    checked = [tries for part in await asyncio.gather(check_image(), check_audio()) for tries in part]
+    if not checked:
+        print(json.dumps({"media_check": "nothing due in this hour"}))
         return True
-    checked = await asyncio.gather(*(check(kind, route) for kind, route in due.items()))
-    ingest_status = await ingest([sample for samples in checked for sample in samples])
-    for kind, samples in zip(due, checked, strict=True):
+    ingest_status = await ingest([sample for tries in checked for sample in tries])
+    for tries in checked:
+        last = tries[-1]
         print(
             json.dumps(
                 {
-                    "rotation": kind,
-                    "provider": samples[-1].provider,
-                    "model": samples[-1].model,
-                    "status": samples[-1].status,
-                    "error_type": samples[-1].error_type,
-                    "attempts": len(samples),
-                    "total_cost_microdollars": sum(s.cost_microdollars or 0 for s in samples),
+                    "probe_type": last.probe_type,
+                    "provider": last.provider,
+                    "model": last.model,
+                    "status": last.status,
+                    "http_status": last.http_status,
+                    "error_type": last.error_type,
+                    "generation_id": last.generation_id,
+                    "attempts": len(tries),
+                    "total_cost_microdollars": sum(sample.cost_microdollars or 0 for sample in tries),
                     "ingest_status": ingest_status,
                 },
                 separators=(",", ":"),

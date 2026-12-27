@@ -233,7 +233,7 @@ COMPONENT_DEFINITIONS: tuple[dict[str, str], ...] = (
     {
         "id": "image_generation",
         "name": "Image Generation",
-        "description": "Public attested Gemini image generation and binary image validation.",
+        "description": "Image generation through the attested gateway, one model at a time, with the picture checked.",
     },
     {
         "id": "model_inference",

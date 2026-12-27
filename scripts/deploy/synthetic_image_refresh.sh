@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Refresh code on existing pre-split synthetic jobs without changing their
-# identity, network, scheduler, or secret bindings, except converting an
-# existing plain TR_OPERATOR_IDENTITIES entry into its Secret Manager reference.
+# identity, network, or secret bindings, except converting an existing plain
+# TR_OPERATOR_IDENTITIES entry into its Secret Manager reference. The only
+# schedule it sets is the media job's.
 # The full synthetic.sh path remains reserved for the isolated observer/billing
 # service deployment.
 
@@ -97,11 +98,11 @@ for entry in "${jobs[@]}"; do
     env_removals="${env_removals},TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS"
   fi
 
-  # The image job tries a second model too, so it holds two pictures at a time,
-  # and a slow model tried twice can take it past the old five minutes.
+  # A slow image model tried twice, then another provider's tried twice, takes
+  # longer than the old five minutes.
   limit_args=()
   if [ "$job_name" = "trusted-router-image-generation-us-central1" ]; then
-    limit_args=(--task-timeout 600s --memory 1Gi)
+    limit_args=(--task-timeout 900s)
   fi
 
   plain_operator_identities="$(jq -r '
@@ -172,6 +173,15 @@ for entry in "${jobs[@]}"; do
     exit 1
   fi
 done
+
+# The one schedule this path sets: the media job's hours belong to its code.
+media_scheduler="trusted-router-image-generation-us-central1-every-six-hours"
+if ! gc scheduler jobs update http "$media_scheduler" \
+  --location us-central1 \
+  --schedule "$MEDIA_CHECK_SCHEDULE" \
+  --quiet >/dev/null; then
+  echo "::warning::${media_scheduler} keeps its old hours: speech and transcription models are checked less often"
+fi
 
 # The deploy takes this path for every release until the split billing
 # service exists, so the retired soak schedule and job are removed here too;

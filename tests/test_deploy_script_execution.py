@@ -3964,26 +3964,26 @@ def test_combined_synthetic_refresh_preserves_security_boundaries(tmp_path: Path
         assert "--network" not in update
         assert "--subnet" not in update
         assert "--vpc-egress" not in update
-        # Only the job that checks two images side by side needs higher limits.
-        limits = {
-            flag: update[update.index(flag) + 1]
-            for flag in ("--task-timeout", "--memory")
-            if flag in update
-        }
-        assert limits == (
-            {"--task-timeout": "600s", "--memory": "1Gi"} if "image-generation" in update[6] else {}
-        )
+        # Only the media job, whose slow run tries four pictures, needs more time.
+        assert "--memory" not in update
+        assert ("--task-timeout" in update) == ("image-generation" in update[6])
+        if "--task-timeout" in update:
+            assert update[update.index("--task-timeout") + 1] == "900s"
     for update in updates[:2]:
         assert (
             "TR_SYNTHETIC_CONTROL_PLANE_HEALTH_URL=https://trustedrouter.com"
             in " ".join(update)
         )
-    # An image-only refresh owns no schedule for the jobs it refreshes: the
-    # only scheduler it touches is the retired soak cron, and with that cron
-    # absent it only looks for it.
-    scheduler_calls = _gcloud_calls(run, "scheduler")
-    assert scheduler_calls == _soak_calls(run, "scheduler", "jobs", "describe")
-    assert len(scheduler_calls) == 1
+    # It sets the media job's hours, which belong to its code, and no other
+    # schedule; the retired soak cron, absent here, it only looks for.
+    soak = _soak_calls(run, "scheduler", "jobs", "describe")
+    [hours] = [call for call in _gcloud_calls(run, "scheduler") if call not in soak]
+    assert len(soak) == 1
+    assert hours[hours.index("scheduler"):] == [
+        "scheduler", "jobs", "update", "http",
+        "trusted-router-image-generation-us-central1-every-six-hours",
+        "--location", "us-central1", "--schedule", "17 0,4,6,8,12,16,18,20 * * *", "--quiet",
+    ]
     assert not _soak_calls(run, "run", "jobs", "update")
 
 
