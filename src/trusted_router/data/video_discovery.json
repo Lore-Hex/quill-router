@@ -1,5 +1,5 @@
 {
-  "gateway_commit": "8af0b666977def17e1764f350e2c9b4226366e8e",
+  "gateway_commit": "59a860f43742cf1031faf942463b919c25b792e3",
   "models": {
     "alibaba/wan-2.7": {
       "examples": {
