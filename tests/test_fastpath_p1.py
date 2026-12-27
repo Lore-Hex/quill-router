@@ -1049,7 +1049,7 @@ def test_the_snapshot_attributes_terraform_sets_pass_the_startup_script() -> Non
     """The attributes infra/fastpath.tf gives the snapshot's nodes, rendered
     as Terraform renders them, pass the startup script's own checks (all
     four, on the edge's upstream, characters the unit can carry) and turn
-    the shadow on; a value the script refused would leave a new node
+    on what they say; a value the script refused would leave a new node
     stopped. Every node Terraform declares is given them."""
     tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
     script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")

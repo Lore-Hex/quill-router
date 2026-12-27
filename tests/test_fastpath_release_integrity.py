@@ -621,9 +621,18 @@ def test_the_build_steps_sums_are_the_same_for_the_same_files(tmp_path: Path) ->
     for byte, SHA256SUMS too: it has each file once and no other, in the order
     in which every release has had them."""
     files = _release()
-    (tmp_path / "testdata").mkdir()
-    (tmp_path / "testdata" / "load-mix.json").write_bytes(files["load-mix.json"])
+    # The runner's own folder is not the checkout, and the step runs where the workflow says.
+    runner, checkout = tmp_path / "runner", tmp_path / "checkout"
+    runner.mkdir()
+    module = checkout / "fastpath"
+    (module / "testdata").mkdir(parents=True)
+    (module / "go.mod").write_text("module example\n")
+    (module / "testdata" / "load-mix.json").write_bytes(files["load-mix.json"])
+    step = _steps()["Build the node's binaries"]
+    of_the_job = yaml.safe_load(_read(WORKFLOW))["jobs"]["release"].get("defaults", {}).get("run", {})
+    where = step.get("working-directory", of_the_job.get("working-directory", "."))
     stub = '''go() {
+        [ -f go.mod ] || return 2
         case "$1" in
             build) while [ "$1" != "-o" ]; do shift; done; printf '%s of %s\\n' "${2##*/}" "$COMMIT" > "$2" ;;
             version) printf '\\tbuild\\tvcs.revision=%s\\n\\tbuild\\tvcs.modified=false\\n' "$COMMIT" ;;
@@ -632,11 +641,13 @@ def test_the_build_steps_sums_are_the_same_for_the_same_files(tmp_path: Path) ->
     }
     '''
     ran = subprocess.run(  # noqa: S603 - bash on the repository's own workflow step
-        [_bash(), "-c", "set -eo pipefail\n" + stub + str(_steps()["Build the node's binaries"]["run"])], capture_output=True, text=True,
-        cwd=tmp_path, env=_env(tmp_path, RUNNER_TEMP=str(tmp_path), COMMIT=RELEASE), check=False)
+        [_bash(), "-c", "set -eo pipefail\n" + stub + str(step["run"])], capture_output=True, text=True,
+        cwd=checkout / str(where), env=_env(tmp_path, RUNNER_TEMP=str(runner), COMMIT=RELEASE), check=False)
     assert ran.returncode == 0, ran.stdout + ran.stderr
-    made = {path.name: path.read_bytes() for path in (tmp_path / "release").iterdir()}
+    made = {path.name: path.read_bytes() for path in (runner / "release").iterdir()}
     assert made == {**files, "SHA256SUMS": _sums(files)}
+    # Nothing in the checkout, by which each later binary would say that it was modified.
+    assert {path.name for path in checkout.rglob("*") if path.is_file()} == {"go.mod", "load-mix.json"}
 
 
 def _run_vcs_check(tmp: Path, infos: dict[str, str]) -> subprocess.CompletedProcess[str]:
