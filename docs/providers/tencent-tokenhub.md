@@ -46,8 +46,9 @@ and locks the applicable price, including across expiry. Preview is not discount
 
 The refresh parser accepts the reviewed six/eight-column layouts, validates the
 HY4 list tariff and promotion notice, and rejects unknown headers or schedules.
-Models with explicit cache-write charges are excluded until billing supports
-them. The new Tencent DeepSeek-V4.1-Flash-1017 scheduled row is also excluded
+The HTML fallback excludes models with explicit cache-write charges. Only the
+signed API qualifies the two Kimi contracts below. The Tencent
+DeepSeek-V4.1-Flash-1017 scheduled row is also excluded
 pending separate review; adding HY4 does not enable it or infer another route's
 schedule. Existing Tencent time-of-day prices are unchanged.
 
@@ -78,9 +79,34 @@ Tencent availability is model-specific. A model appearing in Tencent's global
 catalog does not mean our account's inference service is activated. The refresh
 intersects the authenticated online catalog, documented chat capabilities, exact
 Singapore USD prices and a successful PONG canary. Failed models stay disabled.
-Models marked for retirement and image/video/audio/embedding services are not
-added to the chat catalog. Vendor Direct aliases are excluded rather than
+No newly retiring model or image/video/audio/embedding service is added to
+the chat catalog. Vendor Direct aliases are excluded rather than
 collapsed into Tencent-hosted routes with different prices.
+
+## Singapore additions
+
+The December 26 account activation is not a routing entitlement. The signed
+refresh checks language models and text embeddings independently:
+
+* Tencent serves HY4.1 Flash as `hy4-flash` and HY-MT3 Pro, Plus and Lite
+  as `hy-mt2-pro`, `hy-mt2-plus` and `hy-mt2-lite`. Keep the actual API IDs.
+* DeepSeek V4.1 Flash 1214 has its own checked Singapore tariff. Off-peak
+  USD/M input, output and cached input are 0.15, 0.60 and 0.003. Peak is
+  exactly twice each rate. The separate 1017 hold remains in force.
+* Kimi K3.1 Pro and Highspeed must each report a single USD token tariff,
+  with a five-minute cache write at input price and a one-hour write at
+  twice input price. No alias or other provider inherits that contract.
+* `tencent/kinfra-text-embedding-0.6b` (1,024 dimensions) and
+  `tencent/kinfra-text-embedding-4b` (2,560) use
+  [POST /v1/embeddings](https://www.tencentcloud.com/document/product/1300/81297)
+  and charge for text input only. Tencent limits a single string to 2,000
+  characters. A new or returning route must yield the expected finite vector
+  and matching positive token counts.
+
+The Kinfra VL models require `/embeddings/multimodal` with typed inputs and
+separate media meters. Visual and music jobs have model-specific request,
+result and charging contracts; do not send them through the chat, speech
+or HY Image preview adapter. Activation alone must never publish those routes.
 
 The release-specific `deepseek/deepseek-v4-pro-0813` leaf also stays disabled
 for Tencent: its already-published combo presets pin a fixed provider set.

@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+import httpx
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, PriceTier, ProviderPricingResult, fetch_html
+from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.providers import tencent_cloud_api
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from trusted_router import refreshed_data
 from trusted_router.image_generation import HY_IMAGE, HY_IMAGE_NATIVE, HY_IMAGE_PRICES
+from trusted_router.provider_contracts import TENCENT_KIMI_CACHE_MODELS
 from trusted_router.provider_lifecycle import (
     TENCENT_HY4_LIST_PRICE,
     TENCENT_HY4_PROMOTION_END_AT,
@@ -53,7 +57,9 @@ _MODEL_NAMES: dict[str, str] = {}
 # has a Tencent Cloud API credential; None means the documentation path.
 _API_PRICES: dict[str, ModelPrice] | None = None
 _EXPLICIT_MAP: dict[str, str] = {}
-_SCHEDULED_NAMES = {"deepseek-v4.1-flash", "deepseek-v4-flash 0731 ga", "deepseek-v4-pro 0813 ga"}
+_SCHEDULED_NAMES = {"deepseek-v4.1-flash", "deepseek-v4.1-flash-1214", "deepseek-v4-flash 0731 ga", "deepseek-v4-pro 0813 ga"}
+# Only these use /embeddings. The VL models require /embeddings/multimodal.
+_TEXT_EMBEDDINGS = {"kinfra-text-embedding-0.6b": 1024, "kinfra-text-embedding-4b": 2560}
 # New in the November table, but not yet approved for Tencent scheduled billing.
 # Do not infer its runtime schedule from a similarly named DeepSeek route.
 _UNSUPPORTED_PRICE_NAMES = {"deepseek-v4.1-flash-1017"}
@@ -95,6 +101,8 @@ def _document(url: str) -> str:
 
 
 def canonical_model_id(native_id: str) -> str | None:
+    if native_id in TENCENT_KIMI_CACHE_MODELS:
+        return TENCENT_KIMI_CACHE_MODELS[native_id]
     if native_id.startswith("hy"):
         return f"tencent/{native_id.lower()}"
     if native_id.startswith("step-"):
@@ -328,6 +336,16 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
     committed = _committed_rows()
     documented: dict[str, dict[str, Any]] = {}
     for native_id, spec in specs.items():
+        if spec["model_type"] == "Embedding":
+            if native_id in _TEXT_EMBEDDINGS and spec["context_length"] == 32768 and native_id in prices:
+                documented[native_id] = {
+                    "id": f"tencent/{native_id}", "upstream_id": native_id,
+                    "display_name": "Kinfra Text Embedding " + native_id.split("-")[-1].upper(),
+                    "model_type": "embedding", "context_length": spec["context_length"],
+                    "endpoints": ["embeddings"], "input_modalities": ["text"],
+                    "output_modalities": ["embeddings"], "status": 1,
+                }
+            continue
         known = committed.get(native_id, {})
         documented[native_id] = {
             "price_name": native_id,
@@ -371,6 +389,13 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     pre_offline = _pre_offline_ids()
     for source in rows:
         native_id = str(source.get("id", ""))
+        if native_id in _TEXT_EMBEDDINGS:
+            embedding = documented.get(native_id)
+            if source.get("status") == "online" and embedding and embedding.get("model_type") == "embedding":
+                if embedding["id"] in _METADATA:
+                    raise ValueError("tencent: duplicate text embedding")
+                _METADATA[embedding["id"]] = embedding
+            continue
         if native_id == HY_IMAGE_NATIVE:
             if source.get("status") == "online":
                 _METADATA[HY_IMAGE] = _image_row(source)
@@ -412,7 +437,7 @@ CATALOG = DirectOpenAIProvider(
         # Published combo leaves have a pinned provider set in catalog_registry.
         operator_hold_reasons={"deepseek/deepseek-v4-pro-0813": "immutable-release-route-set"},
         canary_max_tokens=256, canary_expected_content="PONG",
-        canary_require_usage=True,
+        canary_require_usage=True, canary_require_model_match=True,
         canary_prompt="Reply exactly PONG",
         expected_models=("tencent/hy3", "z-ai/glm-5.3-flash"),
     ), manifest_path=MANIFEST_PATH,
@@ -420,11 +445,43 @@ CATALOG = DirectOpenAIProvider(
 UPSTREAM_ID_MAP = CATALOG.upstream_id_map
 
 
+def _probe_embedding(native: str, key: str) -> bool:
+    try:
+        response = httpx.post(
+            BASE_URL + "/embeddings", headers={"Authorization": "Bearer " + key},
+            json={"model": native, "input": ["PONG"], "encoding_format": "float"},
+            follow_redirects=False, timeout=20,
+        )
+        if response.status_code != 200:
+            return False
+        body = response.json()
+        row, = body["data"]
+        vector = row["embedding"]
+        count, total = body["usage"]["prompt_tokens"], body["usage"]["total_tokens"]
+        return (body["model"] == native and type(row["index"]) is int and row["index"] == 0
+                and type(count) is int and type(total) is int and count == total and count > 0
+                and isinstance(vector, list) and len(vector) == _TEXT_EMBEDDINGS[native]
+                and all(type(v) in (float, int) and math.isfinite(v) for v in vector))
+    except (httpx.HTTPError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def fetch() -> ProviderPricingResult:
     result = CATALOG.fetch()
     if _API_PRICES is not None:
         result.fetched_url = tencent_cloud_api.SOURCE_URL
         result.notes.append("Singapore model tariffs from signed TokenHub DescribeModelList")
+        result.price_index_model_ids = frozenset(result.prices)
+        embeddings = {mid: row for mid, row in _METADATA.items() if row.get("model_type") == "embedding"}
+        for mid, row in embeddings.items():
+            native = row["upstream_id"]
+            result.prices[mid] = _API_PRICES[native]
+            UPSTREAM_ID_MAP[mid] = native
+        checked = models_requiring_canary(CATALOG.manifest_path, set(embeddings))
+        key = os.environ["TENCENT_API_KEY"]
+        healthy = {mid for mid in checked if _probe_embedding(embeddings[mid]["upstream_id"], key)}
+        apply_canary_results(embeddings, checked_model_ids=checked, healthy_model_ids=healthy)
+        CATALOG.discovered_rows.update(embeddings)
     for model_id, row in CATALOG.discovered_rows.items():
         row.update(_METADATA.get(model_id, {}))
     if HY_IMAGE in _METADATA:

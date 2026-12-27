@@ -128,6 +128,116 @@ def test_api_known_model_that_gains_a_peak_price_leaves_sale() -> None:
     assert "hy3" not in prices and "deepseek-v4.1-flash" in prices
 
 
+def test_1214_schedule_requires_its_own_signed_tariff(api_mode: dict[str, Any]) -> None:
+    response = api_mode["Response"]
+    rows = response["ModelSet"]
+    flash = copy.deepcopy(model("deepseek-v4.1-flash", rows))
+    native = "deepseek-v4.1-flash-1214"
+    rows.append({**flash, "ModelId": native, "ExtraModelIds": []})
+    response["TotalCount"] = len(rows)
+    tencent._normalize_rows([{"id": native, "status": "online"}])
+    assert tencent._load_prices()["deepseek/" + native].tiers == [PriceTier(None, 150000, 600000, 3000)]
+    flash["ModelChargingInfo"][0]["ChargingItems"][0]["PeakPrice"] = "0.39"
+    with pytest.raises(ValueError, match="scheduled pricing"):
+        tencent._normalize_rows([{"id": native, "status": "online"}])
+
+
+@pytest.mark.parametrize("native,price", [("kimi-k3.1-pro", 2), ("kimi-k3.1-pro-highspeed", 4)])
+def test_kimi_cache_tariffs_must_match_frozen_costs(native: str, price: int) -> None:
+    from trusted_router.catalog_data import ModelEndpoint
+    from trusted_router.stage_d import (
+        endpoint_cost_microdollars_from_candidate,
+        endpoint_pricing_candidate,
+    )
+
+    items = [
+        {"PriceName": name, "Price": str(rate), "PriceUnit": "USD/million tokens"}
+        for name, rate in (("Input", price), ("Output", price * 5), ("Cache", 0.2),
+                           ("WriteCache5Min", price), ("WriteCache1Hour", price * 2))
+    ]
+    source = {"ModelId": native, "ModelChargingInfo": [
+        {"ChargeUnit": "TOKEN", "Type": "Uniform", "ChargingItems": items},
+    ]}
+    tariff = tencent_cloud_api.model_price(source, scheduled=False)
+    assert tariff is not None
+    assert tariff.tiers == [PriceTier(None, price * 1000000, price * 5000000, 200000)]
+    model_id = "moonshotai/" + native
+    endpoint = ModelEndpoint(
+        id=model_id + "@tencent/prepaid", model_id=model_id, provider="tencent", usage_type="Credits",
+        prompt_price_microdollars_per_million_tokens=price * 1000000,
+        completion_price_microdollars_per_million_tokens=price * 5000000,
+    )
+    candidate = endpoint_pricing_candidate(endpoint)
+    assert endpoint_cost_microdollars_from_candidate(
+        candidate, 0, 0, cache_creation_tokens=2000000, cache_creation_1h_tokens=1000000,
+    ) == 3 * price * 1000000
+    assert tencent_cloud_api.model_price({**source, "ModelId": "kimi-k3"}, scheduled=False) is None
+    items[-1]["Price"] = str(price * 3)
+    assert tencent_cloud_api.model_price(source, scheduled=False) is None
+    items.pop()
+    assert tencent_cloud_api.model_price(source, scheduled=False) is None
+
+
+def test_signed_embedding_catalog_is_separate_and_canary_gated(
+    monkeypatch: pytest.MonkeyPatch, api_mode: dict[str, Any],
+) -> None:
+    response = api_mode["Response"]
+    rows = response["ModelSet"]
+    template = model("hy4", rows)
+    text = "kinfra-text-embedding-4b"
+    vl = "kinfra-vl-embedding-8b"
+    item = {"PriceName": "TextInput", "Price": "0.084", "PriceUnit": "USD/million tokens"}
+    for native in (text, vl):
+        rows.append({**template, "ModelId": native, "ModelType": "Embedding", "ExtraModelIds": [],
+                     "ModelSpec": {"ContextLength": "32k"}, "ModelChargingInfo": [
+                         {"ChargeUnit": "TOKEN", "Type": "Uniform", "ChargingItems": [item]},
+                     ]})
+    response["TotalCount"] = len(rows)
+    catalog = [{"id": row["ModelId"], "status": "online"} for row in rows]
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": catalog})
+    monkeypatch.setattr(tencent, "_probe_embedding", lambda native, key: False)
+    result = tencent.fetch()
+    mid = "tencent/" + text
+    assert result.prices[mid].tiers == [PriceTier(None, 84000, 0)]
+    assert result.price_index_model_ids and mid not in result.price_index_model_ids
+    assert tencent.CATALOG.discovered_rows[mid]["routable"] is False
+    assert "tencent/" + vl not in tencent.CATALOG.discovered_rows
+    tencent.write_provider_manifest(result)
+    monkeypatch.setattr(tencent, "_probe_embedding", lambda native, key: native == text)
+    result = tencent.fetch()
+    assert tencent.CATALOG.discovered_rows[mid]["routable"] is True
+    assert tencent.CATALOG.discovered_rows[mid]["endpoints"] == ["embeddings"]
+    rows[-2]["ModelChargingInfo"][0]["ChargingItems"].append({**item, "PriceName": "ImageInput"})
+    assert mid not in tencent.fetch().prices
+
+
+def test_embedding_probe_checks_identity_dimension_finiteness_and_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    native = "kinfra-text-embedding-0.6b"
+    vector = [0.5] * 1024
+    payload = {"model": native, "data": [{"index": 0, "embedding": vector}],
+               "usage": {"prompt_tokens": 2, "total_tokens": 2}}
+
+    def post(url: str, **kw: Any) -> httpx.Response:
+        assert url == tencent.BASE_URL + "/embeddings"
+        assert kw["json"]["model"] == native and kw["follow_redirects"] is False
+        return httpx.Response(200, content=json.dumps(payload))
+
+    monkeypatch.setattr(tencent.httpx, "post", post)
+    assert tencent._probe_embedding(native, "fixture")
+    payload["model"] = "other"
+    assert not tencent._probe_embedding(native, "fixture")
+    payload["model"] = native
+    vector[0] = float("nan")
+    assert not tencent._probe_embedding(native, "fixture")
+    vector.pop(0)
+    assert not tencent._probe_embedding(native, "fixture")
+    vector.append(1.0)
+    payload["usage"] = {"prompt_tokens": 2, "total_tokens": 3}
+    assert not tencent._probe_embedding(native, "fixture")
+
+
 @pytest.mark.parametrize("price", ["-0.1", "abc", "0.0000001"])
 def test_api_rejects_invalid_prices(price: str) -> None:
     rows = models()

@@ -291,6 +291,13 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(
     }
 )
 
+# TokenHub Singapore: five-minute cache writes at input price, one hour at 2x.
+# Only the signed, exact native IDs with both rates verified may use this contract.
+TENCENT_KIMI_CACHE_MODELS = {
+    "kimi-k3.1-pro": "moonshotai/kimi-k3.1-pro",
+    "kimi-k3.1-pro-highspeed": "moonshotai/kimi-k3.1-pro-highspeed",
+}
+
 # Native task meters include provider-side preprocessing. Preserve the exact
 # reported input count, and do not apply the generic output-token price floor.
 INPUT_ONLY_PROVIDER_MODELS = frozenset(

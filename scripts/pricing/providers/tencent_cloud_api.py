@@ -25,6 +25,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from scripts.pricing.base import PROVIDER_FETCH_UA, ModelPrice, PriceTier, _provider_client
+from trusted_router.provider_contracts import TENCENT_KIMI_CACHE_MODELS
 
 HOST = "tokenhub.intl.tencentcloudapi.com"
 ENDPOINT = f"https://{HOST}/"
@@ -218,10 +219,53 @@ def _tier_bounds(name: object) -> list[int]:
     ]
 
 
+def _kimi_price(info: Mapping[str, Any]) -> ModelPrice | None:
+    """Require exactly the cache-write multipliers the frozen billing snapshot uses."""
+    items = info.get("ChargingItems")
+    if not isinstance(items, list) or len(items) != 5 or not all(isinstance(i, dict) for i in items):
+        return None
+    by_name = {i.get("PriceName"): i for i in items}
+    if set(by_name) != {"Input", "Output", "Cache", "WriteCache5Min", "WriteCache1Hour"}:
+        return None
+    if any(_charged(i, "PeakPrice") for i in items):
+        return None
+    base = {**info, "ChargingItems": [by_name[name] for name in _BILLED_PRICE_NAMES]}
+    tier = _tier(base, scheduled=False, max_prompt_tokens=None)
+    if tier is None:
+        return None
+    for name, factor in (("WriteCache5Min", 1), ("WriteCache1Hour", 2)):
+        item = by_name[name]
+        if _micro(item.get("Price"), unit=item.get("PriceUnit")) != tier.prompt_micro_per_m * factor:
+            return None
+    return ModelPrice(tiers=[tier])
+
+
+def text_embedding_price(model: Mapping[str, Any]) -> ModelPrice | None:
+    """A text-only meter, never a VL, time-based or bundled tariff."""
+    infos = model.get("ModelChargingInfo")
+    if not isinstance(infos, list) or len(infos) != 1 or not isinstance(infos[0], dict):
+        return None
+    info = infos[0]
+    items = info.get("ChargingItems")
+    if (info.get("ChargeUnit") != "TOKEN" or info.get("Type") != "Uniform" or info.get("Scenario")
+            or not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)):
+        return None
+    item = items[0]
+    if item.get("PriceName") != "TextInput" or _charged(item, "PeakPrice"):
+        return None
+    price = _micro(item.get("Price"), unit=item.get("PriceUnit"))
+    return ModelPrice(price, 0) if price > 0 else None
+
+
 def model_price(model: Mapping[str, Any], *, scheduled: bool) -> ModelPrice | None:
     infos = [info for info in model.get("ModelChargingInfo") or [] if isinstance(info, dict)]
     if not infos or len({info.get("Scenario") or "" for info in infos}) != 1:
         return None
+    if model.get("ModelId") in TENCENT_KIMI_CACHE_MODELS:
+        if (scheduled or len(infos) != 1 or infos != model.get("ModelChargingInfo")
+                or infos[0].get("Type") != "Uniform" or infos[0].get("Scenario")):
+            return None
+        return _kimi_price(infos[0])
     if len(infos) == 1 and infos[0].get("Type") == "Uniform":
         tier = _tier(infos[0], scheduled=scheduled, max_prompt_tokens=None)
         return None if tier is None else ModelPrice(tiers=[tier])
@@ -256,7 +300,15 @@ def parse_model_list(
         # Tencent hosting. Do not collapse them into one canonical route.
         if "vendor direct" in names:
             continue
+        if model.get("ModelType") not in {"Text", "Embedding"}:
+            continue
         native_ids = [model_id, *(alias for alias in model.get("ExtraModelIds") or [] if isinstance(alias, str))]
+        if model_id in TENCENT_KIMI_CACHE_MODELS and model.get("ModelType") != "Text":
+            continue
+        if model_id in TENCENT_KIMI_CACHE_MODELS or model.get("ModelType") == "Embedding":
+            native_ids = [model_id]
+        else:
+            native_ids = [native for native in native_ids if native not in TENCENT_KIMI_CACHE_MODELS]
         if any(native_id in excluded_ids for native_id in native_ids):
             continue
         spec_source = model.get("ModelSpec")
@@ -267,7 +319,8 @@ def parse_model_list(
             "model_type": model.get("ModelType"),
         }
         scheduled = model_id in scheduled_ids
-        price = model_price(model, scheduled=scheduled)
+        price = (text_embedding_price(model) if model.get("ModelType") == "Embedding"
+                 else model_price(model, scheduled=scheduled))
         for native_id in native_ids:
             # Neither a price schedule nor a retirement exception transfers to aliases.
             if (scheduled and native_id not in scheduled_ids) or (status == "pre-offline" and native_id != model_id):

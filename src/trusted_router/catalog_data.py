@@ -2569,6 +2569,7 @@ PROVIDERS: dict[str, Provider] = {
         name="Tencent Cloud TokenHub",
         supports_prepaid=True,
         supports_byok=True,
+        supports_embeddings=True,
         provider_policy=(
             "TokenHub's Singapore API uses global resource scheduling, not a "
             "Singapore-only inference guarantee. Only canaried chat routes with "
