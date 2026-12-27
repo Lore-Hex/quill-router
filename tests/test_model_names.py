@@ -54,6 +54,7 @@ from trusted_router.routes.catalog import public_model_shapes
         ),
         # Rule 3: GPT-version hyphens, trailing dates (month 01-12 only), hyphenated version dots.
         ("openai/gpt-5-mini", "gpt-5-mini", "GPT-5 Mini"),
+        ("example/text-to-sql", "text-to-sql", "Text To SQL"),
         ("openai/gpt-5-search-api", "gpt-5-search-api", "GPT-5 Search API"),
         ("openai/gpt-5.2-2025-12-11", "gpt-5.2-2025-12-11", "GPT-5.2 (2025-12-11)"),
         ("cohere/command-r-plus-08-2024", "command-r-plus-08-2024", "Command R Plus (08-2024)"),
