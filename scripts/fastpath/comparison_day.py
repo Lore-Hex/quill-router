@@ -153,6 +153,10 @@ What is checked:
   so no --tenth. What stops a size is read of all settles, streams too. A size of step 11 has none of them in its
   numbers: the edge answers them, and holds any back, only by a setting that
   needs step 11 at every workspace.
+- With --size --no-least, for --of heartbeat alone (closing off a step 14 size
+  where the edge answers most or all heartbeats): asks for no least number of
+  served and held-back compared ones and for nothing else less; it still exits
+  0 only when every process reported whole and nothing failed or differed.
   For --of heartbeat (step 12) those are the second-marked heartbeats that
   received an owner verdict (heartbeat_marked), and the held-back ones from
   streams admitted in UTC hours starting at least HELD_BACK_CLOCK_SKEW_MS after
@@ -161,12 +165,13 @@ What is checked:
   and nor is asked.<reason>: the edge asked the lease and had no win to answer
   with, so Python has that settle and answers it.
   For --of edge_heartbeat (step 14) they are the heartbeats that the edge
-  answered by their lease owner's verdict (answered.accepted, answered.owner_*),
-  and those held back. There no answered.<reason> is a wrong end, nor are
-  unwritten, whose caller had gone, same.would_pass and asked.<reason>, but for
-  asked.accepted, asked.stale, asked.rejected and asked.invalid: there the owner
-  gave a verdict that is not as the rules have it, and the edge wrote a line of
-  the difference.
+  answered by their lease owner's verdict (answered.accepted, answered.replay,
+  answered.owner_*), and those held back. There no answered.<reason> is a wrong
+  end, nor are unwritten, whose caller had gone, same.would_pass and the known
+  asked.<reason> words, except asked.accepted, asked.stale, asked.rejected and
+  asked.invalid: there the owner gave a verdict that is not as the rules have
+  it, and the edge wrote a line of the difference; those four are watched for
+  ten minutes on each side of the window in the same way as differs.
 - With --size, for --of settle and --of edge_heartbeat, every key of totals and of
   held_back must be a word that the edge writes of such a request; another one, or
   one for what a node did not tell apart, is a fault.
@@ -215,8 +220,8 @@ SERVED = {
     "settle": ("answered",),
     # The lease owner's verdicts. What the edge refuses by itself, as when heartbeats are off, asks no owner.
     "edge_heartbeat": (
-        "answered.accepted", "answered.owner_stale_seq", "answered.owner_endpoint_mismatch",
-        "answered.owner_usage_regression",
+        "answered.accepted", "answered.replay", "answered.owner_stale_seq",
+        "answered.owner_endpoint_mismatch", "answered.owner_usage_regression",
     ),
 }
 # What the edge does with the settles that do not stream, by the two settings of step 17.
@@ -277,7 +282,11 @@ EDGE_HEARTBEAT_HELD_BACK_WORDS = frozenset({
 # The owner's verdicts that the edge doesn't answer with, as they are not what the rules have. It writes a
 # line of each as of a difference, and counts it here alone.
 EDGE_HEARTBEAT_NOT_THE_RULES = frozenset({"asked.accepted", "asked.stale", "asked.rejected", "asked.invalid"})
-EDGE_HEARTBEAT_WORDS = EDGE_HEARTBEAT_HELD_BACK_WORDS | frozenset(SERVED["edge_heartbeat"]) | {
+# The answers that the edge counts by their names (frontdoor.HeartbeatStatuses), and its word for any other.
+EDGE_HEARTBEAT_ASKED = EDGE_HEARTBEAT_NOT_THE_RULES | frozenset({
+    "asked.retry", "asked.decided", "asked.deadline_passed", "asked.unknown",
+})
+EDGE_HEARTBEAT_WORDS = EDGE_HEARTBEAT_HELD_BACK_WORDS | frozenset(SERVED["edge_heartbeat"]) | EDGE_HEARTBEAT_ASKED | {
     "arrived", "unwritten", "gap.body", "failed.body", "failed.busy",
     "passed.body", "passed.content_type", "passed.not_marked", "passed.row_canceled", "passed.row_unread",
     "passed.row_unreadable", "passed.boot_missing", "passed.cached_refusal",
@@ -286,13 +295,17 @@ EDGE_HEARTBEAT_WORDS = EDGE_HEARTBEAT_HELD_BACK_WORDS | frozenset(SERVED["edge_h
         "heartbeats_disabled", "unknown_authorization", "boot_not_accepted", "out_of_cohort", "bad_started_at",
         "bad_usage", "already_terminal", "endpoint_mismatch", "usage_exceeds_cap")),
 }
-# Any status of the owner's but "other", under which a node counts what it doesn't tell apart: one of
-# those above could be there.
-EDGE_HEARTBEAT_ASKED = re.compile(r"asked\.(?!other$)[a-z0-9_-]+")
 # The words of a size's totals and of its hundredth, for the comparisons whose totals are the edge's.
-EDGE_WORDS = {
+EDGE_WORDS: dict[str, tuple[frozenset[str], re.Pattern[str] | None, frozenset[str]]] = {
     "settle": (SETTLE_WORDS, SETTLE_ASKED, SETTLE_HELD_BACK_WORDS),
-    "edge_heartbeat": (EDGE_HEARTBEAT_WORDS, EDGE_HEARTBEAT_ASKED, EDGE_HEARTBEAT_HELD_BACK_WORDS),
+    "edge_heartbeat": (EDGE_HEARTBEAT_WORDS, None, EDGE_HEARTBEAT_HELD_BACK_WORDS),
+}
+# Every word in totals that says a difference (with its own DIFF_LINE), watched
+# for ten minutes on each side of the window.
+DIFF_WORDS = {
+    "heartbeat": frozenset({"differs"}),
+    "settle": frozenset({"differs"}),
+    "edge_heartbeat": frozenset({"differs"}) | EDGE_HEARTBEAT_NOT_THE_RULES,
 }
 METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles", "edge_heartbeat": "edge_heartbeats"}
 # A comparison without one writes no numbered lines.
@@ -728,7 +741,10 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     continue
             if of in EDGE_WORDS and size:
                 its_words, asked, held_back_words = EDGE_WORDS[of]
-                unknown = next((k for k in cleaned if k not in its_words and not asked.fullmatch(k)), None)
+                unknown = next(
+                    (k for k in cleaned if k not in its_words and (asked is None or not asked.fullmatch(k))),
+                    None,
+                )
                 if unknown is not None:
                     # "passed.other" and its like: a node counts 64 words, and what came after is not told apart.
                     kind = f"more {of} words than it counts," if unknown.endswith(".other") else f"invalid {of} word"
@@ -815,7 +831,10 @@ def read(lines: Iterable[str], of: str, *, size: bool = False) -> Parsed:
                     continue
                 if size:
                     its_words, asked, _held_back_words = EDGE_WORDS["settle"]
-                    unknown_ns = next((k for k in by_ns if k not in its_words and not asked.fullmatch(k)), None)
+                    unknown_ns = next(
+                        (k for k in by_ns if k not in its_words and (asked is None or not asked.fullmatch(k))),
+                        None,
+                    )
                     if unknown_ns is not None:
                         faults.add(f"process {process} has invalid settle word {unknown_ns!r} in not_streaming at {at}")
                         continue
@@ -895,17 +914,22 @@ def of_the_day(lines: list[Line], start: int, end: int) -> tuple[Line | None, Li
     return (before[-1] if before else None), lines[-1], False
 
 
-def differed_near(said: list[Line], start: int, end: int) -> tuple[int, int, int]:
+def differed_near(
+    said: list[Line], start: int, end: int, words: Iterable[str] = ("differs",),
+) -> tuple[Counter[str], int, int]:
     """How many more differences a process's totals have ten minutes after a day
     or a size, or once all that arrived in it has its end, than they had ten
-    minutes before it, and between what times: each of those is of it, and its own
-    line may be lost. A process without totals from before counts from none,
-    whether it started since or its totals are not here."""
+    minutes before it, by word, and between what times: each of those is of it,
+    and its own line may be lost. A process without totals from before counts
+    from none, whether it started since or its totals are not here."""
     before = [line for line in said if line.at < start - SILENT]
     after = next((line for line in said if line.at >= end + SILENT), said[-1])
     after = max(after, of_the_day(said, start, end)[1], key=said.index)  # as written: two can have one time
-    had = before[-1].totals.get("differs", 0) if before else 0
-    return after.totals.get("differs", 0) - had, before[-1].at if before else start - SILENT, after.at
+    had = before[-1].totals if before else {}
+    got = Counter({
+        word: n for word in words if (n := after.totals.get(word, 0) - had.get(word, 0)) > 0
+    })
+    return got, before[-1].at if before else start - SILENT, after.at
 
 
 def surely_within(
@@ -1088,18 +1112,25 @@ def day(
     size: bool = False,
     tenth: bool = False,
     not_streaming: str | None = None,
+    no_least: bool = False,
     passes: Mapping[str, Passes] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """What the day (or size, when `size=True`) from `start` to `end`, in
     milliseconds, came to, and the authorizations of the requests counted
     apart. `tenth` is a first size that has too few for the numbers of a size;
-    `not_streaming` is what the edge does with the settles of a size of step 17."""
+    `not_streaming` is what the edge does with the settles of a size of step 17.
+    `no_least` drops the served and held-back minimums for `--of heartbeat --size`
+    while keeping every other check."""
     if tenth and not size:
         raise ValueError("--tenth is for a size")
     if not_streaming and not (size and of == "settle"):
         raise ValueError(NOT_STREAMING_FOR)
     if tenth and not_streaming == "answered":
         raise ValueError(NOT_STREAMING_TENTH)
+    if no_least and (not size or of != "heartbeat"):
+        raise ValueError("--no-least is for --of heartbeat --size")
+    if no_least and tenth:
+        raise ValueError("--no-least cannot be used with --tenth")
     if size:
         fault = size_fault(of, start, end, tenth=tenth)
         if fault:
@@ -1161,8 +1192,10 @@ def day(
             lines_by_instance[line.instance].append(line)
             reports[line.instance].append((line.at, began))
 
+    diff_words = DIFF_WORDS[of]
     within_differs_by_instance: Counter[str] = Counter()
     totals_differs_by_instance: Counter[str] = Counter()
+    other_differs_by_instance: dict[str, Counter[str]] = defaultdict(Counter)
     span_lo: dict[str, int] = {}
     span_hi: dict[str, int] = {}
     forced_by_instance: dict[str, list[tuple[str, int]]] = defaultdict(list)
@@ -1170,11 +1203,15 @@ def day(
     for process, said in sorted(totals.items()):
         inst = instances[process]
         faults += last_line_faults(process, said)
-        differed, lo, hi = differed_near(said, start, end)
+        got_differs, lo, hi = differed_near(said, start, end, diff_words)
         if passes is not None and process in passes and passes[process].began >= end + SILENT:
-            differed = 0
+            got_differs.clear()
+        differed = sum(got_differs.values())
         if differed > 0:
             totals_differs_by_instance[inst] += differed
+            for word, n in got_differs.items():
+                if word != "differs":
+                    other_differs_by_instance[inst][word] += n
             span_lo[inst] = min(span_lo.get(inst, lo), lo)
             span_hi[inst] = max(span_hi.get(inst, hi), hi)
 
@@ -1200,7 +1237,10 @@ def day(
 
         within = [line for line in said if start <= line.at < end]
         if within:
-            diff_increase = within[-1].totals.get("differs", 0) - within[0].totals.get("differs", 0)
+            diff_increase = sum(
+                max(0, within[-1].totals.get(word, 0) - within[0].totals.get(word, 0))
+                for word in diff_words
+            )
             if diff_increase > 0:
                 within_differs_by_instance[inst] += diff_increase
 
@@ -1241,7 +1281,8 @@ def day(
                     held_back_ends[word] += delta
         came = {word: n - had.get(word, 0) for word, n in close.totals.items() if n > had.get(word, 0)}
         arrived += came.pop("arrived", 0)
-        came.pop("differs", 0)
+        for word in diff_words:
+            came.pop(word, 0)
         processes += bool(came) or differed > 0
         ends.update(came)
         for word, n in came.items():
@@ -1289,7 +1330,11 @@ def day(
         reported_within = within_differs_by_instance.get(inst, 0)
         if (untimestamped or near) and inst not in lines_by_instance:
             faults.append(f"instance {inst} has a line of {DIFF_LINE[of]} and no totals")
-        diff_total = len(untimestamped) + max(near, reported_span)
+        other_diffs = other_differs_by_instance.get(inst)
+        other_total = sum(other_diffs.values()) if other_diffs else 0
+        if other_diffs:
+            ends.update(other_diffs)
+        diff_total = len(untimestamped) + max(near, reported_span) - other_total
         if diff_total:
             ends["differs"] += diff_total
         if reported_within > len(in_day_diffs):
@@ -1375,12 +1420,13 @@ def day(
         "whole": whole,
     }
     if size:
-        served_least = TENTH_SERVED_LEAST if tenth else SIZE_SERVED_LEAST
+        served_least = 0 if no_least else (TENTH_SERVED_LEAST if tenth else SIZE_SERVED_LEAST)
         # While the edge compares each of step 17's, its hundredth is for close_off.py.
-        held_back_least = 0 if tenth or not_streaming == "compared" else SIZE_HELD_BACK_LEAST
+        held_back_least = 0 if no_least or tenth or not_streaming == "compared" else SIZE_HELD_BACK_LEAST
         result.update({
             "size": True,
             "tenth": tenth,
+            "no_least": no_least,
             "served": size_served,
             "served_least": served_least,
             "held_back_compared": size_held_back_compared,
@@ -1409,6 +1455,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--size", action="store_true")
     parser.add_argument("--tenth", action="store_true")
     parser.add_argument("--not-streaming", choices=sorted(NOT_STREAMING))
+    parser.add_argument("--no-least", action="store_true")
     parser.add_argument("--served", type=Path, required=True, metavar="FILE")
     parser.add_argument("--passes", type=Path, metavar="FILE")
     parser.add_argument("--apart", type=Path)
@@ -1432,6 +1479,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(NOT_STREAMING_FOR)
     if args.tenth and args.not_streaming == "answered":
         parser.error(NOT_STREAMING_TENTH)
+    if args.no_least and (not args.size or args.of != "heartbeat"):
+        parser.error("--no-least is for --of heartbeat --size")
+    if args.no_least and args.tenth:
+        parser.error("--no-least cannot be used with --tenth")
     if args.end is not None and not args.size:
         if end - args.start < WINDOW_MS:
             parser.error("a gate's window is four hours or more")
@@ -1458,6 +1509,7 @@ def main(argv: list[str] | None = None) -> int:
             size=args.size,
             tenth=args.tenth,
             not_streaming=args.not_streaming,
+            no_least=args.no_least,
             passes=passes,
         )
     if args.apart:

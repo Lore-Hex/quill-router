@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -16,6 +17,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+
+from tests.test_fastpath_lists import env_vars_of
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNBOOK = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
@@ -27,12 +30,61 @@ comparison_day = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = comparison_day
 _spec.loader.exec_module(comparison_day)
 
+BASH = shutil.which("bash") or "/bin/bash"
 NODES = ("tr-fastpath-19", "tr-fastpath-20")
 
 
 def _block(starts: str) -> str:
     [found] = [b for b in re.findall(r"^ *```bash\n(.*?)^ *```$", SECTION, flags=re.M | re.S) if starts in b]
     return str(found)
+
+
+def _apart(words: list[str]) -> list[str]:
+    """A command's words, a flag's value by itself: `--of=x` is `--of x`."""
+    return [part for word in words for part in (word.split("=", 1) if word.startswith("--") else [word])]
+
+
+def _value(words: list[str], flag: str) -> str:
+    apart = _apart(words)
+    assert apart.count(flag) == 1, words
+    return apart[apart.index(flag) + 1]
+
+
+def _reads_of(section: str, *names: str) -> list[list[str]]:
+    """A section's python3 commands that have these words. A shell runs each of
+    its blocks as an operator's does, under no option that the block does not
+    set, with stand-ins that tell what they were given, and has no other program:
+    a line that lost its end is an error there. A block in which any one of its
+    commands fails, fails."""
+    commands = []
+    for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, flags=re.M | re.S):
+        def run(fails: str, block: str = block) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+            stand_ins = """exec 3>&1 >/dev/null
+                python3() { printf '%s\\0' "$#" "$@" >&3; [[ "$*" != "$FAILS" ]] || return 3; }
+                gcloud() { :; }
+                """
+            done = subprocess.run(  # noqa: S603
+                [BASH, "-c", stand_ins + block], capture_output=True, text=True, check=False,
+                env={"PATH": "/nonexistent", "FAILS": fails})
+            said, given = done.stdout.split("\0")[:-1], []
+            while said:
+                count = int(said.pop(0))
+                given.append(said[:count])
+                del said[:count]
+            return done, given
+
+        done, given = run("none of them")
+        assert done.returncode == 0 and not done.stderr, (block, done.stderr)
+        for words in given:
+            assert run(" ".join(words))[0].returncode != 0, (block, words)
+        commands += [["python3", *words] for words in given]
+    return [words for words in commands if set(names) <= set(_apart(words))]
+
+
+def _words() -> list[str]:
+    """The command that reads a size, as it is written."""
+    [words] = _reads_of(SECTION, "--of", "settle", "--size")
+    return words
 
 
 def _run(words: list[str], *, stdin: str = "") -> subprocess.CompletedProcess[str]:
@@ -45,21 +97,60 @@ def _env_of(by_reference: str = "TR_OTHER", **env: str) -> str:
     return json.dumps({"spec": {"containers": [{"env": listed}]}})
 
 
-def _look_at_the_routers(tmp_path: Path, env: str, *, fails: str = "", block: str = "") -> subprocess.CompletedProcess[str]:
-    """Run the look with a gcloud that prints what the real one would, and that
-    exits 1 after it when its words have `fails` in them."""
-    (tmp_path / "service.json").write_text(
-        json.dumps({"status": {"traffic": [{"revisionName": "trusted-router-00001", "percent": 100}]}}),
-        encoding="utf-8",
-    )
-    (tmp_path / "revision.json").write_text(env, encoding="utf-8")
+# Where each region's router runs, and the settle drain, with the revision that
+# serves there: a name that no other place knows.
+SERVES = {
+    "trusted-router/us-central1": "trusted-router-00011-abc",
+    "trusted-router/us-east4": "trusted-router-00012-def",
+    "trusted-router/europe-west4": "trusted-router-00013-ghi",
+    "trusted-router/southamerica-east1": "trusted-router-00014-jkl",
+    "trusted-router-settle-drain/us-central1": "trusted-router-settle-drain-00015-mno",
+}
+ROUTERS = {at.partition("/")[2]: revision for at, revision in SERVES.items() if at.startswith("trusted-router/")}
+
+
+def _look_at_the_routers(
+    tmp_path: Path, env: str, *, elsewhere: dict[str, str] | None = None, fails: str = "", block: str = "", split: str = "",
+) -> subprocess.CompletedProcess[str]:
+    """Run the look with a gcloud that answers the ten reads of SERVES, whole, as
+    the real one would, and no other: a command, what it is of, and each flag
+    once, wherever it stands, with its value after a `=` or as the next word. Two
+    words that the shell gives as one are one word here, and no such read. Each
+    revision has the settings `env`, or those that `elsewhere` has for its place.
+    Before the one that serves stands one that a tag alone leads to; at the place
+    `split` that one has half of the traffic, and the same settings.
+    A read whose words have `fails` in them exits 1 after its answer."""
+    answers = {}
+    for at, revision in SERVES.items():
+        service, _, region = at.partition("/")
+        before = {"revisionName": f"{service}-00001-old", "tag": "staged-drain"}
+        traffic = [{**before, "percent": 50}, {"revisionName": revision, "percent": 50}] if at == split else [
+            before, {"revisionName": revision, "percent": 100}]
+        for of, name, said in (
+            ("services", service, json.dumps({"status": {"traffic": traffic}})),
+            *(("revisions", one, (elsewhere or {}).get(at, env)) for one in (revision, f"{service}-00001-old")),
+        ):
+            answers["run", of, "describe", name, "--format=json", "--project=quill-cloud-proxy", f"--region={region}"] = said
+    (tmp_path / "gcloud.py").write_text(f"""import sys
+words, flags = [], []
+given = iter(sys.argv[1:])
+for word in given:
+    if word.startswith("--"):
+        flags.append(word if "=" in word else f"{{word}}={{next(given, '')}}")
+    else:
+        words.append(word)
+read = (*words, *sorted(flags))
+answers = {answers!r}
+if read not in answers:
+    sys.exit(f"no such read: {{read}}")
+print(answers[read])
+sys.exit({fails!r} != "" and {fails!r} in " ".join(read))
+""", encoding="utf-8")
     gcloud = tmp_path / "gcloud"
-    gcloud.write_text(
-        "#!/bin/sh\n"
-        f'case "$*" in "run services "*) cat {tmp_path}/service.json;; "run revisions "*) cat {tmp_path}/revision.json;; esac\n'
-        + (f'case "$*" in *"{fails}"*) exit 1;; esac\n' if fails else ""),
-        encoding="utf-8",
-    )
+    # A `#!` line would end at a blank in the interpreter's own path.
+    gcloud.write_text(f"""#!/bin/sh
+exec {shlex.quote(sys.executable)} -IS {shlex.quote(str(tmp_path / "gcloud.py"))} "$@"
+""", encoding="utf-8")
     gcloud.chmod(0o755)
     path = os.pathsep.join([str(tmp_path), str(Path(sys.executable).parent), "/usr/bin", "/bin"])
     return subprocess.run(  # noqa: S603
@@ -75,27 +166,62 @@ def _look_at_the_routers(tmp_path: Path, env: str, *, fails: str = "", block: st
         ({"TR_READ_ONLY": "on", "TR_FASTPATH_EDGE_SETTLE_PERCENT": "10"}, "[['on'], ['true'], [], ['10']]"),
         # A router's settings read a name in any case.
         ({"tr_fastpath_edge_settle_workspaces": "one"}, "[[], ['true'], ['one'], []]"),
-        ({"TR_FASTPATH_EDGE_SETTLE_PERCENT": "0", "tr_fastpath_edge_settle_percent": "10"},
-         "[[], ['true'], [], ['0', '10']]"),
+        *(({name: "0", name.lower(): "10"}, f"[{', '.join(shown)}]") for name, shown in (
+            ("TR_READ_ONLY", ("['0', '10']", "['true']", "[]", "[]")),
+            ("TR_FASTPATH_EDGE_SETTLES", ("[]", "['0', '10']", "[]", "[]")),
+            ("TR_FASTPATH_EDGE_SETTLE_WORKSPACES", ("[]", "['true']", "['0', '10']", "[]")),
+            ("TR_FASTPATH_EDGE_SETTLE_PERCENT", ("[]", "['true']", "[]", "['0', '10']")),
+        )),
     ],
 )
 def test_the_look_at_the_routers_shows_what_each_publishes(tmp_path: Path, env: dict[str, str], shown: str) -> None:
     """A read-only router names nobody, so that it is one shows before a size."""
-    done = _look_at_the_routers(tmp_path, _env_of(TR_FASTPATH_EDGE_SETTLES="true", **env))
-    assert done.returncode == 0, done
-    assert done.stdout.splitlines() == [
-        f"{region} trusted-router-00001 {shown}"
-        for region in ("us-central1", "us-east4", "europe-west4", "southamerica-east1")
-    ]
+    done = _look_at_the_routers(tmp_path, _env_of(**{"TR_FASTPATH_EDGE_SETTLES": "true", **env}))
+    assert done.returncode == 0 and not done.stderr, done
+    assert done.stdout.splitlines() == [f"{region} {revision} {shown}" for region, revision in ROUTERS.items()]
     if not env:
         assert f"prints `{shown}`" in SECTION
 
 
-@pytest.mark.parametrize("name", ["TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES"])
-def test_the_look_at_the_routers_shows_a_setting_that_is_read_from_a_secret(tmp_path: Path, name: str) -> None:
-    """Its value stands elsewhere. Shown as none, it would name workspaces unseen."""
-    done = _look_at_the_routers(tmp_path, _env_of(name, TR_FASTPATH_EDGE_SETTLES="true"))
-    assert done.returncode == 0 and all("secretKeyRef" in line for line in done.stdout.splitlines()), done
+@pytest.mark.parametrize("region", ROUTERS)
+def test_the_look_shows_the_one_region_that_is_not_as_the_others(tmp_path: Path, region: str) -> None:
+    done = _look_at_the_routers(
+        tmp_path, _env_of(TR_FASTPATH_EDGE_SETTLES="true", TR_FASTPATH_EDGE_SETTLE_PERCENT="0"),
+        elsewhere={f"trusted-router/{region}": _env_of(TR_FASTPATH_EDGE_SETTLES="true", TR_FASTPATH_EDGE_SETTLE_PERCENT="10")})
+    assert done.stdout.splitlines() == [
+        f"{at} {revision} [[], ['true'], [], ['{'10' if at == region else '0'}']]" for at, revision in ROUTERS.items()]
+
+
+@pytest.mark.parametrize("name", [
+    "TR_READ_ONLY", "TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES", "TR_FASTPATH_EDGE_SETTLE_PERCENT",
+])
+@pytest.mark.parametrize("literal", [False, True])
+def test_the_look_at_the_routers_shows_a_setting_that_is_read_from_a_secret(
+    tmp_path: Path, name: str, literal: bool,
+) -> None:
+    """Its value stands elsewhere. Shown as none, or as a literal alone that is
+    there too, it would name workspaces unseen."""
+    done = _look_at_the_routers(tmp_path, _env_of(name.lower(), **({name: "0"} if literal else {})))
+    lines = done.stdout.splitlines()
+    assert done.returncode == 0 and len(lines) == len(ROUTERS), done
+    shown = f"[{'0'!r}, " if literal else "["
+    assert all(shown + "{'secretKeyRef': {'name': 'one', 'key': 'latest'}}]" in line for line in lines), done
+
+
+@pytest.mark.parametrize("written", [
+    '--region="$region" --project=quill-cloud-proxy', "--region $region --project quill-cloud-proxy",
+    '--project=quill-cloud-proxy --region="$region"',
+])
+def test_a_read_may_have_its_flags_in_any_order_and_no_other_place(tmp_path: Path, written: str) -> None:
+    """How the stand-in for gcloud reads a command: what it asks and of what, not how that is written."""
+    def read(flags: str) -> subprocess.CompletedProcess[str]:
+        return _look_at_the_routers(tmp_path, "the settings", block=(
+            f"region=us-east4; gcloud run revisions {flags} describe trusted-router-00012-def --format json"))
+
+    done = read(written)
+    assert (done.returncode, done.stdout) == (0, "the settings\n"), done
+    for elsewhere in ("quill-cloud-proxy2", "quill-cloud-proxy --region=us-central1", "quill-cloud-proxy --quiet"):
+        assert read(written.replace("quill-cloud-proxy", elsewhere)).returncode != 0
 
 
 def test_a_stop_is_seen_by_the_same_look(tmp_path: Path) -> None:
@@ -103,6 +229,13 @@ def test_a_stop_is_seen_by_the_same_look(tmp_path: Path) -> None:
         tmp_path, _env_of(TR_FASTPATH_EDGE_SETTLES="true", TR_FASTPATH_EDGE_SETTLE_PERCENT="0"))
     [shown] = {line.split(" ", 2)[2] for line in done.stdout.splitlines()}
     assert f"prints `{shown}` of each" in " ".join(SECTION.split("**To stop**", 1)[1].split())
+
+
+@pytest.mark.parametrize("region", ROUTERS)
+def test_the_look_at_the_routers_fails_while_two_revisions_serve(tmp_path: Path, region: str) -> None:
+    """One of the two may still publish what the other has stopped."""
+    done = _look_at_the_routers(tmp_path, _env_of(TR_FASTPATH_EDGE_SETTLES="true"), split=f"trusted-router/{region}")
+    assert done.returncode != 0 and f"{region} " not in done.stdout
 
 
 @pytest.mark.parametrize("fails", ["run services describe", "run revisions describe", "--region=southamerica-east1"])
@@ -119,10 +252,15 @@ def test_the_lists_that_the_looks_for_an_instance_left_need_are_of_whole_reads(
     """Taken before the look and after it, two lists of failed reads would agree."""
     [block] = [textwrap.dedent(one) for one in re.findall(r"```bash\n(.*?)```", RUNBOOK, re.S)
                if f'v["name"]=="{name}"' in one]
-    done = _look_at_the_routers(tmp_path, _env_of(**{name: "true"}), fails=fails, block=block)
-    assert (done.returncode == 0) is (not fails), done
-    if not fails:
-        assert {line.split(" ", 2)[2] for line in done.stdout.splitlines()} == {"['true']"}
+    read = [at for at in SERVES if at.startswith("trusted-router/") or name == "TR_FASTPATH_FULL_RECORD"]
+    for odd in read:
+        done = _look_at_the_routers(
+            tmp_path, _env_of(**{name: "true"}), elsewhere={odd: _env_of(**{name: "false"})}, fails=fails, block=block)
+        assert (done.returncode == 0) is (not fails), done
+        if not fails:
+            assert done.stdout.splitlines() == [f"{at} {SERVES[at]} ['{'false' if at == odd else 'true'}']" for at in read]
+            # Nor is a list whole that has one of two revisions that serve.
+            assert _look_at_the_routers(tmp_path, _env_of(**{name: "true"}), split=odd, block=block).returncode != 0
 
 
 def _settles(at: int, process: str, instance: str, *, held: int = 0, **totals: int) -> str:
@@ -169,11 +307,11 @@ def _a_window(
 
 
 def _read_the_size(tmp_path: Path) -> tuple[int, dict[str, object]]:
-    words = shlex.split(_block("--of settle --size").replace("\\\n", " "))
+    words = _words()
     assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
-    start, end = (comparison_day.milliseconds(words[words.index(name) + 1]) for name in ("--start", "--end"))
+    start, end = (comparison_day.milliseconds(_value(words, name)) for name in ("--start", "--end"))
     assert end - start == 240 * MINUTE  # what the design asks of a window
-    names = [word for word in words if word.endswith((".log", ".txt"))]
+    names = [word for word in _apart(words) if word.endswith((".log", ".txt"))]
     assert names == ["served.txt", "passes.log", "apart.txt", "settles.log"]
     done = subprocess.run(  # noqa: S603
         [sys.executable, str(READER), *words[2:]], cwd=tmp_path, capture_output=True, text=True, check=False)
@@ -181,8 +319,8 @@ def _read_the_size(tmp_path: Path) -> tuple[int, dict[str, object]]:
 
 
 def _written_window() -> tuple[int, int]:
-    words = shlex.split(_block("--of settle --size").replace("\\\n", " "))
-    return tuple(comparison_day.milliseconds(words[words.index(name) + 1]) for name in ("--start", "--end"))  # type: ignore[return-value]
+    words = _words()
+    return tuple(comparison_day.milliseconds(_value(words, name)) for name in ("--start", "--end"))  # type: ignore[return-value]
 
 
 def test_a_size_is_read_by_the_command_as_it_is_written(tmp_path: Path) -> None:
@@ -271,8 +409,9 @@ def test_the_stop_names_both_files_that_have_the_size() -> None:
     back = " ".join(RUNBOOK.split("To stop routing settles through the edge at any point:", 1)[1].split("\n2. ", 1)[0].split())
     for text in (said, back):
         assert "`scripts/deploy/rollout.sh`" in text and "`tests/test_fastpath_lists.py`" in text
-    for name in ("scripts/deploy/rollout.sh", "tests/test_fastpath_lists.py"):
-        assert "TR_FASTPATH_EDGE_SETTLE_PERCENT" in (ROOT / name).read_text(encoding="utf-8")
+    name = "TR_FASTPATH_EDGE_SETTLE_PERCENT"
+    assert name in dict(env_vars_of((ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8")))
+    assert name in (ROOT / "tests/test_fastpath_lists.py").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(("flag", "refused"), [("--day-end", True), ("--size-end", False)])

@@ -21,7 +21,9 @@ from tests.test_fastpath_answering_settles_runbook import (
     MINUTE,
     NODES,
     ROOT,
+    ROUTERS,
     RUNBOOK,
+    SERVES,
     _env_of,
     _iso,
     _look_at_the_routers,
@@ -99,11 +101,7 @@ def _start_settings(monkeypatch: pytest.MonkeyPatch, **values: Any) -> Settings:
 def test_the_look_at_the_routers_shows_what_each_has(tmp_path: Path, env: dict[str, str], shown: str) -> None:
     done = _look_at_the_routers(tmp_path, _env_of(**env), block=_block("TR_READ_ONLY"))
     assert done.returncode == 0, done
-    assert done.stdout.splitlines() == [
-        f"{at} trusted-router-00001 {shown}"
-        for at in ("trusted-router/us-central1", "trusted-router/us-east4", "trusted-router/europe-west4",
-                   "trusted-router/southamerica-east1", "trusted-router-settle-drain/us-central1")
-    ]
+    assert done.stdout.splitlines() == [f"{at} {revision} {shown}" for at, revision in SERVES.items()]
     if env.get(PERCENT) == "0":
         said = "Each of the four regions prints" if ANSWERS in env else "the settle drain, which has neither of the edge's two,"
         assert f"{said} `{shown}`" in TEXT
@@ -118,10 +116,7 @@ def test_the_look_at_the_routers_shows_what_each_has(tmp_path: Path, env: dict[s
 def test_the_images_look_shows_what_each_router_has(tmp_path: Path, env: dict[str, str], shown: str) -> None:
     done = _look_at_the_routers(tmp_path, _env_of(**env), block=_block(IMAGES))
     assert done.returncode == 0, done
-    assert done.stdout.splitlines() == [
-        f"{region} trusted-router-00001 {shown}"
-        for region in ("us-central1", "us-east4", "europe-west4", "southamerica-east1")
-    ]
+    assert done.stdout.splitlines() == [f"{region} {revision} {shown}" for region, revision in ROUTERS.items()]
     images_text = " ".join(_part("**Then images**").split())
     if env.get(IMAGES) == "true":
         assert f"each of the four regions prints `{shown}`" in images_text

@@ -44,6 +44,10 @@ const (
 	hbDiffClampedRunning = "clamped_running"
 	hbDiffAnswerBody     = "answer_body"
 	hbDiffOwnerAnswer    = "owner_answer"
+	hbDiffOwnerAccepted  = "owner_accepted"
+	hbDiffOwnerStale     = "owner_stale"
+	hbDiffOwnerRejected  = "owner_rejected"
+	hbDiffOwnerInvalid   = "owner_invalid"
 )
 
 type heartbeatJobKey struct{}

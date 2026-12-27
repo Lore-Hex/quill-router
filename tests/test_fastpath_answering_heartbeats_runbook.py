@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import re
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -20,12 +20,18 @@ from tests.test_fastpath_answering_settles_runbook import (
     NODES,
     READER,
     ROOT,
+    ROUTERS,
     RUNBOOK,
+    _apart,
     _env_of,
     _iso,
     _look_at_the_routers,
+    _reads_of,
+    _value,
     comparison_day,
 )
+from tests.test_fastpath_lists import env_vars_of
+from trusted_router.config import Settings
 from trusted_router.services import edge_policy_publisher
 
 SECTION = RUNBOOK.split("\n## Answering heartbeats\n", 1)[1].split("\n## ", 1)[0]
@@ -38,21 +44,63 @@ def _block(starts: str) -> str:
     return str(found)
 
 
+def _read_of(*names: str) -> list[str]:
+    [found] = _reads_of(SECTION, *names)
+    return found
+
+
 @pytest.mark.parametrize(("env", "shown"), [
     ({}, "[[], [], [], ['true'], [], []]"),
     ({"TR_READ_ONLY": "on", "tr_max_request_body_bytes": "1", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS": "2",
       "TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES": "one", "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT": "10"},
      "[['on'], ['1'], ['2'], ['true'], ['one'], ['10']]"),
+    # A router reads a name in any case, and takes one of the two.
+    *(({name: "0", name.lower(): "100"}, f"[{', '.join(shown)}]") for name, shown in (
+        ("TR_READ_ONLY", ("['0', '100']", "[]", "[]", "['true']", "[]", "[]")),
+        ("TR_MAX_REQUEST_BODY_BYTES", ("[]", "['0', '100']", "[]", "['true']", "[]", "[]")),
+        ("TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", ("[]", "[]", "['0', '100']", "['true']", "[]", "[]")),
+        ("TR_FASTPATH_EDGE_HEARTBEATS", ("[]", "[]", "[]", "['0', '100']", "[]", "[]")),
+        ("TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES", ("[]", "[]", "[]", "['true']", "['0', '100']", "[]")),
+        ("TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", ("[]", "[]", "[]", "['true']", "[]", "['0', '100']")),
+    )),
 ])
 def test_the_look_at_the_routers_shows_what_each_publishes(tmp_path: Path, env: dict[str, str], shown: str) -> None:
-    done = _look_at_the_routers(tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true", **env), block=_block("TR_READ_ONLY"))
-    assert done.returncode == 0, done
-    assert done.stdout.splitlines() == [
-        f"{region} trusted-router-00001 {shown}"
-        for region in ("us-central1", "us-east4", "europe-west4", "southamerica-east1")
-    ]
+    done = _look_at_the_routers(
+        tmp_path, _env_of(**{"TR_FASTPATH_EDGE_HEARTBEATS": "true", **env}), block=_block("TR_READ_ONLY"))
+    assert done.returncode == 0 and not done.stderr, done
+    assert done.stdout.splitlines() == [f"{region} {revision} {shown}" for region, revision in ROUTERS.items()]
     if not env:
         assert f"each of the four regions prints `{shown}`" in TEXT
+
+
+@pytest.mark.parametrize("name", [
+    "TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "TR_FASTPATH_EDGE_HEARTBEATS",
+    "TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES", "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT",
+])
+@pytest.mark.parametrize("literal", [False, True])
+def test_the_look_at_the_routers_shows_a_setting_that_is_read_from_a_secret(
+    tmp_path: Path, name: str, literal: bool,
+) -> None:
+    """Its value stands elsewhere. Shown as none, or as a literal alone that is
+    there too, the edge would answer unseen, or withhold its answers."""
+    done = _look_at_the_routers(
+        tmp_path, _env_of(name.lower(), **({name: "0"} if literal else {})), block=_block("TR_READ_ONLY"))
+    lines = done.stdout.splitlines()
+    assert done.returncode == 0 and len(lines) == len(ROUTERS), done
+    shown = f"[{'0'!r}, " if literal else "["
+    assert all(shown + "{'secretKeyRef': {'name': 'one', 'key': 'latest'}}]" in line for line in lines), done
+
+
+@pytest.mark.parametrize("region", ROUTERS)
+def test_the_look_shows_the_one_region_that_is_not_as_the_others(tmp_path: Path, region: str) -> None:
+    """One that still answers while the others have stopped is no stop."""
+    done = _look_at_the_routers(
+        tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true", TR_FASTPATH_EDGE_HEARTBEAT_PERCENT="0"),
+        elsewhere={f"trusted-router/{region}": _env_of(
+            TR_FASTPATH_EDGE_HEARTBEATS="true", TR_FASTPATH_EDGE_HEARTBEAT_PERCENT="100")},
+        block=_block("TR_READ_ONLY"))
+    assert done.stdout.splitlines() == [
+        f"{at} {revision} [[], [], [], ['true'], [], ['{'100' if at == region else '0'}']]" for at, revision in ROUTERS.items()]
 
 
 def test_the_look_has_each_setting_that_withholds_the_answers() -> None:
@@ -64,12 +112,57 @@ def test_the_look_has_each_setting_that_withholds_the_answers() -> None:
     assert withholds == set(re.findall(r'"(TR_\w+)"', _block("TR_READ_ONLY")))
 
 
-def test_a_stop_is_seen_by_the_same_look(tmp_path: Path) -> None:
+def _stop_assignment() -> tuple[str, str]:
+    """The exact setting and value that the section's To stop paragraph tells
+    an operator to set."""
+    stop = TEXT.split("**To stop**", 1)[1]
+    [(name, value)] = re.findall(r"^,\s*set `([A-Z0-9_]+)` to `([^`]+)`", stop)
+    return str(name), str(value)
+
+
+def test_a_stop_is_seen_by_the_same_look(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apply the exact assignment written in To stop: the router look prints
+    what To stop says, and the real Settings loader stops publishing edge
+    heartbeat answers."""
+    name, value = _stop_assignment()
     done = _look_at_the_routers(
-        tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true", TR_FASTPATH_EDGE_HEARTBEAT_PERCENT="0"),
+        tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true", **{name: value}),
         block=_block("TR_READ_ONLY"))
     [shown] = {line.split(" ", 2)[2] for line in done.stdout.splitlines()}
     assert f"prints `{shown}` of each" in TEXT.split("**To stop**", 1)[1]
+
+    for key in list(os.environ):
+        if key.upper().startswith("TR_"):
+            monkeypatch.delenv(key)
+    live = {
+        "TR_FASTPATH_PILOT_ALL": "true",
+        "TR_FASTPATH_FULL_RECORD": "true",
+        "TR_FASTPATH_HEARTBEAT_FIELDS": "true",
+        "TR_FASTPATH_HEARTBEAT_RULES": "true",
+        "TR_FASTPATH_MARKED_SETTLES": "true",
+        "TR_FASTPATH_SETTLE_FOLLOWUPS": "true",
+        "TR_FASTPATH_MARKED_HEARTBEATS": "true",
+        "TR_FASTPATH_SETTLE_MARK_PERCENT": "100",
+        "TR_FASTPATH_HEARTBEAT_MARK_PERCENT": "100",
+        "TR_FASTPATH_EDGE_SETTLES": "true",
+        "TR_FASTPATH_EDGE_SETTLE_PERCENT": "100",
+        "TR_ASYNC_SETTLE_ENABLED": "true",
+        "TR_ASYNC_SETTLE_PROTECTION": "true",
+        "TR_FASTPATH_EDGE_HEARTBEATS": "true",
+        "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT": "100",
+    }
+    for key, val in {**live, name: value}.items():
+        monkeypatch.setenv(key, val)
+    settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+    assert edge_policy_publisher.edge_heartbeats(settings) == {"fastpath_edge_heartbeats": {}}
+
+
+@pytest.mark.parametrize("region", ROUTERS)
+def test_the_look_at_the_routers_fails_while_two_revisions_serve(tmp_path: Path, region: str) -> None:
+    """One of the two may still publish what the other has stopped."""
+    done = _look_at_the_routers(
+        tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true"), split=f"trusted-router/{region}", block=_block("TR_READ_ONLY"))
+    assert done.returncode != 0 and f"{region} " not in done.stdout
 
 
 @pytest.mark.parametrize("fails", ["run services describe", "run revisions describe", "--region=southamerica-east1"])
@@ -79,12 +172,12 @@ def test_the_look_at_the_routers_fails_when_a_read_does(tmp_path: Path, fails: s
 
 
 def _words() -> list[str]:
-    return shlex.split(_block("--of edge_heartbeat --size").replace("\\\n", " "))
+    return _read_of("edge_heartbeat", "--size")
 
 
 def _written_window() -> tuple[int, int]:
     words = _words()
-    start, end = (comparison_day.milliseconds(words[words.index(name) + 1]) for name in ("--start", "--end"))
+    start, end = (comparison_day.milliseconds(_value(words, name)) for name in ("--start", "--end"))
     return start, end
 
 
@@ -154,7 +247,7 @@ def test_a_sizes_reads_are_those_of_the_routes_own_steps(tmp_path: Path) -> None
     assert names == ["heartbeats.log", "heartbeat_passes.log", "heartbeat_nodes.txt", "heartbeat_served.txt"]
     for name in names:
         assert re.search(rf" > {re.escape(name)}\b", steps), name
-    assert set(names) - {"heartbeat_nodes.txt"} == {word for word in _words() if word.endswith((".log", ".txt"))}
+    assert set(names) - {"heartbeat_nodes.txt"} == {word for word in _apart(_words()) if word.endswith((".log", ".txt"))}
     assert "logging read" not in SECTION
     # Its way back, whose second step is the route's.
     back = steps.split("### 6. The way back", 1)[1]
@@ -175,11 +268,100 @@ def test_the_sizes_are_as_the_design_and_the_settles_section_have_them() -> None
     assert '"Marking heartbeats" and "Answering heartbeats").' in design
 
 
+def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_path: Path) -> None:
+    """Step 4 runs comparison_day.py --of heartbeat --size --no-least over the
+    size's window, passing when most routers saw no heartbeat and failing on
+    any Python failed, differs, or unexplained forced stop."""
+    assert "not read again" not in TEXT
+    words, *parts = _reads_of(SECTION, "heartbeat", "--size", "--no-least")
+    for one in (words, *parts):
+        assert one[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
+    start, end = (comparison_day.milliseconds(_value(words, flag)) for flag in ("--start", "--end"))
+    assert (start, end) == _written_window()
+
+    def write_exports(
+        *, quiet_extra: dict[str, int] | None = None, quiet_stop: bool = False, since: int = start + 10 * MINUTE,
+        end: int = end,
+    ) -> None:
+        lines: list[str] = []
+        for at in range(start - 15 * MINUTE, end + 16 * MINUTE, 5 * MINUTE):
+            marked = 5 if at < start + 5 * MINUTE else 7
+            lines.append(
+                f"router-1 {_iso(at)} INFO trusted_router.services.shape_counts "
+                f"metric=heartbeat_rules process=aa11 last=0 at_ms={at} "
+                f'totals={{"arrived":{marked},"heartbeat_marked":{marked}}}\n'
+            )
+        for idx, proc in enumerate(("bb22", "cc33", "dd44"), start=2):
+            stops = start + 30 * MINUTE if (quiet_stop and idx == 2) else end + 16 * MINUTE
+            for at in range(start - 15 * MINUTE, stops, 5 * MINUTE):
+                totals: dict[str, int] = {}
+                if quiet_extra and idx == 2 and at >= since:
+                    totals = {"arrived": sum(quiet_extra.values()), **quiet_extra}
+                lines.append(
+                    f"router-{idx} {_iso(at)} INFO trusted_router.services.shape_counts "
+                    f"metric=heartbeat_rules process={proc} last=0 at_ms={at} "
+                    f"totals={json.dumps(totals, separators=(',', ':'))}\n"
+                )
+        (tmp_path / "hb_rules_size.txt").write_text("".join(lines), encoding="utf-8")
+        (tmp_path / "hb_served_size.txt").write_text("".join(
+            f"router-1 {_iso(at)}\n" for at in range(start + 5 * MINUTE, end, 60 * MINUTE)), encoding="utf-8")
+
+    def run(asked: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [sys.executable, str(READER), *asked], cwd=tmp_path, capture_output=True, text=True, check=False)
+
+    def run_cmd() -> tuple[int, dict[str, Any]]:
+        done = run(words[2:])  # as it is written
+        return done.returncode, json.loads(done.stdout)
+
+    write_exports()
+    code, found = run_cmd()
+    assert code == 0 and found["counts"] and found["served"] == 2 and found["served_least"] == 0, found
+
+    write_exports(quiet_extra={"failed": 1})
+    code, found = run_cmd()
+    assert code == 1 and not found["counts"] and found["wrong"] == {"failed": 1}, found
+
+    write_exports(quiet_extra={"differs": 1})
+    code, found = run_cmd()
+    assert code == 1 and not found["counts"] and found["wrong"] == {"differs": 1}, found
+
+    write_exports(quiet_stop=True)
+    code, found = run_cmd()
+    assert code == 1 and not found["counts"] and found["unexplained"] == ["bb22"], found
+
+    # Of a window longer than a day, by the parts that the section has for one:
+    # they have every hour of it, so a fault in any is in one's answer.
+    times = [[comparison_day.milliseconds(_value(one, flag)) for flag in ("--start", "--end")] for one in parts]
+    [of_which] = re.findall(r"Of the 25 hours from `([^`]+)` to `([^`]+)`, they are:", TEXT)
+    first, late = map(comparison_day.milliseconds, of_which)
+    assert first == start and late - first == 25 * 60 * MINUTE
+    assert times[0][0] == first and times[-1][1] == late
+    assert all(later[0] <= earlier[1] for earlier, later in zip(times, times[1:], strict=False))
+    write_exports(end=late)
+    whole = _apart(words[2:])
+    whole[whole.index("--end") + 1] = _iso(late)
+    assert run(whole).returncode == 2
+    assert [run(one[2:]).returncode for one in parts] == [0] * len(parts)
+    for hour in (0, 12, 22, (late - start) // (60 * MINUTE) - 1):
+        at = start + hour * 60 * MINUTE + 30 * MINUTE
+        write_exports(end=late, quiet_extra={"differs": 1}, since=at)
+        found_by = [run(one[2:]).returncode for one in parts]
+        assert 1 in found_by, hour
+        for (first, last), code in zip(times, found_by, strict=True):
+            # Of a fault within ten minutes of its ends a part may tell or not.
+            if first <= at < last or not first - 10 * MINUTE <= at <= last + 10 * MINUTE:
+                assert code == (first <= at < last), (hour, first, last)
+
+
 def test_the_stop_names_both_files_that_have_the_size() -> None:
+    name, value = _stop_assignment()
+    assert (name, value) == ("TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", "0")
     said = TEXT.split("**To stop**", 1)[1]
     assert "`scripts/deploy/rollout.sh`" in said and "`tests/test_fastpath_lists.py`" in said
-    for name in ("scripts/deploy/rollout.sh", "tests/test_fastpath_lists.py"):
-        assert "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT" in (ROOT / name).read_text(encoding="utf-8")
+    # The one gives a router the switch that the size goes with, and the other holds what it gives.
+    assert ("TR_FASTPATH_EDGE_HEARTBEATS", "true") in env_vars_of((ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8"))
+    assert name in (ROOT / "tests/test_fastpath_lists.py").read_text(encoding="utf-8")
 
 
 def test_what_the_section_points_to_is_there() -> None:
