@@ -50,6 +50,7 @@ from trusted_router.synthetic.route_health import (
     probed_routes,
     report_catalog_freshness,
     report_image_generation_failures,
+    report_listed_retirements,
     report_media_route_failures,
     report_route_health,
     report_route_health_unevaluable,
@@ -667,6 +668,7 @@ def register(router: APIRouter) -> None:
             # so each is emitted once per sweep by whichever reaches it first.
             await run_in_threadpool(_report_once, report_catalog_freshness)
             await run_in_threadpool(_report_once, report_stuck_price_lists)
+            await run_in_threadpool(_report_once, report_listed_retirements)
             try:
                 flags = await run_in_threadpool(evaluate_route_health, STORE)
             except Exception as exc:

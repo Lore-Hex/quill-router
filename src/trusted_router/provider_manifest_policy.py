@@ -482,3 +482,8 @@ def provider_manifest_canary_quarantine_valid_until(
         if not _provider_manifest_row_price_is_valid(row, provider_slug=provider_slug):
             return EXPIRED_PROVIDER_MANIFEST
     return _provider_manifest_generated_deadline(raw, max_age_days)
+
+# What the provider's page of retirement dates said when it was last read, in its
+# manifest: {"read_at": time, "models": {upstream ID: {"on": date or null,
+# "replacements": [upstream ID]}}} (see listed_retirements).
+RETIREMENT_PAGE = "retirement_page"

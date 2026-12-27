@@ -142,6 +142,8 @@ from trusted_router.gateway_confidential_routes import listing_provider, local_g
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
 from trusted_router.gift_catalog import gift_products
 from trusted_router.image_generation import IMAGE_JOB_COUNTS
+from trusted_router.listed_retirements import PROVIDER as LISTED_RETIREMENT_PROVIDER
+from trusted_router.listed_retirements import listed_retirements
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
 from trusted_router.measured import (
     measured_for_model,
@@ -6411,6 +6413,26 @@ LAUNCH_OFFER_CARD = "glm-5.3-flash-fortanix.png"
 LAUNCH_OFFER_CARD_PRICE = "1\u00a2"
 
 
+def _passed_retirement(model: Model, now: datetime | None = None) -> dict[str, object] | None:
+    """The provider's own retirement date, once it has passed for a model still on sale."""
+    listed = next((
+        found for endpoint in endpoints_for_model(model.id)
+        if endpoint.provider == LISTED_RETIREMENT_PROVIDER
+        and (found := listed_retirements().get(endpoint.upstream_id or "")) is not None
+    ), None)
+    if listed is None or listed.on is None or listed.on >= (now or datetime.now(UTC)).date():
+        return None
+    return {
+        "date": f"{listed.on:%B} {listed.on.day}, {listed.on.year}",
+        "replacements": [
+            {"href": f"/models/{replacement}", "name": _hero_model_name(other)}
+            for replacement in (f"google/{native}" for native in listed.replacements)
+            if (other := MODELS.get(replacement)) is not None and is_publicly_listed(other)
+            and endpoints_for_model(replacement)
+        ],
+    }
+
+
 def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
     """Render the per-model detail page for `/models/{author}/{slug}`.
     Returns None when the model id isn't in the catalog (route handler
@@ -6531,6 +6553,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             related_comparisons=related_comparisons,
             compare_chips=compare_chips,
             history_links=history_links,
+            passed_retirement=_passed_retirement(model),
             # Service/Offer JSON-LD. The page sells API access to a hosted
             # routing service, not a retail product with customer ratings.
             # Avoid Product schema so Search Console doesn't expect review
