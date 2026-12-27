@@ -1215,12 +1215,12 @@
       "status": 1,
       "id": "tencent/hidream-image-o1-1.5",
       "upstream_id": "hidream-image-o1-1.5",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 50000,
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "HiDream O1 1.5 Edit",
@@ -1239,12 +1239,12 @@
       "status": 1,
       "id": "tencent/hidream-image-o1-1.5-edit",
       "upstream_id": "hidream-image-o1-1.5-edit",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 62500,
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "Kling Image V4",
@@ -1262,12 +1262,12 @@
       "status": 1,
       "id": "tencent/kling-image-v4",
       "upstream_id": "kling-image-v4",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 39375,
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "Kling Image V4 Long",
@@ -1285,12 +1285,12 @@
       "status": 1,
       "id": "tencent/kling-image-v4-long",
       "upstream_id": "kling-image-v4-long",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 343125,
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "Kling Video 4",
@@ -1308,6 +1308,7 @@
       "status": 1,
       "id": "tencent/kling-video-v4",
       "upstream_id": "kling-video-v4",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 294375,
@@ -1315,8 +1316,7 @@
         "720p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "Kling Video 4 Flash",
@@ -1334,6 +1334,7 @@
       "status": 1,
       "id": "tencent/kling-video-v4-flash",
       "upstream_id": "kling-video-v4-flash",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 176250,
@@ -1341,8 +1342,7 @@
         "720p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "Kling Video 4.5 Preview",
@@ -1360,6 +1360,7 @@
       "status": 1,
       "id": "tencent/kling-video-v4.5-preview",
       "upstream_id": "kling-video-v4.5-preview",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 123750,
@@ -1367,8 +1368,7 @@
         "480p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "MiniMax Image H3",
@@ -1386,12 +1386,12 @@
       "status": 1,
       "id": "tencent/minimax-image-h3",
       "upstream_id": "minimax-image-h3",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 65536,
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "MiniMax Image H3 Highspeed",
@@ -1409,12 +1409,12 @@
       "status": 1,
       "id": "tencent/minimax-image-h3-highspeed",
       "upstream_id": "minimax-image-h3-highspeed",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 65536,
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "MiniMax H3 Highspeed",
@@ -1432,6 +1432,7 @@
       "status": 1,
       "id": "tencent/minimax-video-h3-highspeed",
       "upstream_id": "minimax-video-h3-highspeed",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 100000,
@@ -1439,8 +1440,7 @@
         "480p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "MiniMax H3 Lite",
@@ -1458,6 +1458,7 @@
       "status": 1,
       "id": "tencent/minimax-video-h3-lite",
       "upstream_id": "minimax-video-h3-lite",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 62500,
@@ -1465,8 +1466,7 @@
         "480p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "Mureka Music 9.5",
@@ -1484,10 +1484,10 @@
       "status": 1,
       "id": "tencent/mureka-music-v9.5",
       "upstream_id": "mureka-music-v9.5",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "request",
-      "fixed_request_price_microdollars": 150000,
-      "routable": true
+      "fixed_request_price_microdollars": 150000
     },
     {
       "display_name": "PixVerse V6 Max",
@@ -1505,6 +1505,7 @@
       "status": 1,
       "id": "tencent/pixverse-video-v6.0-max",
       "upstream_id": "pixverse-video-v6.0-max",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 16667,
@@ -1512,8 +1513,7 @@
         "360p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "PixVerse V7",
@@ -1531,6 +1531,7 @@
       "status": 1,
       "id": "tencent/pixverse-video-v7",
       "upstream_id": "pixverse-video-v7",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 66669,
@@ -1538,8 +1539,7 @@
         "480p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "Vidu Q3",
@@ -1558,6 +1558,7 @@
       "status": 1,
       "id": "tencent/vidu-video-q3",
       "upstream_id": "vidu-video-q3",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 65625,
@@ -1565,8 +1566,7 @@
         "540p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "Vidu Q3 Pro",
@@ -1584,6 +1584,7 @@
       "status": 1,
       "id": "tencent/vidu-video-q3-pro",
       "upstream_id": "vidu-video-q3-pro",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 28125,
@@ -1591,8 +1592,7 @@
         "540p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "Vidu Q3 Turbo",
@@ -1610,6 +1610,7 @@
       "status": 1,
       "id": "tencent/vidu-video-q3-turbo",
       "upstream_id": "vidu-video-q3-turbo",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 21875,
@@ -1617,8 +1618,7 @@
         "540p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "Vidu Q4 Preview",
@@ -1637,6 +1637,7 @@
       "status": 1,
       "id": "tencent/vidu-video-q4-preview",
       "upstream_id": "vidu-video-q4-preview",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 90000,
@@ -1644,8 +1645,7 @@
         "540p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "WAND Vega Image 2.0 Flash",
@@ -1663,12 +1663,12 @@
       "status": 1,
       "id": "tencent/wand-vega-image-2.0-flash",
       "upstream_id": "wand-vega-image-2.0-flash",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 65536,
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "WAND Vega Motion 1.0 Lite",
@@ -1686,6 +1686,7 @@
       "status": 1,
       "id": "tencent/wand-vega-motion-1.0-lite",
       "upstream_id": "wand-vega-motion-1.0-lite",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 500000,
@@ -1693,8 +1694,7 @@
         "1080p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "WAND Vega 1.0 lite",
@@ -1712,6 +1712,7 @@
       "status": 1,
       "id": "tencent/wand-vega-video-1.0-lite",
       "upstream_id": "wand-vega-video-1.0-lite",
+      "routable": true,
       "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
       "billing_unit": "output_tokens",
       "max_output_tokens": 114250,
@@ -1719,112 +1720,7 @@
         "480p": 1600000
       },
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
-    },
-    {
-      "display_name": "WAND Vega 1.5 lite",
-      "title": "wand-vega-video-1.5-lite",
-      "model_type": "video",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "video"
-      ],
-      "endpoints": [
-        "videos"
-      ],
-      "status": 1,
-      "id": "tencent/wand-vega-video-1.5-lite",
-      "upstream_id": "wand-vega-video-1.5-lite",
-      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
-      "billing_unit": "output_tokens",
-      "max_output_tokens": 112500,
-      "output_token_price_per_m_by_resolution": {
-        "480p": 1600000
-      },
-      "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
-    },
-    {
-      "display_name": "WAND Vega 1.8 flash",
-      "title": "wand-vega-video-1.8-flash",
-      "model_type": "video",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "video"
-      ],
-      "endpoints": [
-        "videos"
-      ],
-      "status": 1,
-      "id": "tencent/wand-vega-video-1.8-flash",
-      "upstream_id": "wand-vega-video-1.8-flash",
-      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
-      "billing_unit": "output_tokens",
-      "max_output_tokens": 112500,
-      "output_token_price_per_m_by_resolution": {
-        "480p": 1600000
-      },
-      "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
-    },
-    {
-      "display_name": "WAND Vega 1.8 flash hw",
-      "title": "wand-vega-video-1.8-flash-hw",
-      "model_type": "video",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "video"
-      ],
-      "endpoints": [
-        "videos"
-      ],
-      "status": 1,
-      "id": "tencent/wand-vega-video-1.8-flash-hw",
-      "upstream_id": "wand-vega-video-1.8-flash-hw",
-      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
-      "billing_unit": "output_tokens",
-      "max_output_tokens": 112500,
-      "output_token_price_per_m_by_resolution": {
-        "480p": 1600000
-      },
-      "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
-    },
-    {
-      "display_name": "WAND Vega 1.8 flash hwp",
-      "title": "wand-vega-video-1.8-flash-hwp",
-      "model_type": "video",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "video"
-      ],
-      "endpoints": [
-        "videos"
-      ],
-      "status": 1,
-      "id": "tencent/wand-vega-video-1.8-flash-hwp",
-      "upstream_id": "wand-vega-video-1.8-flash-hwp",
-      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
-      "billing_unit": "output_tokens",
-      "max_output_tokens": 153000,
-      "output_token_price_per_m_by_resolution": {
-        "480p": 1600000
-      },
-      "input_token_price_per_m": 0,
-      "output_token_price_per_m": 1600000,
-      "routable": true
+      "output_token_price_per_m": 1600000
     },
     {
       "display_name": "WAND Vega 1.0 RTC",
@@ -1851,11 +1747,115 @@
       },
       "input_token_price_per_m": 0,
       "output_token_price_per_m": 1600000
+    },
+    {
+      "display_name": "WAND Vega 1.5 lite",
+      "title": "wand-vega-video-1.5-lite",
+      "model_type": "video",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "video"
+      ],
+      "endpoints": [
+        "videos"
+      ],
+      "status": 1,
+      "id": "tencent/wand-vega-video-1.5-lite",
+      "upstream_id": "wand-vega-video-1.5-lite",
+      "routable": true,
+      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
+      "billing_unit": "output_tokens",
+      "max_output_tokens": 112500,
+      "output_token_price_per_m_by_resolution": {
+        "480p": 1600000
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 1600000
+    },
+    {
+      "display_name": "WAND Vega 1.8 flash",
+      "title": "wand-vega-video-1.8-flash",
+      "model_type": "video",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "video"
+      ],
+      "endpoints": [
+        "videos"
+      ],
+      "status": 1,
+      "id": "tencent/wand-vega-video-1.8-flash",
+      "upstream_id": "wand-vega-video-1.8-flash",
+      "routable": true,
+      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
+      "billing_unit": "output_tokens",
+      "max_output_tokens": 112500,
+      "output_token_price_per_m_by_resolution": {
+        "480p": 1600000
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 1600000
+    },
+    {
+      "display_name": "WAND Vega 1.8 flash hw",
+      "title": "wand-vega-video-1.8-flash-hw",
+      "model_type": "video",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "video"
+      ],
+      "endpoints": [
+        "videos"
+      ],
+      "status": 1,
+      "id": "tencent/wand-vega-video-1.8-flash-hw",
+      "upstream_id": "wand-vega-video-1.8-flash-hw",
+      "routable": true,
+      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
+      "billing_unit": "output_tokens",
+      "max_output_tokens": 112500,
+      "output_token_price_per_m_by_resolution": {
+        "480p": 1600000
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 1600000
+    },
+    {
+      "display_name": "WAND Vega 1.8 flash hwp",
+      "title": "wand-vega-video-1.8-flash-hwp",
+      "model_type": "video",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "video"
+      ],
+      "endpoints": [
+        "videos"
+      ],
+      "status": 1,
+      "id": "tencent/wand-vega-video-1.8-flash-hwp",
+      "upstream_id": "wand-vega-video-1.8-flash-hwp",
+      "routable": true,
+      "pricing_source": "https://www.tencentcloud.com/document/product/1300/78937",
+      "billing_unit": "output_tokens",
+      "max_output_tokens": 153000,
+      "output_token_price_per_m_by_resolution": {
+        "480p": 1600000
+      },
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 1600000
     }
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
   "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
-  "generated_at": "2026-12-27T14:47:30Z",
+  "generated_at": "2026-12-27T14:59:59Z",
   "price_scale": "microdollars_per_million",
   "model_count": 68
 }
