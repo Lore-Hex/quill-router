@@ -865,11 +865,14 @@ def _read_result_set(
     rows = data.get("rows", [])
     if not isinstance(rows, list):
         raise Refused(f"{what}: rows that are not a list")
+    # gcloud leaves out the NULLs that a row ends with, so a row with fewer
+    # values than the read has columns is one whose last columns are NULL. The
+    # reader of each row refuses a NULL where the read has none.
     width = len(columns)
     for row in rows:
-        if not isinstance(row, list) or len(row) != width:
+        if not isinstance(row, list) or not 0 < len(row) <= width:
             raise Refused(f"{what}: a row that is not one of the read's")
-    return rows
+    return [[*row, *[None] * (width - len(row))] for row in rows]
 
 
 def _canonical_int64(raw: Any) -> int | None:

@@ -1058,11 +1058,16 @@ FIELDS = [{"name": name, "type": {"code": code}} for name, code in (
 EMPTY: dict[str, Any] = {"transaction": {}, "undeclaredParameters": {}}
 
 
+def _printed(row: list[Any]) -> list[Any]:
+    """A row as gcloud prints it, without the NULLs that it ends with."""
+    return row[:max((at for at, value in enumerate(row, 1) if value is not None), default=0)]
+
+
 def _read(*rows: list[Any], **changes: Any) -> str:
     """The read's answer as gcloud prints it with --format=json. With no row it has no `rows`."""
     answer: dict[str, Any] = {"metadata": {"rowType": {"fields": FIELDS}, **EMPTY}}
     if rows:
-        answer["rows"] = list(rows)
+        answer["rows"] = [_printed(row) for row in rows]
     return json.dumps({**answer, **changes}, indent=2)
 
 
@@ -3115,8 +3120,30 @@ def _result_set(columns: tuple[tuple[str, str], ...], rows: list[list[Any]]) -> 
             "transaction": {},
             "undeclaredParameters": {},
         },
-        "rows": rows,
+        "rows": [_printed(row) for row in rows],
     })
+
+
+@pytest.mark.parametrize(("printed", "read"), [
+    ([["x", None, "7"]], [["x", None, "7"]]),
+    ([["x", "y"], ["x"]], [["x", "y", None], ["x", None, None]]),
+    ([["x", None, None]], [["x", None, None]]),
+    ([[None, "y"]], [[None, "y", None]]),
+    ([["x", "y", "7", None]], None),
+    ([["x", "y", "7"], []], None),
+    ([["x", "y", "7"], None], None),
+    ([["x", "y", "7"], {"a": "x"}], None),
+], ids=["whole", "without what it ends with", "with it", "NULL first", "too long", "empty", "no row", "no list"])
+def test_a_row_is_read_without_the_nulls_that_it_ends_with(printed: list[Any], read: list[Any] | None) -> None:
+    """gcloud prints ('x', NULL, NULL) as ["x"]: its printer leaves out the
+    empty values that a list ends with, and keeps those before another value."""
+    columns = (("a", "STRING"), ("b", "STRING"), ("c", "INT64"))
+    answer = json.dumps({**json.loads(_result_set(columns, [])), "rows": printed})
+    if read is None:
+        with pytest.raises(close_off.Refused, match="a row that is not one of the read's"):
+            close_off._read_result_set(answer, "the read", columns, columns_error="columns")
+    else:
+        assert close_off._read_result_set(answer, "the read", columns, columns_error="columns") == read
 
 
 def test_heartbeat_apart_allowance_matches_service_go() -> None:
