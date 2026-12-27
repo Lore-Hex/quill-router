@@ -15,7 +15,7 @@ from trusted_router.catalog_data import (
     ADVISOR_CATALOG_MODEL_ORDERS,
     AUTO_MODEL_ID,
     CHEAP_MODEL_ID,
-    DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
     DEEPSEEK_V4_PRO_0813_MODEL_ID,
     DEFAULT_AUTO_MODEL_ORDER,
     E2E_MODEL_ID,
@@ -25,7 +25,7 @@ from trusted_router.catalog_data import (
     FREE_MODEL_ID,
     FUSION_CODE_MODEL_ID,
     FUSION_MODEL_ID,
-    GLM_5_3_RECOMMENDED_MODEL_IDS,
+    GRADE_MEMBERS,
     IRIS_1_0_MODEL_ID,
     IRIS_2_0_MODEL_ID,
     IRIS_3_0_MODEL_ID,
@@ -174,40 +174,43 @@ def free_candidate_models(limit: int = 16) -> list[Model]:
 
 
 def cheap_candidate_models(limit: int = 8) -> list[Model]:
-    if limit <= 0:
-        return []
-    # Keep the current general-purpose recommendations as available fallbacks,
-    # even when an older, cheaper model wins their family's catalog slot.
-    # Final ordering remains by price; recommendation is not a price override.
-    recommended = [
-        model
-        for model_id in GLM_5_3_RECOMMENDED_MODEL_IDS
-        if (model := MODELS.get(model_id)) is not None and _is_regular_chat_model(model)
-    ][: max(0, limit - 1)]
-    recommended_ids = {model.id for model in recommended}
-    by_provider: dict[str, Model] = {}
-    for model in MODELS.values():
-        if not _is_regular_chat_model(model) or model.id.endswith(":free"):
+    """Each lab's cheapest paid model that the day's Token Index grades,
+    cheapest first.
+
+    Price alone picks free previews that promise nothing about retention, tiny
+    old models and models for one task. The index grades what people use, every
+    day; the prices are the catalog's, refreshed hourly.
+    """
+    window = MODELS[CHEAP_MODEL_ID].context_length
+    by_lab: dict[str, Model] = {}
+    for model_id in {member for grade in GRADE_MEMBERS.values() for member in grade}:
+        model = MODELS.get(model_id)
+        if (
+            model is None
+            or not _is_regular_chat_model(model)
+            or model.context_length < window
+            or _price_sort_key(model)[0] <= 0
+        ):
             continue
-        current = by_provider.get(model.provider)
-        if current is None or _price_sort_key(model) < _price_sort_key(current):
-            by_provider[model.provider] = model
-    remaining = [
-        model
-        for model in sorted(by_provider.values(), key=_price_sort_key)
-        if model.id not in recommended_ids
-    ][: limit - len(recommended)]
-    return sorted([*recommended, *remaining], key=_price_sort_key)
+        lab = model_id.split("/", 1)[0]
+        if lab not in by_lab or _price_sort_key(model) < _price_sort_key(by_lab[lab]):
+            by_lab[lab] = model
+    return sorted(by_lab.values(), key=_price_sort_key)[: max(0, limit)]
 
 
+# Fastest first, by the median of our own requests for 200 tokens or more
+# (14 days to 2026-12-26, tokens per second): 1221, 450, 386 and 341. The first
+# host of each keeps no prompts. A short window sends a long request on.
 FAST_MODEL_ORDER = (
+    "cerebras/qwen-3.8-27b",
     "cerebras/gpt-oss-120b",
-    "cerebras/zai-glm-4.7",
+    "deepseek/deepseek-v4.1-flash-1214-fast",
+    "deepseek/deepseek-v4.1-flash-1017-fast",
 )
 
 
 def fast_candidate_models(limit: int = 8) -> list[Model]:
-    # Keep this as a small explicit Cerebras pool so callers who choose
+    # Keep this as a small explicit pool so callers who choose
     # `trustedrouter/fast` do not accidentally get a cheap-but-slower model
     # just because it has a lower token price.
     candidates: list[Model] = []
@@ -378,7 +381,7 @@ def green_candidate_models(limit: int = 12) -> list[Model]:
 def zdr_candidate_models(limit: int = 12) -> list[Model]:
     return _privacy_candidate_models(
         requirement=PRIVACY_TIER_ZERO_RETENTION,
-        preferred_models=(DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,),
+        preferred_models=(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,),
         preferred_providers=(
             "amazon-bedrock",
             "google-vertex",
@@ -396,7 +399,7 @@ def zdr_candidate_models(limit: int = 12) -> list[Model]:
 def e2e_candidate_models(limit: int = 12, *, require_gateway_admission: bool = False) -> list[Model]:
     return _privacy_candidate_models(
         requirement=PRIVACY_TIER_CONFIDENTIAL,
-        preferred_models=(DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,),
+        preferred_models=(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,),
         preferred_providers=("tinfoil", "phala"),
         require_gateway_admission=require_gateway_admission,
         limit=limit,
@@ -406,7 +409,7 @@ def e2e_candidate_models(limit: int = 12, *, require_gateway_admission: bool = F
 def trusted_candidate_models(limit: int = 12, *, require_gateway_admission: bool = False) -> list[Model]:
     return _privacy_candidate_models(
         requirement=PRIVACY_TIER_TRUSTED,
-        preferred_models=(DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,),
+        preferred_models=(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,),
         preferred_providers=TRUSTED_PROVIDER_ORDER,
         require_gateway_admission=require_gateway_admission,
         limit=limit,
