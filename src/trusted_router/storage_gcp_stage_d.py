@@ -239,10 +239,12 @@ def heartbeat_gateway_atomic(
         confirm_open = False
         if stored_seq == 1 and authorization.started_at is None and seq > 1:
             from trusted_router.peanut_open import opening_hash
-            from trusted_router.provider_contracts import PEANUT_ENDPOINT, PEANUT_ID
+            from trusted_router.provider_contracts import LOCAL_GATEWAY_MODELS
 
-            if (selected_endpoint_id == PEANUT_ENDPOINT and authorization.fastpath_envelope is None
-                    and selected_endpoint_identity(authorization, selected_endpoint_id) == ("trustedrouter", PEANUT_ID)):
+            local = LOCAL_GATEWAY_MODELS.get(authorization.model_id)
+            if (local and selected_endpoint_id == local[1] and authorization.fastpath_envelope is None
+                    and selected_endpoint_identity(authorization, selected_endpoint_id)
+                    == ("trustedrouter", authorization.model_id)):
                 if authorization.heartbeat_hash != opening_hash(authorization, _epoch_millis(started_at)):
                     return reject("stale_seq", held_seq=stored_seq)
                 confirm_open = True
