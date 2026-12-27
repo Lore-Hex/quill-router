@@ -2237,6 +2237,44 @@ def _authorize_gateway_sync_impl(
             else enforced_window_limits(api_key)  # {} in alert mode → never blocks
         )
         key_usage_shards = key_usage_shard_count(api_key)
+        # A signed offer can authorize delivery, never spending. Only the
+        # measured local Peanut worker may consume this reply. A second,
+        # ordinary authorize with the same invocation pays for the stream;
+        # without a committed hold TrustedRouter absorbs the cost.
+        if (
+            body.peanut_delivery_v1 and body.peanut_open_ms is not None
+            and stage_d_reason == "ok" and boot_context["heartbeat_declared"]
+            and boot_context["raw_body"] and body.api_key_lookup_hash
+            and abs(time.time_ns() // 1_000_000 - body.peanut_open_ms) <= 5000
+            and re.fullmatch("[0-9a-f]{32}", body.invocation_nonce or "")
+            and idempotency_key_source(
+                body, presented_idempotency_key, boot_verified=bool(boot_context["boot_verified"]),
+                capability_declared=bool(boot_context["idempotency_key_source_declared"]),
+            ) == "gateway"
+            and body.model == requested_model_id == model.id == _provider_contracts.PEANUT_ID
+            and not body.models and body.route_type == "chat.completions" and body.stream is True
+            and body.region in _provider_contracts.EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL[
+                "trustedrouter", _provider_contracts.PEANUT_ID]
+            and endpoint_candidates == [(model, endpoint)] and endpoint.provider == "trustedrouter"
+            and endpoint.id == _provider_contracts.PEANUT_ENDPOINT
+            and endpoint.upstream_id == _provider_contracts.PEANUT_NATIVE
+            and model_usage_type == UsageType.CREDITS and standard_endpoint_pricing
+            and 0 < input_tokens <= 2048 and 0 < output_tokens <= 1024 and 0 < estimate <= 32
+            and not receipt_fee_basis_points and not app_markup_basis_points
+            and not broadcast_destinations and not body.tags
+            and not api_key.budget_strict and not has_spend_limit(api_key) and not window_limits
+            and not workspace.federated_home and not api_key.federated_home
+            and starter_gate == starter_session_gate.EXEMPT
+        ):
+            logger.info("peanut.delivery path=before_reserve")
+            return {"data": {}, "peanut_delivery_v1": {
+                "request_sha256": hashlib.sha256(boot_context["raw_body"]).hexdigest(),
+                "invocation_nonce": body.invocation_nonce, "region": body.region,
+                "workspace_id": workspace.id, "api_key_hash": api_key.hash,
+                "model": model.id, "endpoint_id": endpoint.id, "provider": endpoint.provider,
+                "upstream_model": endpoint.upstream_id, "usage_type": model_usage_type.value,
+                "estimate_micro": estimate,
+            }}
         # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
         # section 12.4, PR 4): with fastpath_stream_ceiling, a stream whose
         # reservation is below its estimate is admitted with the estimate as
@@ -3211,7 +3249,7 @@ def register(router: APIRouter) -> None:
         settings: SettingsDep,
     ) -> dict[str, Any]:
         reply = await authorize_gateway(request, body, settings)
-        if settings.managed_key_generations:
+        if settings.managed_key_generations and "peanut_delivery_v1" not in reply:
             cutovers = await run_in_threadpool(managed_key_cutovers.decisions, settings, STORE, reply["data"])
             if cutovers:
                 reply = {**reply, "data": {**reply["data"], "managed_key_cutovers": cutovers}}
@@ -3460,7 +3498,7 @@ def idempotency_key_source(
     enclave says the caller sent the key. Anything else (absent, a value this
     router does not know, or a ``gateway`` claim that fails a check) is
     ``legacy``: today's treatment. Only ``gateway`` may ever be treated as
-    unkeyed, and nothing consumes the result yet. The field is outside the
+    unkeyed for Peanut delivery. The field is outside the
     idempotency fingerprint, so this never changes a replay.
     """
     raw = body.idempotency_key_source
