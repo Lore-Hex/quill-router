@@ -2248,8 +2248,8 @@ def _authorize_gateway_sync_impl(
         # measured local Peanut worker may consume this reply. A second,
         # ordinary authorize with the same invocation pays for the stream;
         # without a committed hold TrustedRouter absorbs the cost.
-        if (
-            body.peanut_delivery_v1 and body.peanut_open_ms is not None
+        peanut_delivery_eligible = (
+            body.peanut_open_ms is not None and body.model == _provider_contracts.PEANUT_ID
             and stage_d_reason == "ok" and boot_context["heartbeat_declared"]
             and boot_context["raw_body"] and body.api_key_lookup_hash
             and abs(time.time_ns() // 1_000_000 - body.peanut_open_ms) <= 5000
@@ -2272,7 +2272,8 @@ def _authorize_gateway_sync_impl(
             and not api_key.budget_strict and not has_spend_limit(api_key) and not window_limits
             and not workspace.federated_home and not api_key.federated_home
             and starter_gate == starter_session_gate.EXEMPT
-        ):
+        )
+        if body.peanut_delivery_v1 and peanut_delivery_eligible:
             logger.info("peanut.delivery path=before_reserve")
             return {"data": {}, "peanut_delivery_v1": {
                 "request_sha256": hashlib.sha256(boot_context["raw_body"]).hexdigest(),
@@ -2751,6 +2752,17 @@ def _authorize_gateway_sync_impl(
             from trusted_router.peanut_open import acknowledge_opening
 
             peanut_ack = acknowledge_opening(authorization, opening_ms, expires_at, boot_context["raw_body"])
+            # Delegate delivery only for the immediately following matching
+            # stream on this connection. Never extend a replay or a lease.
+            # The enclave measures from the original request, not receipt.
+            if (peanut_delivery_eligible and not idempotent_replay
+                    and not api_key.expires_at and not api_key.python_admission_only
+                    and not api_key.management and not api_key.app_id and not api_key.scopes
+                    and not api_key.batch_restriction and not api_key.tags
+                    and api_key.limit_microdollars is None and api_key.limit_daily_microdollars is None
+                    and api_key.limit_weekly_microdollars is None and api_key.limit_monthly_microdollars is None
+                    and not body.session_id and not body.inference_receipt and not body.rampart_applied):
+                peanut_ack["repeat_window_ms"] = 1000
     else:
         from trusted_router.spend_windows import (
             KeyLimitExceeded,

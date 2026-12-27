@@ -28,11 +28,39 @@ def test_delivery_before_reserve_never_charges_without_a_real_hold(balance):
         return
     paid, _ = call("authorize", body)
     assert paid["peanut_open_v1"]["cap_micro"] == grant["estimate_micro"]
+    assert paid["peanut_open_v1"]["repeat_window_ms"] == 1000
     terminal = dict(authorization_id=paid["data"]["authorization_id"], selected_endpoint=PEANUT_ENDPOINT,
                     streamed=True, actual_input_tokens=13, actual_output_tokens=16, finish_reason="stop")
     call("settle", terminal)
     call("settle", terminal)
     assert len(db.gateway_authorizations) == 1 and balance_state(db) == (0, 1)
+
+
+@pytest.mark.parametrize("capped,gateway_key,changes", [
+    (True, True, {}), (False, False, {}), (False, True, {"session_id": "session"}),
+    (False, True, {"tags": {"route": "test"}}),
+])
+def test_restricted_opening_cannot_delegate(capped, gateway_key, changes):
+    _, db, body, call = fixture(capped=capped, gateway_key=gateway_key)
+    paid, _ = call("authorize", {**body, **changes})
+    assert "repeat_window_ms" not in paid["peanut_open_v1"]
+    assert len(db.gateway_authorizations) == 1
+
+
+def test_paid_opening_delegates_only_once_and_cannot_replace_another_hold():
+    _, db, body, call = fixture(capped=False, gateway_key=True)
+    first, raw = call("authorize", body)
+    proof = first["peanut_open_v1"]
+    assert proof["repeat_window_ms"] == 1000
+    assert proof["request_sha256"] == hashlib.sha256(raw).hexdigest()
+    replay, _ = call("authorize", body)
+    assert "peanut_open_v1" not in replay
+    assert len(db.gateway_authorizations) == 1
+    second, _ = call("authorize", dict(body, invocation_nonce="c" * 32,
+                                      idempotency_key="tr-gateway-" + "d" * 32))
+    assert second["data"]["authorization_id"] != first["data"]["authorization_id"]
+    assert len(db.gateway_authorizations) == 2
+    assert balance_state(db) == (2 * proof["cap_micro"], 0)
 
 
 @pytest.mark.parametrize("changes", [
