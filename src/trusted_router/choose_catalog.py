@@ -467,12 +467,16 @@ def build_choose_catalog_payload(
         catalog_route_count += len(endpoints)
         catalog_provider_slugs.update(endpoint.provider for endpoint in endpoints)
         quality = tiers.get(model.id)
+        # Client test markers have an explicit, assumed position even when
+        # there are no speed samples. They are not members of a routing tier.
+        client_test = model.id in _CLIENT_TEST_MODELS
+        requires_timing = quality is None and not client_test
         # Supplement the active catalog, never revive a model solely from
         # historical traffic or pull in its unmeasured sibling routes.
         # The monitor and public provider pin use Hixtube for the two
         # gateway-local models, not the internal dispatch name.
         offers = [(endpoint, (model.id, listing_provider(endpoint))) for endpoint in endpoints]
-        if not offers or (quality is None and not any(
+        if not offers or (requires_timing and not any(
             key in measured_by_route or key in weekly_by_route for _, key in offers
         )):
             continue
@@ -486,7 +490,7 @@ def build_choose_catalog_payload(
             )
             for endpoint, key in offers
         ]
-        if quality is None and not any(
+        if requires_timing and not any(
             perf.get("p50_ttft_ms") or perf.get("estimated_ttlt_ms")
             for row in endpoint_rows if (perf := row["performance"])
         ):
@@ -504,7 +508,7 @@ def build_choose_catalog_payload(
             {
                 "id": model.id,
                 "name": SPEED_MODEL_LABELS.get(model.id, model.name),
-                **({"client_test_only": True} if model.id in _CLIENT_TEST_MODELS else {}),
+                **({"client_test_only": True} if client_test else {}),
                 "context_length": model.context_length,
                 "open_weights": model_open_weights(model),
                 "quality": quality,
