@@ -9,7 +9,7 @@ from scripts.pricing.base import (
     MAX_PRICE_MICRO_PER_M,
     ModelPrice,
     ProviderPricingResult,
-    fetch_json,
+    fetch_catalog_json,
 )
 from scripts.pricing.manifest import refresh_refused
 from scripts.pricing.openai_catalog import _supports_text_output
@@ -40,8 +40,8 @@ _NUMBER = re.compile(r"[0-9]+(\.[0-9]+)?([eE]-[0-9]+)?")
 
 
 def _model_list(api_key: str) -> list[dict[str, Any]]:
-    """Each of its models by a name. An entry that is none could be any model that we sell."""
-    payload = fetch_json(URL, extra_headers={"Authorization": f"Bearer {api_key}"})
+    """Each of its models by a name, on every page. An entry that is none could be any model that we sell."""
+    payload = fetch_catalog_json(URL, extra_headers={"Authorization": f"Bearer {api_key}"})
     rows = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
         raise RuntimeError("sail-research: malformed model list")
