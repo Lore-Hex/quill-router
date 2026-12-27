@@ -10,8 +10,9 @@ the documentation site's bot challenge. It needs a CAM SecretId/SecretKey
 Every response is parsed fail-closed: a non-USD or non-per-million-token unit
 rejects the whole response, and a model whose charging shape the runtime
 cannot bill (separate thinking, image or search charges, unknown tiers, a
-peak price that no one has reviewed, a rate of zero, a cache rate above the
-input rate) is left unpriced and named in the log.
+peak price that no one has reviewed) is left unpriced. So is a model that TR
+does not sell yet with a rate of zero or a cache rate above its input rate; at
+a model on sale such a rate rejects the response. The log names unpriced models.
 """
 
 from __future__ import annotations
@@ -57,6 +58,11 @@ _BILLED_PRICE_NAMES = ("Input", "Output", "Cache")
 # Batch prices apply only to Tencent's batch API, which TR does not use.
 _IGNORED_PRICE_NAMES = frozenset({"BatchInput", "BatchOutput", "BatchCache"})
 _EMPTY_PRICES = frozenset({"", "-", "0", "0.0", "0.00"})
+
+
+class UnusablePrice(ValueError):
+    """A rate of zero, or a cache rate above the input rate."""
+
 
 Post = Callable[[dict[str, str], bytes], Any]
 
@@ -211,7 +217,7 @@ def _tier(
         return None  # The runtime bills a schedule only for reviewed models.
     prompt, completion, cached = off_peak["Input"], off_peak["Output"], off_peak.get("Cache")
     if min(prompt, completion) <= 0 or cached is not None and not 0 <= cached <= prompt:
-        return None  # Never sell at this rate, but let the other models refresh.
+        raise UnusablePrice("tencent: invalid token price")
     return PriceTier(max_prompt_tokens, prompt, completion, cached)
 
 
@@ -243,9 +249,13 @@ def model_price(model: Mapping[str, Any], *, scheduled: bool) -> ModelPrice | No
 
 def parse_model_list(
     models: list[dict[str, Any]], *, scheduled_ids: frozenset[str], excluded_ids: frozenset[str] = frozenset(),
-    pre_offline_ids: frozenset[str] = frozenset(),
+    pre_offline_ids: frozenset[str] = frozenset(), sold_ids: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, dict[str, Any]], dict[str, ModelPrice]]:
-    """Map native IDs (and their aliases) to model specs and USD prices."""
+    """Map native IDs (and their aliases) to model specs and USD prices.
+
+    SOLD_IDS are the native IDs on sale. Left unpriced, one of them would stay on
+    sale at its old price until the next refresh, so its unusable price is an error.
+    """
     specs: dict[str, dict[str, Any]] = {}
     prices: dict[str, ModelPrice] = {}
     for model in models:
@@ -271,7 +281,12 @@ def parse_model_list(
             "model_type": model.get("ModelType"),
         }
         scheduled = model_id in scheduled_ids
-        price = model_price(model, scheduled=scheduled)
+        try:
+            price = model_price(model, scheduled=scheduled)
+        except UnusablePrice as exc:
+            if scheduled or not sold_ids.isdisjoint(native_ids):
+                raise ValueError(f"{exc} for {model_id}") from exc
+            price = None
         for native_id in native_ids:
             # Neither a price schedule nor a retirement exception transfers to aliases.
             if (scheduled and native_id not in scheduled_ids) or (status == "pre-offline" and native_id != model_id):

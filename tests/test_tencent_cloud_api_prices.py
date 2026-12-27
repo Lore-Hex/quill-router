@@ -128,23 +128,55 @@ def test_api_known_model_that_gains_a_peak_price_leaves_sale() -> None:
     assert "hy3" not in prices and "deepseek-v4.1-flash" in prices
 
 
-@pytest.mark.parametrize("name,price", [("Input", "0"), ("Output", "0"), ("Cache", "99")])
-def test_api_model_with_an_unusable_price_is_unpriced_and_holds_back_no_other(
+UNUSABLE = pytest.mark.parametrize("name,price", [("Input", "0"), ("Output", "0"), ("Cache", "99")])
+
+
+def _set_price(row: dict[str, Any], name: str, price: str) -> None:
+    item, = (i for i in row["ModelChargingInfo"][0]["ChargingItems"] if i["PriceName"] == name)
+    item["Price"] = price
+
+
+@UNUSABLE
+def test_api_new_model_with_an_unusable_price_is_unpriced_and_holds_back_no_other(
     name: str, price: str, caplog: pytest.LogCaptureFixture,
 ) -> None:
     # 2026-12-27: one such model stopped the refresh of all of Tencent's prices.
     rows = models()
+    sold = frozenset(row["ModelId"] for row in rows)
     _, before = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
-    hy3 = model("hy3", rows)
-    item, = (i for i in hy3["ModelChargingInfo"][0]["ChargingItems"] if i["PriceName"] == name)
-    item["Price"] = price
+    new = {**copy.deepcopy(model("hy3", rows)), "ModelId": "hy-new", "ExtraModelIds": []}
+    _set_price(new, name, price)
     with caplog.at_level("INFO", logger="pricing"):
-        specs, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
-    lost = {"hy3", *hy3.get("ExtraModelIds", [])}
-    assert "hy3" in specs
-    assert prices == {native: value for native, value in before.items() if native not in lost}
+        specs, prices = tencent_cloud_api.parse_model_list([*rows, new], scheduled_ids=SCHEDULED, sold_ids=sold)
+    assert "hy-new" in specs
+    assert prices == before
     message, = (r.getMessage() for r in caplog.records if "pricing.unpriced" in r.getMessage())
-    assert "hy3" in message.split("models=")[1].split(",")
+    assert "hy-new" in message.split("models=")[1].split(",")
+
+
+@UNUSABLE
+@pytest.mark.parametrize("native", ["hy3", "hy4"])
+def test_an_unusable_price_of_a_model_on_sale_holds_the_list_and_names_it(
+    api_mode: dict[str, Any], native: str, name: str, price: str,
+) -> None:
+    """Unpriced, it would stay on sale at its old price for another refresh."""
+    committed = json.loads(MANIFEST.read_text())
+    for row in committed["models"]:
+        row["routable"] = True
+    _set_price(model(native, api_mode["Response"]["ModelSet"]), name, price)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tencent, "_committed_rows", lambda: {row["upstream_id"]: row for row in committed["models"]})
+        with pytest.raises(ValueError, match=f"invalid token price for {native}$"):
+            tencent._api_models(("id", "key"))
+
+
+def test_an_unusable_price_of_a_scheduled_model_always_holds_the_list() -> None:
+    rows = models()
+    items = model("deepseek-v4.1-flash", rows)["ModelChargingInfo"][0]["ChargingItems"]
+    cache, = (i for i in items if i["PriceName"] == "Cache")
+    cache.update(Price="9", PeakPrice="18")
+    with pytest.raises(ValueError, match="invalid token price for deepseek-v4.1-flash$"):
+        tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
 
 
 @pytest.mark.parametrize("price", ["-0.1", "abc", "0.0000001"])

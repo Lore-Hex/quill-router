@@ -320,6 +320,7 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
         tencent_cloud_api.fetch_model_list(*credentials),
         scheduled_ids=scheduled, excluded_ids=_VENDOR_DIRECT_IDS.union(_UNSUPPORTED_PRICE_NAMES),
         pre_offline_ids=_pre_offline_ids(),
+        sold_ids=frozenset(native for native, row in _committed_rows().items() if row.get("routable") is not False),
     )
     if "hy4" in prices:
         prices["hy4"] = _hy4_list_price(prices["hy4"])
