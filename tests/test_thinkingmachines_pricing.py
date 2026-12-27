@@ -19,8 +19,6 @@ from trusted_router import provider_lifecycle
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, PROVIDERS
 
 SERVERLESS = [
-    {"tinker_id": "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4",
-     "input": "$0.30", "cached_input": "$0.06", "output": "$1.20"},
     {"tinker_id": "thinkingmachines/Inkling:peft:262144:sampling-nvfp4",
      "input": "$1.00", "cached_input": "$0.17", "output": "$4.05"},
 ]
@@ -44,6 +42,8 @@ SAMPLER = [
      "cached_prefill": "$0.03", "sample": "$1.00", "train": "$3.00"},
     {"tinker_id": "thinkingmachines/Inkling-2-Mini:peft:262144", "prefill": "$0.15",
      "cached_prefill": "$0.015", "sample": "$0.50", "train": "$1.50"},
+    {"tinker_id": "thinkingmachines/Inkling-Small:peft:262144", "prefill": "$0.58",
+     "cached_prefill": "$0.116", "sample": "$1.44", "train": "$3.47"},
 ]
 
 
@@ -57,6 +57,7 @@ def test_fetch_uses_named_json_prices_not_html_column_positions(monkeypatch):
     assert result.prices["thinkingmachines/inkling"] == ModelPrice(1_000_000, 4_050_000, prompt_cached_micro_per_m=170_000)
     assert result.prices["thinkingmachines/inkling-2-small"] == ModelPrice(300_000, 1_000_000, prompt_cached_micro_per_m=30_000)
     assert result.prices["thinkingmachines/inkling-2-mini"] == ModelPrice(150_000, 500_000, prompt_cached_micro_per_m=15_000)
+    assert result.prices["thinkingmachines/inkling-small"] == ModelPrice(580_000, 1_440_000, prompt_cached_micro_per_m=116_000)
     assert set(result.prices) == set(thinkingmachines.EXPECTED_MODELS)
 
 
@@ -75,20 +76,26 @@ def test_json_rejects_conflicts_an_empty_feed_and_excessive_cache():
 
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "pricing"
+INKLING_SMALL_ID = "thinkingmachines/Inkling-Small:peft:262144"
 
 
 def _live_feeds() -> dict[str, object]:
     # Captured 2026-11-25 from the official machine-readable feeds:
     # serverless.json in full (Inkling and Inkling-Small only), models.json
     # trimmed to the Inkling 2 Mini and Inkling 2 Small rows and the GLM-5.3
-    # sampler row TR prices.
+    # sampler row TR prices. Inkling Small's sampler row is December 26's: the
+    # November file was trimmed when serverless.json still priced that model.
+    small = next(
+        row for row in _feeds_of_december_26()[thinkingmachines.SAMPLER_URL]
+        if row["tinker_id"] == INKLING_SMALL_ID
+    )
     return {
         thinkingmachines.SERVERLESS_URL: json.loads(
             (FIXTURE_DIR / "thinkingmachines_serverless_2026-11-25.json").read_text(encoding="utf-8")
         ),
         thinkingmachines.SAMPLER_URL: json.loads(
             (FIXTURE_DIR / "thinkingmachines_models_2026-11-25.json").read_text(encoding="utf-8")
-        ),
+        ) + [small],
     }
 
 
@@ -104,7 +111,7 @@ def test_fetch_prices_inkling_2_models_from_their_exact_sampler_tinker_ids(monke
     assert result.prices == {
         "thinkingmachines/inkling-2-mini": ModelPrice(150_000, 500_000, prompt_cached_micro_per_m=15_000),
         "thinkingmachines/inkling-2-small": ModelPrice(300_000, 1_000_000, prompt_cached_micro_per_m=30_000),
-        "thinkingmachines/inkling-small": ModelPrice(300_000, 1_200_000, prompt_cached_micro_per_m=60_000),
+        "thinkingmachines/inkling-small": ModelPrice(580_000, 1_440_000, prompt_cached_micro_per_m=116_000),
         "thinkingmachines/inkling": ModelPrice(1_000_000, 4_050_000, prompt_cached_micro_per_m=170_000),
         "z-ai/glm-5.3": ModelPrice(3_780_000, 12_150_000, prompt_cached_micro_per_m=756_000),
     }
@@ -178,7 +185,7 @@ def test_inkling_2_routes_price_only_from_their_exact_ids(monkeypatch, tmp_path,
             thinkingmachines.fetch()
 
 
-def _feeds_of_december_26() -> dict[str, object]:
+def _feeds_of_december_26() -> dict[str, list[dict]]:
     # serverless.json whole, models.json's Inkling and GLM-5.3 rows.
     return {
         url: json.loads((FIXTURE_DIR / f"thinkingmachines_{name}_2026-12-26.json").read_text(encoding="utf-8"))
@@ -186,10 +193,43 @@ def _feeds_of_december_26() -> dict[str, object]:
     }
 
 
-def test_a_model_that_left_the_feeds_does_not_hold_the_others(monkeypatch, tmp_path):
-    # From 2026-12-10 serverless.json no longer lists Inkling Small's exact ID,
-    # and every Tinker price stood still for 17 days.
+def _without(feeds: dict[str, list[dict]], *tinker_ids: str) -> dict[str, list[dict]]:
+    left = {url: [row for row in rows if row["tinker_id"] not in tinker_ids] for url, rows in feeds.items()}
+    assert sum(map(len, feeds.values())) - sum(map(len, left.values())) == len(tinker_ids)
+    return left
+
+
+def test_inkling_small_is_priced_from_its_256k_sampler_id(monkeypatch):
+    # The gateway sends this ID. The 64K row and any ":sampling-nvfp4" row give
+    # no price, whatever they cost.
     feeds = _feeds_of_december_26()
+    monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
+    result = thinkingmachines.fetch()
+    assert result.prices == {
+        "thinkingmachines/inkling-2-mini": ModelPrice(150_000, 500_000, prompt_cached_micro_per_m=15_000),
+        "thinkingmachines/inkling-2-small": ModelPrice(300_000, 1_000_000, prompt_cached_micro_per_m=30_000),
+        "thinkingmachines/inkling-small": ModelPrice(580_000, 1_440_000, prompt_cached_micro_per_m=116_000),
+        "z-ai/glm-5.3": ModelPrice(3_780_000, 12_150_000, prompt_cached_micro_per_m=756_000),
+    }
+    assert result.price_holds == {}
+
+    other = {"cached_prefill": "$0.01", "prefill": "$0.02", "sample": "$0.03"}
+    [small] = [row for row in feeds[thinkingmachines.SAMPLER_URL] if row["tinker_id"] == INKLING_SMALL_ID]
+    _with_extra_fields(feeds, thinkingmachines.SAMPLER_URL, INKLING_SMALL_ID.removesuffix(":peft:262144"), other)
+    feeds[thinkingmachines.SAMPLER_URL].append(
+        {**small, **other, "tinker_id": f"{INKLING_SMALL_ID}:sampling-nvfp4"}
+    )
+    feeds[thinkingmachines.SERVERLESS_URL].append({
+        "name": "Inkling-Small", "url": "", "context": "256K", "input": "$0.30", "cached_input": "$0.06",
+        "output": "$1.20", "tinker_id": f"{INKLING_SMALL_ID}:sampling-nvfp4",
+    })
+    assert thinkingmachines.fetch().prices == result.prices
+
+
+def test_a_model_that_left_the_feeds_does_not_hold_the_others(monkeypatch, tmp_path):
+    # From 2026-12-10 serverless.json no longer listed the ID that Inkling Small
+    # had then, and every Tinker price stood still for 17 days.
+    feeds = _without(_feeds_of_december_26(), INKLING_SMALL_ID)
     glm = next(row for row in feeds[thinkingmachines.SAMPLER_URL] if row["tinker_id"] == GLM_SAMPLER_ID)
     glm["sample"] = "$12.16"  # a new price must arrive
     monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
@@ -204,7 +244,7 @@ def test_a_model_that_left_the_feeds_does_not_hold_the_others(monkeypatch, tmp_p
     result = thinkingmachines.fetch()
     small = "thinkingmachines/inkling-small"
     assert result.price_holds == {
-        small: f"kept the price of {small}: the price feeds no longer list {INKLING_SMALL_SERVERLESS_ID}"
+        small: f"kept the price of {small}: the price feeds no longer list {INKLING_SMALL_ID}"
     }
     assert result.price_holds[small] in result.notes
     thinkingmachines.write_provider_manifest(result)
@@ -216,11 +256,9 @@ def test_a_model_that_left_the_feeds_does_not_hold_the_others(monkeypatch, tmp_p
 
 
 def test_feeds_without_half_of_the_models_hold_the_provider(monkeypatch):
-    feeds = _feeds_of_december_26()
-    feeds[thinkingmachines.SAMPLER_URL] = [
-        row for row in feeds[thinkingmachines.SAMPLER_URL]
-        if row["tinker_id"] != "thinkingmachines/Inkling-2-Mini:peft:262144"
-    ]
+    feeds = _without(
+        _feeds_of_december_26(), INKLING_SMALL_ID, "thinkingmachines/Inkling-2-Mini:peft:262144"
+    )
     monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
     with pytest.raises(RuntimeError, match="missing exact model prices: .*inkling-2-mini.*inkling-small"):
         thinkingmachines.fetch()
@@ -231,7 +269,9 @@ def _with_extra_fields(feeds: dict[str, object], url: str, tinker_id: str, extra
     return feeds
 
 
-INKLING_SMALL_SERVERLESS_ID = "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4"
+# Only the retired Inkling is left in the serverless table, so the tests of its
+# rows read the feeds from before that retirement.
+INKLING_SERVERLESS_ID = "thinkingmachines/Inkling:peft:262144:sampling-nvfp4"
 TIER = {"min_prompt_tokens": 128_000, "input": "$0.60", "cached_input": "$0.06", "output": "$2.00"}
 
 
@@ -246,10 +286,9 @@ TIER = {"min_prompt_tokens": 128_000, "input": "$0.60", "cached_input": "$0.06",
     {"max_prompt_tokens": 128_000},
 ])
 def test_serverless_row_with_a_stated_unit_tier_or_condition_is_refused(monkeypatch, extra):
-    feeds = _with_extra_fields(
-        _live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SMALL_SERVERLESS_ID, extra
-    )
+    feeds = _with_extra_fields(_live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SERVERLESS_ID, extra)
     monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
+    _before_inkling_retirement(monkeypatch)
 
     with pytest.raises(RuntimeError, match=r"unreviewed pricing field\(s\) \['"):
         thinkingmachines.fetch()
@@ -306,8 +345,9 @@ GLM_SAMPLER_ID = "zai-org/GLM-5.3:peft:262144"
     {"cached_input": ["$0.03"]},
 ])
 def test_serverless_row_with_a_malformed_documented_field_is_refused(monkeypatch, bad):
-    feeds = _with_extra_fields(_live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SMALL_SERVERLESS_ID, bad)
+    feeds = _with_extra_fields(_live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SERVERLESS_ID, bad)
     monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
+    _before_inkling_retirement(monkeypatch)
 
     with pytest.raises(RuntimeError, match=r"thinkingmachines: malformed pricing field\(s\) \['"):
         thinkingmachines.fetch()
@@ -315,10 +355,11 @@ def test_serverless_row_with_a_malformed_documented_field_is_refused(monkeypatch
 
 def test_documented_empty_url_is_still_accepted(monkeypatch):
     # "The url field is an empty string when no model-card link is provided."
-    feeds = _with_extra_fields(_live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SMALL_SERVERLESS_ID, {"url": ""})
+    feeds = _with_extra_fields(_live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SERVERLESS_ID, {"url": ""})
     monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
-    assert thinkingmachines.fetch().prices["thinkingmachines/inkling-small"] == ModelPrice(
-        300_000, 1_200_000, prompt_cached_micro_per_m=60_000
+    _before_inkling_retirement(monkeypatch)
+    assert thinkingmachines.fetch().prices["thinkingmachines/inkling"] == ModelPrice(
+        1_000_000, 4_050_000, prompt_cached_micro_per_m=170_000
     )
 
 
@@ -457,15 +498,16 @@ def _serverless_pricing_html() -> str:
         <td class="price">$12.15</td>
         <td class="price">$14.58</td>
       </tr>
+      <tr>
+        <td>Inkling-Small (256K)</td>
+        <td class="tinker-id">thinkingmachines/Inkling-Small:peft:262144</td>
+        <td>256K</td><td>Large</td><td>MoE</td><td>Reasoning</td>
+        <td class="price">$0.58<span class="price-cached">$0.116 (cached)</span></td>
+        <td class="price">$1.44</td>
+        <td class="price">$3.47</td>
+      </tr>
     </tbody></table>
     <table><tbody id="serverless-tbody">
-      <tr>
-        <td>Inkling-Small</td>
-        <td class="tinker-id">thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4</td>
-        <td>256K</td>
-        <td class="price">$0.30<span class="price-cached">$0.06 (cached)</span></td>
-        <td class="price">$1.20</td>
-      </tr>
       <tr>
         <td>Inkling</td>
         <td class="tinker-id">thinkingmachines/Inkling:peft:262144:sampling-nvfp4</td>
@@ -480,9 +522,9 @@ def _serverless_pricing_html() -> str:
 def test_parser_merges_serverless_and_selected_sampler_models() -> None:
     assert parse(_serverless_pricing_html()) == {
         "thinkingmachines/inkling-small": {
-            "prompt_micro_per_m": 300_000,
-            "completion_micro_per_m": 1_200_000,
-            "prompt_cached_micro_per_m": 60_000,
+            "prompt_micro_per_m": 580_000,
+            "completion_micro_per_m": 1_440_000,
+            "prompt_cached_micro_per_m": 116_000,
         },
         "thinkingmachines/inkling": {
             "prompt_micro_per_m": 1_000_000,
@@ -747,7 +789,7 @@ def test_tinker_inkling_2_routes_are_published_and_in_probe_rotation(
     expected_live = {
         "thinkingmachines/inkling-2-mini": "thinkingmachines/Inkling-2-Mini:peft:262144",
         "thinkingmachines/inkling-2-small": "thinkingmachines/Inkling-2-Small:peft:262144",
-        "thinkingmachines/inkling-small": "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4",
+        "thinkingmachines/inkling-small": "thinkingmachines/Inkling-Small:peft:262144",
     }
     initial_probed = rotation_candidates().get("thinkingmachines", [])
     for model_id, upstream_id in expected_live.items():
