@@ -84,11 +84,17 @@ def _diff(
     what: str = "answer",
     status: int = 200,
     members: str = "data",
+    owner: str | None = None,
 ) -> str:
     prefix = f"{instance} " if instance else ""
     stamp = f"{_iso(at)} " if at is not None else ""
     if of == "settle":
         return f"{prefix}{stamp}fastpath.settle_differs authorization_id={who} what={what} python={status} members={members}\n"
+    if of == "edge_heartbeat" and owner is not None:
+        # The owner's answer that is not as the rules have it, as the nodes' own test has the line.
+        words = SCRIPT.parents[2] / "fastpath" / "testdata" / "edge_heartbeat_words_v1.json"
+        said = json.loads(words.read_text(encoding="utf-8"))["owner_diff_line"].replace("AUTHORIZATION", who).replace("SEQ", str(seq))
+        return f"{prefix}{stamp}{said.replace('STATUS', owner)}\n"
     if of == "edge_heartbeat":
         return (
             f"{prefix}{stamp}fastpath.heartbeat_differs authorization_id={who} seq={seq} what=seq edge_status=200 "
@@ -98,6 +104,11 @@ def _diff(
         f"{prefix}{stamp}fastpath.heartbeat_rules_differ authorization_id={who} seq={seq} "
         "row_before=2 owner_before=2 row=accepted owner=stale_seq\n"
     )
+
+
+def _owner_of(word: str) -> str | None:
+    """The owner's answer that this word of the counts is of, if it is one."""
+    return word.removeprefix("asked.") if word.startswith("asked.") else None
 
 
 def _served(
@@ -1155,7 +1166,7 @@ def test_an_edge_heartbeats_ends_need_no_line_and_the_wrong_ones_are_told_of(end
         stale_lines = [line.replace('"the_end"', '"asked.stale"') for line in _served(of="edge_heartbeat", the_end=1)]
         missing_diff = _day(stale_lines, "edge_heartbeat")
         assert not missing_diff["whole"] and missing_diff["wrong"] == {"asked.stale": 1} and not missing_diff["counts"]
-        with_diff = _day([*stale_lines, _diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE)], "edge_heartbeat")
+        with_diff = _day([*stale_lines, _diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE, owner="stale")], "edge_heartbeat")
         assert with_diff["whole"] and with_diff["ends"] == {"same": 1200, "asked.stale": 1}
         assert with_diff["wrong"] == {"asked.stale": 1} and not with_diff["counts"]
 
@@ -2937,7 +2948,7 @@ def test_what_is_right_of_a_heartbeat_at_a_size(word: str, right: bool) -> None:
         without_line = _read_settle_size(base_lines, of="edge_heartbeat")
         assert not without_line["whole"] and not without_line["counts"], without_line
         assert without_line["wrong"] == {word: 1}
-        lines.append(_diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE))
+        lines.append(_diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE, owner=_owner_of(word)))
     found = _read_settle_size(lines, of="edge_heartbeat")
     assert found["whole"] and found["counts"] is right, found
     assert found["wrong"] == ({} if right else {word: 1})
@@ -2978,7 +2989,7 @@ def test_owner_disagreement_near_either_size_boundary_without_detail_line_fails(
     assert any("across the day boundary" in f for f in found["first_of_them"]), found["first_of_them"]
 
     # With the detail line at the boundary: whole=True, still fails counts with wrong={word: 1}.
-    with_line = _read_settle_size([*lines, _diff("gwa-1", "edge_heartbeat", at=boundary)], of="edge_heartbeat")
+    with_line = _read_settle_size([*lines, _diff("gwa-1", "edge_heartbeat", at=boundary, owner=_owner_of(word))], of="edge_heartbeat")
     assert with_line["whole"] and not with_line["counts"], (word, where, with_line)
     assert with_line["wrong"] == {word: 1}, (word, where, with_line)
 
@@ -2989,19 +3000,20 @@ def test_owner_disagreement_near_either_size_boundary_without_detail_line_fails(
 
 
 @pytest.mark.parametrize("word", ["asked.accepted", "asked.retry"])
-def test_an_owners_answer_that_is_not_as_the_rules_have_it_is_wrong_by_its_line_too(word: str) -> None:
+@pytest.mark.parametrize("owner", [None, "accepted", "stale", "rejected", "invalid"])
+def test_an_owners_answer_that_is_not_as_the_rules_have_it_is_wrong_by_its_line_too(word: str, owner: str | None) -> None:
     """Here its count is lost, as with a process that was ended by force."""
     lines = _settle_size(of="edge_heartbeat")
-    found = _read_settle_size([*lines, _diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE)], of="edge_heartbeat")
+    line = _diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE, owner=owner)
+    found = _read_settle_size([*lines, line], of="edge_heartbeat")
     assert found["whole"] and found["wrong"] == {"differs": 1} and not found["counts"], found
     lines = _settle_size(of="edge_heartbeat", **{word: 1})
-    found = _read_settle_size([*lines, _diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE)], of="edge_heartbeat")
+    found = _read_settle_size([*lines, line], of="edge_heartbeat")
     assert found["whole"] and not found["counts"], found
     assert found["wrong"] == ({word: 1} if word == "asked.accepted" else {"differs": 1}), found
     # A second diff line whose count was lost still appears alongside asked.accepted.
     two = _read_settle_size(
-        [*lines, _diff("gwa-1", "edge_heartbeat", at=START + 3 * MINUTE),
-         _diff("gwa-2", "edge_heartbeat", at=START + 4 * MINUTE)],
+        [*lines, line, _diff("gwa-2", "edge_heartbeat", at=START + 4 * MINUTE, owner=owner)],
         of="edge_heartbeat",
     )
     assert two["wrong"] == ({word: 1, "differs": 1} if word == "asked.accepted" else {"differs": 2}), two

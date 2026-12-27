@@ -62,7 +62,8 @@ const (
 	EndpointMismatch Status = "endpoint_mismatch"
 )
 
-// HeartbeatStatuses lists every Status that FrontDoor.Heartbeat can return.
+// HeartbeatStatuses are a heartbeat's answers that the edge counts by their
+// names. It counts any other as unknown.
 var HeartbeatStatuses = []Status{
 	Accepted,
 	DeadlinePassed,

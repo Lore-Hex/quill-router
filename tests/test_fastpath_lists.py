@@ -139,7 +139,7 @@ def _every_region() -> dict[str, str]:
     lists in it, and whom async settle shadows: the lines of their own alone, and
     each name once."""
     rollout = ROLLOUT.read_text(encoding="utf-8")
-    [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", rollout, re.M | re.S)
+    [array] = re.findall(r"^ENV_VARS=\([ \t]*(?:#[^\n]*)?\n(.*?)^\)$", rollout, re.M | re.S)
     lines = re.findall(rf'^ *"(TR_FASTPATH_[A-Z0-9_]+|{SHADOWED})=(.*)"$', array, re.M)
     values = dict(lines)
     assert len(values) == len(lines)
@@ -222,7 +222,7 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     for name, value in deployed.items():
         monkeypatch.setenv(name, value)
     # The edge's settles need async settle admitted, as every region has it.
-    [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", ROLLOUT.read_text(encoding="utf-8"), re.M | re.S)
+    [array] = re.findall(r"^ENV_VARS=\([ \t]*(?:#[^\n]*)?\n(.*?)^\)$", ROLLOUT.read_text(encoding="utf-8"), re.M | re.S)
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
         [value] = re.findall(rf'^ *"{name}=(.*)"$', array, re.M)
         assert value == "true", name
@@ -299,9 +299,9 @@ def _edge_heartbeats_for_rollout(
     assert {"TR_READ_ONLY", "TR_MAX_REQUEST_BODY_BYTES", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS"} < looked_at
     assert looked_at.isdisjoint(set(_STEP14_TEST_OVERRIDES) | _STEP14_TEST_DELETED)
 
-    script = "\n".join(
-        line for line in rollout_text.splitlines() if not line.lstrip().startswith("#"))
-    [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", rollout_text, re.M | re.S)
+    # Without its comments, those after a command too.
+    script = "\n".join(re.sub(r"(^|\s)#.*", "", line) for line in rollout_text.splitlines())
+    [array] = re.findall(r"^ENV_VARS=\([ \t]*(?:#[^\n]*)?\n(.*?)^\)$", rollout_text, re.M | re.S)
     entries = []
     for item in shlex.split(array, comments=True):
         key, eq, value = item.partition("=")
@@ -357,7 +357,7 @@ def test_a_withholding_setting_in_any_case_in_rollout_withholds_step_14(
     """A withholding setting written in lowercase or mixed case in rollout.sh is
     recognized by the real Settings loader and caught by the deploy test."""
     base = ROLLOUT.read_text(encoding="utf-8")
-    mutated = base.replace("ENV_VARS=(\n", f"ENV_VARS=(\n{line}\n", 1)
+    mutated = re.sub(r"^(ENV_VARS=\(.*)$", lambda head: f"{head[1]}\n{line}", base, count=1, flags=re.M)
     assert _edge_heartbeats_for_rollout(mutated, monkeypatch, 10) == {"fastpath_edge_heartbeats": {}}
     # Adding it outside ENV_VARS (via ENV_VARS+=) is also refused.
     appended = base + '\nENV_VARS+=("tr_read_only=true")\n'

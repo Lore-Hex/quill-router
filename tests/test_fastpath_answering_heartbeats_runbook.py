@@ -40,6 +40,14 @@ def _block(starts: str) -> str:
     return str(found)
 
 
+def _read_of(*names: str) -> list[str]:
+    """The words of the section's one command that has these, however it is wrapped."""
+    commands = [shlex.split(b.replace("\\\n", " "), comments=True)
+                for b in re.findall(r"^ *```bash\n(.*?)^ *```$", SECTION, flags=re.M | re.S)]
+    [found] = [words for words in commands if words[0] == "python3" and set(names) <= set(words)]
+    return found
+
+
 @pytest.mark.parametrize(("env", "shown"), [
     ({}, "[[], [], [], ['true'], [], []]"),
     ({"TR_READ_ONLY": "on", "tr_max_request_body_bytes": "1", "TR_REQUEST_BODY_READ_TIMEOUT_SECONDS": "2",
@@ -118,7 +126,7 @@ def test_the_look_at_the_routers_fails_when_a_read_does(tmp_path: Path, fails: s
 
 
 def _words() -> list[str]:
-    return shlex.split(_block("--of edge_heartbeat --size").replace("\\\n", " "))
+    return _read_of("edge_heartbeat", "--size")
 
 
 def _written_window() -> tuple[int, int]:
@@ -219,12 +227,15 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
     size's window, passing when most routers saw no heartbeat and failing on
     any Python failed, differs, or unexplained forced stop."""
     assert "not read again" not in TEXT
-    words = shlex.split(_block("--of heartbeat --size --no-least").replace("\\\n", " "))
+    words = _read_of("heartbeat", "--size", "--no-least")
     assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
     start, end = (comparison_day.milliseconds(words[words.index(flag) + 1]) for flag in ("--start", "--end"))
     assert (start, end) == _written_window()
 
-    def write_exports(*, quiet_extra: dict[str, int] | None = None, quiet_stop: bool = False) -> None:
+    def write_exports(
+        *, quiet_extra: dict[str, int] | None = None, quiet_stop: bool = False, since: int = start + 10 * MINUTE,
+        end: int = end,
+    ) -> None:
         lines: list[str] = []
         for at in range(start - 15 * MINUTE, end + 16 * MINUTE, 5 * MINUTE):
             marked = 5 if at < start + 5 * MINUTE else 7
@@ -237,7 +248,7 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
             until = start + 30 * MINUTE if (quiet_stop and idx == 2) else end + 16 * MINUTE
             for at in range(start - 15 * MINUTE, until, 5 * MINUTE):
                 totals: dict[str, int] = {}
-                if quiet_extra and idx == 2 and at >= start + 10 * MINUTE:
+                if quiet_extra and idx == 2 and at >= since:
                     totals = {"arrived": sum(quiet_extra.values()), **quiet_extra}
                 lines.append(
                     f"router-{idx} {_iso(at)} INFO trusted_router.services.shape_counts "
@@ -245,11 +256,17 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
                     f"totals={json.dumps(totals, separators=(',', ':'))}\n"
                 )
         (tmp_path / "hb_rules_size.txt").write_text("".join(lines), encoding="utf-8")
-        (tmp_path / "hb_served_size.txt").write_text(f"router-1 {_iso(start + 5 * MINUTE)}\n", encoding="utf-8")
+        (tmp_path / "hb_served_size.txt").write_text("".join(
+            f"router-1 {_iso(at)}\n" for at in range(start + 5 * MINUTE, end, 60 * MINUTE)), encoding="utf-8")
+
+    def run_over(first: int, last: int) -> subprocess.CompletedProcess[str]:
+        asked = [*words[2:]]
+        asked[asked.index("--start") + 1], asked[asked.index("--end") + 1] = _iso(first), _iso(last)
+        return subprocess.run(  # noqa: S603
+            [sys.executable, str(READER), *asked], cwd=tmp_path, capture_output=True, text=True, check=False)
 
     def run_cmd() -> tuple[int, dict[str, Any]]:
-        done = subprocess.run(  # noqa: S603
-            [sys.executable, str(READER), *words[2:]], cwd=tmp_path, capture_output=True, text=True, check=False)
+        done = run_over(start, end)
         return done.returncode, json.loads(done.stdout)
 
     write_exports()
@@ -267,6 +284,17 @@ def test_a_sizes_close_off_reads_pythons_heartbeat_counts_without_minimums(tmp_p
     write_exports(quiet_stop=True)
     code, found = run_cmd()
     assert code == 1 and not found["counts"] and found["unexplained"] == ["bb22"], found
+
+    # Of a window longer than a day, by parts that cover it: a fault after the
+    # first day is in the second one's answer.
+    assert "each is from four hours to a day long" in TEXT
+    late = start + comparison_day.DAY_MS + 10 * MINUTE
+    parts = [(start, start + comparison_day.DAY_MS), (late - comparison_day.WINDOW_MS, late)]
+    write_exports(end=late)
+    assert run_over(start, late).returncode == 2
+    assert [run_over(*part).returncode for part in parts] == [0, 0]
+    write_exports(end=late, quiet_extra={"differs": 1}, since=late - 5 * MINUTE)
+    assert run_over(*parts[1]).returncode == 1
 
 
 def test_the_stop_names_both_files_that_have_the_size() -> None:

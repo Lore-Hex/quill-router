@@ -263,8 +263,7 @@ EDGE_HEARTBEAT_HELD_BACK_WORDS = frozenset({
 # The owner's verdicts that the edge doesn't answer with, as they are not what the rules have. It writes a
 # line of each as of a difference, and counts it here alone.
 EDGE_HEARTBEAT_NOT_THE_RULES = frozenset({"asked.accepted", "asked.stale", "asked.rejected", "asked.invalid"})
-# Every status that FrontDoor.Heartbeat can return to the edge (frontdoor.HeartbeatStatuses),
-# plus the fallback word "unknown" written when an answer carries no token.
+# The answers that the edge counts by their names (frontdoor.HeartbeatStatuses), and its word for any other.
 EDGE_HEARTBEAT_ASKED = EDGE_HEARTBEAT_NOT_THE_RULES | frozenset({
     "asked.retry", "asked.decided", "asked.deadline_passed", "asked.unknown",
 })

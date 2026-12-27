@@ -1518,9 +1518,11 @@ func (h *heartbeats) answer(
 		h.logOwnerDiff(parsed.AuthorizationID, verdict.Seq, verdict, ans, traceID)
 		return edgeheartbeat.Reply{}, false, seenVerdict, "asked.invalid", hbDiffOwnerInvalid
 	default:
-		why := cleanReasonToken(string(ans.Status))
-		if why == "" {
-			why = "unknown"
+		// One that the list does not name yet is counted, by the word that the
+		// readers of the counts have for it.
+		why := "unknown"
+		if slices.Contains(frontdoor.HeartbeatStatuses, ans.Status) {
+			why = string(ans.Status)
 		}
 		return edgeheartbeat.Reply{}, false, seenVerdict, "asked." + why, ""
 	}

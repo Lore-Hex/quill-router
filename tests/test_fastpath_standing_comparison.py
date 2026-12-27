@@ -102,10 +102,14 @@ def test_each_heartbeat_difference_pages() -> None:
         )
         assert matches(query, exact), (asked_word, diff_class)
         assert not [name for name in EXCLUSIONS if matches_either_way(_filter(name), exact)]
-        for counts in COUNTS:
-            minute = journal(_minute("heartbeats", {"asked": 1}, counts, diffs={diff_class: 1}))
-            assert matches(query, minute), (diff_class, counts)
-        assert not matches(query, journal(_minute("heartbeats", {"asked": 1}, (1, 0), diffs={diff_class: 0})))
+        # Any count but none, by itself and beside another class, whichever comes first.
+        for n in (1, 2, 9, 10, 20, 305):
+            for diffs in ({diff_class: n}, {"a": 0, diff_class: n}, {diff_class: n, "z": 0}, {"a": n, diff_class: n}):
+                for counts in COUNTS:
+                    minute = journal(_minute("heartbeats", {"asked": n}, counts, diffs=diffs))
+                    assert matches(query, minute), (diffs, counts)
+        for none in ({diff_class: 0}, {diff_class: 0, "z": 0}):
+            assert not matches(query, journal(_minute("heartbeats", {"asked": 1}, (1, 0), diffs=none)))
 
     # A normal asked pass-through (empty diffs) or zero-count diffs never pages.
     for status in ("retry", "decided", "deadline_passed"):

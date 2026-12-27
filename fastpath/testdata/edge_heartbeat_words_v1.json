@@ -37,6 +37,7 @@
     "asked.rejected": "owner_rejected",
     "asked.stale": "owner_stale"
   },
+  "owner_diff_line": "fastpath.heartbeat_differs authorization_id=AUTHORIZATION seq=SEQ what=owner_answer edge_status=200 edge_reason=accepted python_status=0 python_reason=owner.STATUS trace=- owner_before=unsaid owner_rule=-",
   "served": [
     "answered.accepted",
     "answered.owner_endpoint_mismatch",

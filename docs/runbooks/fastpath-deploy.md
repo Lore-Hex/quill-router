@@ -4852,7 +4852,11 @@ these is so:
 
    with S and E in place of the times. It exits 0 only when every router process
    reported whole and nothing failed or differed, even when most routers saw no
-   heartbeat in the window.
+   heartbeat in the window. It reads a day at most. With an E later than that
+   (a tenth with too few), run it over parts of the window, with the same two
+   files: the first begins at S, each other where the one before it ended or
+   earlier, the last ends at E, and each is from four hours to a day long. Each
+   has to exit 0.
 
 **A deploy that ended on the way** is undone as in "Answering settles", with the
 heartbeat route in the place of the settle route.
