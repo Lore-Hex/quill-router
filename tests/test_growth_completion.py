@@ -427,11 +427,14 @@ def _load_growth_deploy_workflow():
     import yaml
 
     workflow = yaml.safe_load(Path('.github/workflows/deploy-growth-sync.yml').read_text())
-    return workflow, workflow['jobs']['deploy']
+    job = workflow['jobs']['deploy']
+    # A job has the workflow's environment too, and its own before that.
+    job['env'] = {**(workflow.pop('env', None) or {}), **(job.get('env') or {})}
+    return workflow, job
 
 
 def _before_job_fixture(
-    *, image: str, cpu: str, memory: str, timeout: int,
+    *, image: str, cpu: str, memory: str, timeout: int | str,
     gateway: str | None = 'true', owners: str | None = 'false',
     reverse_env: bool = False, with_decoy: bool = True,
 ) -> dict:
@@ -457,7 +460,7 @@ def _before_job_fixture(
             ],
         })
     return {'spec': {'template': {'spec': {'template': {'spec': {
-        'timeoutSeconds': str(timeout),  # As gcloud prints it.
+        'timeoutSeconds': timeout,
         'containers': containers,
     }}}}}}
 
@@ -534,7 +537,7 @@ def _made_ready(step):
     code gives this commit alone, also to a release that is run once more after main moved."""
     name, ref = step['uses'].split('@')
     assert re.fullmatch('[0-9a-f]{40}', ref), step
-    assert step.keys() <= {'name', 'id', 'if', 'continue-on-error', 'uses', 'with'}, step
+    assert step.keys() <= {'name', 'id', 'if', 'continue-on-error', 'uses', 'with', 'timeout-minutes'}, step
     given = {what: str(said).replace(' ', '') for what, said in (step.get('with') or {}).items()}
     if name == 'actions/checkout':
         # Which is what it takes when nothing is said.
@@ -691,9 +694,10 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
 @pytest.mark.parametrize(
     ('image_suffix', 'cpu', 'memory', 'timeout', 'gateway', 'owners', 'reverse_env', 'with_decoy'),
     [
-        ('@sha256:' + 'a' * 64, '1', '4Gi', 240, 'true', 'false', False, True),
+        # gcloud prints the time as text. The service has it as a number.
+        ('@sha256:' + 'a' * 64, '1', '4Gi', '240', 'true', 'false', False, True),
         ('@sha256:' + 'c' * 64, '4', '16Gi', 480, 'false', 'true', True, True),
-        ('@sha256:' + 'd' * 64, '2', '8Gi', 300, 'true', 'true', False, False),
+        ('@sha256:' + 'd' * 64, '2', '8Gi', '300', 'true', 'true', False, False),
         (':2026.12.26-rc_1', '1000m', '512Mi', 1, 'false', 'false', True, False),
     ],
 )
@@ -829,7 +833,7 @@ _GREEN = {'status': 'completed', 'conclusion': 'success', 'event': 'push'}
 def test_worker_release_stops_at_the_command_that_fails(tmp_path, step, answers, of_jobs):
     before_job = _before_job_fixture(
         image='us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64,
-        cpu='1', memory='4Gi', timeout=240,
+        cpu='1', memory='4Gi', timeout='240',
     )
     ran = _run_release(tmp_path, before_job=before_job, answers=answers)
     assert ran.failed == step, ran.output
@@ -840,7 +844,7 @@ def test_worker_release_stops_at_the_command_that_fails(tmp_path, step, answers,
 def test_worker_release_waits_for_its_build_and_takes_a_run_of_ci_by_hand(tmp_path):
     before_job = _before_job_fixture(
         image='us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64,
-        cpu='1', memory='4Gi', timeout=240,
+        cpu='1', memory='4Gi', timeout='240',
     )
     ran = _run_release(tmp_path, before_job=before_job, answers={
         'gh': [[{**_GREEN, 'event': 'pull_request', 'conclusion': 'failure'}, {**_GREEN, 'event': 'workflow_dispatch'}]],
@@ -856,7 +860,7 @@ def test_worker_release_waits_a_quarter_of_an_hour_for_its_build_and_no_longer(t
     def waited(answers):
         before_job = _before_job_fixture(
             image='us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64,
-            cpu='1', memory='4Gi', timeout=240,
+            cpu='1', memory='4Gi', timeout='240',
         )
         ran = _run_release(tmp_path / str(len(answers)), before_job=before_job, answers={'build': answers})
         slept = [int(command[1]) for command in ran.others if command[0] == 'sleep']
@@ -906,7 +910,7 @@ def test_worker_release_asks_what_ci_said_as_the_run_that_it_is(tmp_path, monkey
     monkeypatch.setenv('GH_TOKEN', 'of-a-developer')
     before_job = _before_job_fixture(
         image='us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64,
-        cpu='1', memory='4Gi', timeout=240,
+        cpu='1', memory='4Gi', timeout='240',
     )
     ran = _run_release(tmp_path, before_job=before_job)
     assert ran.failed is None, ran.output
@@ -920,7 +924,7 @@ def test_worker_release_wires_collector_flag_inputs(
 ):
     old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64
     before_job = _before_job_fixture(
-        image=old_image, cpu='2', memory='8Gi', timeout=540,
+        image=old_image, cpu='2', memory='8Gi', timeout='540',
         gateway=old_gateway, owners=old_owners, with_decoy=True,
     )
     ran = _run_release(
@@ -1032,7 +1036,7 @@ def test_worker_release_stops_before_update_on_missing_or_malformed_field(tmp_pa
     repo = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync'
     old_image = repo + '@sha256:' + 'a' * 64
     before_job = _before_job_fixture(
-        image=old_image, cpu='2', memory='8Gi', timeout=300,
+        image=old_image, cpu='2', memory='8Gi', timeout='300',
         gateway='true', owners='false', with_decoy=False,
     )
     spec = before_job['spec']['template']['spec']['template']['spec']
@@ -1132,7 +1136,7 @@ def test_worker_release_stops_before_update_on_missing_or_malformed_field(tmp_pa
 def test_worker_release_defaults_absent_env_list_to_false(tmp_path):
     old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64
     before_job = _before_job_fixture(
-        image=old_image, cpu='2', memory='8Gi', timeout=540,
+        image=old_image, cpu='2', memory='8Gi', timeout='540',
         gateway=None, owners=None, with_decoy=False,
     )
     del before_job['spec']['template']['spec']['template']['spec']['containers'][0]['env']

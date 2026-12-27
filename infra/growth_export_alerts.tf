@@ -33,10 +33,11 @@
 # committed lines, including replans. One notification a day while it lasts.
 #
 # DIRECTORY STALE. Acquisition and usage keep committing while the billing-owner
-# directory has been stale or unavailable for an hour or more (measured from the
-# run time, for example when clickhouse/refresh_workspace_directory.py stops
-# refreshing or hits its limit). Reads all committed lines, including replans.
-# One notification a day while it lasts.
+# directory has been too old, or could not be read, for an hour or more (for
+# example when clickhouse/refresh_workspace_directory.py stops refreshing or hits
+# its limit). It is good for an hour after its rows' own time, so the mail comes
+# at the latest two hours after the last healthy read. Reads all committed lines,
+# including replans. One notification a day while it lasts.
 
 locals {
   growth_export_committed_filter = join(" AND ", [
@@ -178,7 +179,7 @@ resource "google_monitoring_alert_policy" "growth_export_directory_stale" {
   }
 
   documentation {
-    content   = "The growth export's billing-owner directory has been stale or unavailable for an hour or more (`billing_owner_status` and `billing_directory_stale_seconds` on `growth.checkpoint_committed`, measured from run time). Acquisition and daily usage continue exporting, but commercial ownership attribution uses a cached snapshot or is unresolved and writer qualification cannot pass. Check `growth.billing_directory_failed` (`error_class` and `failed_at`; `limiting_resource` on `growth.checkpoint_committed` names only what was saved, not a refused read) in the job logs, and check `tr-clickhouse-workspace-directory.service` (`clickhouse/refresh_workspace_directory.py`, capped at 50,000 workspaces) on the ClickHouse host. Recovery steps: \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
+    content   = "The growth export's billing-owner directory has been too old, or could not be read, for an hour or more (`billing_owner_status` and `billing_directory_stale_seconds` on `growth.checkpoint_committed`, counted to the run's time from an hour after the rows' own time, or after the last healthy read if that was earlier). Acquisition and daily usage continue exporting, but commercial ownership attribution uses a cached snapshot or is unresolved and writer qualification cannot pass. Check `growth.billing_directory_failed` (`error_class` and `failed_at`; `limiting_resource` on `growth.checkpoint_committed` names only what was saved, not a refused read) in the job logs, and check `tr-clickhouse-workspace-directory.service` (`clickhouse/refresh_workspace_directory.py`, capped at 50,000 workspaces) on the ClickHouse host. Recovery steps: \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
     mime_type = "text/markdown"
   }
 

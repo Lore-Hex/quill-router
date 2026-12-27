@@ -98,10 +98,12 @@ fraction of the highest limit (`max_limit_pct`), the short name of that nearest
 resource (`limiting_resource`), gateway cursor lag (`gateway_lag_seconds`,
 counted from the run's time while behind the export cursor and 0 otherwise), and
 billing-owner directory freshness (`billing_owner_status` and
-`billing_directory_stale_seconds`, also counted from the run's time; if the
-saved state still says `current` on a replan run while its retained
-`billing_owners` evidence has aged past `MAX_BILLING_DIRECTORY_AGE`, the log
-line reports `stale` from when it aged out without mutating the saved state).
+`billing_directory_stale_seconds`). Those seconds are the run's time less an hour
+(`MAX_BILLING_DIRECTORY_AGE`) after the rows' own time, or after the last healthy
+read if that was earlier, and never less than 0. They count from the same moment
+whether a read failed, gave rows that are too old, or was not made: a replan run
+whose saved state still says `current` reports `stale` once its rows are too old,
+and leaves the saved state as it is.
 Plan-only capacity replans (`growth.source_replanned`) set `"replanned": true`
 on `growth.checkpoint_committed` (absent on export runs) and are excluded from
 the `growth_checkpoint_committed` metric (`NOT jsonPayload.replanned=true`) so
@@ -195,9 +197,9 @@ what to do, depends on which resource is near or over its limit:
   20 minutes of margin) and at most `MAX_BILLING_DIRECTORY_FUTURE` ahead of run
   start (the 540-second task timeout plus 5 minutes for clock skew). `clickhouse/refresh_workspace_directory.py` logs
   `max_source_rows` and `limit_pct` on every run and writes a `WARNING` to
-  stderr at 70%. When `billing_owner_status` stays `stale` or `unavailable` for
-  an hour (`billing_directory_stale_seconds>=3600`, counted from run time),
-  `growth_export_directory_stale` fires. Check `growth.billing_directory_failed`
+  stderr at 70%. An hour after the directory was too old
+  (`billing_directory_stale_seconds>=3600`), `growth_export_directory_stale`
+  fires: so at the latest two hours after the last healthy read. Check `growth.billing_directory_failed`
   (`error_class` and `failed_at`) on the worker and
   `tr-clickhouse-workspace-directory.service` on the ClickHouse host.
 

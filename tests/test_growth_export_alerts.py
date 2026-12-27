@@ -264,11 +264,14 @@ def test_directory_stale_alert_fires_after_an_hour_and_not_when_current_or_disab
         "watermark": (run_at - dt.timedelta(minutes=1)).isoformat(),
         "billing_owner_status": status,
     }
+    # Good for an hour, and this long over it. Of a second that has begun, none is counted.
+    last = (run_at - dt.timedelta(hours=1, seconds=stale_seconds, microseconds=999_999)).isoformat()
+    if status == "current":
+        checkpoint["billing_owners"] = [{"billing_owner_observed_at": run_at.isoformat()}]
     if use_read_at:
-        checkpoint["billing_directory_read_at"] = (run_at - dt.timedelta(seconds=stale_seconds, microseconds=999_999)).isoformat()
+        checkpoint["billing_directory_read_at"] = last
     else:
-        observed = run_at - runtime.MAX_BILLING_DIRECTORY_AGE - dt.timedelta(seconds=stale_seconds, microseconds=999_999)
-        checkpoint["billing_owners"] = [{"billing_owner_observed_at": observed.isoformat()}]
+        checkpoint["billing_owners"] = [{"billing_owner_observed_at": last}]
     logged = _save_state(monkeypatch, capsys, checkpoint, now=run_at)
     assert logged["billing_owner_status"] == status
     assert logged.get("billing_directory_stale_seconds") == {"current": 0, "disabled": None}.get(status, stale_seconds)
@@ -277,6 +280,83 @@ def test_directory_stale_alert_fires_after_an_hour_and_not_when_current_or_disab
     # It is of both: a directory that is current again says nothing, whatever its age was, and neither does another line.
     for line in ({**logged, "billing_owner_status": "current"}, {**logged, "event": "growth.sync_failed"}):
         assert not _mailed("growth_export_directory_stale", line)
+
+
+def _directory_run(monkeypatch, capsys, checkpoint: dict, run_at: dt.datetime, directory, *, replans: bool = False) -> tuple[dict, dict]:
+    """The state after one run, and what the line of its save says, when the directory answers this."""
+    from scripts.axiom_growth import source_windows
+
+    class Worker(FakeIO):
+        compact_index = False
+        preflight_checkpoint = runtime.Sources.preflight_checkpoint
+        save = runtime.Sources.save
+
+        def usage(self, start, end, **kwargs):
+            if replans:
+                raise source_windows.Capacity("usage", "aggregate cap")
+            return []
+
+        def write_wire(self, name, data, generation):
+            self.committed_through = runtime.unpack_checkpoint(data)["watermark"]
+            return "2"
+
+        def billing_owners(self):
+            if isinstance(directory, Exception):
+                raise directory
+            return [{"workspace_fingerprint": "b" * 64, "billing_account_fingerprint": "a" * 64,
+                     "billing_owner_observed_at": at.isoformat()} for at in directory]
+
+    monkeypatch.setenv("GROWTH_BILLING_OWNERS_ENABLED", "true")
+    worker = Worker()
+    worker._prepared = None
+    after, _ = runtime.cycle(checkpoint, worker, run_at, generation="1")
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    [saved] = [line for line in lines if line["event"] == "growth.checkpoint_committed"]
+    assert saved.get("replanned", False) is replans
+    return after, saved
+
+
+_MIDNIGHT = dt.datetime(2026, 12, 24, 0, 0, 0, tzinfo=dt.UTC)
+
+
+def _at(hour: int, minute: int, second: int = 0) -> dt.datetime:
+    return _MIDNIGHT + dt.timedelta(hours=hour, minutes=minute, seconds=second)
+
+
+@pytest.mark.parametrize("then", [[_at(0, 34)], RuntimeError("directory down"), [], None], ids=["old rows", "failed", "no rows", "replans"])
+def test_an_outage_counts_from_one_moment_however_a_run_meets_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], then: object,
+) -> None:
+    """Runs of every five minutes, and a directory that was last written at 00:34 and
+    read healthily until 01:30."""
+    checkpoint = {**state(), "watermark": _at(0, 25).isoformat(), "repair_day": _at(0, 0).date().isoformat()}
+    for minute in range(35, 91, 5):
+        checkpoint, saved = _directory_run(monkeypatch, capsys, checkpoint, _at(0, minute), [_at(0, 34)])
+        assert (saved["billing_owner_status"], saved["billing_directory_stale_seconds"]) == ("current", 0)
+    # No rows leave the read alone to count from.
+    since = _at(2, 30) if then == [] else _at(1, 34)
+    for hour, minute, second in ((1, 35, 0), (2, 30, 0), (2, 33, 59), (2, 34, 0), (3, 29, 59), (3, 30, 0)):
+        run_at = _at(hour, minute, second)
+        _, saved = _directory_run(monkeypatch, capsys, checkpoint, run_at, then or [], replans=then is None)
+        assert saved["billing_owner_status"] == ("unavailable" if then == [] else "stale")
+        assert saved["billing_directory_stale_seconds"] == max(0, int((run_at - since).total_seconds()))
+        assert _mailed("growth_export_directory_stale", saved) is (run_at >= since + dt.timedelta(hours=1))
+
+
+def test_rows_that_are_old_whenever_they_come_are_an_outage(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Their own time moves on with each, and the last healthy read does not. One
+    that is far ahead of the clock would never be too old by its own time."""
+    for written in (dt.timedelta(minutes=-61), dt.timedelta(hours=9)):
+        checkpoint = {**state(), "watermark": _at(0, 25).isoformat(), "repair_day": _at(0, 0).date().isoformat()}
+        checkpoint, _ = _directory_run(monkeypatch, capsys, checkpoint, _at(0, 30), [_at(0, 30)])
+        for hour, minute, mailed in ((1, 31, False), (2, 29, False), (2, 30, True), (5, 0, True)):
+            run_at = _at(hour, minute)
+            checkpoint, saved = _directory_run(monkeypatch, capsys, checkpoint, run_at, [run_at + written])
+            assert saved["billing_owner_status"] == "stale"
+            assert saved["billing_directory_stale_seconds"] == (run_at - _at(1, 30)).total_seconds()
+            assert _mailed("growth_export_directory_stale", saved) is mailed
 
 
 def test_segmented_recovery_reports_outage_from_run_clock_and_healthy_catchup_never_pages(
@@ -289,7 +369,7 @@ def test_segmented_recovery_reports_outage_from_run_clock_and_healthy_catchup_ne
     # Segmented catch-up moved the export cursor only 546 seconds over 90 minutes.
     export_cursor = outage_start + dt.timedelta(seconds=546)
 
-    # Simultaneous 90-minute gateway and billing-directory outages must both report 5400s.
+    # Of 90 minutes without either, the gateway lags all, and the directory was good for the first 60.
     logged = _save_state(monkeypatch, capsys, {
         "events": [], "daily": [], "hashes": {},
         "watermark": export_cursor.isoformat(),
@@ -298,7 +378,7 @@ def test_segmented_recovery_reports_outage_from_run_clock_and_healthy_catchup_ne
         "billing_directory_read_at": outage_start.isoformat(),
     }, now=run_at)
     assert logged["gateway_lag_seconds"] == 5400
-    assert logged["billing_directory_stale_seconds"] == 5400
+    assert logged["billing_directory_stale_seconds"] == 1800
 
     # Healthy catch-up: gateway matches the export cursor (still 81 minutes behind run_at).
     # It must report 0 lag so a healthy export catch-up cannot page.
@@ -348,7 +428,7 @@ def test_segmented_recovery_reports_outage_from_run_clock_and_healthy_catchup_ne
     committed = next(line for line in lines if line["event"] == "growth.checkpoint_committed")
     assert committed["observed_through"] == (outage_start + dt.timedelta(seconds=1)).isoformat()
     assert committed["gateway_lag_seconds"] == 5400
-    assert committed["billing_directory_stale_seconds"] == 5400
+    assert committed["billing_directory_stale_seconds"] == 1800
     gw_fail = next(line for line in lines if line["event"] == "growth.gateway_collection_failed")
     dir_fail = next(line for line in lines if line["event"] == "growth.billing_directory_failed")
     assert gw_fail["error_class"] == "RuntimeError" and gw_fail["failed_at"]
@@ -499,7 +579,15 @@ def test_stopped_is_an_hour_without_a_saved_state() -> None:
     assert not matches(counted, _entry({**line, "replanned": True}))
     absent = _condition("growth_export_stopped", "condition_absent")
     assert absent.body.given.keys() == {"filter", "duration"}
-    assert sorted(map(terraform_text.tokens, absent.get("filter").split(" AND "))) == [
+    # One that is switched off has no points, and the alert then nothing that could be absent.
+    assert _given(_metric()).get("disabled", False) is False
+    terms: list[list[str]] = [[]]
+    for word in terraform_text.tokens(absent.get("filter")):
+        if word == "AND":
+            terms.append([])
+        else:
+            terms[-1].append(word)
+    assert sorted(terms) == [
         ["metric.type", "=", f'"logging.googleapis.com/user/{_metric().get("name")}"'],
         ["resource.type", "=", '"cloud_run_job"'],
     ]

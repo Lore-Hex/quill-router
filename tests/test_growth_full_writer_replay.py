@@ -1222,6 +1222,12 @@ def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch
     [job] = trial.of('google_cloud_run_v2_job.trial').values()
     [outer] = job.blocks('template')
     [inner] = outer.blocks('template')
+    # As the one that the grants above are given to, started by the one that may.
+    assert inner.get('service_account') == 'google_service_account.reader.email'
+    [schedule] = trial.of('google_cloud_scheduler_job.trial').values()
+    [target] = schedule.blocks('http_target')
+    [caller] = target.blocks('oauth_token')
+    assert caller.get('service_account_email') == 'google_service_account.trigger.email'
     [worker] = inner.blocks('containers')
     env = []
     for one in worker.blocks('env'):

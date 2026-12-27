@@ -188,6 +188,20 @@ def _billing_directory_observed_at(owners):
     return max(stamps) if stamps else None
 
 
+def _billing_directory_stale_since(value):
+    """When what a saved state has of the directory was too old, or None if it cannot say.
+
+    That is an hour after its rows' own time, or after its last healthy read if
+    that was earlier: rows that are old whenever they come are not newer for
+    coming again. So a read that fails, one that gives old rows, and a run that
+    reads nothing all count from the same moment."""
+    known = [_billing_directory_observed_at(value.get('billing_owners', ()))]
+    if value.get('billing_directory_read_at'):
+        known.append(m.date(value['billing_directory_read_at']))
+    known = [at for at in known if at is not None]
+    return min(known) + MAX_BILLING_DIRECTORY_AGE if known else None
+
+
 def _billing_directory_log(value, run_at):
     """Logged billing-directory freshness for all statuses; never mutates the saved state."""
     status = value.get('billing_owner_status')
@@ -196,25 +210,15 @@ def _billing_directory_log(value, run_at):
     if os.environ.get('GROWTH_BILLING_OWNERS_ENABLED') != 'true':
         # A run that only replans saves the state of the last one that read it.
         return {'billing_owner_status': 'disabled'}
-    observed = _billing_directory_observed_at(value.get('billing_owners', ()))
     if status == 'current':
-        if observed is not None and run_at - observed > MAX_BILLING_DIRECTORY_AGE:
-            stale_since = observed + MAX_BILLING_DIRECTORY_AGE
-            return {
-                'billing_owner_status': 'stale',
-                'billing_directory_stale_seconds': max(0, int((run_at - stale_since).total_seconds())),
-            }
-        return {'billing_owner_status': 'current', 'billing_directory_stale_seconds': 0}
+        observed = _billing_directory_observed_at(value.get('billing_owners', ()))
+        if observed is None or run_at - observed <= MAX_BILLING_DIRECTORY_AGE:
+            return {'billing_owner_status': 'current', 'billing_directory_stale_seconds': 0}
+        status = 'stale'
     fields = {'billing_owner_status': status}
-    if status in {'stale', 'unavailable'}:
-        if value.get('billing_directory_read_at'):
-            stale_since = m.date(value['billing_directory_read_at'])
-        elif observed is not None:
-            stale_since = observed + MAX_BILLING_DIRECTORY_AGE
-        else:
-            stale_since = None
-        if stale_since is not None:
-            fields['billing_directory_stale_seconds'] = max(0, int((run_at - stale_since).total_seconds()))
+    stale_since = _billing_directory_stale_since(value)
+    if status in {'stale', 'unavailable'} and stale_since is not None:
+        fields['billing_directory_stale_seconds'] = max(0, int((run_at - stale_since).total_seconds()))
     return fields
 
 
