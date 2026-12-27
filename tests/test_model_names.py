@@ -290,3 +290,6 @@ def test_comparison_headings_start_from_the_clean_name() -> None:
     assert dashboard._comparison_model_name(host_row) == "GLM 4.7 FP8"
     lab_row = replace(template, id="example/demo", name="Example Lab: Demo Model")
     assert dashboard._comparison_model_name(lab_row) == "Example Lab Demo Model"
+    # A name that starts with its publisher does not repeat it.
+    repeated = replace(template, id="example/demo", name="example: example-demo")
+    assert dashboard._comparison_model_name(repeated) == "example-demo"

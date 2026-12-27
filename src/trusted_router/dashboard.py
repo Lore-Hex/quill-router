@@ -3552,10 +3552,10 @@ def _comparison_model_name(model: Model) -> str:
         return "Reflection Beam"
     if model.id == "tencent/hy4-preview" and model.name == "Tencent: Hy4 preview":
         return "Tencent Hy4 Preview"
-    display_name = model_display_name(model)
-    publisher, separator, name = display_name.partition(": ")
-    if not separator:
-        return display_name
+    publisher, separator, name = model.name.partition(": ")
+    # "Proxy" is a host's placeholder, not a publisher.
+    if not separator or publisher == "Proxy":
+        return model_display_name(model)
     if name.casefold().startswith(publisher.casefold()):
         return name
     if publisher.casefold() == "z.ai":
