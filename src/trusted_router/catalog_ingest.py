@@ -127,6 +127,16 @@ def _modalities(value: object, *, default: tuple[str, ...]) -> tuple[str, ...]:
     return normalized or default
 
 
+def _merged_output_modalities(existing: Model, model: Model) -> tuple[str, ...]:
+    """What a model outputs once a second catalog row for the same id is merged in.
+
+    The merge keeps the first row's capability flags, so an embedding row must
+    not add "embeddings" to a chat model that shares its id, or the reverse."""
+    if existing.supports_embeddings != model.supports_embeddings:
+        return existing.output_modalities
+    return tuple(dict.fromkeys((*existing.output_modalities, *model.output_modalities)))
+
+
 def _model_documentation(value: object) -> ModelDocumentation | None:
     if not isinstance(value, dict) or set(value) != set(PROVIDER_MODEL_DOCUMENTATION_FIELDS):
         return None
@@ -1828,9 +1838,7 @@ def _supplemental_provider_models_and_endpoints(
                     input_modalities=tuple(
                         dict.fromkeys((*existing.input_modalities, *model.input_modalities))
                     ),
-                    output_modalities=tuple(
-                        dict.fromkeys((*existing.output_modalities, *model.output_modalities))
-                    ),
+                    output_modalities=_merged_output_modalities(existing, model),
                     documentation=existing.documentation or model.documentation,
                 )
             if (provider.supports_byok and model_id not in {"google/gemini-decision-1", *GOOGLE_SQUARE_IMAGES}

@@ -578,8 +578,9 @@ def test_embedding_only_models_never_say_they_output_text(client: TestClient) ->
         for row in client.get("/v1/models").json()["data"]
         if row["trustedrouter"]["supports_embeddings"] and not row["trustedrouter"]["supports_chat"]
     }
-    # One seeded model, and Phala's row, which is loaded by separate code.
-    assert {"openai/text-embedding-3-large", "qwen/qwen3-embedding-8b-phala"} <= rows.keys()
+    # Phala's row is loaded by separate code and only some regions list it, so
+    # test_phala_embeddings.py checks it.
+    assert "openai/text-embedding-3-large" in rows
     wrong = {
         model_id: row["architecture"]["output_modalities"]
         for model_id, row in rows.items()
