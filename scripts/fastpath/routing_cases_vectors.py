@@ -50,6 +50,7 @@ from trusted_router import (  # noqa: E402
     provider_lifecycle,
     provider_ranking,
     routing,
+    routing_candidates,
 )
 from trusted_router.authorize_candidates import (  # noqa: E402
     CandidateRequest,
@@ -126,6 +127,10 @@ def fixture_catalog(at: dt.datetime, *, hosted_decide: bool = False) -> Iterator
         (routing, "_PROVIDER_ALIASES", dict(aliases.provider_aliases)),
         (routing, "_PROVIDER_GROUP_ALIASES", {k: tuple(v) for k, v in aliases.provider_group_aliases.items()}),
         (routing, "_ROUTER_PROVIDER_SLUGS", frozenset(aliases.router_provider_slugs)),
+        # Production's own list follows each new model. The last two are in
+        # the async authorize cases' larger catalog only.
+        (routing_candidates, "DEFAULT_AUTO_MODEL_ORDER",
+         [GLM, "openai/gpt-4.1-mini", "anthropic/claude-sonnet-4.6"]),
     ]
     originals = [(module, name, getattr(module, name)) for module, name, _value in patches]
     try:
