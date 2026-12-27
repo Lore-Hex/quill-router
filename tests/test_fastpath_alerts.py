@@ -88,8 +88,9 @@ def _threshold(policy: str) -> int:
 
 def _condition(policy: str) -> list[str]:
     """The one condition's lines but for its name, with single spaces."""
+    assert "ignore_changes" not in policy, "Terraform would leave the live condition as it was"
     assert len(re.findall(r'^\s*(?:dynamic\s+"?)?conditions\b', policy, re.M)) == 1
-    (block,) = re.findall(r"^  conditions \{\n(.*?)^  \}$", policy, re.M | re.S)
+    (block,) = re.findall(r"^  conditions \{[ \t]*(?:#[^\n]*|//[^\n]*)?\n(.*?)^  \}$", policy, re.M | re.S)
     said = [line for line in block.splitlines() if line.strip()]
     assert all(line.startswith("    ") for line in said)
     lines = [re.sub(r"(?<=\S) +", " ", line[4:]) for line in said]

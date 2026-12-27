@@ -226,10 +226,10 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
     ]
 
 
-def _points(value: str, **labels: str) -> dict[str, object]:
+def _points(newest: str, older: str = "0", **labels: str) -> dict[str, object]:
     return {"metric": {"labels": labels}, "points": [
-        {"interval": {"endTime": "T2"}, "value": {"int64Value": value}},
-        {"interval": {"endTime": "T1"}, "value": {"int64Value": "0"}}]}
+        {"interval": {"endTime": "T2"}, "value": {"int64Value": newest}},
+        {"interval": {"endTime": "T1"}, "value": {"int64Value": older}}]}
 
 
 @pytest.mark.parametrize(("answer", "said"), [
@@ -237,8 +237,12 @@ def _points(value: str, **labels: str) -> dict[str, object]:
     ({"timeSeries": [_points("0"), _points("0", operation_type="update")]}, []),
     # A seek has no such label, and a read is no change.
     ({"timeSeries": [_points("3")]}, ["T2 seek"]),
+    ({"timeSeries": [_points("0", "3")]}, ["T1 seek"]),
     ({"timeSeries": [_points("3", operation_type="get"), _points("3", operation_type="get_iam_policy")]}, []),
-    ({"timeSeries": [_points("3", operation_type="get"), _points("1", operation_type="update")]}, ["T2 update"]),
+    ({"timeSeries": [_points("3", operation_type="get"), _points("1", operation_type="update"),
+                     _points("0", operation_type="delete")]}, ["T2 update"]),
+    ({"timeSeries": [_points("1", "2", operation_type="update"), _points("0", "1", operation_type="delete")]},
+     ["T2 update", "T1 update", "T1 delete"]),
     ({"timeSeries": [], "nextPageToken": "more"}, ["incomplete"]),
     ({"executionErrors": [{"code": 14}]}, ["incomplete"]),
     ({"unreachable": ["somewhere"], "timeSeries": [_points("1")]}, ["incomplete", "T2 seek"]),
