@@ -1,5 +1,6 @@
 import copy
 import datetime as dt
+import gzip
 import json
 import runpy
 import sys
@@ -19,6 +20,7 @@ from scripts.axiom_growth import (
 from scripts.axiom_growth import partition_store as ps
 from scripts.axiom_growth.partition_bench import LocalObjects
 from scripts.axiom_growth.writer_witness import Reference, collection
+from tests import terraform_text
 
 NOW = dt.datetime(2026, 11, 29, 1, tzinfo=dt.UTC)
 
@@ -358,7 +360,7 @@ def test_broken_generation_chain_waits_from_first_visibility_and_rechecks_before
          'jsonPayload': {'source_generation': g_replan, 'committed_generation': g_after}},
     ])
     seen = []
-    assert writer_trial.catch_up(store, broken_log, g0, emit=seen.append, utcnow=lambda: first_sight) == 0
+    assert writer_trial.catch_up(store, broken_log, g0, emit=seen.append, clock=lambda: 0.0, utcnow=lambda: first_sight) == 0
     assert seen == [{'event': 'growth.trial_awaiting_reference', 'full_writer_parity': False}]
     assert f'timestamp>="{(first_sight - dt.timedelta(hours=48)).isoformat()}"' in broken_log.queries[0]
     assert store.manifest_data['phase'] == 'active'
@@ -377,7 +379,7 @@ def test_broken_generation_chain_waits_from_first_visibility_and_rechecks_before
     broken_log.queries.clear()
     expired = first_sight + dt.timedelta(minutes=15)
     with pytest.raises(writer_trial.BrokenGenerationChain, match='primary generation chain broken'):
-        writer_trial.catch_up(store, broken_log, g0, emit=lambda _: None, utcnow=lambda: expired)
+        writer_trial.catch_up(store, broken_log, g0, emit=lambda _: None, clock=lambda: 0.0, utcnow=lambda: expired)
     assert len(broken_log.queries) == 3
     assert f'source_generation="{g0}"' in broken_log.queries[0]
     assert f'source_generation="{g0}"' not in broken_log.queries[1]
@@ -463,7 +465,7 @@ def test_first_sight_and_log_delay_account_for_slow_lookups(tmp_path, monkeypatc
     run1_start = NOW + dt.timedelta(minutes=30)
     clock_now[0] = run1_start
     seen = []
-    assert writer_trial.catch_up(store, io, g0, emit=seen.append, utcnow=lambda: clock_now[0]) == 0
+    assert writer_trial.catch_up(store, io, g0, emit=seen.append, clock=lambda: 0.0, utcnow=lambda: clock_now[0]) == 0
     seen_at = run1_start + dt.timedelta(seconds=60)
     assert store.manifest_data['later_reference_seen_at'] == seen_at.isoformat()
 
@@ -472,7 +474,7 @@ def test_first_sight_and_log_delay_account_for_slow_lookups(tmp_path, monkeypatc
     # must use the time from before the lookup and keep waiting.
     clock_now[0] = seen_at + dt.timedelta(minutes=14, seconds=44)
     seen.clear()
-    assert writer_trial.catch_up(store, io, g0, emit=seen.append, utcnow=lambda: clock_now[0]) == 0
+    assert writer_trial.catch_up(store, io, g0, emit=seen.append, clock=lambda: 0.0, utcnow=lambda: clock_now[0]) == 0
     assert seen == [{'event': 'growth.trial_awaiting_reference', 'full_writer_parity': False}]
     assert clock_now[0] == seen_at + dt.timedelta(minutes=15, seconds=44)
     assert store.manifest_data['phase'] == 'active'
@@ -480,7 +482,7 @@ def test_first_sight_and_log_delay_account_for_slow_lookups(tmp_path, monkeypatc
     # Once the time taken before next_cut reaches 15 minutes, recheck and fail.
     clock_now[0] = seen_at + dt.timedelta(minutes=14, seconds=45)
     with pytest.raises(writer_trial.BrokenGenerationChain):
-        writer_trial.catch_up(store, io, g0, emit=lambda _: None, utcnow=lambda: clock_now[0])
+        writer_trial.catch_up(store, io, g0, emit=lambda _: None, clock=lambda: 0.0, utcnow=lambda: clock_now[0])
     assert store.manifest_data['phase'] == 'failed'
 
 
@@ -586,7 +588,7 @@ def test_search_that_is_cut_short_is_no_answer(tmp_path, monkeypatch, search):
     before, version = copy.deepcopy(store.manifest_data), store.version
     log.pages = {'exact': [], 'later': []}
     seen = []
-    assert writer_trial.catch_up(store, log, G0, emit=seen.append, utcnow=lambda: now) == 0
+    assert writer_trial.catch_up(store, log, G0, emit=seen.append, clock=lambda: 0.0, utcnow=lambda: now) == 0
     assert seen == [{'event': 'growth.trial_awaiting_reference', 'search': 'incomplete', 'full_writer_parity': False}]
     # Neither a find nor an absence: the trial stands as it did.
     assert (store.manifest_data, store.version) == (before, version)
@@ -658,7 +660,8 @@ def _directory_day(tmp_path, monkeypatch, *versions, cuts=(5, 10, 15)):
 def _run_at(io, store, minutes):
     """One run of the trial's job, and what it says."""
     io.at, said = minute(minutes), []
-    assert writer_trial.catch_up(store, io, G0, emit=said.append, utcnow=lambda: io.at) == 0
+    # No step takes any time: how many there are is RUN_SECONDS's to say.
+    assert writer_trial.catch_up(store, io, G0, emit=said.append, clock=lambda: 0.0, utcnow=lambda: io.at) == 0
     return [line.get('phase') or line.get('committed_generation') or line['event'] for line in said]
 
 
@@ -733,7 +736,7 @@ def test_cut_whose_directory_was_never_seen_is_not_certified(tmp_path, monkeypat
         assert (store.manifest_data, store.version) == (before, version)
 
 
-@pytest.mark.parametrize('kept', ['another', 'fewer', 'none'])
+@pytest.mark.parametrize('kept', ['another', 'fewer', 'none', 'cut short', 'empty', 'no gzip', 'broken gzip', 'no JSON', 'no list', 'no rows'])
 def test_kept_directory_that_is_not_what_it_was_is_not_used(tmp_path, monkeypatch, kept):
     io, store, _refs = _directory_day(tmp_path, monkeypatch, (0, 'c'), (9, 'd'), cuts=(5, 10))
     assert _run_at(io, store, 6)[-1] == str(int(G0) + 1)
@@ -745,7 +748,12 @@ def test_kept_directory_that_is_not_what_it_was_is_not_used(tmp_path, monkeypatc
     monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
     one, two = store.directories
     rows = ps.decode(store.directories[two])
-    store.directories[two] = {'another': store.directories[one], 'fewer': ps.encode([]), 'none': ps.encode([*rows, *rows])}[kept]
+    whole = store.directories[two]
+    store.directories[two] = {
+        'another': store.directories[one], 'fewer': ps.encode([]), 'none': ps.encode([*rows, *rows]),
+        'cut short': whole[:-9], 'empty': b'', 'no gzip': b'<html>', 'broken gzip': whole[:10] + b'\xff' * 9 + whole[19:],
+        'no JSON': gzip.compress(b'['), 'no list': ps.encode({'rows': 1}), 'no rows': ps.encode([1]),
+    }[kept]
     before = copy.deepcopy(store.manifest_data)
     with pytest.raises(ValueError) as differs:
         _run_at(io, store, 12)
@@ -989,7 +997,6 @@ def test_late_expected_reference_clears_gap_fields_and_completes_trial(
 
 
 def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch):
-    import re
     from pathlib import Path
     from urllib.parse import unquote
 
@@ -1155,26 +1162,25 @@ def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch
 
     # Terraform IAM conditions cover trial-v1/ data and trial-v1/<seed>/manifest pointer.
     tf = (Path(__file__).resolve().parents[1] / 'ops/growth-source-replay/trial.tf').read_text()
-    assert re.search(r"expression\s*=\s*\"resource\.name\.startsWith\('\$\{local\.trial_obj\}trial-v1/'\)\"", tf)
-    assert re.search(
-        r"expression\s*=\s*\"resource\.name == '\$\{local\.trial_obj\}trial-v1/\$\{var\.trial_seed_generation\}/manifest'\"",
-        tf,
-    )
-    assert 'manifest-${var.trial_seed_generation}' not in tf
-    assert "trial-v1/manifest'" not in tf
+    trial = terraform_text.read(tf)
+    allowed = {name: trial.only('resource', 'google_storage_bucket_iam_member', name).only('condition').given['expression']
+               for name in ('trial_data', 'trial_pointer')}
+    assert allowed == {
+        'trial_data': '"resource.name.startsWith(\'${local.trial_obj}trial-v1/\')"',
+        'trial_pointer': '"resource.name == \'${local.trial_obj}trial-v1/${var.trial_seed_generation}/manifest\'"',
+    }
 
 
 def test_single_trial_stops_at_36_hour_horizon_before_bucket_expiry(tmp_path, monkeypatch):
-    import re
     from pathlib import Path
 
     monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
     monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
     monkeypatch.setattr(writer_trial, 'SEED_BATCH', 100)
     tf = (Path(__file__).resolve().parents[1] / 'ops/growth-source-replay/trial.tf').read_text()
-    age_match = re.search(r'condition\s*\{\s*age\s*=\s*(\d+)\s*\}', tf)
-    assert age_match is not None and int(age_match[1]) == 2
-    bucket_delete_age = dt.timedelta(days=int(age_match[1]))
+    rule = terraform_text.read(tf).only('resource', 'google_storage_bucket', 'trial').only('lifecycle_rule')
+    assert rule.only('action').string('type') == 'Delete' and rule.only('condition').given == {'age': '2'}
+    bucket_delete_age = dt.timedelta(days=2)
     assert writer_trial.TRIAL_HORIZON == dt.timedelta(hours=36) < dt.timedelta(hours=46) < bucket_delete_age
 
     inp = Inputs()
@@ -1217,5 +1223,5 @@ def test_waiting_is_not_a_qualifying_receipt(monkeypatch):
         raise writer_trial.NoNextCut
     monkeypatch.setattr(writer_trial, 'next_step', pending)
     seen = []
-    assert writer_trial.catch_up(None, None, '1', emit=seen.append) == 0
+    assert writer_trial.catch_up(None, None, '1', emit=seen.append, clock=lambda: 0.0) == 0
     assert seen == [{'event': 'growth.trial_awaiting_reference', 'full_writer_parity': False}]

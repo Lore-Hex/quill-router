@@ -462,6 +462,19 @@ else:
 '''
 
 
+def _made_ready(step):
+    """What a step that is another repository's gives: the one that checks out the
+    code gives this commit alone, also to a release that is run once more after main moved."""
+    name, ref = step['uses'].split('@')
+    assert re.fullmatch('[0-9a-f]{40}', ref), step
+    if name == 'actions/checkout':
+        # Which is what it takes when nothing is said.
+        given = step.get('with') or {}
+        assert given.get('ref', '${{ github.sha }}').replace(' ', '') == '${{github.sha}}', step
+        assert not given.keys() & {'repository', 'path', 'sparse-checkout'}, step
+    return name.rsplit('/', 1)[-1]
+
+
 def _run_release(
     tmp_path, *, before_job, inputs: dict[str, str] | None = None,
     answers: dict[str, list[object]] | None = None,
@@ -482,7 +495,7 @@ def _run_release(
         path.write_text('')
     (tmp_path / 'before.json').write_text(json.dumps(before_job))
     (tmp_path / 'commands.py').write_text(_COMMANDS)
-    for name in ('gcloud', 'gh', 'sleep', 'uv'):
+    for name in ('gcloud', 'gh', 'git', 'sleep', 'uv'):
         command = bin_dir / name
         command.write_text(f'#!/bin/sh\nFAKE_NAME={name} exec "{sys.executable}" "{tmp_path / "commands.py"}" "$@"\n')
         command.chmod(0o755)
@@ -504,11 +517,16 @@ def _run_release(
         'FAKE_DIGEST': digest,
     }
     failed, output = None, ''
+    ready = set()
     for step in job['steps']:
         # A step runs when, and only when, all before it have succeeded, and ends the job when it fails.
         assert step.get('if', 'success()') == 'success()' and step.get('continue-on-error', False) is False, step
         if 'run' not in step:
+            ready.add(_made_ready(step))
             continue
+        assert 'checkout' in ready or not re.search(r'\bscripts[./]', step['run']), 'nothing is checked out yet'
+        assert {'gcp-auth', 'setup-gcloud'} <= ready or not re.search(r'\bgcloud ', step['run']), 'no gcloud yet'
+        assert 'setup-uv' in ready or not re.search(r'\buv ', step['run']), 'no uv yet'
         assert step.keys() <= {'name', 'id', 'if', 'continue-on-error', 'env', 'run', 'timeout-minutes'}, step
         ran = subprocess.run(  # noqa: S603
             [shutil.which('bash') or '/bin/bash', '-e', '-c', step['run']],
@@ -533,6 +551,7 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
     from pathlib import Path
 
     from scripts.axiom_growth import writer_trial
+    from tests import terraform_text
 
     workflow, job = _load_growth_deploy_workflow()
     assert set(workflow[True]) == {'workflow_dispatch'}
@@ -553,26 +572,34 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
         assert spec['default'] == 'keep' and spec['options'] == ['keep', 'true', 'false']
 
     # Terraform limits stay aligned with the workflow, lease, and trial run budget.
-    shadow = Path('ops/growth-partition-shadow/main.tf').read_text()
-    assert re.search(r'limits\s*=\s*\{\s*cpu\s*=\s*"2",\s*memory\s*=\s*"8Gi"\s*\}', shadow)
-    assert re.search(r'timeout\s*=\s*"540s"', shadow)
-    replay = Path('ops/growth-source-replay')
-    seed = (replay / 'main.tf').read_text().split('"trusted-router-growth-seed-inventory"')[1]
-    assert len(re.findall(r'limits\s*=\s*\{', seed)) == 1
-    assert re.search(r'limits\s*=\s*\{\s*cpu\s*=\s*"1",\s*memory\s*=\s*"4Gi"\s*\}', seed)
-    trial = (replay / 'trial.tf').read_text()
-    assert re.search(r'limits\s*=\s*\{\s*cpu\s*=\s*"2",\s*memory\s*=\s*"8Gi"\s*\}', trial)
-    trial_timeouts = re.findall(r'timeout\s*=\s*"(\d+)s"', trial)
-    assert trial_timeouts == ['540']
-    trial_timeout = int(trial_timeouts[0])
-    assert 2 * 121 <= writer_trial.RUN_SECONDS < 300 < trial_timeout < runtime.LEASE.total_seconds()
-    assert job['env']['SHADOW_JOB'] == 'trusted-router-growth-partition-shadow'
+    def job_of(path, name):
+        of = terraform_text.read(Path(path).read_text())
+        return of, of.only('resource', 'google_cloud_run_v2_job', name), of.only('resource', 'google_cloud_run_v2_job', name).only('template').only('template')
 
-    assert re.search(r'image\s*=\s*local\.image', shadow)
-    assert re.search(rf'name\s*=\s*"{re.escape(job["env"]["JOB"])}"', shadow)
-    assert 'data.google_cloud_run_v2_job.sync.template[0].template[0].containers[0].image' in shadow
-    assert re.search(r'ignore_changes\s*=\s*\[client,\s*client_version\]', shadow)  # What a gcloud update leaves behind.
-    assert 'growth-sync@sha256:[0-9a-f]{64}$", local.image' in shadow
+    def limits(worker):
+        return worker.only('containers').only('resources').mapping('limits')
+
+    shadow, shadow_job, shadow_run = job_of('ops/growth-partition-shadow/main.tf', 'shadow')
+    assert limits(shadow_run) == {'cpu': '"2"', 'memory': '"8Gi"'} and shadow_run.string('timeout') == '540s'
+    _, seed_job, seed_run = job_of('ops/growth-source-replay/main.tf', 'seed')
+    assert seed_job.string('name') == 'trusted-router-growth-seed-inventory' and limits(seed_run) == {'cpu': '"1"', 'memory': '"4Gi"'}
+    _, _, trial_run = job_of('ops/growth-source-replay/trial.tf', 'trial')
+    assert limits(trial_run) == {'cpu': '"2"', 'memory': '"8Gi"'} and trial_run.string('timeout') == '540s'
+    trial_timeout = int(trial_run.string('timeout').removesuffix('s'))
+    assert 2 * 121 <= writer_trial.RUN_SECONDS < 300 < trial_timeout < runtime.LEASE.total_seconds()
+    assert job['env']['SHADOW_JOB'] == 'trusted-router-growth-partition-shadow' == shadow_job.string('name')
+
+    # The shadow runs what the worker runs, by a digest.
+    assert shadow_run.only('containers').given['image'] == 'local.image'
+    [image] = [body.given['image'] for names, body in shadow.blocks if names == ('locals',) and 'image' in body.given]
+    assert image == 'data.google_cloud_run_v2_job.sync.template[0].template[0].containers[0].image'
+    assert shadow.only('data', 'google_cloud_run_v2_job', 'sync').string('name') == job['env']['JOB']
+    kept = shadow_job.only('lifecycle')
+    assert set(kept.given['ignore_changes'].strip('[]').split(',')) == {'client', 'client_version'}  # What a gcloud update leaves behind.
+    pinned = re.fullmatch(r'can\(regex\((".*"),local\.image\)\)', kept.only('precondition').given['condition'])
+    assert pinned is not None
+    image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync'
+    assert [bool(re.search(json.loads(pinned[1]), image + tag)) for tag in ('@sha256:' + 'a' * 64, '@sha256:' + 'a' * 63, ':latest')] == [True, False, False]
 
 
 @pytest.mark.parametrize(

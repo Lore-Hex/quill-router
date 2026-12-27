@@ -320,15 +320,18 @@ checkpoint CAS. Neither event starts the independent 12-hour clock.
    references name the workspace directory by its hash alone, and only the newest
    version of it can be read. It is replaced every 30 minutes, so each run of the
    trial keeps the version that it finds under `trial-v1/<seed>/owners/`, and a cut
-   of an hour ago is replayed with the version of then. Runs less than 25 minutes
-   apart see every version. After a longer gap one can be missing: the trial then
-   logs `growth.independent_writer_failed` with `stage=directory_missed` at every
+   of an hour ago is replayed with the version of then. Two versions can come
+   20 minutes apart, for the refresh starts up to five minutes late and takes up to
+   five: runs closer together than that see each of them. After a longer gap one
+   can be missing: the trial then logs `growth.independent_writer_failed` with `stage=directory_missed` at every
    run and certifies nothing more, and only a fresh seed helps (step 5). Bootstrap, waiting for a reference, stale catch-up, source-only
    reads and synthetic fixtures are **not** parity receipts. On an unequal
    source cut, preserve the mismatch; do not change the reference to match a
    reread of mutable aggregates.
-4. Record the first **scheduled** fresh `growth.independent_writer_verified`
-   slot and the actual immutable component/trial image digests. To check
+4. Record the first **scheduled** slot whose run has exactly one
+   `growth.independent_writer_verified` receipt, a fresh one, and the actual
+   immutable component/trial image digests. (A run that catches up has stale
+   receipts before its fresh one, and its slot does not count.) To check
    qualification, run:
 
    ```sh

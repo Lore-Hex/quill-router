@@ -9,6 +9,7 @@ import json
 import os
 import re
 import time
+import zlib
 from collections import OrderedDict
 
 from scripts.axiom_growth import checkpoint_index, model, runtime, writer_replay
@@ -232,8 +233,12 @@ def directory_of(store, reader, ref):
         data = store.get_directory(wanted['sha256'])
     if data is None:
         raise ValueError('workspace directory of this cut was never seen')
-    rows = ps.decode(data, max_bytes=MAX_DIRECTORY_BYTES)
-    if collection(rows) != wanted:
+    try:
+        rows = ps.decode(data, max_bytes=MAX_DIRECTORY_BYTES)
+        same = collection(rows) == wanted
+    except (ValueError, TypeError, AttributeError, KeyError, OSError, EOFError, zlib.error):
+        same = False  # It cannot be read at all.
+    if not same:
         raise ValueError('kept workspace directory differs')
     return rows
 

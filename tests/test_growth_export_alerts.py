@@ -10,32 +10,36 @@ from pathlib import Path
 import pytest
 
 from scripts.axiom_growth import checkpoint_index, gateway_attempts, runtime
+from tests import terraform_text
 from tests.test_axiom_growth_worker import NOW, FakeIO, cycle, event, state
 from tests.test_growth_completion import audit
 from tests.test_logging_sampling import matches
 
 ROOT = Path(__file__).resolve().parents[1]
-TF = re.sub(r"^\s*#.*$", "", (ROOT / "infra" / "growth_export_alerts.tf").read_text(encoding="utf-8"), flags=re.M)
+FILE = terraform_text.read((ROOT / "infra" / "growth_export_alerts.tf").read_text(encoding="utf-8"))
 
 
-def _resource(kind: str, name: str) -> str:
-    match = re.search(rf'^resource "{kind}" "{name}" \{{\n(.*?)^\}}', TF, re.M | re.S)
-    assert match is not None, f"{kind}.{name} is not declared"
-    return match[1]
+def _policy(name: str) -> terraform_text.Body:
+    return FILE.only("resource", "google_monitoring_alert_policy", name)
 
 
-TEXT = r'"((?:[^"\\]|\\.)*)"'
+def _joined(value: str) -> list[str]:
+    """The terms that a filter is joined of."""
+    joined = re.fullmatch(r'join\("\s*AND\s*",(\[.*\])\)', value)
+    assert joined is not None, value
+    return json.loads(joined[1])
 
 
-def _filter(kind: str, name: str) -> str:
-    """The one log filter of a metric or a policy, as Terraform gives it to Google."""
-    block = re.search(r'^\s*growth_export_committed_filter\s*=\s*join\(\s*"\s*AND\s*"\s*,\s*\[(.*?)\]\s*\)', TF, re.M | re.S)
-    assert block is not None
-    committed = " AND ".join(json.loads(f'"{term}"') for term in re.findall(TEXT, block[1]))
-    [text] = re.findall(rf"^\s*filter\s*=\s*{TEXT}\s*$", _resource(kind, name), re.M)
-    text = json.loads(f'"{text}"').replace("${local.growth_export_committed_filter}", committed)
+def _filter(of: terraform_text.Body) -> str:
+    """A log filter of a metric or a policy, as Terraform gives it to Google."""
+    committed = " AND ".join(_joined(FILE.only("locals").given["growth_export_committed_filter"]))
+    text = json.loads(of.given["filter"]).replace("${local.growth_export_committed_filter}", committed)
     assert "${" not in text
     return text
+
+
+def _saves() -> str:
+    return _filter(FILE.only("resource", "google_logging_metric", "growth_checkpoint_committed"))
 
 
 def _entry(line: dict, *, kind: str = "cloud_run_job", job: str = "trusted-router-growth-sync", at: str = "us-central1") -> dict:
@@ -44,18 +48,12 @@ def _entry(line: dict, *, kind: str = "cloud_run_job", job: str = "trusted-route
 
 
 def _mailed(name: str, line: dict) -> bool:
-    return matches(_filter("google_monitoring_alert_policy", name), _entry(line))
-
-
-def _set(text: str, name: str) -> str:
-    [value] = re.findall(rf"^\s*{name}\s*=\s*{TEXT}\s*$", text, re.M)
-    return value
+    return matches(_filter(_policy(name).only("conditions").only("condition_matched_log")), _entry(line))
 
 
 def _is_mailed_once_a_day(name: str) -> bool:
-    policy = _resource("google_monitoring_alert_policy", name)
-    limit = re.search(r"^\s*notification_rate_limit\s*\{(.*?)\}", policy, re.M | re.S)
-    return limit is not None and _set(limit[1], "period") == _set(policy, "auto_close") == "86400s"
+    strategy = _policy(name).only("alert_strategy")
+    return strategy.only("notification_rate_limit").string("period") == strategy.string("auto_close") == "86400s"
 
 
 def _saved(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str, events: int) -> list[dict]:
@@ -73,7 +71,7 @@ def test_the_filter_is_the_line_of_a_saved_state(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     [line] = _saved(monkeypatch, capsys, "state.json.gz", 85)
-    saved = _filter("google_logging_metric", "growth_checkpoint_committed")
+    saved = _saves()
     assert matches(saved, _entry(line))
     # And no other line, nor that of another job.
     for other in (_entry({**line, "event": "growth.sync_failed"}), _entry(line, kind="cloud_run_revision"),
@@ -457,26 +455,25 @@ def test_refused_collector_reads_name_failure_location_when_saved_limit_is_anoth
 
 
 def test_stopped_is_an_hour_without_a_saved_state() -> None:
-    counted, line = _filter("google_logging_metric", "growth_checkpoint_committed"), {"event": "growth.checkpoint_committed"}
+    counted, line = _saves(), {"event": "growth.checkpoint_committed"}
     assert matches(counted, _entry(line)) and matches(counted, _entry({**line, "replanned": False}))
     assert not matches(counted, _entry({**line, "replanned": True}))
-    policy = _resource("google_monitoring_alert_policy", "growth_export_stopped")
-    assert "growth.source_replanned" in policy and "replanned: true" in policy
-    condition = re.search(r"^    condition_absent \{\n(.*?)^    \}$", policy, re.M | re.S)
-    assert condition is not None and policy.count("condition_") == 1
-    assert " ".join(condition[1].split()) == (
-        'filter = join(" AND ", [ "resource.type = \\"cloud_run_job\\"",'
-        ' "metric.type = \\"logging.googleapis.com/user/${google_logging_metric.growth_checkpoint_committed.name}\\"", ])'
-        ' duration = "3600s"'
-        ' aggregations { alignment_period = "300s" per_series_aligner = "ALIGN_SUM" cross_series_reducer = "REDUCE_SUM" }'
-        " trigger { count = 1 }"
-    )
+    policy = _policy("growth_export_stopped")
+    [(kind, absent)] = policy.only("conditions").blocks
+    assert kind == ("condition_absent",) and absent.given.keys() == {"filter", "duration"}
+    assert sorted(_joined(absent.given["filter"])) == [
+        'metric.type = "logging.googleapis.com/user/${google_logging_metric.growth_checkpoint_committed.name}"',
+        'resource.type = "cloud_run_job"',
+    ]
+    assert absent.string("duration") == "3600s" and len(absent.blocks) == 2
+    assert absent.only("trigger").given == {"count": "1"}
+    assert absent.only("aggregations").given == {
+        "alignment_period": '"300s"', "per_series_aligner": '"ALIGN_SUM"', "cross_series_reducer": '"REDUCE_SUM"'}
     # No data is the stop itself: it must not close the incident.
-    assert _set(policy, "auto_close") == "604800s"
+    assert policy.only("alert_strategy").string("auto_close") == "604800s"
     # The other three alerts are each of one line, and of that alone.
     for other in ("growth_export_near_limit", "growth_export_gateway_stalled", "growth_export_directory_stale"):
-        reads = _resource("google_monitoring_alert_policy", other)
-        assert re.findall(r"^\s*(condition_\w+)\s*\{", reads, re.M) == ["condition_matched_log"]
+        assert [kind for kind, _ in _policy(other).only("conditions").blocks] == [("condition_matched_log",)]
 
 
 def test_capacity_replans_recalculate_directory_staleness_and_exclude_stopped_metric(
@@ -596,39 +593,38 @@ def test_the_notes_after_an_apply_name_every_absence_policy() -> None:
     assert absent == set(re.findall(r"^- `google_monitoring_alert_policy\.(\w+)`", section, re.M)) >= {"growth_export_stopped"}
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "growth_export_stopped",
-        "growth_export_near_limit",
-        "growth_export_gateway_stalled",
-        "growth_export_directory_stale",
-    ],
-)
-def test_both_are_mailed_and_name_the_runbook(name: str) -> None:
-    policy = _resource("google_monitoring_alert_policy", name)
-    assert re.search(
-        r"notification_channels\s*=\s*\[data\.google_monitoring_notification_channel\.security_alerts\.name\]",
-        policy,
-    )
-    assert "enabled" not in policy
-    assert "docs/marketing/axiom-growth-refresh.md" in policy
+# What each mail names, for whoever looks into it: what the worker's lines have.
+NAMED = {
+    "growth_export_stopped": {"growth.sync_failed", "failed_at", "growth.source_replanned"},
+    "growth_export_near_limit": {
+        "max_limit_pct", "limiting_resource", "failed_at",
+        "growth.sync_failed", "growth.gateway_collection_failed", "growth.billing_directory_failed",
+        "state_bytes", "compressed_bytes", "events", "usage", "hashes", "gateway_milestones", "gateway_audits", "billing_owners",
+    },
+    "growth_export_gateway_stalled": {"gateway_lag_seconds", "growth.gateway_collection_failed", "failed_at"},
+    "growth_export_directory_stale": {
+        "billing_owner_status", "billing_directory_stale_seconds", "growth.billing_directory_failed", "failed_at"},
+}
+# And the parts of the runbook, by their titles.
+PARTS = {
+    "growth_export_near_limit": {"Growth capacity"},
+    "growth_export_gateway_stalled": {"Growth capacity", "Gateway Attempt Recovery"},
+    "growth_export_directory_stale": {"Growth capacity"},
+}
+BOOK = "docs/marketing/axiom-growth-refresh.md"
 
 
-def test_near_limit_text_names_limiting_resource_and_partial_collector_stops() -> None:
-    policy = _resource("google_monitoring_alert_policy", "growth_export_near_limit")
-    assert "limiting_resource" in policy
-    assert "gateway_audits" in policy and "gateway_milestones" in policy and "billing_owners" in policy
-    assert "what was saved" in policy and "failed_at" in policy
+@pytest.mark.parametrize("name", NAMED)
+def test_each_is_mailed_and_names_the_lines_and_the_runbook(name: str) -> None:
+    policy = _policy(name)
+    assert policy.given["notification_channels"] == "[data.google_monitoring_notification_channel.security_alerts.name]"
+    assert policy.given.get("enabled", "true") == "true"
+    text = policy.only("documentation").string("content")
+    assert BOOK in text
+    assert {word for word in NAMED[name] if re.search(rf"(?<![\w.]){re.escape(word)}(?!\w)", text) is None} == set()
+    titles = set(re.findall(r"^#+ (.+)$", (ROOT / BOOK).read_text(encoding="utf-8"), re.M))
+    assert {part for part in PARTS.get(name, ()) if part not in text or part not in titles} == set()
 
 
-def test_collector_alert_texts_distinguish_saved_limits_and_run_time_clocks() -> None:
-    gateway = _resource("google_monitoring_alert_policy", "growth_export_gateway_stalled")
-    title = re.search(r'display_name\s*=\s*"([^"]+)"', gateway)
-    assert title is not None
-    assert "lags" in title[1] and "stood still" not in title[1]
-    assert "falls from line to line" in gateway
-    assert "behind run time" in gateway and "not behind the export cursor" in gateway
-    assert "what was saved" in gateway and "failed_at" in gateway
-    directory = _resource("google_monitoring_alert_policy", "growth_export_directory_stale")
-    assert "run time" in directory and "failed_at" in directory
+def test_these_are_all_the_alerts() -> None:
+    assert {names[2] for names, _ in FILE.blocks if names[1:2] == ("google_monitoring_alert_policy",)} == NAMED.keys()
