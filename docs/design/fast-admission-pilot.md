@@ -161,7 +161,13 @@ refused for a fast path that is not there.
 The front doors are the fleet's serving members, `tr_fastpath_member`, read
 from Spanner and cached thirty seconds, so a node a deploy replaces is found
 by its new address; each has a breaker (five failures, thirty seconds).
-One call tries at most two of them within one budget, the whole call's.
+One call tries at most two of them within one budget, the whole call's; one
+whose breaker is open is passed over and is no try. With several cells
+(`TR_FASTPATH_CELLS`, `fast-admission-regions.md` section 5) it asks its own
+region's front doors first, and another cell's only once none of those is left.
+A settle that its front door answers `failed` with `Unpublished`, since the full
+record was not acknowledged, counts as that front door's failure and goes to the
+next.
 
 ## The switches
 
@@ -182,7 +188,8 @@ widening's WS2, 2026-11-09) replaces the
 set with every workspace but `TR_FASTPATH_PILOT_EXCLUDE`
 (`scripts/deploy/fastpath_lists.sh`, at most 64), the set then empty
 (`docs/design/fast-admission-widening.md` §§1, 9 and 11, PR 5). In that
-mode each control plane in a pilot region keeps a copy of the switch's
+mode each control plane in a pilot region (one with a cell in
+`TR_FASTPATH_CELLS`, if that names any) keeps a copy of the switch's
 enabled rows, read every 5 s, and asks the front door only for a
 workspace a copy younger than 15 s enables; any other request is
 `workspace` and takes today's path with no call. It needs the typed
@@ -196,7 +203,8 @@ include list (`TR_FASTPATH_ENABLER_INCLUDE`), and the exclude list names
 the probes' workspaces.
 
 `TR_FASTPATH_PILOT_REGIONS` is `us-central1` and stays so until the fast
-path has nodes elsewhere. `TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS` is the
+path has nodes elsewhere. With more than one region, and the pilot on, it needs
+`TR_FASTPATH_CELLS`, or no router starts. `TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS` is the
 whole budget of one call, 1.5 s, spent inline on a customer request; past
 it the request takes today's path. The front door answers every call within
 1.2 s however slow its owner and peer are (`frontdoor.Config.AnswerWithin`,

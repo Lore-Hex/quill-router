@@ -179,8 +179,8 @@ def test_cheap_publishes_the_prices_of_its_dearest_and_cheapest_host() -> None:
     routes = [route for model in cheap_candidate_models() for route in _routes(model.id)]
     prices = [route.completion_price_microdollars_per_million_tokens for route in routes]
     lowest, highest = min(price for price in prices if price), max(prices)
-    assert catalog._meta_price_range(
-        CHEAP_MODEL_ID, attr="completion_price_microdollars_per_million_tokens"
+    assert catalog.meta_price_range(
+        catalog.meta_price_offers(CHEAP_MODEL_ID), "completion_price_microdollars_per_million_tokens"
     ) == (lowest, highest)
     shown = dashboard._model_view(MODELS[CHEAP_MODEL_ID])["completion_price"]
     assert shown == dashboard._price_values_range([lowest, highest])

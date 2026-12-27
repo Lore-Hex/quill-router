@@ -202,20 +202,23 @@ def lease(monkeypatch: pytest.MonkeyPatch) -> Iterator[Lease]:
 MODES = ("async_v1", "sync")
 
 
-@pytest.mark.parametrize("handoff", ["outbox", "memory"])
-@pytest.mark.parametrize("mode,name", [("async_v1", "settled_duplicate"), ("sync", "settled")])
-def test_a_settle_that_won_is_finished_and_writes_nothing(
-    env: Any, lease: Lease, mode: str, name: str, handoff: str,
-) -> None:
-    held = Held(env)
-    kept = held.hand_off(handoff)
-    status, body = _golden(mode, name)
+def _won(held: Held, mode: str) -> tuple[int, Any]:
+    """The answer to the settle that `held` sends, once it has won."""
+    status, body = _golden(mode, "settled" if mode == "sync" else "settled_duplicate")
     if mode == "async_v1":
         # The generator's key has another hash.
         body["data"]["acceptance"]["payload_hash"] = billing.canonical_hash(
             handler.parse(json.dumps(held.sent).encode()).terminal)
+    return status, body
+
+
+@pytest.mark.parametrize("handoff", ["outbox", "memory"])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_settle_that_won_is_finished_and_writes_nothing(env: Any, lease: Lease, mode: str, handoff: str) -> None:
+    held = Held(env)
+    kept = held.hand_off(handoff)
     for _ in range(2):
-        assert held.ask(mode) == (status, body)
+        assert held.ask(mode) == _won(held, mode)
     assert not held.written() and not kept
     one, two = lease.settles()
     assert one == two and one["Origin"] == mode and one["Charge"] == 2
@@ -796,6 +799,37 @@ def test_reading_the_leases_answer_is_the_settles_own_work(
     assert held.ask(mode) == _golden("sync", "unavailable") and len(lease.settles()) == 1
     took = 1.9
     assert held.ask(mode)[0] == 200
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(("reading", "asked"), [(1.9, 2), (2.0, 1)])
+def test_a_settle_not_published_is_sent_on_while_its_own_time_lasts(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, reading: float, asked: int,
+) -> None:
+    """What a front door takes to say that it could not publish is the lease's
+    time, however long. Reading that is the settle's own, and once it is spent
+    the other front door is not asked."""
+    held, clock, handle, seen = Held(env), Clock(monkeypatch), lease.handle, []
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.netloc.decode(), request.content))
+        clock.now += 5.0
+        return handle(request) if len(seen) == 2 else httpx.Response(200, json={"Status": "failed", "Unpublished": True})
+
+    def pause() -> None:
+        clock.now += reading if len(seen) == 1 else 0.0
+
+    doors = (DOOR, "10.9.9.9:8080")
+    monkeypatch.setattr(gateway, "_fastpath_client", fd.FrontDoorClient(
+        lambda _budget: doors, timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(slow)))
+    _slower(fd, "_strict_json", monkeypatch, pause)
+    answer = held.ask(mode)
+    assert [door for door, _sent in seen] == list(doors[:asked]) and len({sent for _door, sent in seen}) == 1
+    if asked == 1:
+        assert answer == _golden("sync", "unavailable") and not lease.seen
+    else:
+        assert answer == _won(held, mode) and len(lease.settles()) == 1
+    assert not held.written()
 
 
 @pytest.mark.parametrize(("mode", "answer", "status"), [
