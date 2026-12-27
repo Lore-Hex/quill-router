@@ -493,7 +493,7 @@
   ],
   "source": "https://api.river.ai/v1/models",
   "pricing_source": "https://console.river.ai/api/public/pricing",
-  "generated_at": "2026-12-27T08:46:43Z",
+  "generated_at": "2026-12-27T09:45:25Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }
