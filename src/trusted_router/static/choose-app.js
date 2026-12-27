@@ -247,7 +247,7 @@
       return true;
     });
     if (!endpoints.length) return null;
-    if (!model.quality && !endpoints.some((e) => routeTime(e, "ttft") || routeTime(e, "ttlt"))) return null;
+    if (!model.quality && !model.client_test_only && !endpoints.some((e) => routeTime(e, "ttft") || routeTime(e, "ttlt"))) return null;
     const pricedEndpoint = [...endpoints].sort((left, right) => routePrice(left) - routePrice(right))[0];
     return {
       model,
@@ -455,7 +455,7 @@
     const eci = model?.eci;
     const middle = [0, 145, 157, 165, 171][displayLevel];
     const offset = eci ? Math.max(-0.065, Math.min(0.065, (eci - middle) * 0.012)) : 0;
-    const quality = model?.client_test_only ? 0.04 : [0, 0.13, 0.38, 0.62, 0.855][displayLevel] + offset;
+    const quality = model?.client_test_only ? 0.02 : [0, 0.13, 0.38, 0.62, 0.855][displayLevel] + offset;
     const place = (q, side) => barycentricPoint({
       quality: q, cost: (1 - q - side) / 2, speed: (1 - q + side) / 2,
     });
@@ -465,7 +465,7 @@
     for (let shift = 0; shift < 2; shift += 0.092) {
       for (const delta of model?.client_test_only ? [0] : [0, -0.055, 0.055, -0.10, 0.10]) {
         const q = quality + delta;
-        if (q < 0.035 || q > 0.94 || Math.abs(offset + delta) > 0.105) continue;
+        if ((!model?.client_test_only && q < 0.035) || q > 0.94 || Math.abs(offset + delta) > 0.105) continue;
         const edge = Math.max(0, 1 - q - 0.055);
         for (const side of [target - shift, target + shift]) {
           const point = place(q, Math.max(-edge, Math.min(edge, side)));
@@ -512,7 +512,7 @@
 
   // Only the route with the quoted price and qualifying time can earn a value marker.
   function comparisonRoute(facts) {
-    const value = facts.fastest.endpoint.usage_type === "Credits"
+    const value = !!facts.fastest && facts.fastest.endpoint.usage_type === "Credits"
       && facts.blendedPrice <= VALUE_PRICE_LIMIT && facts.fastest.ms <= speedLevels()[0].limit;
     const displayLevel = facts.model.grade;
     const displayTier = gradeLabel(facts.model);
@@ -664,12 +664,12 @@
     positionTooltip(x, y);
   }
 
-  function drawComparison(timed, metric) {
+  function drawComparison(weighted, metric) {
     // Exact offers and coordinates depend on filters, not the draggable weights.
     const key = [state.metric, state.privacy, state.speed, state.quality, state.finishWeight, dom.includeDecisions.checked, dom.includeFusion.checked].join("/");
     if (state.comparison?.key === key) return state.comparison.routes;
     const quickLimit = speedLevels()[0].limit;
-    const routes = timed.map(comparisonRoute)
+    const routes = weighted.filter((facts) => facts.fastest).map(comparisonRoute)
       .sort((a, b) => b.fastest.speed - a.fastest.speed || a.fastest.ms - b.fastest.ms || a.blendedPrice - b.blendedPrice || a.model.id.localeCompare(b.model.id));
     const cost = lowerIsBetter(routes.map((r) => r.blendedPrice));
     const speedRank = lowerIsBetter(routes.map((r) => -r.fastest.speed));
@@ -689,8 +689,15 @@
       route.balance = rankBalance(speedRank.get(-speed), cost.get(route.blendedPrice));
       route.featured = route.model.client_test_only || routes.length <= 40 || route.displayLevel >= 3 || priority.has(route.model.id) || leaders.has(route);
     }
-    const byId = new Map(routes.map((facts) => [facts.model.id, facts]));
-    state.comparison = { key, routes, byId, markers: [...fusionRows(), ...decisionRows()] };
+    // Untimed client models sit on the cost axis without entering speed ranks,
+    // value badges or the timing table. Speed limits already exclude them.
+    const untimed = weighted.filter((f) => f.model.client_test_only && !f.fastest).map(comparisonRoute);
+    if (untimed.length) {
+      const prices = lowerIsBetter(weighted.map((f) => f.blendedPrice));
+      for (const item of untimed) item.balance = 1 - 2 * prices.get(item.blendedPrice);
+    }
+    const byId = new Map([...routes, ...untimed].map((facts) => [facts.model.id, facts]));
+    state.comparison = { key, routes, untimed, byId, markers: [...fusionRows(), ...decisionRows()] };
     if (!byId.has(state.selected)) state.selected = null;
     hideTooltip();
     dom.compareLink.hidden = dom.routeComparison.hidden = !routes.length;
@@ -734,10 +741,10 @@
   function layoutChat(weighted, routes) {
     // Keep the shortlist fixed while dragging. A table pick may add one
     // unfeatured dot, placed last so it cannot displace the existing ones.
-    const plotted = routes.filter((route) => route.featured);
+    const plotted = [...state.comparison.untimed, ...routes.filter((route) => route.featured)];
     const include = state.byPosition ? state.selected : weighted[0]?.model.id;
     const extra = state.comparison.byId.get(include);
-    if (extra && !extra.featured) state.comparison.extra = extra;
+    if (extra && extra.fastest && !extra.featured) state.comparison.extra = extra;
     if (state.comparison.extra) plotted.push(state.comparison.extra);
     const positions = [];
     for (const facts of plotted) {
@@ -765,14 +772,13 @@
     dom.speedAxis.textContent = full ? "Speed" : "First token";
     dom.speedLabel.textContent = dom.speedAxis.textContent;
     dom.triangle.setAttribute("aria-label", `Intelligence by NYTE grade, low cost and speed by ${full ? "weighted start and estimated finish for 1,000 tokens" : "median time to first token"}`);
-    const timed = weighted.filter((facts) => facts.fastest);
-    const routes = drawComparison(timed, metric);
+    const routes = drawComparison(weighted, metric);
     dom.catalogCoverage.textContent = state.catalog.coverage[state.metric];
     // Client tests can be inspected, but never recommend one unless explicitly selected.
     const candidates = weighted.filter(({ model }) => !model.client_test_only || model.id === state.selected);
     const { positions, handle: preferencePoint, ranked } = layoutChat(candidates, routes);
     dom.chartSummary.textContent = `${positions.length} graded chat model${positions.length === 1 ? "" : "s"} plotted`;
-    dom.chartSummary.title = `${weighted.length - timed.length} without ${metric}`;
+    dom.chartSummary.title = `${weighted.length - routes.length} without ${metric}`;
     for (const route of routes) route.row.classList.toggle("active", state.byPosition && route.model.id === ranked[0]?.model.id);
     for (const point of positions) {
       const { facts } = point;
@@ -795,23 +801,23 @@
       if (top) {
         group.appendChild(svgElement("circle", { r: radius + 8, fill: "none", stroke: "var(--text)", "stroke-width": 2, opacity: 0.75, "pointer-events": "none" }));
       }
-      const tier = facts.fastest.endpoint.privacy_tier;
+      const tier = facts.pricedEndpoint.privacy_tier;
       const color = facts.value ? "var(--value)" : tier >= 3 ? "var(--tee)" : tier >= 2 ? "var(--zdr)" : "var(--open)";
       if (facts.value) group.setAttribute("data-value", "true");
       group.appendChild(svgElement(facts.value ? "rect" : "circle", {
         ...(facts.value ? {
           x: -radius, y: -radius, width: radius * 2, height: radius * 2, transform: "rotate(45)",
         } : { r: radius }),
-        fill: color,
+        fill: facts.fastest ? color : "var(--surface)",
         stroke: "var(--text)",
         "stroke-width": top ? 3 : 1.5,
       }));
       const caption = svgElement("text", { class: "model-caption", "aria-hidden": "true" });
-      caption.textContent = facts.model.name.replace(/^[^:]+: /, "");
+      caption.textContent = facts.model.name.replace(/^[^:]+: |^Hixtube /, "");
       group.appendChild(caption);
       const popularity = 1 / (1 + (state.catalog.priority.get(facts.model.id) ?? Infinity));
       point.caption = caption;
-      point.priority = top ? 9 : facts.displayLevel + popularity;
+      point.priority = top ? 9 : facts.model.client_test_only ? 7 : facts.displayLevel + popularity;
       dom.pointsLayer.prepend(group);
       if (top) {
         dom.linksLayer.appendChild(svgElement("line", {
@@ -1044,7 +1050,7 @@
     dom.tooltip.appendChild(htmlElement("h3", "", facts.model.name));
     const evidence = facts.model.eci ? " · Epoch ECI " + facts.model.eci : "";
     dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.displayTier}${evidence}`));
-    dom.tooltip.appendChild(htmlElement("p", "", `${tierShortLabel(facts.fastest.endpoint.privacy_tier)} · ${formatDollars(facts.blendedPrice)}/M blended`));
+    dom.tooltip.appendChild(htmlElement("p", "", `${tierShortLabel(facts.pricedEndpoint.privacy_tier)} · ${formatDollars(facts.blendedPrice)}/M blended`));
     dom.tooltip.appendChild(htmlElement("p", "", `${formatDollars(facts.pricedEndpoint.prompt_price_microdollars_per_million_tokens)}/M in · ${formatDollars(facts.pricedEndpoint.completion_price_microdollars_per_million_tokens)}/M out via ${facts.pricedEndpoint.provider_name}`));
     dom.tooltip.appendChild(htmlElement("p", "", speedText(facts)));
     positionTooltip(clientX, clientY);

@@ -606,6 +606,7 @@ test("model picker copies the edited agent prompt and has a local clipboard fall
   expect(original).toContain("Include Confidential and Trusted options");
   expect(original).toContain("DeepSeek V4.1 Flash 1214");
   expect(original).toContain("trustedrouter.com/leaderboard");
+  expect(original).not.toMatch(/peanut|walnut/i);
   expect(original.split("\n\n").at(-1)).toContain("Make a PDF report I can share with my boss and coworkers");
   await expect(page.getByRole("link", { name: "View sample recommendations (PDF)" }))
     .toHaveAttribute("href", "/static/NYTE-TrustedRouter-Model-Review.pdf");
@@ -626,12 +627,12 @@ test("model picker copies the edited agent prompt and has a local clipboard fall
   expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
 });
 
-test("model picker plots client tests only with timing and recommends neither automatically", async ({ page }) => {
+test("model picker plots client tests at the bottom without inventing speed or recommending them", async ({ page }) => {
   await page.route("**/choose/catalog.json", async (route) => {
     const payload = await (await route.fetch()).json();
     const baseline = payload.models[0];
     const tests = ["peanut", "walnut"].map((name, i) => ({
-      ...baseline, id: "hixtube/" + name, name, client_test_only: true, quality: null,
+      ...baseline, id: "hixtube/" + name, name: "Hixtube " + name, client_test_only: true, quality: null,
       endpoints: [{
         ...baseline.endpoints[0], provider: "hixtube", provider_name: "Hixtube",
         performance: { p50_ttft_ms: 100 + i, estimated_ttlt_ms: null },
@@ -644,7 +645,20 @@ test("model picker plots client tests only with timing and recommends neither au
   await page.goto("/static/choose-app.html");
   const points = page.locator('#triangle [data-model-id^="hixtube/"]');
   await expect(page.locator("#loadState")).toContainText("comparable models");
+  await expect(points).toHaveCount(2);
+  expect((await points.locator(".model-caption").allTextContents()).sort()).toEqual(["peanut", "walnut"]);
+  await expect(page.locator('#triangle [data-model-id^="hixtube/"][data-value]')).toHaveCount(0);
+  await expect(page.locator('#routeRows button[title^="hixtube/"]')).toHaveCount(0);
+  for (const point of await points.all()) {
+    expect(await point.evaluate((el) => el.transform.baseVal[0].matrix.f)).toBeGreaterThan(720);
+    await expect(point).toHaveAttribute("aria-label", /lowest assumed.*Task time unavailable/);
+  }
+  await page.locator('#triangle [data-model-id="hixtube/peanut"] circle').last().click();
+  await expect(page.locator(".model-id").first()).toHaveText("hixtube/peanut");
+  await expect(points).toHaveCount(2);
+  await page.getByRole("button", { name: /Quick/ }).click();
   await expect(points).toHaveCount(0);
+  await page.getByRole("button", { name: /Any/ }).click();
   await page.getByRole("button", { name: /First token/ }).click();
   await expect(points).toHaveCount(2);
   await expect(page.locator(".model-id")).toHaveCount(1);
@@ -1217,7 +1231,8 @@ test("model picker keeps catalog claims stable and evaluated and matching counts
   await page.route("**/choose/catalog.json", async (route) => {
     const response = await route.fetch();
     const payload = await response.json();
-    matchingCount = payload.models.filter((m) => m.quality || payload.picker_grades[m.id]).length;
+    // Test markers are visible on the chart but are never automatic matches.
+    matchingCount = payload.models.filter((m) => !m.client_test_only && (m.quality || payload.picker_grades[m.id])).length;
     Object.assign(payload, {
       catalog_model_count: 466,
       catalog_provider_count: 84,
