@@ -17,7 +17,6 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import (
-    set_manifest_canary_state,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
@@ -130,11 +129,11 @@ def fetch() -> ProviderPricingResult:
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
-    notes = write_discovered_chat_manifest(
+    # One test request stands for the whole account.
+    state = {"routable": True} if _LIVE_CANARY_OK else {"routable": False, "routable_reason": "provider-canary-failed"}
+    return write_discovered_chat_manifest(
         result,
         manifest_path=MANIFEST_PATH,
-        discovered_rows=_DISCOVERED_MANIFEST_ROWS,
+        discovered_rows={model_id: {**row, **state} for model_id, row in _DISCOVERED_MANIFEST_ROWS.items()},
         source_url=URL,
     )
-    set_manifest_canary_state(MANIFEST_PATH, healthy=_LIVE_CANARY_OK)
-    return notes

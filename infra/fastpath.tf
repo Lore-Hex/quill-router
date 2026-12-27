@@ -1172,9 +1172,9 @@ resource "google_pubsub_topic" "fastpath_settle_log" {
 # unordered.
 resource "google_pubsub_topic" "fastpath_records" {
   # 31 days (Pub/Sub's most), so a settled request's published record stays on
-  # the topic until the stager stages it or the archive writes it; once Stage
-  # A's marked settles run, the auditor writes their generation record and key
-  # usage from that staged full record
+  # the topic until the stager stages it or the archive writes it: the auditor
+  # writes a marked settle's generation record and key usage from that staged
+  # full record
   # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   project                    = local.gcp_project_id
   name                       = "records"
@@ -1206,12 +1206,12 @@ resource "google_pubsub_subscription" "fastpath_auditor" {
 
 # The record stager's subscription to the record topic.
 resource "google_pubsub_subscription" "fastpath_stager" {
-  # 31 days (Pub/Sub's most): today the router writes generation records and
-  # key usage itself in typed_finalize_leased_result and the stager stages the
-  # published record for pending packs' tr_lease_record writes; once Stage A's
-  # marked settles run, the auditor writes their generation record and key
-  # usage from the staged full record, so those are lost only if both the
-  # stager and the records archive stay behind 31 days
+  # 31 days (Pub/Sub's most): the auditor writes a marked settle's generation
+  # record and key usage from the staged full record, so those are lost only if
+  # both the stager and the records archive stay behind 31 days. Of a settle
+  # that has no mark the router writes both itself
+  # (typed_finalize_leased_result), and the staged record is for the pending
+  # packs' tr_lease_record writes alone
   # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   project                    = local.gcp_project_id
   name                       = "stager"
@@ -1291,11 +1291,10 @@ resource "google_pubsub_subscription" "fastpath_archive" {
   # Each keeps an unacknowledged message 31 days (Pub/Sub's most). The settle
   # log's archive is the only way back for a lease stopped at a gap
   # (docs/design/fast-admission-and-batched-settlement.md section 4.8,
-  # Retention). Of the records: today the router writes
-  # generation records and key usage itself in typed_finalize_leased_result;
-  # once Stage A's marked settles run, a confirmed marked settle's generation
-  # record and key usage are lost only if both the stager and the records
-  # archive stay behind 31 days
+  # Retention). Of the records: a confirmed marked settle's generation record
+  # and key usage are lost only if both the stager and the records archive stay
+  # behind 31 days; of a settle that has no mark the router writes both itself
+  # (typed_finalize_leased_result)
   # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   for_each = {
     "settle-log" = { topic = google_pubsub_topic.fastpath_settle_log.id, retention = "2678400s" }
@@ -1680,6 +1679,7 @@ resource "google_compute_instance" "fastpath_node" {
     google_pubsub_subscription_iam_member.fastpath_node_subscription_viewer,
     google_storage_bucket_iam_member.fastpath_releases_reader,
     google_pubsub_subscription_iam_member.fastpath_second_subscriber,
+    google_pubsub_subscription_iam_member.fastpath_second_subscription_viewer,
     google_storage_bucket_iam_member.fastpath_second_releases_reader,
   ]
 }

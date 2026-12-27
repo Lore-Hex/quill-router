@@ -468,7 +468,7 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         raise RuntimeError("gemini manifest has no models list")
 
     if not _DISCOVERED_MANIFEST_ROWS:
-        guarded = guard_manifest_prune(rows, [], provider_slug=SLUG)
+        guarded = guard_manifest_prune(rows, [], provider_slug=MANIFEST_PATH.stem)
         if guarded is rows:
             return ["gemini: kept old manifest (mass-prune guard)"]
         raise RuntimeError("gemini discovery returned no supported model rows")
@@ -534,7 +534,7 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         },
         source=result.source,
     )
-    guarded = guard_manifest_prune(rows, rebuilt, provider_slug=SLUG)
+    guarded = guard_manifest_prune(rows, rebuilt, provider_slug=MANIFEST_PATH.stem)
     if guarded is rows:
         return ["gemini: kept old manifest (mass-prune guard)"]
 

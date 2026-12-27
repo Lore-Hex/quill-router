@@ -5,6 +5,8 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 )
 
 const (
@@ -378,7 +380,7 @@ func EvaluatePure(
 	if row.Settled {
 		return Verdict{Status: http.StatusConflict, Reason: ReasonAlreadyTerminal}
 	}
-	if row.PricingSnapshot == nil || !stream {
+	if row.PricingSnapshot == nil || row.StageDReason == gwauth.StageDLeasedNotStreaming || !stream {
 		return Verdict{Status: http.StatusConflict, Reason: ReasonOutOfCohort, NeedsOpenRow: true}
 	}
 	if seq == nil || seq.Cmp(bigOne) < 0 || seq.Cmp(bigMaxInt64) > 0 {

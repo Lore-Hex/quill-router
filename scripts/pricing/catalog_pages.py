@@ -3,18 +3,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup
 
+log = logging.getLogger("pricing")
+
 _MAX_PAGES = 256
+_MAX_FIELD_NODES = 50_000  # objects and lists of a reply that price_fields looks into
 _ROW_KEYS = ("data", "models", "result", "items", "endpoints", "publisherModels")
 _CURSORS = {"next_cursor": "cursor", "nextCursor": "cursor",
             "nextPageToken": "pageToken", "next_page_token": "page_token"}
+_PRICE_WORDS = frozenset(("price", "prices", "pricing", "cost", "costs", "rate", "rates", "tariff", "usd"))
+_PLAIN_WORDS = frozenset(
+    "1k 1m amount asap audio base batch by cache cached character characters completion context creation currency "
+    "default discounted flex hour image images input k list long m max million min minute offpeak on output page peak "
+    "per priority prompt read request retail second standard text threshold tier tiered tiers token tokens type unit "
+    "value video write".split()
+)
 _PAGE_PARAMS = {"page", "offset", "after", "after_id", "cursor", "pageToken", "page_token"}
 
 
@@ -95,7 +107,10 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
 
 def _http_next(response: object) -> str | None:
     links = getattr(response, "links", None)
-    return links.get("next", {}).get("url") if isinstance(links, dict) else None
+    for link in links.values() if isinstance(links, dict) else ():
+        if "next" in link.get("rel", "").lower().split():  # RFC 8288: in any case, and one of several.
+            return link.get("url")
+    return None
 
 
 class TextResponse(Protocol):
@@ -160,6 +175,46 @@ def _page_contract(payload: Any) -> tuple[str, Any, Any] | None:
     return None
 
 
+def price_fields(payload: Any) -> list[str]:
+    """The price-like field names in a JSON reply, each with the fields in it: "pricing.input".
+
+    The refresh's log is public, and a reply can use a private name as a key.
+    So a name is returned only if it is made wholly of the words above, and
+    within a price field another one is a "?". A value never is.
+    """
+    allowed = _PRICE_WORDS | _PLAIN_WORDS
+    found: set[str] = set()
+    todo: list[tuple[Any, str]] = [(payload, "")]
+    for _ in range(_MAX_FIELD_NODES):
+        if not todo:
+            break
+        value, inside = todo.pop()
+        if isinstance(value, list):
+            todo.extend((item, inside) for item in reversed(value) if isinstance(item, dict | list))
+        if not isinstance(value, dict):
+            continue
+        for name, item in value.items():
+            words = set(re.sub(r"(?<=[a-z])(?=[A-Z0-9])", "_", name).lower().split("_"))
+            plain = re.fullmatch(r"[A-Za-z0-9_]{1,40}", name) is not None and words <= allowed
+            path = ""
+            if inside or (plain and words & _PRICE_WORDS):
+                path = inside + (name if plain else "?")
+                if not item or not isinstance(item, dict | list) or path.count(".") == 3:
+                    found.add(path)
+                    continue
+                if isinstance(item, list) and not isinstance(item[0], dict | list):
+                    found.add(path)
+            if isinstance(item, dict | list):
+                todo.append((item, path and path + "."))
+    return sorted(found)[:20]
+
+
+@lru_cache(maxsize=1024)
+def _say_price_fields(host: str | None, names: tuple[str, ...]) -> None:
+    """Once for each host and answer: some hosts are asked for every model by itself."""
+    log.info("pricing.list host=%s price_fields=%s", host, ",".join(names) or "none")
+
+
 def collect_catalog(
     url: str, first: httpx.Response, get_next: Callable[[str], httpx.Response],
 ) -> tuple[Any, bool]:
@@ -174,8 +229,12 @@ def collect_catalog(
     contract: tuple[str, Any, Any] | None = None
     for page in range(1, _MAX_PAGES + 1):
         response.raise_for_status()
+        if getattr(response, "status_code", 200) == 206:
+            raise ValueError("catalog reply is only part of the list")
         payload = response.json()
         if page == 1:
+            # So that a person can see which lists carry prices that we still read from a page.
+            _say_price_fields(urlsplit(url).hostname, tuple(price_fields(payload)))
             contract = _page_contract(payload)
         elif _page_contract(payload) != contract:
             raise ValueError("catalog pagination contract changed between pages")

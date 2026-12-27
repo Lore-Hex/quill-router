@@ -60,6 +60,7 @@ from trusted_router.provider_contracts import PEANUT_ID
 from trusted_router.provider_ranking import measured_provider_rank
 from trusted_router.routing_state import Thresholds, parse_thresholds
 from trusted_router.speech import SPEECH_MODELS
+from trusted_router.standard_models import is_standard_model, is_standard_route
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 from trusted_router.types import ErrorType
 from trusted_router.video_billing import video_endpoint_for_resolution
@@ -101,6 +102,9 @@ class RoutePreferences:
     estimated_output_tokens: int = 512
     # Set by pool expansion, never by a caller's provider.min_privacy.
     measured_privacy_pool: bool = False
+    # The aligned-only API path. Set by the attested gateway, never by a
+    # provider option, and hard: no soft preference relaxes it.
+    aligned_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -989,6 +993,7 @@ def provider_route_preferences(body: dict[str, Any]) -> RoutePreferences:
         input_modalities=_requested_input_modalities(body),
         max_prompt_price_microdollars_per_million_tokens=max_prompt_price,
         max_completion_price_microdollars_per_million_tokens=max_completion_price,
+        aligned_only=body.get("aligned_only") is True,
         preferred_max_latency=parse_thresholds(raw.get("preferred_max_latency"), "preferred_max_latency"),
         preferred_min_throughput=parse_thresholds(raw.get("preferred_min_throughput"), "preferred_min_throughput"),
     )
@@ -1481,6 +1486,8 @@ def _apply_provider_filters(candidates: list[Model], prefs: RoutePreferences) ->
     privacy_requirements = _required_privacy_postures(prefs)
     declared_by_model: dict[str, frozenset[str]] = {}
     for model in candidates:
+        if prefs.aligned_only and not is_standard_model(model):
+            continue
         provider = PROVIDERS[model.provider]
         if prefs.only and model.provider not in prefs.only:
             continue
@@ -1567,6 +1574,8 @@ def _apply_endpoint_provider_filters(
     privacy_requirements = _required_privacy_postures(prefs)
     declared_by_model: dict[str, frozenset[str]] = {}
     for model, endpoint in candidates:
+        if prefs.aligned_only and not is_standard_route(model, endpoint):
+            continue
         if not endpoint_matches_provider(endpoint, prefs, privacy_requirements):
             continue
         if prefs.data_collection == "deny" and endpoint_stores_content(endpoint):

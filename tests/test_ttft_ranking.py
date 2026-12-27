@@ -7,8 +7,34 @@ from fastapi.testclient import TestClient
 from tests.fixture_routes import serve_on_fixture_route
 from trusted_router import dashboard
 from trusted_router.config import Settings
+from trusted_router.provider_contracts import PEANUT_ID
 
 PATH = "/ultra-low-latency-llm-api"
+
+
+def test_local_model_joins_public_host_without_changing_long_output_ranks(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample = dict(model=PEANUT_ID, provider="hixtube", sample_count=10, rank_eligible=True,
+                  ttft_sample_count=10, p50_ttft_ms=180, p95_ttft_ms=300, throughput_sample_count=2,
+                  p50_tokens_per_second=123.4, p50_completion_ms=2000)
+    snapshot = {"models": [sample, dict(sample, provider="trustedrouter", p50_ttft_ms=1)]}
+    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: (snapshot, "7d"))
+    page = BeautifulSoup(client.get(PATH).text, "html.parser")
+    [row] = page.select(".ttft tbody tr")
+    assert row.select_one('a[href="/providers/hixtube"]')
+    assert "180 ms" in row.text and "Trusted" in row.text
+    speed = BeautifulSoup(client.get("/leaderboard/ultrafast").text, "html.parser")
+    assert not speed.select(".ultra-metrics, #ultra-heading, #method, .ultra-head")
+    short = speed.select_one('#short-output a[href="/models/hixtube/peanut"]')
+    assert short and "123.4" in short.find_parent("li").text
+    assert not speed.select_one('.ultra-row a[href="/models/hixtube/peanut"]')
+    sample.update(throughput_sample_count=1, sample_count=9)
+    settings = Settings(environment="test")
+    assert not dashboard._latency_ranking(settings)["routes"]
+    empty = BeautifulSoup(dashboard.public_ultrafast_html(settings), "html.parser")
+    assert not empty.select("#short-output, .ultra-results h2")
+    assert "123.4" not in empty.text
 
 
 def test_ttft_ranking(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -42,7 +68,10 @@ def test_ttft_ranking(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> No
 def test_empty_ranking_and_links(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": []}, "24h"))
     response = client.get(PATH)
-    assert response.status_code == 200 and "Waiting for qualifying" in response.text
+    assert response.status_code == 200
+    latency = BeautifulSoup(response.text, "html.parser").select_one(".ttft")
+    assert latency.select_one('a[href="/leaderboard"]')
+    assert not latency.select("h2, table, .ttft-meta")
     assert "started streaming in" not in response.text
     for path in ("/llm-provider-latency-benchmarks", "/leaderboard", "/choose", "/performance-routing"):
         assert f'href="{PATH}"' in client.get(path).text

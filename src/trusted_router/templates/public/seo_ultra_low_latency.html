@@ -2,7 +2,7 @@
 {% block head_extra %}<link rel="stylesheet" href="/static/ttft.css?v={{ static_version|default('local') }}">{% endblock %}
 {% block body_scripts %}<script src="/static/ttft.js?v={{ static_version|default('local') }}" defer></script>{% endblock %}
 {% block body %}
-<section class="ttft" aria-labelledby="fastest-routes">
+<section class="ttft" aria-label="Latency comparisons">
   {% if routes %}
   {% set first = routes[0] %}
   <h2 id="fastest-routes">Lowest median time to first token</h2>
@@ -34,9 +34,6 @@
     {% endfor %}
     </tbody>
   </table>
-  {% else %}
-  <h2 id="fastest-routes">Waiting for qualifying route measurements</h2>
-  <p>There are no qualifying routes in the current sample. Check the <a href="/status">provider status page</a> for availability.</p>
   {% endif %}
   <p>Compare <a href="/leaderboard">uptime and completion rates</a> or <a href="/choose">choose a model for your workload</a>.</p>
 </section>

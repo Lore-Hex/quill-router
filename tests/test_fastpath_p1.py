@@ -647,12 +647,11 @@ def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
         ("name", '"auditor"'), ("topic", "google_pubsub_topic.fastpath_settle_log.id")]
     assert named("google_pubsub_subscription", "fastpath_stager") == [
         ("name", '"stager"'), ("topic", "google_pubsub_topic.fastpath_records.id")]
-    # The region's own names in the code are the same, in the same order.
-    rule = (ROOT / "fastpath" / "internal" / "settlelog" / "settlelog.go").read_text(encoding="utf-8")
-    assert re.findall(r"^\treturn \[\]string\{(.+?)\}, \[\]string\{(.+)\}$", rule, re.MULTILINE) == [
-        ('"settle-log" + end, "records" + end', '"auditor" + end, "stager" + end')]
-    assert re.findall(r'^const FirstRegion = "(.+)"$', rule, re.MULTILINE) == re.findall(
-        r'^\s*fastpath_region\s*=\s*"(.+)"$', tf, re.MULTILINE)
+    # The region's own names in the code are the same (a Go test of the same file says so).
+    names = json.loads((ROOT / "fastpath" / "testdata" / "region_names_v1.json").read_text(encoding="utf-8"))
+    assert [(own["region"], own["settle_topic"], own["record_topic"], own["auditor"], own["stager"]) for own in names["regions"]
+            if [own["region"]] == re.findall(r'^\s*fastpath_region\s*=\s*"(.+)"$', tf, re.MULTILINE)] == [
+        ("us-central1", "settle-log", "records", "auditor", "stager")]
     assert words[words.index("-address") + 1] == "$address"
     # The node's own address at the port that members are known by, which is
     # not its edge's: the two listen on one machine.

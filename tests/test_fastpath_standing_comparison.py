@@ -163,6 +163,13 @@ def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
     section = RUNBOOK.split("\n## Nothing compared\n")[1].split("\n## ")[0]
     now, last = re.findall(r"^gcloud logging read '([^']*)' \\\n  (--project.*) \\$", section, re.M)
     query = now[0]
+    # Only those of the region whose nodes the route goes to, as the policy has it.
+    for what in KINDS.values():
+        for its in (query.replace("edge settles:", f"edge {what}:"), last[0].replace("edge settles:", f"edge {what}:")):
+            for zone, read in (("us-central1-a", True), ("us-central1-f", True), ("us-east4-a", False), ("us-east4-b", False)):
+                line = journal(_minute(what, {"same": 1}))
+                line["resource"]["labels"]["zone"] = zone
+                assert matches(its, line) is read, (what, zone)
     # Each node writes one line a minute, so ten minutes of all of them, whole.
     assert now[1] == "--project=quill-cloud-proxy --freshness=10m"
     # The mail comes twelve hours after the last compared minute: its line is
@@ -170,7 +177,8 @@ def test_the_runbook_has_each_policy_and_the_lines_to_read() -> None:
     assert last[1] == "--project=quill-cloud-proxy --freshness=3d --limit=1"
     for kind, what in KINDS.items():
         metric = " AND ".join(_joined(_resource(_tf(POLICIES), "google_logging_metric", "fastpath_compared"), "filter"))
-        assert last[0].replace("edge settles:", f"edge {what}:") == metric.replace("${each.value.line}", what), kind
+        asked = last[0].replace("edge settles:", f"edge {what}:").replace(' AND resource.labels.zone:"us-central1-"', "", 1)
+        assert asked == metric.replace("${each.value.line}", what), kind
     for what in KINDS.values():
         its = query.replace("edge settles:", f"edge {what}:")
         for ends in ({}, {"passed": 7}, {"same": 1}):

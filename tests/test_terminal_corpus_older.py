@@ -176,6 +176,7 @@ _PINNED_NAMED_EXAMPLE_KINDS: dict[str, str] = {
     "named:hosted_surcharge:responses_web_search_planner:fail_over_reservation": "settle",
     "named:hosted_surcharge:chat_web_search_planner:ok": "settle",
     "named:hosted_surcharge:chat_web_search_planner:fail_byok": "settle",
+    "named:hosted_surcharge:messages:ok": "settle",
     "named:hosted_surcharge:images:ok": "settle",
     "named:hosted_surcharge:images:fail_over_reservation": "settle",
     "named:hosted_surcharge:unsupported_route:fail": "settle",
@@ -1862,7 +1863,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "50d4af90a8e47003"),
     # Held chat routes, consulted only for an endpoint already found authorized
     # and absent: a refund may use one, a settle only with its frozen prices.
-    ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "4b72d2b32e424dc1"),
+    ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "84fc56c90fe70b19"),
     ("gateway._actual_service_tier_or_error", gateway._actual_service_tier_or_error, _GW, "_actual_service_tier_or_error", "d326d4337e31b884"),
     ("gateway._provider_price_tier_input_tokens", gateway._provider_price_tier_input_tokens, _GW, "_provider_price_tier_input_tokens", "168a2e85e8788cbe"),
     ("gateway._partner_billing_mode_or_error", gateway._partner_billing_mode_or_error, _GW, "_partner_billing_mode_or_error", "30b13eb09a0e9484"),
@@ -1880,7 +1881,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("stage_d.endpoint_cost_microdollars_from_document", stage_d.endpoint_cost_microdollars_from_document, _SD, "endpoint_cost_microdollars_from_document", "e36ddd9a1234df22"),
     ("stage_d.pricing_candidate_for_endpoint", stage_d.pricing_candidate_for_endpoint, _SD, "pricing_candidate_for_endpoint", "7413574654d58964"),
     ("stage_d.endpoint_cost_microdollars_from_candidate", stage_d.endpoint_cost_microdollars_from_candidate, _SD, "endpoint_cost_microdollars_from_candidate", "e85ad191b3dc6c97"),
-    ("stage_d.billing_pricing_snapshot", stage_d.billing_pricing_snapshot, _SD, "billing_pricing_snapshot", "cdc735daf34d8234"),
+    ("stage_d.billing_pricing_snapshot", stage_d.billing_pricing_snapshot, _SD, "billing_pricing_snapshot", "d9a4e62b55ca0cfc"),
     ("openai_service_tiers._customer_priority_pricing", openai_service_tiers._customer_priority_pricing, _OST, "_customer_priority_pricing", "457e64c24a71ba02"),
     ("openai_service_tiers.openai_priority_pricing", openai_service_tiers.openai_priority_pricing, _OST, "openai_priority_pricing", "1e9d4ddc58ad4749"),
     ("openai_service_tiers.openai_priority_cost_microdollars", openai_service_tiers.openai_priority_cost_microdollars, _OST, "openai_priority_cost_microdollars", "09465c62b1086de5"),
@@ -4320,6 +4321,14 @@ def test_named_examples_reach_branches_and_observable_boundaries(
         hit_arms=("additional_cost.byok_refused_400",),
     )
     _assert_rejection_companion("named:hosted_surcharge:chat_web_search_planner:ok", "named:hosted_surcharge:chat_web_search_planner:fail_byok", expected_usage_type="BYOK", expected_reservation=5_000, diff_keys=set())
+    _expect_named(
+        "named:hosted_surcharge:messages:ok",
+        body_items={"route_type": "messages", "actual_input_tokens": 100, "actual_output_tokens": 50, "additional_cost_microdollars": 5_000},
+        endpoint_id=luna,
+        outcome_kind="finalized_settle",
+        charge=5_084,
+        hit_arms=("additional_cost.added",),
+    )
     _expect_named(
         "named:hosted_surcharge:images:ok",
         body_items={"route_type": "images", "additional_cost_microdollars": 5_000},

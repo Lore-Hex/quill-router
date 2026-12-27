@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from trusted_router import provider_contracts, refreshed_data
@@ -68,6 +68,7 @@ from trusted_router.provider_contract import (
 from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_PREFIX,
     COHERE_COMMAND_NATIVE,
+    DECISION_MODELS_PROVIDERS,
     DEEPINFRA_DECISIONS,
     FIREWORKS_NATIVE_PROTOCOLS,
     INPUT_ONLY_PROVIDER_MODELS,
@@ -78,6 +79,7 @@ from trusted_router.provider_contracts import (
     STEALTH_RED_DOLPHIN,
     SYSTEM_ONE_ROUTES,
     baseten_systemone_model_reviewed,
+    decision_models_id,
     provider_model_operator_held,
     provider_model_uses_passthrough_retail_price,
 )
@@ -280,6 +282,39 @@ def provider_manifest_deadlines() -> dict[str, datetime]:
             _provider_manifest_valid_until(provider_slug, raw) or _EXPIRED_PROVIDER_MANIFEST
         )
     return deadlines
+
+
+# Where a provider's prices are not in the one file named after it.
+_PRICE_LIST_FILES = {"scaledown": ("scaledown", "scaledown_toolcall"), "stealth": ("onton",)}
+
+
+def price_list_time(value: object) -> datetime | None:
+    """The moment a price list gives for its last refresh, or None if it gives none."""
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return at.astimezone(UTC) if at.tzinfo is not None else None
+    except (ValueError, OverflowError):  # OverflowError: year 1 or 9999, and not in UTC
+        return None
+
+
+def provider_manifest_refreshed_at(provider_slug: str) -> datetime | None:
+    """When a live refresh last renewed this provider's bundled price list, if known.
+
+    The oldest of its files counts: each one is refreshed by itself. A file
+    without a usable time says nothing.
+    """
+    renewed = []
+    for name in _PRICE_LIST_FILES.get(provider_slug, (provider_slug,)):
+        try:
+            raw = json.loads((_PROVIDER_MODELS_DIR / f"{name}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        at = price_list_time(raw.get("generated_at")) if isinstance(raw, dict) else None
+        if at is not None:
+            renewed.append(at)
+    return min(renewed, default=None)
 
 
 def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:
@@ -1546,9 +1581,12 @@ def _supplemental_provider_models_and_endpoints(
                 model_id.startswith(BASETEN_SYSTEMONE_PREFIX) or upstream_id.startswith(BASETEN_SYSTEMONE_PREFIX)
             ):
                 continue
+            # Decision Models serves nothing else.
+            if provider_slug in DECISION_MODELS_PROVIDERS and not decision:
+                continue
             if decision and (
                 not (
-                    (provider_slug in {"decisionmodelsio", "decisionmodelsio-eu"} and model_id.startswith(provider_slug + "/s1-"))
+                    (provider_slug in DECISION_MODELS_PROVIDERS and model_id == decision_models_id(provider_slug, upstream_id))
                     or (provider_slug == "regolo" and model_id == "cloudflare/clef-flash" and upstream_id == "clef-flash")
                     or (provider_slug == "google-ai-studio" and model_id == "google/gemini-decision-1" and upstream_id == "gemini-decision-1")
                     or (provider_slug == "baseten" and baseten_systemone_model_reviewed(model_id, upstream_id))

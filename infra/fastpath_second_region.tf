@@ -2,9 +2,9 @@
 # (docs/design/fast-admission-regions.md, section 5): topics, subscriptions,
 # archives and a release bucket of its own, each like the first region's in
 # infra/fastpath.tf, whose comments give the reasons. The release job writes the
-# bucket, and nothing else here is written or read yet. The names are the ones that the code gives a region
-# (settlelog.Names and settlelog.Archive), and a node of either region runs as
-# the one account.
+# bucket, and nothing else here is written or read yet. The names are the ones
+# that the code gives a region (settlelog.Names and settlelog.Archive), and a
+# node of either region runs as the one account.
 locals {
   fastpath_second_region = "us-east4"
   # Whether the first region's nodes are told their range (-region-range), and
@@ -107,11 +107,21 @@ resource "google_storage_bucket" "fastpath_second_archive" {
   }
 }
 
+# Pub/Sub's service agent adds files and sees that the bucket is there, the two
+# roles that Google's docs ask for. It can delete no file and change no bucket.
 resource "google_storage_bucket_iam_member" "fastpath_second_archive_writer" {
   for_each = google_storage_bucket.fastpath_second_archive
 
   bucket = each.value.name
-  role   = "roles/storage.admin"
+  role   = "roles/storage.objectCreator"
+  member = local.fastpath_pubsub_agent
+}
+
+resource "google_storage_bucket_iam_member" "fastpath_second_archive_bucket_reader" {
+  for_each = google_storage_bucket.fastpath_second_archive
+
+  bucket = each.value.name
+  role   = "roles/storage.legacyBucketReader"
   member = local.fastpath_pubsub_agent
 }
 
@@ -145,7 +155,10 @@ resource "google_pubsub_subscription" "fastpath_second_archive" {
     }
   }
 
-  depends_on = [google_storage_bucket_iam_member.fastpath_second_archive_writer]
+  depends_on = [
+    google_storage_bucket_iam_member.fastpath_second_archive_writer,
+    google_storage_bucket_iam_member.fastpath_second_archive_bucket_reader,
+  ]
 }
 
 resource "google_pubsub_topic_iam_member" "fastpath_second_publisher" {

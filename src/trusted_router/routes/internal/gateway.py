@@ -237,6 +237,7 @@ from trusted_router.stage_d import (
     ESTIMATED_USAGE_SNAPSHOT_MODELS,
     ESTIMATED_USAGE_SNAPSHOT_REASON,
     FETCH_SNAPSHOT_REASON,
+    NOT_STREAMING_SNAPSHOT_REASON,
     SPEECH_SNAPSHOT_REASON,
     TRANSCRIPTION_SNAPSHOT_REASON,
     billing_pricing_snapshot,
@@ -245,6 +246,7 @@ from trusted_router.stage_d import (
     endpoint_pricing_document,
     parse_pricing_snapshot,
 )
+from trusted_router.standard_models import is_standard_route
 from trusted_router.storage import (
     STORE,
     Generation,
@@ -277,6 +279,7 @@ from trusted_router.storage_gcp_settle_outbox import (
     ENQ_REFRESHED,
 )
 from trusted_router.storage_gcp_stage_d import evaluate_heartbeat_pure
+from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import (
     SYNTHETIC_APP_NAME,
     AmbiguousGatewayRequestId,
@@ -1769,6 +1772,7 @@ def _authorize_gateway_sync_impl(
                 frozenset() if catalog_video_request
                 else effective_route_preferences.input_modalities
             ),
+            aligned_only=body.aligned_only,
             available=(
                 functools.partial(available_from_gateway, body_region=body.region, region=region)
                 if moved_batch_item else None
@@ -1791,6 +1795,7 @@ def _authorize_gateway_sync_impl(
             else None
         )
         return _gateway_authorize_response(
+            aligned_only=body.aligned_only,
             authorization=existing_authorization,
             workspace_id=workspace.id,
             **_openai_response_fields(request, api_key, workspace, existing_candidates),
@@ -1920,7 +1925,8 @@ def _authorize_gateway_sync_impl(
             provider="featherless", usage_type="Credits",
             upstream_id=route_model_id.removeprefix(featherless_on_demand.PREFIX),
         )
-        if not _routing.endpoint_matches_provider(
+        # An on-demand model is anyone's upload, so it is never standard.
+        if route_preferences.aligned_only or not _routing.endpoint_matches_provider(
             host, route_preferences, _routing._required_privacy_postures(route_preferences),
         ):
             raise api_error(400, "No route candidates match the requested provider filters", ErrorType.MODEL_NOT_SUPPORTED)
@@ -2118,7 +2124,8 @@ def _authorize_gateway_sync_impl(
         and not native_batch_eligible
     )
     stage_d_reason = _stage_d_eligibility_reason(
-        eligibility_enabled=settings.stage_d_eligibility_enabled and not api_key.budget_strict,
+        eligibility_enabled=settings.stage_d_eligibility_enabled and (
+            not api_key.budget_strict or (settings.fastpath_strict_streams and not has_spend_limit(api_key))),
         workspace_id=workspace.id,
         pilot_workspace_ids=settings.stage_d_pilot_workspaces,
         heartbeat_enabled=settings.stage_d_heartbeat_enabled,
@@ -2238,6 +2245,38 @@ def _authorize_gateway_sync_impl(
             enabled=settings.fastpath_stream_ceiling, stream=bool(body.stream),
             reservation=reservation, estimate=estimate,
         )
+        # Step 17 (docs/design/fast-admission-not-streaming.md section 2):
+        # compute the frozen snapshot before admission so nothing that can raise
+        # comes between admission and the row write. Attached only if a lease
+        # admits the request; the local stage_d_reason and the response stay
+        # unchanged.
+        not_streaming_snapshot = None
+        if (
+            settings.fastpath_freezes_not_streaming_of(workspace.id)
+            and body.stream is not True
+            and body.route_type in {"chat.completions", "responses"}
+            and pricing_snapshot is None
+            and standard_endpoint_pricing
+            and endpoint_candidates
+            # One with an estimated count of tokens beside others leaves the
+            # list to Python, as the edge does (EstimatedUsageModels in decide.go).
+            and all(
+                UsageType.for_endpoint(candidate_endpoint) == UsageType.CREDITS
+                and candidate_model.id not in ESTIMATED_USAGE_SNAPSHOT_MODELS
+                for candidate_model, candidate_endpoint in endpoint_candidates
+            )
+            and receipt_fee_basis_points == 0
+            and app_markup_basis_points == 0
+            and service_tier not in {"priority", "auto"}
+            and bool(boot_context["boot_verified"])
+            and getattr(_typed_store, "request_record_write_mode", "legacy") == "typed"
+        ):
+            not_streaming_snapshot = canonical_pricing_snapshot(
+                endpoint_pricing_document(
+                    effective_endpoint(candidate_endpoint, at=pricing_effective_at)
+                    for _candidate_model, candidate_endpoint in endpoint_candidates
+                )
+            )
         # The fast path's pilot (docs/design/fast-admission-pilot.md): a
         # request in the cohort is admitted by the front door under a lease,
         # and the typed store then reserves nothing for it; any other answer,
@@ -2245,7 +2284,10 @@ def _authorize_gateway_sync_impl(
         # the key's caps and the boot in hand, before any hold is taken.
         # Made here only where the lease is to be told of it.
         fastpath_reservation_id = (
-            fastpath_marks.new_reservation_id() if settings.fastpath_marks_settles_of(workspace.id) else None)
+            fastpath_marks.new_reservation_id()
+            if settings.fastpath_marks_settles_of(workspace.id)
+            else None
+        )
         try:
             admitted = _fastpath_admission(
                 settings,
@@ -2375,9 +2417,17 @@ def _authorize_gateway_sync_impl(
                     native_batch_eligible=native_batch_eligible,
                     expires_at=expires_at,
                     window_limits=window_limits or None,
-                    pricing_snapshot=pricing_snapshot,
+                    pricing_snapshot=(
+                        not_streaming_snapshot
+                        if admitted is not None and not_streaming_snapshot is not None
+                        else pricing_snapshot
+                    ),
                     video_pricing_snapshot=video_snapshot,
-                    stage_d_reason=stage_d_reason,
+                    stage_d_reason=(
+                        NOT_STREAMING_SNAPSHOT_REASON
+                        if admitted is not None and not_streaming_snapshot is not None
+                        else stage_d_reason
+                    ),
                     stage_d_prompt_tokens=input_tokens,
                     **({"peanut_open_ms": opening_ms} if opening_ms is not None else {}),
                     stage_d_max_output_tokens=output_tokens,
@@ -2948,6 +2998,7 @@ def _authorize_gateway_sync_impl(
     # Fixed categories and the gateway region; never the key or any identifier.
     logger.info("gateway.authorize_affinity affinity=%s region=%s", affinity, region)
     reply = _gateway_authorize_response(
+        aligned_only=body.aligned_only,
         authorization=authorization,
         workspace_id=workspace.id,
         **_openai_response_fields(request, api_key, workspace, endpoint_candidates),
@@ -3711,6 +3762,7 @@ def _authorization_endpoint_candidates(
     video_replay: bool = False,
     measured_privacy_pool: bool = False,
     input_modalities: frozenset[str] = frozenset(),
+    aligned_only: bool = False,
     available: Callable[[ModelEndpoint], bool] | None = None,
 ) -> list[tuple[Model, ModelEndpoint]]:
     user_model_pair = _authorized_user_model_pair(authorization)
@@ -3722,6 +3774,7 @@ def _authorization_endpoint_candidates(
         endpoint_ids = [authorization.endpoint_id]
     privacy_excluded = False
     modality_excluded = False
+    aligned_excluded = False
     for endpoint_id in endpoint_ids:
         endpoint = (
             featherless_on_demand.frozen(authorization, endpoint_id)
@@ -3765,7 +3818,18 @@ def _authorization_endpoint_candidates(
         if not endpoint_supports_input_modalities(endpoint, input_modalities):
             modality_excluded = True
             continue
+        # The review of a model can change between a request and its replay.
+        if aligned_only and not is_standard_route(model, endpoint):
+            aligned_excluded = True
+            continue
         candidates.append((model, endpoint))
+    if not candidates and aligned_excluded:
+        raise api_error(
+            409,
+            "This authorization's routes are no longer on the /v1/standard list; "
+            "retry with a new idempotency key",
+            ErrorType.BAD_REQUEST,
+        )
     if not candidates and modality_excluded:
         raise api_error(
             409,
@@ -3877,6 +3941,7 @@ def _gateway_authorize_response(
     async_body: GatewayAuthorizeRequest | None = None,
     async_federated: bool = False,
     async_effective_at: dt.datetime | None = None,
+    aligned_only: bool = False,
 ) -> dict[str, Any]:
     """Compose the authorization response with a prospective generation identity.
 
@@ -3965,7 +4030,14 @@ def _gateway_authorize_response(
                if authorization.rampart_fee_basis_points else {}),
             # Eligible requests bill the served endpoint's authorization-time
             # snapshot, including on retries after a catalog refresh.
-            "candidate_cost_reporting": billing_pricing_snapshot(authorization) is not None,
+            "candidate_cost_reporting": (
+                authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
+                and billing_pricing_snapshot(authorization) is not None
+            ),
+            # The gateway refuses an aligned-only request without this answer.
+            **({"aligned_only": True} if aligned_only and all(
+                is_standard_route(m, e) for m, e in ((model, endpoint), *endpoint_candidates)
+            ) else {}),
             "request_metadata_version": REQUEST_METADATA_VERSION,
             "native_batch_eligible": authorization.native_batch_eligible,
             **({"video_token_billing": True} if authorization.video_pricing_snapshot else {}),
@@ -4069,8 +4141,6 @@ def _gateway_stage_d_payload(
         {"candidate_prices": billing_snapshot["candidates"], "cap_micro": int(authorization.estimated_microdollars)}
         if billing_snapshot is not None and authorization.stage_d_reason == ESTIMATED_USAGE_SNAPSHOT_REASON else {}
     )
-    if reason_override is not None and reason_override != "ok":
-        return {"stage_d": {"eligible": False, "reason": reason_override}, **billing_fields}
     snapshot = authorization.pricing_snapshot
     reason = reason_override or authorization.stage_d_reason or "settlement_backend"
     if snapshot is None or reason != "ok":
@@ -7466,7 +7536,8 @@ def _held_settlement_endpoint(
     the endpoint that served it, since the primary route the authorization
     implies may not be the one. A heartbeat must have recorded that endpoint,
     unless it is the only one authorized: the first heartbeat can commit after
-    this read, and the endpoint it records never changes. A settlement also
+    this read, and the endpoint it records never changes. A request that does not
+    stream has no heartbeat to wait for. A settlement also
     needs prices frozen at authorization: the refresh can reprice a held row,
     so its own tariff is not evidence of what was authorized. Priority is priced from
     the catalog even with a snapshot. Without frozen prices the settlement
@@ -7481,7 +7552,11 @@ def _held_settlement_endpoint(
     endpoint, recorded = held[1], authorization.selected_endpoint_id
     if success and (
         body.selected_endpoint_id != endpoint.id
-        or (recorded is None and _authorized_endpoint_ids(authorization) != {endpoint.id})
+        or (
+            recorded is None
+            and authorization.stage_d_reason != NOT_STREAMING_SNAPSHOT_REASON
+            and _authorized_endpoint_ids(authorization) != {endpoint.id}
+        )
         or recorded not in {None, endpoint.id}
         or billing_pricing_snapshot(authorization) is None
         or openai_priority_applies(

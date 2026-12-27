@@ -84,8 +84,12 @@ Fields, all required:
   ``admission_excluded_workspaces``: their leased authorizations are still
   ticketed, so the edge passes them. Both members are absent with the switch
   off; null and false are refused.
+  Its optional ``image_input`` is ``true`` when ``async_settle_image_input``
+  is on (docs/design/fast-admission-not-streaming.md section 2): a chat or
+  responses request whose ``input_modalities`` name nothing but text and
+  images can get a ticket. Absent when off; null and false are refused.
 
-Fourteen top-level fields are optional:
+Seventeen top-level fields are optional:
 
 - ``fastpath_pilot_key_windows``: ``"alert"`` or ``"enforce"``, the setting of
   that name (docs/design/fast-admission-e2-key-windows.md section 5): which
@@ -139,6 +143,13 @@ Fourteen top-level fields are optional:
   the field existed, and Go reads absent as off; ``null`` and ``false`` are
   refused. Go reads it in the same release; the setting moves only once
   every node runs that release.
+- ``fastpath_strict_streams``: ``true`` when the setting of that name is on
+  (docs/design/fast-admission-e2-strict-keys.md section 10): a
+  ``budget_strict`` key with no limit at all joins Stage D's cohort as an
+  uncapped key does, so its streams may go on a lease. Absent otherwise, so
+  the default body is byte-identical to one from before the field existed,
+  and Go reads absent as off; ``null`` and ``false`` are refused. Go reads it
+  first: the setting moves only once every node does.
 - ``fastpath_settle_mark_workspaces`` (sorted, unique, 1 to 32) and
   ``fastpath_settle_mark_percent`` (1 to 100): whose leased authorizations the
   edge marks at admission, so that the auditor writes their settles' records
@@ -178,6 +189,19 @@ Fourteen top-level fields are optional:
   ``answer_percent`` (1 to 100) and ``answer_workspaces`` (1 to 32, sorted,
   unique) name whose second-marked heartbeats the edge would answer (both
   absent is nobody's; ``null``, ``[]`` and 0 are refused).
+- ``fastpath_not_streaming_percent`` (1 to 100): whose leased chat and
+  responses requests that do not stream freeze their prices at admission and
+  have their settles marked (docs/design/fast-admission-not-streaming.md
+  section 4, step 17), by a hash of the workspace id at step 17. Absent at 0,
+  so the default body stays byte-identical; ``null``, 0 and values outside
+  1 to 100 are refused, and it requires ``fastpath_settle_mark_percent`` of
+  100.
+- ``fastpath_edge_settle_not_streaming``: ``true`` when the edge also answers
+  marked settles that did not stream beside streams
+  (docs/design/fast-admission-not-streaming.md section 4). Absent when off, so
+  the default body stays byte-identical; ``null``, ``false`` and other types
+  are refused, and it requires ``fastpath_edge_settles`` with
+  ``answer_percent`` of 100.
 """
 
 from __future__ import annotations
@@ -245,6 +269,8 @@ class EdgeAsyncSettle(Frozen):
     edge_decide: Flag
     # Optional, true only: Python supports decide tickets.
     decide_route: Flag | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Optional, true only: a request with an image can get a ticket.
+    image_input: Flag | None = Field(default=None, exclude_if=lambda value: value is None)
     ticket_authority: Flag
     typed_records: Flag
     # Optional: the pilot set admission covers, present only with admission
@@ -292,6 +318,8 @@ class EdgeAsyncSettle(Frozen):
     def admission_set(self) -> Self:
         if "decide_route" in self.model_fields_set and self.decide_route is not True:
             raise ValueError("decide_route is absent when off, never null or false")
+        if "image_input" in self.model_fields_set and self.image_input is not True:
+            raise ValueError("image_input is absent when off, never null or false")
         for switch, on in (("edge_tickets", self.edge_tickets), ("edge_leased", self.edge_leased)):
             if switch in self.model_fields_set and on is not True:
                 raise ValueError(f"{switch} is absent when off, never null or false")
@@ -443,6 +471,10 @@ class EdgePolicyV1(Frozen):
     fastpath_stream_ceiling: Flag | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    # Optional: absent is off, and the canonical bytes omit it then.
+    fastpath_strict_streams: Flag | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     # Optional, each for itself: absent is none, and the canonical bytes omit
     # it then.
     fastpath_settle_mark_workspaces: tuple[WorkspaceId, ...] | None = Field(
@@ -457,8 +489,16 @@ class EdgePolicyV1(Frozen):
     fastpath_heartbeat_mark_percent: Annotated[int, Field(strict=True, ge=1, le=100)] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    # Optional: absent is 0 (none), and the canonical bytes omit it then.
+    fastpath_not_streaming_percent: Annotated[int, Field(strict=True, ge=1, le=100)] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     # Optional: absent is off, and the canonical bytes omit it then.
     fastpath_edge_settles: EdgeSettles | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    # Optional: absent is off, and the canonical bytes omit it then.
+    fastpath_edge_settle_not_streaming: Flag | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
     # Optional: absent is off, and the canonical bytes omit it then.
@@ -480,6 +520,8 @@ class EdgePolicyV1(Frozen):
             raise ValueError("fastpath_edge_streams is absent when off, never null or false")
         if self.fastpath_stream_ceiling is not True and "fastpath_stream_ceiling" in self.model_fields_set:
             raise ValueError("fastpath_stream_ceiling is absent when off, never null or false")
+        if self.fastpath_strict_streams is not True and "fastpath_strict_streams" in self.model_fields_set:
+            raise ValueError("fastpath_strict_streams is absent when off, never null or false")
         self._pilot_all_consistent()
         if self.fastpath_settle_mark_workspaces is None and "fastpath_settle_mark_workspaces" in self.model_fields_set:
             raise ValueError("fastpath_settle_mark_workspaces is absent when it names none, never null")
@@ -497,6 +539,20 @@ class EdgePolicyV1(Frozen):
             raise ValueError("fastpath_edge_settles is absent when off, never null")
         if self.fastpath_edge_settles is not None and not self.async_settle.admission_enabled:
             raise ValueError("fastpath_edge_settles requires async_settle.admission_enabled")
+        if (self.fastpath_not_streaming_percent is None
+                and "fastpath_not_streaming_percent" in self.model_fields_set):
+            raise ValueError("fastpath_not_streaming_percent is absent when it names none, never null")
+        if self.fastpath_not_streaming_percent is not None and self.fastpath_settle_mark_percent != 100:
+            raise ValueError("fastpath_not_streaming_percent requires fastpath_settle_mark_percent of 100")
+        if (self.fastpath_edge_settle_not_streaming is not True
+                and "fastpath_edge_settle_not_streaming" in self.model_fields_set):
+            raise ValueError("fastpath_edge_settle_not_streaming is absent when off, never null or false")
+        if self.fastpath_edge_settle_not_streaming is True and (
+            self.fastpath_edge_settles is None or self.fastpath_edge_settles.answer_percent != 100
+        ):
+            raise ValueError(
+                "fastpath_edge_settle_not_streaming requires fastpath_edge_settles with answer_percent of 100"
+            )
         if self.fastpath_edge_heartbeats is None and "fastpath_edge_heartbeats" in self.model_fields_set:
             raise ValueError("fastpath_edge_heartbeats is absent when off, never null")
         if (self.refresh_at != self.issued_at + REFRESH_SECONDS

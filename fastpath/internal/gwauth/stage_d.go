@@ -19,6 +19,11 @@ import (
 // heartbeats it, and the row carries its pricing snapshot.
 const StageDOK = "ok"
 
+// StageDLeasedNotStreaming is the reason of a leased request that does not
+// stream and froze its candidates' prices on its row
+// (stage_d.NOT_STREAMING_SNAPSHOT_REASON).
+const StageDLeasedNotStreaming = "leased_not_streaming"
+
 // The pricing document's constants (stage_d.py).
 const (
 	pricingDocumentVersion = int64(1)
@@ -47,6 +52,16 @@ type StageDRequest struct {
 	TypedSettlement bool
 }
 
+// IsChatOrResponsesRoute reports whether routeType, stripped as Python's
+// Pydantic schema strips strings, is chat.completions or responses.
+func IsChatOrResponsesRoute(routeType *string) bool {
+	if routeType == nil {
+		return false
+	}
+	rt := strip(*routeType)
+	return rt == "chat.completions" || rt == "responses"
+}
+
 // StageDReasonOf is _stage_d_eligibility_reason (gateway.py), in its order,
 // with the policy's settings (§4's stage_d object) and the request's facts.
 // The edge reaches it only with an accepted boot and, for a stream past the
@@ -67,7 +82,7 @@ func StageDReasonOf(s StageDSettings, q StageDRequest) string {
 		return "heartbeat_undeclared"
 	case !q.Stream:
 		return "not_streaming"
-	case q.RouteType == nil || (strip(*q.RouteType) != "chat.completions" && strip(*q.RouteType) != "responses"):
+	case !IsChatOrResponsesRoute(q.RouteType):
 		return "route"
 	case !q.CreditsOnly:
 		return "mixed_usage_type"

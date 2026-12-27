@@ -134,7 +134,8 @@ fi
 # workspace the switch names while it owns the ring key fleet-audit; absent
 # or "false", the default, it audits nothing. Every node of the first region is
 # given the same value, so whichever of them owns the key runs it, and one of
-# another region "false". The pinned release must take the flag before the attribute is "true" (tests/test_fastpath_fleet_audit.py).
+# another region "false". The pinned release must take the flag before the
+# attribute is "true" (tests/test_fastpath_fleet_audit.py).
 fleet_audit="$(attribute fastpath-fleet-audit)" || exit 1
 fleet_flags=""
 case "$fleet_audit" in
@@ -169,13 +170,24 @@ fi
 # node is one of a single cell (docs/runbooks/fastpath-deploy.md, "The range of
 # a region's nodes"). The pinned release must take -region-range before the
 # attribute is set. Each region's subnet is a /20: a wider range could hold the
-# nodes of two regions. The release refuses one that its own address is not in.
+# nodes of two regions. The release refuses one that its own address is not in,
+# at every start, so the script stops first and leaves the unit that was there.
 region_range="$(attribute fastpath-region-range)" || exit 1
 cell_flags=""
+# The /20 that an address is in, as one number.
+subnet() {
+  local a b c rest
+  IFS=. read -r a b c rest <<<"$1"
+  echo "$((a * 4096 + b * 16 + c / 16))"
+}
 if [ -n "$region_range" ]; then
   # The whole value, newlines included, as for the hedge.
   if ! [[ "$region_range" =~ ^10(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}/20$ ]]; then
     echo "fastpath: fastpath-region-range is a subnet's range (10.x.y.z/20), or absent; the startup script stops here" | systemd-cat -t fastpath -p err
+    exit 1
+  fi
+  if [ "$(subnet "$region_range")" != "$(subnet "$address")" ]; then
+    echo "fastpath: the node's address $address is not in fastpath-region-range $region_range; the startup script stops here" | systemd-cat -t fastpath -p err
     exit 1
   fi
   cell_flags="-region-range $region_range"

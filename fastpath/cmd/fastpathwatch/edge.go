@@ -461,7 +461,7 @@ func ratio(n, of int64) *float64 {
 // from the journal of one region's nodes, told by their zones; the report
 // reads which are count lines.
 func edgeFilter(project, region string, since, until time.Time) string {
-	return fmt.Sprintf(`logName="projects/%s/logs/fastpath_journal" AND resource.labels.zone:"%s-" AND `+
+	return fmt.Sprintf(`logName="projects/%s/logs/fastpath_journal" AND resource.labels.zone=~"^%s-[a-z]$" AND `+
 		`timestamp>="%s" AND timestamp<"%s" AND jsonPayload.MESSAGE:"fastpath edge decide"`, project, region,
 		since.UTC().Format(time.RFC3339), until.UTC().Format(time.RFC3339))
 }

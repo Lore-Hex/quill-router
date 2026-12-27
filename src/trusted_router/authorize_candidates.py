@@ -60,9 +60,8 @@ from trusted_router.openai_service_tiers import (
 from trusted_router.partner_billing import PartnerBillingMode, partner_cost_microdollars
 from trusted_router.pricing import rampart_charge_microdollars
 from trusted_router.provider_contracts import (
-    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
-    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     credential_available_from_gateway_region,
+    explicit_gateway_regions,
     provider_model_available_from_gateway_region,
     provider_model_uses_passthrough_retail_price,
 )
@@ -98,6 +97,8 @@ ADDITIONAL_COST_ROUTE_TYPES = frozenset(
     {
         "responses.web_search.planner",
         "chat.completions.web_search.planner",
+        # Claude's own web search, which runs inside the one model call.
+        "messages",
         "images",
         design_billing.ROUTE,
         "audio.speech",
@@ -304,9 +305,8 @@ def available_from_gateway(endpoint: ModelEndpoint, *, body_region: str | None, 
         # Preserve legacy region fallback for already-deployed providers.
         body_region or (
             "" if endpoint.provider in {"amazon-bedrock", "maple"}
-            or endpoint.provider in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER
-            or (endpoint.provider, endpoint.model_id)
-            in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL else region
+            or explicit_gateway_regions(endpoint.provider, endpoint.model_id) is not None
+            else region
         ),
     )
 

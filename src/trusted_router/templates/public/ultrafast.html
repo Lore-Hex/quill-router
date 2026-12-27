@@ -42,36 +42,50 @@
 {% endmacro %}
 
 {% block body %}
-<section class="ultra-results" aria-labelledby="ultra-heading">
+<section class="ultra-results" aria-label="Speed results">
+  {% if rows %}
   <p><a href="/leaderboard">Leaderboard</a> / Long output &middot; <time>{{ days[0] }}</time> to <time>{{ days[-1] }}</time> UTC</p>
   <nav class="ultra-metrics" aria-label="Speed metric">
     <a href="/leaderboard/ultrafast"{% if generation %} aria-current="page"{% endif %}>Generation</a>
-    <a href="/leaderboard/ultrafast?metric=answer"{% if scheduled and not generation %} aria-current="page"{% endif %}>Visible answer</a>
-    <a href="/leaderboard/ultrafast?metric=archive"{% if not scheduled %} aria-current="page"{% endif %}>Archive</a>
+    <a href="/leaderboard/ultrafast?metric=answer"{% if not generation %} aria-current="page"{% endif %}>Visible answer</a>
   </nav>
-  <h2 id="ultra-heading">{% if generation %}Generation speed{% elif scheduled %}Visible answer speed{% else %}Archived answer speed{% endif %}</h2>
-  {% if not scheduled and metric != 'archive' %}<p>Current results unavailable. Showing the dated answer-only benchmark.</p>{% endif %}
+  <h2 id="ultra-heading">{% if generation %}Generation speed{% else %}Visible answer speed{% endif %}</h2>
   <p>{{ streams }} qualifying stream{% if streams != 1 %}s{% endif %}. {{ rows|length }} route{% if rows|length != 1 %}s{% endif %} ranked by median tokens per second. {% if generation %}Includes streamed reasoning, even when no answer follows.{% else %}Only visible answer text counts.{% endif %}</p>
   <p><a href="#method">How speed is measured</a> &middot; <a href="/ultra-low-latency-llm-api">Compare time to first token</a></p>
   <div class="ultra-head" aria-hidden="true"><span>Model and provider</span><span>Median tok/s</span><span>Range tok/s</span><span>Samples</span></div>
   {% for row in rows %}{{ route_row(row) }}{% endfor %}
+  {% endif %}
   {% if unranked %}
   <details class="ultra-unranked">
     <summary>Unranked routes ({{ unranked|length }})</summary>
     <p>These routes have fewer than two qualifying streams or are outside the active ranking. Missing measurements do not count as zero speed.</p>
     {% for row in unranked %}{{ route_row(row) }}{% endfor %}
   </details>
+  {% elif not rows and not short_routes %}
+  <p><a href="/leaderboard?view=models&amp;sort=throughput">Compare measured model speeds</a> &middot; <a href="/ultra-low-latency-llm-api">Compare time to first token</a></p>
   {% endif %}
+  {% if short_routes %}
+  <section id="short-output" aria-labelledby="short-heading">
+    <h2 id="short-heading">Short-output speed</h2>
+    <p>Below the long stream minimum. <a href="/leaderboard?view=models&amp;sort=throughput">Effective speed</a> includes time to first token and requires two timed responses.</p>
+    <ul>
+      {% for route in short_routes %}
+      <li><span><a href="/models/{{ route.id }}">{{ route.id }}</a> on {{ route.provider }}</span>
+        <span>{{ "{:,}".format(route.cap) }} token limit</span>
+        <strong>{{ "%.1f"|format(route.speed) }} tok/s</strong>
+        <span>{{ route.samples }} sample{{ '' if route.samples == 1 else 's' }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+  {% if rows %}
   <h2 id="method">How speed is measured</h2>
   <p>We time {% if generation %}streamed reasoning and answer text{% else %}visible answer text{% endif %} from the first chunk through the last. We exclude the first chunk from the token count and use o200k_base for every provider. A sample needs a verified route receipt, at least {{ "{:,}".format(min_tokens) }} tokens and at least {{ "%g"|format(min_seconds) }} second of streaming. A rank requires two samples.</p>
   <p>Each request asked for 100 short handbook entries in a different order, with about 4,000 input tokens, a 15,000-token output limit and a 210-second timeout. We pinned each request to one provider on Credits with no fallback or retries.</p>
-  {% if scheduled %}
   <p>We compare fast text routes and include Maple and Tinfoil for a private inference comparison. Those requests require Confidential on Maple or Trusted on Tinfoil, with data collection denied. We test each upstream deployment once per round, not once per alias.</p>
-  <p>New Fast and Ultra-fast routes and leaders in regular speed checks get three trials. To join the rotation they need at least two qualifying streams with a median of {{ min_rate }} tokens/s or more. The rotation has {{ rotation_limit }} slots, including one for trials. Past results stay available for comparison.</p>
+  <p>New Fast and Ultra-fast routes and leaders in regular speed checks get three trials. To join the rotation they need at least two qualifying streams with a median of {{ min_rate }} tokens/s or more. The rotation has {{ rotation_limit }} slots, including one for trials.</p>
   <p>We test one route every two hours, targeting {{ target }} qualifying generation samples per route over 60 days. Answer-only counts can be lower. We count repeated reasoning fields once and never infer speed from billed totals. A stream can qualify even if it hits the output limit.</p>
-  {% else %}
-  <p>Timing started with run 3. An answer that hits the token limit can still qualify if enough visible text arrived. Reasoning tokens and time to first text do not count toward speed. Reported output totals can include reasoning or estimated usage.</p>
-  <p>On Fireworks, we requested reasoning off for Kimi K3.1 Pro in runs 8 and 9 and GLM 5.3 Flash in run 8. Only Kimi returned text with this setting. All other runs used the provider defaults.</p>
   {% endif %}
 </section>
 {% endblock %}

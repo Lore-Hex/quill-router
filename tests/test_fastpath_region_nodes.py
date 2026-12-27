@@ -1,0 +1,287 @@
+"""What a fast path node of each region is given (infra/fastpath.tf, infra/fastpath_second_region.tf),
+and what its startup script makes of it. The configuration's own expressions are
+worked out (tests/terraform_eval.py) for a fleet with nodes of both regions,
+which there is not yet, and the script runs with what comes of them."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.terraform_eval import Infra, Resource
+from tests.test_fastpath_p1 import _command_flags, _source_at
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
+NODE = "google_compute_instance.fastpath_node"
+COMMAND = "fastpath/cmd/fastpath/main.go"
+# A fleet of this file's own, so that a hand-over of the real one changes nothing here.
+FLEET = {
+    "one": {"zone": "us-central1-a", "machine_type": "e2-standard-4", "cache_wait": "100ms"},
+    "two": {"zone": "us-central1-c", "machine_type": "e2-standard-4", "cache_wait": "100ms"},
+    "leaving": {"zone": "us-central1-b", "machine_type": "e2-standard-4", "cache_wait": ""},
+    "east": {"zone": "us-east4-b", "machine_type": "e2-standard-4", "cache_wait": "100ms"},
+    "east-plain": {"zone": "us-east4-c", "machine_type": "e2-standard-4", "cache_wait": ""},
+}
+ADDRESS = {"one": "10.128.0.27", "two": "10.128.15.254", "leaving": "10.128.7.1", "east": "10.150.0.2", "east-plain": "10.150.15.254"}
+UC, UK = "https://trusted-router-vsjf6qu4la-uc.a.run.app", "https://trusted-router-vsjf6qu4la-uk.a.run.app"
+
+# The pinned-source check may fetch into the same shallow checkout.
+pytestmark = pytest.mark.xdist_group("fastpath-pinned-source")
+
+
+def _fleet(first_region_range: bool = True, **local: Any) -> Infra:
+    return Infra(each={NODE: FLEET}, local={"fastpath_first_region_range": first_region_range, **local})
+
+
+def _differ(one: dict[str, str], other: dict[str, str]) -> dict[str, tuple[str | None, str | None]]:
+    return {name: (one.get(name), other.get(name)) for name in one.keys() | other.keys() if one.get(name) != other.get(name)}
+
+
+def _run(script: str, given: dict[str, str], address: str, at: Path) -> subprocess.CompletedProcess[str]:
+    """The script from where it has the node's address to where it installs, and
+    then the unit that it writes, with what the machine is given in files."""
+    at.mkdir()
+    for name, value in given.items():
+        (at / name).write_text(value, encoding="utf-8")
+    flags = script[script.index('edge_upstream="$(attribute '):script.index("\ninstall -d /opt/fastpath\n") + 1]
+    unit = script[script.index("cat > /etc/systemd/system/fastpath.service <<UNIT\n"):]
+    unit = unit[:unit.index("\nUNIT\n") + len("\nUNIT\n")].replace(" > /etc/systemd/system/fastpath.service", "", 1)
+    machine = (
+        'attribute() { if [ -e "$NODE/$1" ]; then cat "$NODE/$1"; fi; }\n'
+        "systemd-cat() { cat >&2; }\n"
+        f'address="{address}:8080"\nrelease="$(attribute fastpath-release)"\n'
+    )
+    bash = shutil.which("bash")
+    assert bash and script.index("set -euo pipefail\n") < script.index("attribute() {\n")
+    return subprocess.run(  # noqa: S603 - bash on the repository's own script
+        [bash, "-c", "set -euo pipefail\n" + machine + flags + unit],
+        capture_output=True, text=True, check=False, env={"PATH": "/usr/bin:/bin", "NODE": str(at)})
+
+
+def _flags_of(unit: str) -> tuple[dict[str, str], str]:
+    """The command's flags with their values, and the unit without its command."""
+    (command,) = re.findall(r"^ExecStart=/opt/fastpath/fastpath (.+)$", unit, re.M)
+    flags: dict[str, str] = {}
+    name = ""
+    for word in command.split():
+        if word.startswith("-"):
+            name, _, value = word[1:].partition("=")
+            assert name not in flags, name
+            flags[name] = value
+        else:
+            assert name and not flags[name], word
+            flags[name] = word
+    return flags, unit.replace(command, "")
+
+
+def _node(infra: Infra, name: str, tmp_path: Path) -> tuple[dict[str, str], dict[str, str], str, str]:
+    """What a node is given, the flags that its command starts with, the rest of
+    its unit, and its script."""
+    node = infra.of(NODE)[name]
+    given, script = node.get("metadata"), node.get("metadata_startup_script")
+    ran = _run(script, given, ADDRESS[name], tmp_path / name)
+    assert (ran.returncode, ran.stderr) == (0, ""), ran.stderr
+    return given, *_flags_of(ran.stdout), script
+
+
+@pytest.mark.parametrize(("first", "second"), [("one", "east"), ("leaving", "east-plain")])
+@pytest.mark.parametrize("switch", [False, True])
+def test_what_the_two_regions_nodes_run_differs_in_the_regions_facts_alone(
+    tmp_path: Path, switch: bool, first: str, second: str,
+) -> None:
+    """Both finish the packs of each other's leases, so a setting that one alone
+    had would decide on the other's money."""
+    infra = _fleet(switch)
+    given, flags, unit, script = _node(infra, first, tmp_path)
+    of_second, second_flags, second_unit, second_script = _node(infra, second, tmp_path)
+    range_of_first = "10.128.0.0/20" if switch else None
+    assert _differ(given, of_second) == {
+        "fastpath-region-range": (range_of_first, "10.150.0.0/20"),
+        "fastpath-edge-upstream": (UC, UK),
+        "fastpath-edge-snapshot-url": (f"{UC}/internal/fastpath/routing-snapshot", f"{UK}/internal/fastpath/routing-snapshot"),
+        "fastpath-edge-snapshot-plane": ("gcp/us-central1", "gcp/us-east4"),
+        "fastpath-edge-policy-url": (f"{UC}/internal/fastpath/edge-policy", f"{UK}/internal/fastpath/edge-policy"),
+        # The two audits of the whole database, which one region runs.
+        "fastpath-fleet-audit": ("true", "false"),
+        "fastpath-compare-records": (None, "false"),
+    }
+    assert _differ(flags, second_flags) == {
+        "region": ("us-central1", "us-east4"),
+        "address": (f"{ADDRESS[first]}:8080", f"{ADDRESS[second]}:8080"),
+        "edge-address": (f"{ADDRESS[first]}:8081", f"{ADDRESS[second]}:8081"),
+        "topics": ("settle-log,records", "settle-log-us-east4,records-us-east4"),
+        "subscriptions": ("auditor,stager", "auditor-us-east4,stager-us-east4"),
+        "region-range": (range_of_first, "10.150.0.0/20"),
+        "edge-upstream": (UC, UK),
+        "edge-snapshot-url": (f"{UC}/internal/fastpath/routing-snapshot", f"{UK}/internal/fastpath/routing-snapshot"),
+        "edge-snapshot-plane": ("gcp/us-central1", "gcp/us-east4"),
+        "edge-policy-url": (f"{UC}/internal/fastpath/edge-policy", f"{UK}/internal/fastpath/edge-policy"),
+        "fleet-audit": ("", None),
+        "compare-records": (None, "false"),
+    }
+    assert unit == second_unit
+    # The money's own settings are there to be compared, and a node's own wait is passed beside its range.
+    assert {"required-tier", "allowance", "floor", "allowance-tier2", "allowance-tier1", "write-settles", "edge-decide"} <= set(second_flags)
+    assert second_flags.get("edge-decide-cache-wait") == (FLEET[second]["cache_wait"] or None)
+    assert set(flags) | set(second_flags) <= _command_flags((ROOT / COMMAND).read_text(encoding="utf-8"))
+    # The rest of the script: where the release comes from, and nothing else.
+    lines = [(one, other) for one, other in zip(script.splitlines(), second_script.splitlines(), strict=True) if one != other]
+    fetched = [(one, other) for one, other in lines if "gs://" in one]
+    assert len(fetched) == 2 and all(
+        one.replace("gs://tr-fastpath-releases-quill-cloud-proxy/", "gs://tr-fp-releases-us-east4-quill-cloud-proxy/") == other
+        for one, other in fetched)
+    assert [one.split()[0] for one, other in lines if (one, other) not in fetched] == ["-region", "-topics", "-subscriptions"]
+
+
+def _says(block: Resource) -> dict[str, Any]:
+    """All that a block says, what is in it as well, but for what a plan does with it."""
+    inner = [(names, Resource("", body, block.scope)) for names, body in block.body.blocks if names != ("lifecycle",)]
+    return {**{name: block.get(name) for name in block.body.given if name != "depends_on"},
+            **{f"{' '.join(names)} {at}": _says(of) for at, (names, of) in enumerate(inner)}}
+
+
+def test_a_second_regions_node_is_made_as_one_of_the_firsts_is() -> None:
+    infra = _fleet()
+    first, second = (_says(infra.of(NODE)[name]) for name in ("one", "east"))
+    assert {name for name in first.keys() | second.keys() if first.get(name) != second.get(name)} == {
+        "name", "zone", "metadata", "metadata_startup_script"}
+    # What is said for each node is said alike in both regions.
+    entries = [(node.get("zone").rsplit("-", 1)[0], {name: value for name, value in node.scope["each"]["value"].items() if name != "zone"})
+               for node in Infra().of(NODE).values()]
+    of_first = [said for region, said in entries if region == "us-central1"]
+    assert of_first and all(said in of_first for region, said in entries if region == "us-east4")
+    assert {region for region, _ in entries} <= {"us-central1", "us-east4"}
+
+
+def test_a_node_is_made_only_once_its_account_may_read_what_it_reads() -> None:
+    needs = _fleet().of(NODE)["east"].get("depends_on")
+    names = {(one if isinstance(one, Resource) else next(iter(one.values()))).name.split("[")[0] for one in needs}
+    assert {f"google_{kind}_iam_member.fastpath_{name}" for kind, name in (
+        ("spanner_database", "node_data"),
+        ("pubsub_subscription", "node_subscriber"), ("pubsub_subscription", "node_subscription_viewer"),
+        ("storage_bucket", "releases_reader"),
+        ("pubsub_subscription", "second_subscriber"), ("pubsub_subscription", "second_subscription_viewer"),
+        ("storage_bucket", "second_releases_reader"),
+    )} <= names
+
+
+def test_the_first_regions_nodes_have_their_range_before_the_second_has_a_node() -> None:
+    """Without it they would count the second's among their own, and publish for
+    leases that another log has. A release from before the flag refuses it, and
+    one from before the marked message cannot read what a node with it publishes."""
+    infra = Infra()
+    switch, zones = infra.local("fastpath_first_region_range"), {name: node.get("zone") for name, node in infra.of(NODE).items()}
+    if any(zone.startswith("us-east4-") for zone in zones.values()):
+        assert switch is True
+        # A node keeps the script that it was made with, and these are from
+        # before the one that reads the range (docs/runbooks/fastpath-deploy.md,
+        # "The range of a region's nodes", step 3).
+        assert not {"tr-fastpath-21", "tr-fastpath-22"} & set(zones)
+    if switch:
+        pinned = infra.local("fastpath_release")
+        assert "region-range" in _command_flags(_source_at(pinned, COMMAND))
+        assert re.search(r"^const ProbeAttr\b", _source_at(pinned, "fastpath/internal/settlelog/reach.go"), re.M)
+    # The two flags that turn the second region's audits off are older than every pin.
+    assert {"fleet-audit", "compare-records"} <= _command_flags(_source_at(infra.local("fastpath_release"), COMMAND))
+
+
+def test_the_nodes_that_run_are_told_of_no_range_until_the_switch_says_so() -> None:
+    for name, node in Infra(local={"fastpath_first_region_range": False}).of(NODE).items():
+        if node.get("zone").startswith("us-central1-"):
+            assert not {"fastpath-region-range", "fastpath-compare-records"} & set(node.get("metadata")), name
+
+
+def _backends(infra: Infra) -> list[str]:
+    (group,) = {names for names, _ in infra.of("google_compute_backend_service.fastpath_edge").body.blocks if names[-1] == "backend"}
+    assert group == ("dynamic", "backend")
+    return [backend.get("group") for backend in infra.of("google_compute_backend_service.fastpath_edge").blocks("backend")]
+
+
+@pytest.mark.parametrize(("regions", "retiring", "serving"), [
+    (None, ["leaving"], ["one", "two"]),
+    (None, [], ["leaving", "one", "two"]),
+    (None, ["leaving", "east"], ["one", "two"]),
+    (["us-central1", "us-east4"], ["leaving"], ["east", "east-plain", "one", "two"]),
+    (["us-east4"], ["leaving", "east-plain"], ["east"]),
+])
+def test_only_the_named_regions_nodes_that_stay_are_backends(
+    regions: list[str] | None, retiring: list[str], serving: list[str],
+) -> None:
+    infra = _fleet(fastpath_edge_retiring=retiring, **({} if regions is None else {"fastpath_edge_regions": regions}))
+    group = "google_compute_instance_group.fastpath_edge"
+    assert _backends(infra) == [f'{group}["{name}"].self_link' for name in serving]
+    # Each node has its group all the same, in its own zone.
+    assert {name: (one.get("zone"), one.get("instances")) for name, one in infra.of(group).items()} == {
+        name: (node["zone"], [f'{NODE}["{name}"].self_link']) for name, node in FLEET.items()}
+
+
+def test_nothing_compared_is_said_of_the_nodes_that_the_balancer_sends_to() -> None:
+    policies = Infra().of("google_monitoring_alert_policy.fastpath_compared_absent")
+    assert set(policies) == {"heartbeat", "settle"}
+    for policy in policies.values():
+        (condition,) = policy.blocks("conditions")
+        (absent,) = condition.blocks("condition_absent")
+        assert absent.get("filter").split(" AND ")[2:] == ['resource.labels.zone = starts_with("us-central1-")']
+    # With nodes of two regions behind the balancer the plan stops, until it is decided what the policies are to say.
+    both = Infra(local={"fastpath_edge_regions": ["us-central1", "us-east4"]})
+    (condition,) = both.of("google_monitoring_alert_policy.fastpath_compared_absent")["settle"].blocks("conditions")
+    with pytest.raises(AssertionError, match=r"one\(\) of"):
+        condition.blocks("condition_absent")[0].get("filter")
+
+
+def _cell(tmp_path: Path, address: str = "10.150.0.7", **given: str) -> subprocess.CompletedProcess[str]:
+    script = _fleet().of(NODE)["east-plain"].get("metadata_startup_script")
+    return _run(script, {f"fastpath-{name.replace('_', '-')}": value for name, value in given.items()}, address, tmp_path / "node")
+
+
+@pytest.mark.parametrize(("address", "given", "flags"), [
+    ("10.150.0.7", {}, {}),
+    ("10.150.0.7", {"region_range": "", "compare_records": ""}, {}),
+    ("10.128.0.27", {"region_range": "10.128.0.0/20"}, {"region-range": "10.128.0.0/20"}),
+    # The first and the last address of a subnet, and one whose range is written from within it.
+    ("10.150.0.0", {"region_range": "10.150.0.0/20"}, {"region-range": "10.150.0.0/20"}),
+    ("10.150.15.255", {"region_range": "10.150.0.0/20"}, {"region-range": "10.150.0.0/20"}),
+    ("10.255.240.1", {"region_range": "10.255.240.0/20"}, {"region-range": "10.255.240.0/20"}),
+    ("10.199.240.9", {"region_range": "10.199.249.100/20"}, {"region-range": "10.199.249.100/20"}),
+    ("10.150.0.7", {"compare_records": "false"}, {"compare-records": "false"}),
+    ("10.150.0.7", {"region_range": "10.150.0.0/20", "compare_records": "false"},
+     {"region-range": "10.150.0.0/20", "compare-records": "false"}),
+])
+def test_the_unit_passes_the_range_that_the_node_is_given(
+    tmp_path: Path, address: str, given: dict[str, str], flags: dict[str, str],
+) -> None:
+    ran = _cell(tmp_path, address, **given)
+    assert (ran.returncode, ran.stderr) == (0, "")
+    found, _ = _flags_of(ran.stdout)
+    assert {name: found[name] for name in ("region-range", "compare-records") if name in found} == flags
+
+
+@pytest.mark.parametrize("value", [
+    "us-east4", "10.150.0.0", "0.0.0.0/0", " 10.150.0.0/20", "10.150.0.0/20 -roles x", "10.150.0.0/20\n-roles x", "x\n10.150.0.0/20", "fd00::/64",
+    # Wide enough for two regions' nodes, or for every address.
+    "10.150.0.0/0", "10.150.0.0/2", "10.150.0.0/8", "10.150.0.0/19", "10.150.0.0/21",
+    # What the release would not read.
+    "10.256.0.0/20", "10.150.300.0/20", "10.01.0.0/20", "10.150.0.0/020", "10.150.0.0/200", "10.150.0/20",
+])
+def test_a_range_that_is_no_regions_stops_the_script(tmp_path: Path, value: str) -> None:
+    ran = _cell(tmp_path, region_range=value)
+    assert (ran.returncode, ran.stdout) == (1, "") and "fastpath-region-range is a subnet's range" in ran.stderr
+
+
+@pytest.mark.parametrize("address", ["10.128.0.27", "10.149.255.255", "10.150.16.0", "11.150.0.7", "10.151.0.7", "10.150.128.7"])
+def test_a_range_that_the_node_is_not_in_stops_the_script_before_it_installs(tmp_path: Path, address: str) -> None:
+    """The release refuses it at every start (service.CheckRange)."""
+    ran = _cell(tmp_path, address, region_range="10.150.0.0/20")
+    assert (ran.returncode, ran.stdout) == (1, "") and f"{address}:8080 is not in fastpath-region-range 10.150.0.0/20" in ran.stderr
+
+
+@pytest.mark.parametrize("value", ["true", "no", "false -roles x"])
+def test_the_record_comparison_is_turned_off_or_left_alone(tmp_path: Path, value: str) -> None:
+    ran = _cell(tmp_path, compare_records=value)
+    assert (ran.returncode, ran.stdout) == (1, "") and "fastpath-compare-records is false" in ran.stderr

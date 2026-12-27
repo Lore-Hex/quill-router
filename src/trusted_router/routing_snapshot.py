@@ -67,12 +67,11 @@ from trusted_router.pricing import (
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
     CREDENTIAL_GATEWAY_REGIONS,
-    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
-    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     PEANUT_ID,
     SPONSORED_PROVIDER_MODELS,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     bedrock_gateway_regions,
+    explicit_gateway_regions,
     maple_gateway_regions,
     maple_managed_endpoint,
     qualified_gateway_origin_names,
@@ -729,9 +728,7 @@ def _gateway_regions(endpoint: ModelEndpoint) -> GatewayRegions:
             only=tuple(sorted(bedrock_gateway_regions(endpoint.model_id))),
             deny=(), requires_explicit_origin=True,
         )
-    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
-        (endpoint.provider, endpoint.model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(endpoint.provider),
-    )
+    required_regions = explicit_gateway_regions(endpoint.provider, endpoint.model_id)
     credential_regions = CREDENTIAL_GATEWAY_REGIONS.get((endpoint.provider, endpoint.usage_type))
     if credential_regions is not None:
         required_regions = credential_regions if required_regions is None else required_regions & credential_regions

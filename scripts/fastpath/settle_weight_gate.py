@@ -166,7 +166,9 @@ def _route(name: str) -> Route:
             r"last=(?P<last>[01]) "
             r"at_ms=(?P<at_ms>0|[1-9][0-9]*) "
             r"totals=(?P<totals>\{[^{}]*\})"
-            r"(?: held_back=(?P<held_back>\{[^{}]*\}))?\s*$"
+            r"(?: held_back=(?P<held_back>\{[^{}]*\}))?"
+            + (r"(?: not_streaming=(?P<not_streaming>\{[^{}]*\}))?" if name == "settle" else "")
+            + r"\s*$"
         ),
         differs=re.compile(rf"^fastpath\.{name}_differs\b"),
     )
@@ -962,6 +964,15 @@ def _parse_settle_line(node: str, match: re.Match[str], invocation_id: str) -> S
             if not isinstance(key, str) or not key:
                 raise Refused(f"process {process} held_back has invalid key {key!r}")
             _non_neg_int(val, f"process {process} held_back.{key}")
+    not_streaming_raw = match.group("not_streaming") if "not_streaming" in match.re.groupindex else None
+    if not_streaming_raw is not None:
+        not_streaming = _loads_strict(not_streaming_raw, f"process {process} not_streaming")
+        if not isinstance(not_streaming, dict):
+            raise Refused(f"process {process} not_streaming must be a JSON object")
+        for key, val in not_streaming.items():
+            if not isinstance(key, str) or not key:
+                raise Refused(f"process {process} not_streaming has invalid key {key!r}")
+            _non_neg_int(val, f"process {process} not_streaming.{key}")
     return SettleLine(
         node=node,
         process=process,

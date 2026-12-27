@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -486,6 +487,88 @@ func TestHedgesAreBudgeted(t *testing.T) {
 			t.Fatalf("the calls: %+v", got)
 		}
 	})
+}
+
+// TestAHedgeWaitsForTheCallItJoins: this process stood still before a batch's
+// first call, for longer than Hedge. The hedge comes Hedge after that call,
+// from what the call itself has earned, and none after an answer.
+func TestAHedgeWaitsForTheCallItJoins(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		credit, left int64 // tenths of a hedge
+		held         bool
+		counts       Calls
+	}{
+		{"answered at once", 10, 11, false, Calls{Batches: 1}},
+		{"earns the last tenth", 9, 0, true, Calls{Batches: 1, Hedges: 1, Won: 1}},
+		{"a tenth short", 8, 9, true, Calls{Batches: 1, Withheld: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				const pause = 5 * 100 * time.Millisecond
+				began := time.Now()
+				c := &calls{answer: func(n int, ctx context.Context) error {
+					if n == 0 && tc.held {
+						return held(ctx)
+					}
+					return nil
+				}}
+				var looks atomic.Int64
+				l, err := openLog(c.publish, "projects/spike/topics/settle-log", hedging, func() time.Time {
+					if looks.Add(1) == 2 { // as the record is handed over, and before its call
+						time.Sleep(pause)
+					}
+					return time.Now()
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(l.Stop)
+				l.calls.tenths = tc.credit
+				if err := wait(t, l.Publish("la", []byte("la#1"), nil)); (err != nil) != (tc.counts.Withheld > 0) {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if got := l.TakeCalls(); got != tc.counts || l.calls.tenths != tc.left {
+					t.Errorf("counted %+v, %d tenths left; want %+v, %d", got, l.calls.tenths, tc.counts, tc.left)
+				}
+				want := []time.Duration{pause, pause + hedging.Hedge}[:1+tc.counts.Hedges]
+				for i, at := range c.began {
+					if len(c.began) != len(want) || at.Sub(began) != want[i] {
+						t.Errorf("call %d of %d began after %v, want %v", i, len(c.began), at.Sub(began), want)
+					}
+				}
+			})
+		})
+	}
+}
+
+// TestNoHedgeIsWithheldWithNoTimeLeft: a hedge that comes due at the deadline,
+// after this process stood still, was not withheld by the budget or its size.
+func TestNoHedgeIsWithheldWithNoTimeLeft(t *testing.T) {
+	for _, size := range []int{1, maxHedgeBytes + 1} {
+		bubble.Test(t, func(t *testing.T) {
+			c := &calls{answer: func(_ int, ctx context.Context) error { return held(ctx) }}
+			var looks atomic.Int64
+			l, err := openLog(c.publish, "projects/spike/topics/settle-log", hedging, func() time.Time {
+				if looks.Add(1) > 2 { // the hedge's
+					return time.Now().Add(hedging.Deadline)
+				}
+				return time.Now()
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(l.Stop)
+			l.calls.tenths = 0
+			if err := wait(t, l.Publish("la", make([]byte, size), nil)); err == nil {
+				t.Fatal("a held call succeeded")
+			}
+			if got := l.TakeCalls(); got != (Calls{Batches: 1}) || looks.Load() < 3 {
+				t.Errorf("%d bytes: counted %+v after %d looks at the clock, want one batch", size, got, looks.Load())
+			}
+		})
+	}
 }
 
 // TestTheBudgetBanksAtMostTheBurst: however many calls earn it, at most

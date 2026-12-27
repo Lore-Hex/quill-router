@@ -3731,15 +3731,23 @@ one region has nodes.
 So `fastpath_first_region_range` (`infra/fastpath_second_region.tf`) is true,
 and every node of us-central1 runs with it, before a node of us-east4 is made.
 The unit passes it only on a node made from the script that reads
-`fastpath-region-range`, and the pinned release has to take the flag:
+`fastpath-region-range`, and the pinned release has to take the flag. A node with
+the flag also publishes a marked message to a topic that it has lost (the
+design's section 5, point 6), which an auditor or a stager of an older release
+cannot read, and pages for. So the release comes first, everywhere, and the flag
+after it:
 
-1. A release that takes `-region-range` is pinned ("Pinning a release"), and
-   `fastpath_first_region_range` is set to `true`, in one change or in this
-   order. Nothing that runs changes.
-2. New nodes take the places of those that run ("A flag the unit passes", with
+1. A release that takes `-region-range` and knows the marked message (one that
+   has `fastpath/internal/settlelog/reach.go`) is pinned ("Pinning a release"),
+   with `fastpath_first_region_range` still `false`, and every node runs it.
+   **Gate:** steps 3 and 4 of "Taking a pinned release" on each node, and no
+   process of an older release is left: each node that went is off.
+2. Only then `fastpath_first_region_range` is set to `true`, in a change of its
+   own. Nothing that runs changes.
+3. New nodes take the places of those that run ("A flag the unit passes", with
    its order). One node with the flag beside one without it is harmless: both
-   addresses are in the range.
-3. **Gate:** on every node this prints `10.128.0.0/20`:
+   addresses are in the range, and both run the release of step 1.
+4. **Gate:** on every node this prints `10.128.0.0/20`:
 
    ```bash
    sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | grep -x -A1 -e -region-range | tail -1
