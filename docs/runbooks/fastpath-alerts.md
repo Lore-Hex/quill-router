@@ -1582,7 +1582,8 @@ process had not started within its limit`, which names a Spanner call's
 deadline whatever held the start.
 
 A node with `-region-range` that runs the auditor asks one thing of Pub/Sub
-before any of these: what its two subscriptions read. Both questions together
+once its Spanner session is warm and before any of these: what its two
+subscriptions read. Both questions together
 have the 15 s of `service.StartDeadline`, inside the parts' `StartStall`. A node
 that does not get the answer it needs logs
 

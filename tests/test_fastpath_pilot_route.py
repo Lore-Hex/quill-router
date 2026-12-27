@@ -1535,6 +1535,70 @@ def test_not_streaming_held_back_at_step17_freezes_row_without_mark(
     assert row.lease_mark is None
 
 
+@pytest.mark.parametrize("percent", [100, 0])
+def test_a_leased_request_that_does_not_stream_settles_on_a_fallback_held_since(
+    door: _Door, monkeypatch: pytest.MonkeyPatch, percent: int,
+) -> None:
+    """No heartbeat says which route served it, so its settle's own name does,
+    at the price of its admission. Without the frozen prices it is asked again."""
+    from tests.fixture_routes import serve_on_fixture_route
+    from trusted_router import catalog, catalog_registry
+
+    monkeypatch.setattr(catalog_registry, "DELISTED_CHAT_SETTLEMENT_ROUTES", {})
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {})
+    first = serve_on_fixture_route(monkeypatch, "fixture/first", "mistral", author="mistral")
+    fallback = serve_on_fixture_route(
+        monkeypatch, "fixture/second", "lyceum", author="mistral",
+        prompt_price_microdollars_per_million_tokens=50_000_000,
+        completion_price_microdollars_per_million_tokens=70_000_000,
+    )
+    store, database, key = _seed_with_lease()
+    door.answers["/v1/authorize"] = ADMIT_WITH_LEASE
+    settings = _not_streaming_pilot(fastpath_not_streaming_percent=percent)
+    ids = iter(_auth_id_for(held_back_step17=True, skip=skip) for skip in range(3))
+    monkeypatch.setattr(gateway, "_new_gateway_authorization_id", lambda: next(ids))
+    authorized = [
+        gateway._authorize_gateway_sync(
+            _request(), _body(key.hash, model=first.model_id, models=[first.model_id, fallback.model_id]), settings,
+        )["data"] for _ in range(3)
+    ]
+
+    def settle(which: int, endpoint: Any, charge: int) -> None:
+        body = _settle_body(authorized[which]).model_copy(update={
+            "selected_endpoint": endpoint.id, "selected_model": endpoint.model_id})
+        assert body.streamed is False
+        door.answers["/v1/settle"] = {**WON, "Charge": charge}
+        data = gateway._settle_gateway_authorization(body, success=True, settings=settings)["data"]
+        path, sent = door.seen[-1]
+        row = store.get_gateway_authorization(authorized[which]["authorization_id"])
+        assert path == "/v1/settle" and row.settled
+        assert (data["model"], data["provider"]) == (endpoint.model_id, endpoint.provider)
+        assert sent["Charge"] == data["cost_microdollars"] == row.finalized_cost_microdollars == charge
+        assert json.loads(json.loads(base64.b64decode(sent["Full"]))["generation"]["payload"])["streamed"] is False
+
+    held = store.get_gateway_authorization(authorized[2]["authorization_id"])
+    assert held.endpoint_id == first.id and held.candidate_endpoint_ids == [first.id, fallback.id]
+    assert held.fastpath_envelope and held.lease_mark is None and held.selected_endpoint_id is None
+    assert (held.pricing_snapshot is not None) is (percent == 100)
+    # What each route charges while the catalog has it.
+    settle(0, fallback, 90 * 50 + 40 * 70)
+    settle(1, first, 90 * 1 + 40 * 3)
+
+    monkeypatch.setitem(catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES, fallback.id, (
+        catalog.MODELS[fallback.model_id],
+        dataclasses.replace(fallback, prompt_price_microdollars_per_million_tokens=90_000_000),
+    ))
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, fallback.id)
+    if percent == 100:
+        settle(2, fallback, 90 * 50 + 40 * 70)
+        return
+    asked = len(door.seen)
+    with pytest.raises(HTTPException) as refused:
+        settle(2, fallback, 90 * 50 + 40 * 70)
+    assert refused.value.status_code == 503 and len(door.seen) == asked
+    assert store.get_gateway_authorization(held.id).settled is False
+
+
 def test_not_streaming_unleased_request_stays_unfrozen(door: _Door) -> None:
     """When the front door does not lease the request, or a strict key is not
     leased by Python, the row stays unfrozen."""

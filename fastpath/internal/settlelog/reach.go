@@ -23,8 +23,8 @@ const probeKey = "probe"
 // the calls for two keys have failed that both began after the last one that
 // was answered: one lease's failures, however many, say nothing of the topic,
 // nor does a call that an answer overtook. Nor does a record that is refused
-// for itself: one too large for Pub/Sub is not sent (sendable), so a refusal is
-// the topic's. It does again once any call is answered. A publisher that no one
+// for itself: one too large for Pub/Sub is not sent, so a refusal is the
+// topic's. It does again once any call is answered. A publisher that no one
 // watches has none (nil), and keeps nothing.
 type reach struct {
 	topic   string

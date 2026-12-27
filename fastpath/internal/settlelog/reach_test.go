@@ -289,25 +289,30 @@ func TestARecordNeverSentSaysNothing(t *testing.T) {
 	})
 }
 
-// TestAPauseBeforeACallSaysNothing: this process stood still once it had found
-// a record in time, and no call was made with the time that was left.
+// TestAPauseBeforeACallSaysNothing: this process stood still as it looked for a
+// record's time, and no call was made if none was left. Nor is one counted.
 func TestAPauseBeforeACallSaysNothing(t *testing.T) {
+	const credit = 3 // tenths of a hedge
 	for _, tc := range []struct {
-		at    int64 // which asking for the time the pause comes after
-		pause time.Duration
-		want  error
+		before bool // whether it stood still before it read the clock, or after
+		pause  time.Duration
+		want   error
+		counts Calls
 	}{
-		{2, settings.Deadline - 1, nil}, {2, settings.Deadline + 1, ErrDeadline},
-		{3, settings.Deadline - 1, nil}, {3, settings.Deadline + 1, ErrDeadline},
+		{true, settings.Deadline - 1, nil, Calls{Batches: 2}}, {true, settings.Deadline + 1, ErrDeadline, Calls{}},
+		{false, settings.Deadline - 1, nil, Calls{Batches: 2}}, {false, settings.Deadline + 1, ErrDeadline, Calls{}},
 	} {
 		bubble.Test(t, func(t *testing.T) {
 			var asked, calls atomic.Int64
-			// The time is asked for as a record is handed over, to see that it is
-			// in time, and once more just before its call.
+			// The time is asked for as a record is handed over, and once more
+			// right before its call.
 			pausing := func() time.Time {
 				now := time.Now()
-				if asked.Add(1) == tc.at {
+				if asked.Add(1) == 2 {
 					time.Sleep(tc.pause)
+					if tc.before {
+						now = time.Now()
+					}
 				}
 				return now
 			}
@@ -327,63 +332,137 @@ func TestAPauseBeforeACallSaysNothing(t *testing.T) {
 			defer records.Stop()
 			log.Watch(func() { t.Error("the log turned") })
 			records.Watch(func() { t.Error("the record topic turned") })
+			log.calls.tenths = credit
 			for _, key := range []string{"a", "b"} {
 				asked.Store(0)
 				if err := wait(t, log.Publish(key, []byte("x"), nil)); !errors.Is(err, tc.want) || log.Lost() != nil {
-					t.Errorf("%s, after %v at %d: %v, lost %v; want %v, and the log not lost", key, tc.pause, tc.at, err, log.Lost(), tc.want)
+					t.Errorf("%s, %+v: %v, lost %v; want the log not lost", key, tc, err, log.Lost())
 				}
 				asked.Store(0)
 				if err := wait(t, records.Publish(key, FullRecord, []byte("x"))); !errors.Is(err, tc.want) || records.Lost() != nil {
-					t.Errorf("%s, after %v at %d: %v, lost %v; want %v, and the record topic not lost", key, tc.pause, tc.at, err, records.Lost(), tc.want)
+					t.Errorf("%s, %+v: %v, lost %v; want the record topic not lost", key, tc, err, records.Lost())
 				}
 			}
-			made := int64(4)
-			if tc.want != nil {
-				made = 0
+			if got := log.TakeCalls(); got != tc.counts || calls.Load() != 2*got.Batches || log.calls.tenths != credit+got.Batches {
+				t.Errorf("%+v: %d calls, counted %+v, credit %d", tc, calls.Load(), got, log.calls.tenths)
 			}
-			if calls.Load() != made {
-				t.Errorf("after %v at %d: %d calls, want %d", tc.pause, tc.at, calls.Load(), made)
+		})
+	}
+}
+
+// TestACallMadeAfterAnAnswerIsNotOvertakenByIt: one lease's process stood still
+// right before its call while another's was answered. What its own call then
+// meets is of after that answer, so the topic is lost once a second fails.
+func TestACallMadeAfterAnAnswerIsNotOvertakenByIt(t *testing.T) {
+	refused := status.Error(codes.InvalidArgument, "no such topic's name")
+	for _, name := range []string{"the settle log", "the record topic"} {
+		bubble.Test(t, func(t *testing.T) {
+			answered, resumed := make(chan struct{}), make(chan struct{})
+			publish := func(ctx context.Context, req *pubsubpb.PublishRequest) (*pubsubpb.PublishResponse, error) {
+				if string(req.Messages[0].Data) != "c" {
+					return nil, refused
+				}
+				return &pubsubpb.PublishResponse{MessageIds: []string{"m1"}}, until(ctx, answered, nil)
+			}
+			// While it is armed, the second look at the clock waits.
+			var armed atomic.Bool
+			var asked atomic.Int64
+			clock := func() time.Time {
+				now := time.Now()
+				if armed.Load() && asked.Add(1) == 2 {
+					<-resumed
+				}
+				return now
+			}
+			var w publisher
+			var send func(key string) *Pending
+			if name == "the settle log" {
+				log, err := openLog(publish, "settle-log", settings, clock)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w, send = log, func(key string) *Pending { return log.Publish(key, []byte(key), nil) }
+			} else {
+				records, err := openRecords(publish, "records", settings, clock)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w, send = records, func(key string) *Pending { return records.Publish(key, FullRecord, []byte(key)) }
+			}
+			defer w.Stop()
+			w.Watch(func() {})
+			c := send("c")
+			synctest.Wait() // c is in its call
+			armed.Store(true)
+			a := send("a")
+			synctest.Wait() // a is about to make its own
+			armed.Store(false)
+			close(answered)
+			if err := wait(t, c); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			close(resumed)
+			if err := wait(t, a); !errors.Is(err, refused) || w.Lost() != nil {
+				t.Errorf("%s: %v, lost %v; want one refusal, and the topic not lost", name, err, w.Lost())
+			}
+			if err := wait(t, send("b")); !errors.Is(err, refused) || w.Lost() == nil {
+				t.Errorf("%s: %v, not lost; want it lost at the second refusal", name, err)
 			}
 		})
 	}
 }
 
 // TestAHedgeThatIsNotMadeHidesNoFailure: a batch's first call fails, and the
-// one beside it found no time left. The topic failed the first.
+// one beside it found no time left, so it is neither made nor counted. The
+// topic failed the first.
 func TestAHedgeThatIsNotMadeHidesNoFailure(t *testing.T) {
+	const credit = 2 * hedgeShare
 	bubble.Test(t, func(t *testing.T) {
+		once := Settings{Deadline: 2 * hedging.Hedge, Hedge: hedging.Hedge} // time for one hedge
 		down := errors.New("no answer")
+		var calls atomic.Int64
 		topic := &lostTopic{call: func(ctx context.Context) error {
+			calls.Add(1)
+			if ctx.Err() != nil {
+				t.Error("a call was made with no time left")
+			}
 			<-ctx.Done()
-			time.Sleep(hedging.Deadline) // so the batch hears first of the call that was not made
+			time.Sleep(once.Deadline) // so the batch hears first of the call that was not made
 			return down
 		}}
-		// The clock is asked as a record is handed over, before its batch,
-		// before its first call, before a hedge, and before the hedge's call,
-		// which it finds too late.
-		var asked, late atomic.Int64
+		// At the hedge's own time the only look at the clock is the hedge's,
+		// right before its call.
+		var began time.Time
+		var late atomic.Int64
 		clock := func() time.Time {
 			now := time.Now()
-			if asked.Add(1) == 5 {
+			if now.Equal(began.Add(once.Hedge)) {
 				late.Add(1)
-				time.Sleep(hedging.Deadline)
+				time.Sleep(once.Deadline)
 			}
 			return now
 		}
-		log, err := openLog(topic.publish, "settle-log", hedging, clock)
+		log, err := openLog(topic.publish, "settle-log", once, clock)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer log.Stop()
 		log.Watch(func() {})
-		for _, key := range []string{"a", "b"} {
-			asked.Store(0)
+		log.calls.tenths = credit
+		for n, key := range []string{"a", "b"} {
+			began = time.Now()
 			if err := wait(t, log.Publish(key, []byte("x"), nil)); !errors.Is(err, down) {
 				t.Errorf("%s: %v, want its call's own failure", key, err)
 			}
+			if tries := int64(n + 1); calls.Load() != tries || late.Load() != tries {
+				t.Errorf("%s: %d calls, %d hedges with no time left; want %d of each", key, calls.Load(), late.Load(), tries)
+			}
 		}
-		if late.Load() != 2 || log.Lost() == nil {
-			t.Errorf("%d hedges found no time left, want 2; lost %v, want it lost", late.Load(), log.Lost())
+		if got := log.TakeCalls(); got != (Calls{Batches: 2}) || log.calls.tenths != credit+2 {
+			t.Errorf("counted %+v, credit %d; want two batches, and no hedge spent", got, log.calls.tenths)
+		}
+		if log.Lost() == nil {
+			t.Error("not lost once two leases' calls failed")
 		}
 	})
 }

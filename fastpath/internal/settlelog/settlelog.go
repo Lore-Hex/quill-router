@@ -258,8 +258,21 @@ func (b *hedgeBudget) take() bool {
 		return false
 	}
 	b.tenths -= hedgeShare
-	b.c.Hedges++
 	return true
+}
+
+// hedged counts a hedge's call, which take has let through.
+func (b *hedgeBudget) hedged() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.c.Hedges++
+}
+
+// unmade gives back a hedge that found no time left for its call.
+func (b *hedgeBudget) unmade() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tenths = min(b.tenths+hedgeShare, hedgeBurst*hedgeShare)
 }
 
 // tooLarge counts a hedge withheld for its batch's size.
@@ -385,8 +398,7 @@ func (l *Log) send(lease string, k *key) {
 		batch := takeBatch(&k.queue)
 		l.mu.Unlock()
 		reach := l.reach.Load()
-		began := reach.begin()
-		ids, err := l.sendBatch(batch)
+		ids, began, err := l.sendBatch(reach, batch)
 		reach.ended(lease, began, err)
 		if err == nil {
 			for i, p := range batch {
@@ -412,26 +424,17 @@ func (l *Log) send(lease string, k *key) {
 	}
 }
 
-// sendable is why records of size, the first with deadline, are not sent now:
-// then no call is made, and the topic has said nothing.
-func sendable(size int, deadline, now time.Time) error {
-	switch {
-	case !now.Before(deadline):
-		return ErrDeadline
-	case size > maxBatchBytes:
-		return ErrTooLarge
-	}
-	return nil
-}
-
 // publishBy makes a call with ctx, which ends at deadline, and returns a message
-// ID for each of its records, or its error. A deadline that has passed, as after
-// a pause of this process, leaves it unmade (ErrDeadline).
+// ID for each of its records, or its error. A deadline that has passed, while
+// they were queued or in a pause of this process, leaves it unmade
+// (ErrDeadline): the topic has said nothing then. begins runs right before the
+// call, and only if it is made.
 func publishBy(ctx context.Context, publish publishFunc, req *pubsubpb.PublishRequest, deadline time.Time,
-	clock func() time.Time) ([]string, error) {
+	clock func() time.Time, begins func()) ([]string, error) {
 	if !clock().Before(deadline) || ctx.Err() != nil {
 		return nil, ErrDeadline
 	}
+	begins()
 	resp, err := publish(ctx, req)
 	if err != nil {
 		return nil, err
@@ -460,7 +463,8 @@ func takeBatch(queue *[]*Pending) []*Pending {
 }
 
 // sendBatch sends one batch and returns its message IDs, or its error, all
-// within its first record's deadline, the earliest.
+// within its first record's deadline, the earliest, and what reach had for
+// the first of its calls as that began.
 //
 // With Hedge, a call not answered by then is joined by another sending the
 // same batch, and again at three and seven times Hedge (maxHedges), each
@@ -475,7 +479,7 @@ func takeBatch(queue *[]*Pending) []*Pending {
 // A call that fails ends the batch only once no other is under way: the
 // client library retries within a call what can be retried, so a hedge
 // answers a slow call, never an error.
-func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
+func (l *Log) sendBatch(reach *reach, batch []*Pending) ([]string, int, error) {
 	deadline := batch[0].deadline
 	msgs := make([]*pubsubpb.PubsubMessage, len(batch))
 	size := 0
@@ -483,8 +487,8 @@ func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 		msgs[i] = p.msg
 		size += p.size
 	}
-	if err := sendable(size, deadline, l.clock()); err != nil {
-		return nil, err
+	if size > maxBatchBytes {
+		return nil, 0, ErrTooLarge
 	}
 	req := &pubsubpb.PublishRequest{Topic: l.topic, Messages: msgs}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
@@ -497,6 +501,9 @@ func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 	// Room for every call's answer, so a call that ends after the batch's
 	// answer never blocks.
 	answers := make(chan answer, 1+maxHedges)
+	// Set as the first call is made, whichever that is, so before any answer.
+	var first sync.Once
+	var began int
 	call := func(hedge bool) {
 		r := req
 		if hedge {
@@ -504,10 +511,20 @@ func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 			// request while its call runs, and the first call may still.
 			r = proto.CloneOf(req)
 		}
-		ids, err := publishBy(ctx, l.publish, r, deadline, l.clock)
+		ids, err := publishBy(ctx, l.publish, r, deadline, l.clock, func() {
+			first.Do(func() {
+				began = reach.begin()
+				l.calls.sent()
+			})
+			if hedge {
+				l.calls.hedged()
+			}
+		})
+		if hedge && errors.Is(err, ErrDeadline) {
+			l.calls.unmade()
+		}
 		answers <- answer{ids: ids, err: err, hedge: hedge}
 	}
-	l.calls.sent()
 	go call(false)
 	under, hedged := 1, 0
 	var next <-chan time.Time
@@ -527,19 +544,15 @@ func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 				if a.hedge {
 					l.calls.won()
 				}
-				return a.ids, nil
+				return a.ids, began, nil
 			}
 			if failed == nil || errors.Is(failed, ErrDeadline) { // a call that was made says more
 				failed = a.err
 			}
 			if under == 0 {
-				return nil, failed
+				return nil, began, failed
 			}
 		case <-next:
-			if !l.clock().Before(deadline) {
-				next = nil
-				continue
-			}
 			if size > maxHedgeBytes {
 				l.calls.tooLarge()
 				next = nil
@@ -627,16 +640,17 @@ func (r *Records) PublishWithOrigin(authorization, kind, origin string, data []b
 	r.calls.Add(1)
 	go func() {
 		defer r.calls.Done()
-		if err := sendable(p.size, p.deadline, r.clock()); err != nil {
-			p.finish("", err)
+		if p.size > maxBatchBytes {
+			p.finish("", ErrTooLarge)
 			return
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), p.deadline)
 		defer cancel()
 		reach := r.reach.Load()
-		began := reach.begin()
+		var began int
 		ids, err := publishBy(ctx, r.publish,
-			&pubsubpb.PublishRequest{Topic: r.topic, Messages: []*pubsubpb.PubsubMessage{p.msg}}, p.deadline, r.clock)
+			&pubsubpb.PublishRequest{Topic: r.topic, Messages: []*pubsubpb.PubsubMessage{p.msg}}, p.deadline, r.clock,
+			func() { began = reach.begin() })
 		reach.ended(authorization, began, err)
 		if err != nil {
 			p.finish("", err)

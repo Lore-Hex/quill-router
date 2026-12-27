@@ -940,6 +940,15 @@ def test_a_process_that_said_more_than_48_hours_keeps_72() -> None:
     assert len(dropped) == 48
     with pytest.raises(close_off.Refused, match="before 72 later ones"):
         close_off.read_held_back([_totals(A, 5, more), _totals(A, 6, dropped)])
+    # Also of a line from before the one that says so, however early it dropped.
+    full = {hour: 1 for hour in range(48)}
+    early = {hour: 1 for hour in range(1, 49)}
+    with pytest.raises(close_off.Refused, match="before 72 later ones"):
+        close_off.read_held_back([_totals(A, 5, full), _totals(A, 6, early), _totals(A, 7, {**early, 49: 1})])
+    # It grows from 48 to 72, and only then drops one.
+    grown = {hour: 1 for hour in range(72)}
+    after = {hour: 1 for hour in range(1, 73)}
+    assert close_off.read_held_back([_totals(A, 5, full), _totals(A, 6, grown), _totals(A, 7, after)])
     # It is by process, and one's number says nothing of another's.
     fewer = {hour: 1 for hour in range(1, 49)}
     assert close_off.read_held_back([_totals(A, 5, more), _totals(B, 5, fewer), _totals(B, 6, dropped)])

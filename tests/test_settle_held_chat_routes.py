@@ -365,7 +365,9 @@ def test_a_held_fallback_settles_a_request_that_does_not_stream_at_its_own_price
     reason: str, status: int,
 ) -> None:
     """No heartbeat records which route served it, so its settle's name is enough.
-    A stream's settle waits for its heartbeat."""
+    A stream's settle waits for its heartbeat. (The leased settle of a whole
+    request is in test_fastpath_pilot_route.py.)"""
+    streamed = reason != NOT_STREAMING_SNAPSHOT_REASON
     serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
     primary = serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
     authorized, charges = [], {}
@@ -384,14 +386,14 @@ def test_a_held_fallback_settles_a_request_that_does_not_stream_at_its_own_price
     for prior, endpoint_id, model_id in (
         (authorized[0], primary.id, SERVED_MODEL), (authorized[1], LYCEUM_ENDPOINT, LYCEUM_MODEL),
     ):
-        settled = _terminal(client, prior, endpoint_id=endpoint_id, model_id=model_id)
+        settled = _terminal(client, prior, endpoint_id=endpoint_id, model_id=model_id, streamed=streamed)
         assert settled.status_code == 200, settled.text
         charges[endpoint_id] = settled.json()["data"]["cost_microdollars"]
     assert 0 < charges[primary.id] != charges[LYCEUM_ENDPOINT] > 0
 
     _hold(monkeypatch, tmp_path, **CANARY, **REPRICED)
     before = _billing_state(inference_key, authorized[2])
-    held = _terminal(client, authorized[2], **ARGS)
+    held = _terminal(client, authorized[2], **ARGS, streamed=streamed)
     assert held.status_code == status, held.text
     if status == 200:
         data = held.json()["data"]
