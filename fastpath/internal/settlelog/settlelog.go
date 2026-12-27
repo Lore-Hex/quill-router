@@ -466,8 +466,9 @@ func takeBatch(queue *[]*Pending) []*Pending {
 // within its first record's deadline, the earliest, and what reach had for
 // the first of its calls as that began.
 //
-// With Hedge, a call not answered by then is joined by another sending the
-// same batch, and again at three and seven times Hedge (maxHedges), each
+// With Hedge, a call not answered that long after it began is joined by
+// another sending the same batch, and again at three and seven times Hedge
+// (maxHedges), each
 // only before the deadline and within the hedge's bounds (maxHedgeBytes,
 // the budget); the first call answered with the batch's
 // message IDs is the batch's answer, and the rest are cancelled. Every call
@@ -501,8 +502,9 @@ func (l *Log) sendBatch(reach *reach, batch []*Pending) ([]string, int, error) {
 	// Room for every call's answer, so a call that ends after the batch's
 	// answer never blocks.
 	answers := make(chan answer, 1+maxHedges)
-	// Set as the first call is made, whichever that is, so before any answer.
-	var first sync.Once
+	// Written as the first call is made, and then made is closed: no hedge is
+	// sent, or asked of the budget, before the call that it joins.
+	made := make(chan struct{})
 	var began int
 	call := func(hedge bool) {
 		r := req
@@ -512,13 +514,13 @@ func (l *Log) sendBatch(reach *reach, batch []*Pending) ([]string, int, error) {
 			r = proto.CloneOf(req)
 		}
 		ids, err := publishBy(ctx, l.publish, r, deadline, l.clock, func() {
-			first.Do(func() {
-				began = reach.begin()
-				l.calls.sent()
-			})
 			if hedge {
 				l.calls.hedged()
+				return
 			}
+			began = reach.begin()
+			l.calls.sent()
+			close(made)
 		})
 		if hedge && errors.Is(err, ErrDeadline) {
 			l.calls.unmade()
@@ -527,14 +529,13 @@ func (l *Log) sendBatch(reach *reach, batch []*Pending) ([]string, int, error) {
 	}
 	go call(false)
 	under, hedged := 1, 0
+	var start <-chan struct{}
+	if l.hedge > 0 {
+		start = made
+	}
 	var next <-chan time.Time
 	wait := l.hedge
 	var timer *time.Timer
-	if wait > 0 {
-		timer = time.NewTimer(wait)
-		defer timer.Stop()
-		next = timer.C
-	}
 	var failed error
 	for {
 		select {
@@ -552,7 +553,16 @@ func (l *Log) sendBatch(reach *reach, batch []*Pending) ([]string, int, error) {
 			if under == 0 {
 				return nil, began, failed
 			}
+		case <-start:
+			start = nil
+			timer = time.NewTimer(wait)
+			defer timer.Stop()
+			next = timer.C
 		case <-next:
+			if !l.clock().Before(deadline) { // nothing is withheld: no time is left
+				next = nil
+				continue
+			}
 			if size > maxHedgeBytes {
 				l.calls.tooLarge()
 				next = nil

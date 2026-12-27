@@ -115,6 +115,24 @@ func TestANodeWithARangeOpensItsRegionsLogsAlone(t *testing.T) {
 	}
 }
 
+// TestANameIsAsLongAsPubSubTakesIt: 3 to 255 characters, the first a letter.
+func TestANameIsAsLongAsPubSubTakesIt(t *testing.T) {
+	for name, want := range map[string]bool{"a": false, "ab": false, "abc": true, strings.Repeat("a", 255): true, strings.Repeat("a", 256): false,
+		"1bc": false, "-bc": false, ".bc": false, "a1-._~+%Z": true, "a/c": false, "a c": false, "a\u00e9c": false} {
+		for _, args := range [][]string{{"-topics", name + ",records"}, {"-topics", "settle-log," + name},
+			{"-subscriptions", name + ",stager"}, {"-subscriptions", "auditor," + name}} {
+			cfg, fs := service.Config{Region: "us-central1"}, flag.NewFlagSet("fastpath", flag.ContinueOnError)
+			_, logs := logFlags(fs)
+			if err := fs.Parse(append([]string{"-project", "p"}, args...)); err != nil {
+				t.Fatal(err)
+			}
+			if err := logs(&cfg); (err == nil) != want || err != nil && !strings.Contains(err.Error(), "is no name that Pub/Sub takes") {
+				t.Errorf("%q: %v, want it taken: %v", args, err, want)
+			}
+		}
+	}
+}
+
 // TestTheNodeRefusesNamesThatAreNotTwo: before it makes a client.
 func TestTheNodeRefusesNamesThatAreNotTwo(t *testing.T) {
 	oldNew := newSpannerClient
