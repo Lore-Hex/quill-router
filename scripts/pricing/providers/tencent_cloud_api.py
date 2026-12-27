@@ -291,7 +291,9 @@ def text_embedding_price(model: Mapping[str, Any]) -> ModelPrice | None:
         return None
     item = by_name["TextInput"]
     price = _micro(item.get("Price"), unit=item.get("PriceUnit"))
-    return ModelPrice(price, 0) if price > 0 else None
+    if price <= 0:
+        raise UnusablePrice("tencent: invalid token price")
+    return ModelPrice(price, 0)
 
 
 def model_price(model: Mapping[str, Any], *, scheduled: bool) -> ModelPrice | None:

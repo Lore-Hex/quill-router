@@ -188,6 +188,19 @@ def test_an_unusable_price_holds_the_list_when_an_alias_is_on_sale() -> None:
         tencent_cloud_api.parse_model_list([*rows, new], scheduled_ids=SCHEDULED, sold_ids=frozenset({"hy-sold"}))
 
 
+def test_a_free_embedding_holds_the_list_only_when_it_is_on_sale() -> None:
+    rows = models()
+    native = "kinfra-text-embedding-4b"
+    info = {"ChargeUnit": "TOKEN", "Type": "Uniform", "ChargingItems": [
+        {"PriceName": "TextInput", "Price": "0", "PriceUnit": "USD/million tokens"}]}
+    rows.append({**copy.deepcopy(model("hy3", rows)), "ModelId": native, "ModelType": "Embedding",
+                 "ExtraModelIds": [], "ModelChargingInfo": [info]})
+    _, prices = tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED)
+    assert native not in prices and "hy4" in prices
+    with pytest.raises(ValueError, match=f"invalid token price for {native}$"):
+        tencent_cloud_api.parse_model_list(rows, scheduled_ids=SCHEDULED, sold_ids=frozenset({native}))
+
+
 def test_an_unusable_price_of_a_scheduled_model_always_holds_the_list() -> None:
     rows = models()
     items = model("deepseek-v4.1-flash", rows)["ModelChargingInfo"][0]["ChargingItems"]
