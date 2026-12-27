@@ -30,6 +30,9 @@ MAX_BILLING_OWNERS = 50_000
 # 5 minutes of randomized delay and a 5-minute service timeout (40 minutes worst case).
 # One hour leaves 20 minutes of margin for a healthy cycle and marks a missed refresh stale.
 MAX_BILLING_DIRECTORY_AGE = dt.timedelta(hours=1)
+# A run may read the directory up to its 540-second task timeout after startup,
+# plus 5 minutes for clock skew between hosts.
+MAX_BILLING_DIRECTORY_FUTURE = dt.timedelta(seconds=540) + dt.timedelta(minutes=5)
 LIMIT_RESOURCES = (
     'state_bytes',
     'compressed_bytes',
@@ -184,6 +187,33 @@ def _billing_directory_observed_at(owners):
     return max(stamps) if stamps else None
 
 
+def _billing_directory_log(value, run_at):
+    """Logged billing-directory freshness for all statuses; never mutates the saved state."""
+    status = value.get('billing_owner_status')
+    if not status:
+        return {}
+    observed = _billing_directory_observed_at(value.get('billing_owners', ()))
+    if status == 'current':
+        if observed is not None and run_at - observed > MAX_BILLING_DIRECTORY_AGE:
+            stale_since = observed + MAX_BILLING_DIRECTORY_AGE
+            return {
+                'billing_owner_status': 'stale',
+                'billing_directory_stale_seconds': max(0, round((run_at - stale_since).total_seconds())),
+            }
+        return {'billing_owner_status': 'current', 'billing_directory_stale_seconds': 0}
+    fields = {'billing_owner_status': status}
+    if status in {'stale', 'unavailable'}:
+        if value.get('billing_directory_read_at'):
+            stale_since = m.date(value['billing_directory_read_at'])
+        elif observed is not None:
+            stale_since = observed + MAX_BILLING_DIRECTORY_AGE
+        else:
+            stale_since = None
+        if stale_since is not None:
+            fields['billing_directory_stale_seconds'] = max(0, round((run_at - stale_since).total_seconds()))
+    return fields
+
+
 def collect_gateway(state, io, now, end, journeys, daily, owners):
     """Replay complete windows only, within the original per-run source budget."""
     candidates = {}
@@ -297,7 +327,7 @@ def prepare_cycle(state, io, now):
             observed = _billing_directory_observed_at(owners)
             m.link_billing_accounts(daily_rows, owners, journeys)
             state['billing_owners'] = owners
-            if observed is not None and dt.timedelta(minutes=-5) <= now - observed <= MAX_BILLING_DIRECTORY_AGE:
+            if observed is not None and -MAX_BILLING_DIRECTORY_FUTURE <= now - observed <= MAX_BILLING_DIRECTORY_AGE:
                 state['billing_directory_read_at'] = now.isoformat()
                 billing_status = 'current'
             else:
@@ -356,7 +386,7 @@ def cycle(state, io, now, *, generation):
     except windows.Capacity as exc:
         updated = {**state, 'source_windows': windows.narrower(state.get('source_windows'),
                                                                m.date(state['watermark']), exc)}
-        io.save('state.json.gz', updated, generation, now=now)
+        io.save('state.json.gz', updated, generation, now=now, replanned=True)
         print(json.dumps({'event': 'growth.source_replanned', 'source': exc.source,
                           'observed_through': state['watermark']}), flush=True)
         return updated, 0
@@ -580,7 +610,7 @@ class Sources:
         pack_ms = round(1000 * (time.monotonic() - started))
         self._prepared = (value, data, raw_size, pack_ms)
 
-    def save(self, name, value, generation, *, now=None):
+    def save(self, name, value, generation, *, now=None, replanned=False):
         if name == 'state.json.gz':
             pending = getattr(self, '_prepared', None)
             if pending is None or pending[0] is not value:
@@ -616,27 +646,15 @@ class Sources:
                 'usage_rows': daily, 'max_limit_pct': round(100 * utilization, 1),
                 'limiting_resource': limiting,
             }
+            if replanned:
+                record['replanned'] = True
             if os.environ.get('GROWTH_GATEWAY_ATTEMPTS_ENABLED') == 'true' and value.get('gateway_watermark'):
                 gateway_mark = m.date(value['gateway_watermark'])
                 record['gateway_lag_seconds'] = (
                     max(0, round((run_at - gateway_mark).total_seconds()))
                     if gateway_mark < watermark else 0
                 )
-            billing_status = value.get('billing_owner_status')
-            if billing_status:
-                record['billing_owner_status'] = billing_status
-                if billing_status == 'current':
-                    record['billing_directory_stale_seconds'] = 0
-                elif billing_status in {'stale', 'unavailable'}:
-                    if value.get('billing_directory_read_at'):
-                        stale_since = m.date(value['billing_directory_read_at'])
-                    elif (observed := _billing_directory_observed_at(value.get('billing_owners', ()))) is not None:
-                        stale_since = observed + MAX_BILLING_DIRECTORY_AGE
-                    else:
-                        stale_since = None
-                    if stale_since is not None:
-                        record['billing_directory_stale_seconds'] = max(
-                            0, round((run_at - stale_since).total_seconds()))
+            record.update(_billing_directory_log(value, run_at))
             print(json.dumps(record), flush=True)
         return version
 
@@ -649,10 +667,10 @@ def failed_at(exc):
     return [f'{os.path.basename(code.co_filename)}:{line} {code.co_name}' for code, line in ours[-3:]]
 
 
-def main():
+def main(*, utcnow=lambda: dt.datetime.now(dt.UTC)):
     started = time.monotonic()
     io = Sources()
-    now = dt.datetime.now(dt.UTC)
+    now = utcnow()
     lock, version = io.load('lock.json.gz')
     if m.date(lock['until']) > now:
         print(json.dumps({'event': 'growth.sync_skipped', 'reason': 'lease_active'}))

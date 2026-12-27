@@ -98,11 +98,19 @@ fraction of the highest limit (`max_limit_pct`), the short name of that nearest
 resource (`limiting_resource`), gateway cursor lag (`gateway_lag_seconds`,
 counted from the run's time while behind the export cursor and 0 otherwise), and
 billing-owner directory freshness (`billing_owner_status` and
-`billing_directory_stale_seconds`, also counted from the run's time). At 70% it logs a warning, and at 85% an
-alert is mailed; separate alerts are mailed when nothing was committed for an
-hour, when the gateway cursor is behind the export and an hour behind run time,
-or when the billing-owner directory has been stale or unavailable for an hour
-(`infra/growth_export_alerts.tf`). The limits are
+`billing_directory_stale_seconds`, also counted from the run's time; if the
+saved state still says `current` on a replan run while its retained
+`billing_owners` evidence has aged past `MAX_BILLING_DIRECTORY_AGE`, the log
+line reports `stale` from when it aged out without mutating the saved state).
+Plan-only capacity replans (`growth.source_replanned`) set `"replanned": true`
+on `growth.checkpoint_committed` (absent on export runs) and are excluded from
+the `growth_checkpoint_committed` metric (`NOT jsonPayload.replanned=true`) so
+repeated replans without an export still trip `growth_export_stopped` after an
+hour; the limit, gateway-lag, and stale-directory alerts read all lines. At 70%
+it logs a warning, and at 85% an alert is mailed; separate alerts are mailed
+when nothing was exported for an hour, when the gateway cursor is behind the
+export and an hour behind run time, or when the billing-owner directory has been
+stale or unavailable for an hour (`infra/growth_export_alerts.tf`). The limits are
 500,000 acquisition events, 150,000 usage rows, 300 MB of JSON, 130 MB of gzip,
 1,200,000 projection hashes, 20,000 retained gateway audits, 50,000 gateway
 milestones, and 50,000 billing owners (matching `MAX_WORKSPACES` in
@@ -169,7 +177,9 @@ what to do, depends on which resource is near or over its limit:
   writer trial stops receiving reference receipts. When `gateway_lag_seconds`
   reaches 3600 (one hour behind run time while behind the export cursor; one
   slow cycle or a healthy export catch-up where both cursors match does not fire
-  it), `growth_export_gateway_stalled` fires. Inspect
+  it), `growth_export_gateway_stalled` fires (during a healthy replay after an
+  interruption, `gateway_lag_seconds` falls from line to line until it catches
+  up). Inspect
   `growth.gateway_collection_failed` (`error_class` and `failed_at`) and
   `growth.gateway_replanned` for the failure cause, and `limiting_resource` for
   the nearest saved limit, before raising the audit or milestone bound or
@@ -182,7 +192,8 @@ what to do, depends on which resource is near or over its limit:
   `billing_owner_observed_at` is at most one hour old
   (`MAX_BILLING_DIRECTORY_AGE`: the 30-minute timer plus up to 5 minutes of
   randomized delay and 5 minutes of timeout gives 40 minutes worst case, leaving
-  20 minutes of margin). `clickhouse/refresh_workspace_directory.py` logs
+  20 minutes of margin) and at most `MAX_BILLING_DIRECTORY_FUTURE` ahead of run
+  start (the 540-second task timeout plus 5 minutes for clock skew). `clickhouse/refresh_workspace_directory.py` logs
   `max_source_rows` and `limit_pct` on every run and writes a `WARNING` to
   stderr at 70%. When `billing_owner_status` stays `stale` or `unavailable` for
   an hour (`billing_directory_stale_seconds>=3600`, counted from run time),
@@ -353,7 +364,10 @@ only a completely read range replaces its old rows. A failed read or CAS does
 not skip a slice. Learned widths are retained. Crossing source retention or
 exhausting the smallest slice requires intervention, never dropping data.
 
-`growth.source_replanned` is not evidence of delivery. Because it commits a new
+`growth.source_replanned` is not evidence of delivery. Its
+`growth.checkpoint_committed` line carries `"replanned": true` so repeated
+replans do not reset `growth_export_stopped`, while still feeding the limit,
+gateway-lag, and stale-directory alerts. Because it commits a new
 checkpoint generation without a writer reference, it also breaks any active
 independent writer trial's generation chain; start a new trial from a fresh
 verified seed after normal advancing runs resume (see

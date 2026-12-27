@@ -9,29 +9,34 @@
 #    "limiting_resource": "state_bytes", "gateway_lag_seconds": 0,
 #    "billing_owner_status": "current", "billing_directory_stale_seconds": 0, ...}
 #
-# STOPPED. No such line for an hour, twelve scheduled runs. The mail comes some
-# minutes later than that: the counter's zeros and the alert's own delay are on
-# top. It covers every way to stop: a run that fails, one that is killed, a run
-# that finds the lease taken (it exits 0 and saves nothing, so the job's own
-# count of successes does not tell), and no run at all. A metric-absence
-# condition watches only a series it has seen since the policy was created or
-# last changed: after an apply that does either, look for a point newer than
-# the apply (infra/README.md, "After an apply").
+# STOPPED. No exported checkpoint for an hour, twelve scheduled runs. The mail
+# comes some minutes later than that: the counter's zeros and the alert's own
+# delay are on top. It covers every way to stop: a run that fails, one that is
+# killed, a run that finds the lease taken (it exits 0 and saves nothing, so
+# the job's own count of successes does not tell), a run that only replanned
+# its source windows (`replanned: true`, which saves a plan without exporting),
+# and no run at all. A metric-absence condition watches only a series it has
+# seen since the policy was created or last changed: after an apply that does
+# either, look for a point newer than the apply (infra/README.md, "After an
+# apply").
 #
 # NEAR A LIMIT. The state or a collector is at 85% or more of its nearest limit
 # (`limiting_resource` names which one). At December's growth of about 2% a day
-# that is a week before the export stops. One notification a day for as long as
-# it lasts.
+# that is a week before the export stops. Reads all committed lines, including
+# replans. One notification a day for as long as it lasts.
 #
-# GATEWAY STALLED. Acquisition and usage keep committing while the gateway
+# GATEWAY LAGGING. Acquisition and usage keep committing while the gateway
 # collector's cursor is behind the export's and an hour or more behind the run
 # time. Zero when the gateway cursor matches the export cursor, so a healthy
-# export catch-up does not fire it. One notification a day while it lasts.
+# export catch-up does not fire it. During a healthy gateway replay after an
+# interruption, `gateway_lag_seconds` falls from line to line. Reads all
+# committed lines, including replans. One notification a day while it lasts.
 #
 # DIRECTORY STALE. Acquisition and usage keep committing while the billing-owner
 # directory has been stale or unavailable for an hour or more (measured from the
 # run time, for example when clickhouse/refresh_workspace_directory.py stops
-# refreshing or hits its limit). One notification a day while it lasts.
+# refreshing or hits its limit). Reads all committed lines, including replans.
+# One notification a day while it lasts.
 
 locals {
   growth_export_committed_filter = join(" AND ", [
@@ -45,8 +50,8 @@ locals {
 resource "google_logging_metric" "growth_checkpoint_committed" {
   project     = local.gcp_project_id
   name        = "growth_checkpoint_committed"
-  description = "The growth export saved its state (docs/marketing/axiom-growth-refresh.md). One line a run that exported."
-  filter      = local.growth_export_committed_filter
+  description = "The growth export saved its state after exporting (docs/marketing/axiom-growth-refresh.md). Excludes plan-only capacity replans."
+  filter      = "${local.growth_export_committed_filter} AND NOT jsonPayload.replanned=true"
 
   metric_descriptor {
     metric_kind = "DELTA"
@@ -62,7 +67,7 @@ resource "google_monitoring_alert_policy" "growth_export_stopped" {
   severity     = "ERROR"
 
   conditions {
-    display_name = "No growth.checkpoint_committed line for an hour"
+    display_name = "No exported growth.checkpoint_committed line for an hour"
     condition_absent {
       filter = join(" AND ", [
         "resource.type = \"cloud_run_job\"",
@@ -89,7 +94,7 @@ resource "google_monitoring_alert_policy" "growth_export_stopped" {
   }
 
   documentation {
-    content   = "The growth export (Cloud Run job trusted-router-growth-sync, us-central1, every five minutes) has saved no state for an hour, so the TR Growth dashboards stand still. No customer request depends on it. Read the job's newest lines: `growth.sync_failed` names the error and, in `failed_at`, the place in the code; no line at all is its Cloud Scheduler trigger or a run that was killed. What to do, and what never to do to the saved state: docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
+    content   = "The growth export (Cloud Run job trusted-router-growth-sync, us-central1, every five minutes) has exported nothing for an hour, so the TR Growth dashboards stand still. No customer request depends on it. Read the job's newest lines: `growth.sync_failed` names the error and, in `failed_at`, the place in the code; `growth.source_replanned` (with `replanned: true` on `growth.checkpoint_committed`) means runs are only narrowing source windows without exporting; no line at all is its Cloud Scheduler trigger or a run that was killed. What to do, and what never to do to the saved state: docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
     mime_type = "text/markdown"
   }
 
@@ -126,7 +131,7 @@ resource "google_monitoring_alert_policy" "growth_export_near_limit" {
 
 resource "google_monitoring_alert_policy" "growth_export_gateway_stalled" {
   project      = local.gcp_project_id
-  display_name = "TR Growth: the gateway collector has stood still for an hour"
+  display_name = "TR Growth: the gateway collector lags by an hour or more"
   combiner     = "OR"
   severity     = "WARNING"
 
@@ -145,7 +150,7 @@ resource "google_monitoring_alert_policy" "growth_export_gateway_stalled" {
   }
 
   documentation {
-    content   = "The growth export's gateway collector cursor is behind the committed export cursor and an hour or more behind run time (`gateway_lag_seconds` on `growth.checkpoint_committed`, which is 0 when the gateway cursor is not behind the export cursor). Acquisition and daily usage continue exporting, but gateway attempts are unavailable or lagging and the independent writer trial cannot get reference receipts. Read the job's newest lines: `growth.gateway_collection_failed` names the failure cause via `error_class` and `failed_at`, and `growth.gateway_replanned` shows a narrower historical window. `limiting_resource` on `growth.checkpoint_committed` names only the nearest limit of what was saved; a read refused for its size never gets there. Recovery steps: \"Gateway Attempt Recovery\" and \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
+    content   = "The growth export's gateway collector cursor is behind the committed export cursor and an hour or more behind run time (`gateway_lag_seconds` on `growth.checkpoint_committed`, which is 0 when the gateway cursor is not behind the export cursor). Acquisition and daily usage continue exporting, but gateway attempts are unavailable or lagging and the independent writer trial cannot get reference receipts. During a healthy replay after an interruption, `gateway_lag_seconds` falls from line to line until it catches up; if it does not fall, read the job's newest lines: `growth.gateway_collection_failed` names the failure cause via `error_class` and `failed_at`, and `growth.gateway_replanned` shows a narrower historical window. `limiting_resource` on `growth.checkpoint_committed` names only the nearest limit of what was saved; a read refused for its size never gets there. Recovery steps: \"Gateway Attempt Recovery\" and \"Growth capacity\" in docs/marketing/axiom-growth-refresh.md in Lore-Hex/quill-router. infra/growth_export_alerts.tf there."
     mime_type = "text/markdown"
   }
 

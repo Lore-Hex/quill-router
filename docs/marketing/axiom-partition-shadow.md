@@ -342,8 +342,12 @@ checkpoint CAS. Neither event starts the independent 12-hour clock.
    marks its manifest `phase=failed` (`passed=false`,
    `reason=generation_chain_broken`), logs `growth.independent_writer_failed`
    with `stage=generation_chain_broken`, and exits 1 without accepting any gap
-   or relaxing any parity rule. Each seed has its own manifest
-   (`trial-v1/manifest-<seed>`), so the failed trial stays as it is for the
-   record and a fresh seed starts a trial of its own. To restart: pause the
-   trial schedule, wait for normal advancing primary commits, stage a fresh
-   verified seed, set `trial_seed_generation` to it, and start the trial.
+   or relaxing any parity rule. Each seed writes all of its pages, wire objects,
+   and manifest under its own prefix (`trial-v1/<seed>/`, with its manifest at
+   `trial-v1/<seed>/manifest`), so the failed trial stays as it is for the
+   record and a fresh seed shares nothing with the one before (so it cannot
+   reuse older objects near the bucket's two-day deletion age). Each trial also
+   stops 36 hours after its seed watermark, well before any of its own objects
+   reach two days. To restart: pause the trial schedule, wait for normal
+   advancing primary commits, stage a fresh verified seed, set
+   `trial_seed_generation` to it, and start the trial.

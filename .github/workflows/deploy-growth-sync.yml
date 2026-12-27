@@ -90,18 +90,41 @@ jobs:
       - name: Update image and export memory, preserve flags, rollback on failure
         run: |
           set -euo pipefail
-          old_image=$(jq -r '.spec.template.spec.template.spec.containers[0].image' "$RUNNER_TEMP/growth-before.json")
-          old_memory=$(jq -r '.spec.template.spec.template.spec.containers[0].resources.limits.memory' "$RUNNER_TEMP/growth-before.json")
-          old_cpu=$(jq -r '.spec.template.spec.template.spec.containers[0].resources.limits.cpu' "$RUNNER_TEMP/growth-before.json")
-          old_timeout=$(jq -r '.spec.template.spec.template.spec.timeoutSeconds' "$RUNNER_TEMP/growth-before.json")
-          old_gateway=$(jq -r '[.spec.template.spec.template.spec.containers[0].env[]? | select(.name=="GROWTH_GATEWAY_ATTEMPTS_ENABLED") | .value][0] // "false"' "$RUNNER_TEMP/growth-before.json")
-          old_owners=$(jq -r '[.spec.template.spec.template.spec.containers[0].env[]? | select(.name=="GROWTH_BILLING_OWNERS_ENABLED") | .value][0] // "false"' "$RUNNER_TEMP/growth-before.json")
-          [[ -n "$old_image" && "$old_image" != null ]]
-          [[ -n "$old_memory" && "$old_memory" != null ]]
-          [[ -n "$old_cpu" && "$old_cpu" != null ]]
-          [[ "$old_timeout" =~ ^[0-9]+$ ]]
-          case "$old_gateway" in true|false) ;; *) exit 1 ;; esac
-          case "$old_owners" in true|false) ;; *) exit 1 ;; esac
+          repo="$REGION-docker.pkg.dev/$PROJECT/trusted-router/growth-sync"
+          old_image=$(jq -er --arg repo "$repo" '
+            .spec.template.spec.template.spec.containers[0].image |
+            if type == "string" and startswith($repo) and (.[($repo | length):] | test("\\A(@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})\\z"))
+            then . else ("invalid rollback image\n" | halt_error(1)) end
+          ' "$RUNNER_TEMP/growth-before.json")
+          old_memory=$(jq -er '
+            .spec.template.spec.template.spec.containers[0].resources.limits.memory |
+            if type == "string" and test("\\A[1-9][0-9]*(Mi|Gi)\\z")
+            then . else ("invalid rollback memory\n" | halt_error(1)) end
+          ' "$RUNNER_TEMP/growth-before.json")
+          old_cpu=$(jq -er '
+            .spec.template.spec.template.spec.containers[0].resources.limits.cpu |
+            if type == "string" and test("\\A[1-9][0-9]*m?\\z")
+            then . else ("invalid rollback cpu\n" | halt_error(1)) end
+          ' "$RUNNER_TEMP/growth-before.json")
+          # gcloud prints this number as text ("240").
+          old_timeout=$(jq -er '
+            .spec.template.spec.template.spec.timeoutSeconds |
+            tostring | if test("\\A[1-9][0-9]*\\z")
+            then . else ("invalid rollback timeout\n" | halt_error(1)) end
+          ' "$RUNNER_TEMP/growth-before.json")
+          read_flag() {
+            jq -er --arg name "$1" '
+              .spec.template.spec.template.spec.containers[0] |
+              if type != "object" then ("invalid rollback container\n" | halt_error(1)) else . end |
+              if has("env") and .env != null and (.env | type) != "array" then ("invalid rollback env\n" | halt_error(1)) else . end |
+              [(.env // [])[] | if type != "object" then ("invalid rollback env entry\n" | halt_error(1)) else . end | select(.name == $name)] |
+              if length == 0 then "false"
+              elif length == 1 and (.[0] | (keys | sort) == ["name", "value"] and (.value | type) == "string" and (.value == "true" or .value == "false")) then .[0].value
+              else ("invalid rollback flag " + $name + "\n" | halt_error(1)) end
+            ' "$RUNNER_TEMP/growth-before.json"
+          }
+          old_gateway=$(read_flag GROWTH_GATEWAY_ATTEMPTS_ENABLED)
+          old_owners=$(read_flag GROWTH_BILLING_OWNERS_ENABLED)
           # A redeploy keeps the gateway and billing-owner collectors exactly as they
           # are unless the operator chose true or false for this run.
           new_gateway="$old_gateway"

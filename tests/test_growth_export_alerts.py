@@ -59,6 +59,14 @@ def test_the_filter_is_the_line_of_a_saved_state(
     assert _saved(monkeypatch, capsys, "lock.json.gz", 85) == []
 
 
+@pytest.mark.parametrize("events, severity", [(69, "INFO"), (70, "WARNING")])
+def test_committed_log_warns_at_70_percent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], events: int, severity: str,
+) -> None:
+    [line] = _saved(monkeypatch, capsys, "state.json.gz", events)
+    assert line["severity"] == severity
+
+
 @pytest.mark.parametrize("events, mailed", [(84, False), (85, True), (100, True)])
 def test_near_a_limit_is_85_percent_of_the_nearest(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], events: int, mailed: bool,
@@ -448,8 +456,12 @@ def test_refused_collector_reads_name_failure_location_when_saved_limit_is_anoth
 
 def test_stopped_is_an_hour_without_a_saved_state() -> None:
     metric = _resource("google_logging_metric", "growth_checkpoint_committed")
-    assert re.search(r"^  filter\s+= local\.growth_export_committed_filter$", metric, re.M)
+    assert re.search(
+        r'^\s*filter\s*=\s*"\$\{local\.growth_export_committed_filter\} AND NOT jsonPayload\.replanned=true"$',
+        metric, re.M,
+    )
     policy = _resource("google_monitoring_alert_policy", "growth_export_stopped")
+    assert "growth.source_replanned" in policy and "replanned: true" in policy
     condition = re.search(r"^    condition_absent \{\n(.*?)^    \}$", policy, re.M | re.S)
     assert condition is not None and policy.count("condition_") == 1
     assert " ".join(condition[1].split()) == (
@@ -460,7 +472,108 @@ def test_stopped_is_an_hour_without_a_saved_state() -> None:
         " trigger { count = 1 }"
     )
     # No data is the stop itself: it must not close the incident.
-    assert re.search(r'^\s+auto_close = "604800s"$', policy, re.M)
+    assert re.search(r'^\s+auto_close\s*=\s*"604800s"$', policy, re.M)
+    # The other three alerts keep reading all committed lines, including replans.
+    for other in ("growth_export_near_limit", "growth_export_gateway_stalled", "growth_export_directory_stale"):
+        cond = re.search(r"condition_matched_log\s*\{(.*?)\}", _resource("google_monitoring_alert_policy", other), re.S)
+        assert cond is not None and "replanned" not in cond[1]
+
+
+def test_capacity_replans_recalculate_directory_staleness_and_exclude_stopped_metric(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts.axiom_growth import source_windows
+    from scripts.axiom_growth.writer_witness import Reference
+
+    monkeypatch.setenv("GROWTH_BILLING_OWNERS_ENABLED", "true")
+    monkeypatch.setenv("GROWTH_GATEWAY_ATTEMPTS_ENABLED", "true")
+
+    t0 = dt.datetime(2026, 12, 24, 5, 0, 0, tzinfo=dt.UTC)
+    newest_observed = t0 - dt.timedelta(minutes=20)
+    older_observed = t0 - dt.timedelta(hours=5)
+
+    class ReplanWorker(FakeIO):
+        compact_index = False
+        preflight_checkpoint = runtime.Sources.preflight_checkpoint
+        save = runtime.Sources.save
+
+        def __init__(self, *, fail_capacity: bool):
+            super().__init__()
+            self.fail_capacity = fail_capacity
+            self.saved_states: list[dict] = []
+
+        def usage(self, start, end, **kwargs):
+            if self.fail_capacity:
+                raise source_windows.Capacity("usage", "aggregate cap")
+            return []
+
+        def gateway_audits(self, start, end):
+            return []
+
+        def billing_owners(self):
+            return [
+                {"workspace_fingerprint": "1" * 64, "billing_account_fingerprint": "a" * 64,
+                 "billing_owner_observed_at": older_observed.isoformat()},
+                {"workspace_fingerprint": "b" * 64, "billing_account_fingerprint": "a" * 64,
+                 "billing_owner_observed_at": newest_observed.isoformat()},
+            ]
+
+        def write_wire(self, name, data, generation):
+            saved = runtime.unpack_checkpoint(data)
+            self.saved_states.append(saved)
+            self.committed_through = saved["watermark"]
+            return str(int(generation) + 1)
+
+    # Normal export: no replanned field (counts for growth_checkpoint_committed), status current.
+    initial = {
+        **state(),
+        "watermark": (t0 - dt.timedelta(minutes=5)).isoformat(),
+        "gateway_watermark": (t0 - dt.timedelta(minutes=5)).isoformat(),
+        "repair_day": t0.date().isoformat(),
+    }
+    normal_io = ReplanWorker(fail_capacity=False)
+    current, _ = runtime.cycle(initial, Reference(normal_io), t0, generation="1")
+    normal_lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    normal_committed = next(line for line in normal_lines if line["event"] == "growth.checkpoint_committed")
+    assert "replanned" not in normal_committed
+    assert normal_committed["billing_owner_status"] == "current"
+    assert normal_committed["billing_directory_stale_seconds"] == 0
+    assert current["billing_owner_status"] == "current"
+
+    # Forced usage replans over 104 minutes (newest directory evidence reaches 124 minutes old):
+    # - replanned is True on every replan line (excluded by NOT jsonPayload.replanned=true);
+    # - saved state's billing_owner_status stays 'current' untouched;
+    # - logged freshness flips to 'stale' once run_at - newest_observed > 1h and counts from newest_observed + 1h.
+    replan_io = ReplanWorker(fail_capacity=True)
+    gen = 2
+    checkpoints = [
+        (t0 + dt.timedelta(minutes=35), "current", 0),
+        (t0 + dt.timedelta(minutes=40), "current", 0),
+        (t0 + dt.timedelta(minutes=40, seconds=1), "stale", 1),
+        (t0 + dt.timedelta(minutes=104), "stale", 3840),
+    ]
+    for run_at, expected_status, expected_stale in checkpoints:
+        current, count = runtime.cycle(current, Reference(replan_io), run_at, generation=str(gen))
+        gen += 1
+        assert count == 0
+        lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        committed = next(line for line in lines if line["event"] == "growth.checkpoint_committed")
+        assert any(line["event"] == "growth.source_replanned" for line in lines)
+        assert committed["replanned"] is True
+        assert committed["billing_owner_status"] == expected_status
+        assert committed["billing_directory_stale_seconds"] == expected_stale
+        # Only the log line changes, never the persisted state.
+        assert current["billing_owner_status"] == "current"
+        assert replan_io.saved_states[-1]["billing_owner_status"] == "current"
+
+    # Helper covers absent and unavailable-without-timestamps cleanly too.
+    assert runtime._billing_directory_log({}, t0) == {}
+    assert runtime._billing_directory_log({"billing_owner_status": "disabled"}, t0) == {
+        "billing_owner_status": "disabled",
+    }
+    assert runtime._billing_directory_log({"billing_owner_status": "unavailable"}, t0) == {
+        "billing_owner_status": "unavailable",
+    }
 
 
 def test_the_notes_after_an_apply_name_every_absence_policy() -> None:
@@ -484,7 +597,10 @@ def test_the_notes_after_an_apply_name_every_absence_policy() -> None:
 )
 def test_both_are_mailed_and_name_the_runbook(name: str) -> None:
     policy = _resource("google_monitoring_alert_policy", name)
-    assert "notification_channels = [data.google_monitoring_notification_channel.security_alerts.name]" in policy
+    assert re.search(
+        r"notification_channels\s*=\s*\[data\.google_monitoring_notification_channel\.security_alerts\.name\]",
+        policy,
+    )
     assert "enabled" not in policy
     assert "docs/marketing/axiom-growth-refresh.md" in policy
 
@@ -498,6 +614,10 @@ def test_near_limit_text_names_limiting_resource_and_partial_collector_stops() -
 
 def test_collector_alert_texts_distinguish_saved_limits_and_run_time_clocks() -> None:
     gateway = _resource("google_monitoring_alert_policy", "growth_export_gateway_stalled")
+    title = re.search(r'display_name\s*=\s*"([^"]+)"', gateway)
+    assert title is not None
+    assert "lags" in title[1] and "stood still" not in title[1]
+    assert "falls from line to line" in gateway
     assert "behind run time" in gateway and "not behind the export cursor" in gateway
     assert "what was saved" in gateway and "failed_at" in gateway
     directory = _resource("google_monitoring_alert_policy", "growth_export_directory_stale")

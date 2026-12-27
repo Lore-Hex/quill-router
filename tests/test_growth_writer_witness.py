@@ -20,7 +20,7 @@ def ready():
         return [{'private': 'not-in-the-receipt'}]
 
     r = Reference(SimpleNamespace(events=source, usage=source, gateway_audits=source, billing_owners=source,
-                                  ingest=lambda rows: None, save=lambda *args, now=None: '2'))
+                                  ingest=lambda rows: None, save=lambda *args, now=None, replanned=False: '2'))
     r.events(NOW, NOW)[0]['private'] = 'annotation'
     r.usage(NOW, NOW, bucket=(1, 2))
     r.billing_owners()

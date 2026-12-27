@@ -47,9 +47,10 @@ class FakeIO:
         self.sent = []
         self.windows = []
 
-    def save(self, name, value, generation, *, now=None):
+    def save(self, name, value, generation, *, now=None, replanned=False):
         assert name == 'state.json.gz' and generation == 'test-generation'
         self.committed_through = value['watermark']
+        self.replanned = replanned
 
     def events(self, start, end):
         self.windows.append((start, end))
@@ -195,7 +196,7 @@ def test_failed_ingest_does_not_mutate_checkpoint_or_emit_success():
 
 def test_failed_checkpoint_never_publishes_success_and_replay_converges():
     class Conflict(FakeIO):
-        def save(self, name, value, generation, *, now=None):
+        def save(self, name, value, generation, *, now=None, replanned=False):
             raise RuntimeError('generation conflict')
 
     original = state()
@@ -273,6 +274,7 @@ def test_the_capacity_limits_match_the_reviewed_contract():
     assert gateway_attempts.MAX_MILESTONES == 50_000
     assert runtime.MAX_BILLING_OWNERS == 50_000
     assert runtime.MAX_BILLING_DIRECTORY_AGE == dt.timedelta(hours=1)
+    assert runtime.MAX_BILLING_DIRECTORY_FUTURE == dt.timedelta(minutes=14)
     assert partition_backfill.MAX_HASHES == checkpoint_index.MAX_HASHES == 1_200_000
     assert partition_shadow.MAX_COMPONENT == runtime.MAX_EVENTS + runtime.MAX_DAILY == 650_000
 
@@ -735,7 +737,10 @@ def test_billing_owner_query_respects_locked_readonly_profile(monkeypatch):
         (dt.timedelta(hours=1), 'current', True),
         (dt.timedelta(hours=1, seconds=1), 'stale', False),
         (dt.timedelta(days=10), 'stale', False),
-        (dt.timedelta(minutes=-10), 'stale', False),
+        # A refresh 5m30s after run start (within 540s task timeout + 5m clock skew) is current.
+        (-dt.timedelta(minutes=5, seconds=30), 'current', True),
+        (-dt.timedelta(minutes=14), 'current', True),
+        (-dt.timedelta(minutes=14, seconds=1), 'stale', False),
     ],
 )
 def test_billing_directory_is_current_only_when_young_enough(monkeypatch, age, expected_status, refreshes_read_at):
@@ -754,7 +759,7 @@ def test_billing_directory_is_current_only_when_young_enough(monkeypatch, age, e
         def gateway_audits(self, start, end):
             return []
 
-        def save(self, name, value, generation, *, now=None):
+        def save(self, name, value, generation, *, now=None, replanned=False):
             self.committed_through = value['watermark']
             return '2'
 
@@ -771,6 +776,67 @@ def test_billing_directory_is_current_only_when_young_enough(monkeypatch, age, e
         assert updated['billing_directory_read_at'] == prior_read
         with pytest.raises(ValueError, match='incomplete committed writer evidence'):
             ref.receipt('1', updated)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_billing_directory_observed_at_uses_newest_row_not_oldest(monkeypatch, reverse):
+    """The newest row counts: tr.workspace_directory FINAL can retain older rows
+    for workspaces no longer refreshed alongside freshly refreshed active ones."""
+    from scripts.axiom_growth.writer_witness import Reference
+
+    monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
+    old = NOW - dt.timedelta(hours=5)
+    fresh = NOW - dt.timedelta(minutes=15)
+    rows = [
+        {'workspace_fingerprint': '1' * 64, 'billing_account_fingerprint': 'a' * 64,
+         'billing_owner_observed_at': old.isoformat()},
+        {'workspace_fingerprint': '2' * 64, 'billing_account_fingerprint': 'c' * 64,
+         'billing_owner_observed_at': ''},
+        {'workspace_fingerprint': 'b' * 64, 'billing_account_fingerprint': 'a' * 64,
+         'billing_owner_observed_at': fresh.isoformat()},
+    ]
+    if reverse:
+        rows.reverse()
+
+    assert runtime._billing_directory_observed_at(rows) == fresh
+
+    class IO(FakeIO):
+        def billing_owners(self):
+            return copy.deepcopy(rows)
+
+        def gateway_audits(self, start, end):
+            return []
+
+        def save(self, name, value, generation, *, now=None, replanned=False):
+            self.committed_through = value['watermark']
+            return '2'
+
+    prior_read = (NOW - dt.timedelta(hours=2)).isoformat()
+    checkpoint = {**state(), 'gateway_watermark': state()['watermark'], 'billing_directory_read_at': prior_read}
+    ref = Reference(IO([event()]))
+    updated, _ = runtime.cycle(checkpoint, ref, NOW, generation='1')
+    # Choosing the oldest timestamp (min) would classify this healthy directory as stale.
+    assert updated['billing_owner_status'] == 'current'
+    assert updated['billing_directory_read_at'] == NOW.isoformat()
+    assert ref.ack['billing_owners_observed_through'] == fresh.isoformat()
+    assert ref.receipt('1', updated)['billing_read_at'] == NOW.isoformat()
+
+    # When all rows are stale, the newest one still determines staleness age.
+    stale_new = NOW - dt.timedelta(hours=2)
+    stale_rows = [
+        {'workspace_fingerprint': '1' * 64, 'billing_account_fingerprint': 'a' * 64,
+         'billing_owner_observed_at': old.isoformat()},
+        {'workspace_fingerprint': 'b' * 64, 'billing_account_fingerprint': 'a' * 64,
+         'billing_owner_observed_at': stale_new.isoformat()},
+    ]
+    if reverse:
+        stale_rows.reverse()
+    assert runtime._billing_directory_observed_at(stale_rows) == stale_new
+    logged = runtime._billing_directory_log(
+        {'billing_owner_status': 'current', 'billing_owners': stale_rows}, NOW,
+    )
+    assert logged == {'billing_owner_status': 'stale', 'billing_directory_stale_seconds': 3600}
 
 
 def test_billing_owners_over_cap_marks_directory_stale_without_advancing_read_at(monkeypatch):

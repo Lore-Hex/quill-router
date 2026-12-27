@@ -20,6 +20,9 @@ from scripts.axiom_growth.writer_seed import inventory
 BUCKET = 'quill-cloud-proxy-growth-writer-parity'
 PREFIX = 'trial-v1/'
 SEED_BATCH = 2048
+# One trial stops 36 hours after its seed watermark, well before the bucket
+# deletes objects at age two days (ops/growth-source-replay/trial.tf).
+TRIAL_HORIZON = dt.timedelta(hours=36)
 # Single place for how long one catch-up run may take. Kept under the 300-second
 # schedule interval so runs do not collide on manifest CAS, and under both the
 # 540-second job timeout (ops/growth-source-replay/trial.tf) and the export's
@@ -59,15 +62,15 @@ def step_reader(io):
     return io
 
 
-def manifest_name(seed):
+def seed_prefix(seed):
     if not _GEN.fullmatch(seed):
         raise ValueError('invalid original seed generation')
-    return 'manifest-' + seed
+    return PREFIX + seed + '/'
 
 
 class PrivateData(ShadowObjects):
-    def __init__(self, io):
-        super().__init__(io.http, io.credentials, BUCKET, PREFIX)
+    def __init__(self, io, seed):
+        super().__init__(io.http, io.credentials, BUCKET, seed_prefix(seed))
         self.pages = OrderedDict()
         self.page_bytes = 0
 
@@ -111,12 +114,12 @@ class PrivateData(ShadowObjects):
             raise ValueError('immutable trial write failed')
         return ref
 
-    def manifest(self, seed):
-        gen, blob = self.read_version(self.prefix + manifest_name(seed), 65536)
+    def manifest(self):
+        gen, blob = self.read_version(self.prefix + 'manifest', 65536)
         return gen, json.loads(blob) if blob else {}
 
-    def publish(self, seed, gen, manifest):
-        status, _ = self.write(manifest_name(seed), gen, json.dumps(manifest, separators=(',', ':')).encode())
+    def publish(self, gen, manifest):
+        status, _ = self.write('manifest', gen, json.dumps(manifest, separators=(',', ':')).encode())
         if status != 200:
             raise ValueError('trial manifest generation conflict')
 
@@ -183,8 +186,9 @@ def next_cut(io, previous, now):
     raise NoNextCut
 
 
-def next_step(store, io, seed, now, *, frozen=None):
-    version, meta = store.manifest(seed)
+def next_step(store, io, seed, utcnow, *, frozen=None):
+    version, meta = store.manifest()
+    now = utcnow()
     if meta:
         if meta['schema'] != 1 or meta['seed'] != seed:
             raise ValueError('trial lineage changed')
@@ -206,8 +210,8 @@ def next_step(store, io, seed, now, *, frozen=None):
             frozen_version, state, basis = frozen['version'], frozen['state'], frozen['basis']
         if meta and frozen_version != meta['frozen_version']:
             raise ValueError('immutable bootstrap object changed')
-        age = now-model.date(state['watermark'])
-        if not dt.timedelta(0) <= age <= dt.timedelta(hours=36):
+        age = now - model.date(state['watermark'])
+        if not dt.timedelta(0) <= age <= TRIAL_HORIZON:
             raise ValueError('bootstrap exceeds private trial replay horizon')
         if not basis['seed_ids_covered']:
             return {'event': 'growth.trial_seed_blocked', **basis}
@@ -218,7 +222,7 @@ def next_step(store, io, seed, now, *, frozen=None):
         end = model.date(state['watermark'])
         writer_replay.update_inputs(branch, {'events': [], 'daily': []}, raw, end)
         meta = {'schema': 1, 'phase': 'seed', 'seed': seed, 'frozen_version': frozen_version, 'next': last,
-                'expires': (end + dt.timedelta(hours=36)).isoformat(), 'root': store.put_wire(branch.root)}
+                'expires': (end + TRIAL_HORIZON).isoformat(), 'root': store.put_wire(branch.root)}
         if last == len(events)+len(usage):
             if state.get('billing_owner_status') != 'current' or state.get('gateway_watermark') != state['watermark']:
                 raise ValueError('seed does not have both current collectors')
@@ -228,29 +232,32 @@ def next_step(store, io, seed, now, *, frozen=None):
             state.update(gateway, hashes=hashes)
             physical = checkpoint_index.compact_rows(runtime.checkpoint_facts(state))
             meta.update(phase='active', generation=seed, control=store.put_wire(runtime.pack_checkpoint(physical)[0]))
-        store.publish(seed, version, meta)
+        store.publish(version, meta)
         return {'event': 'growth.trial_bootstrap', 'phase': meta['phase'], 'seed_rows': last,
                 'total_rows': len(events)+len(usage), 'full_writer_parity': False}
     reader = step_reader(io)
+    # Sample before the lookup so a slow query cannot overcount LOG_DELAY.
+    checked_at = utcnow()
     try:
-        ref = next_cut(reader, meta['generation'], now)
+        ref = next_cut(reader, meta['generation'], checked_at)
     except NoNextCut as waiting:
         if waiting.observed is None:
             raise
         seen_at = meta.get('later_reference_seen_at')
         if not seen_at:
-            meta.update(later_reference_seen_at=now.isoformat(),
+            # Record first sight after the lookup returned.
+            meta.update(later_reference_seen_at=utcnow().isoformat(),
                         observed_source_generation=waiting.observed)
-            store.publish(seed, version, meta)
+            store.publish(version, meta)
             raise
-        if now - model.date(seen_at) < LOG_DELAY:
+        if checked_at - model.date(seen_at) < LOG_DELAY:
             raise
         # Ask for the expected generation once more after seeing the later one.
-        ref = find_cut(reader, meta['generation'], now)
+        ref = find_cut(reader, meta['generation'], checked_at)
         if ref is None:
             meta.update(phase='failed', passed=False, reason='generation_chain_broken',
                         observed_source_generation=waiting.observed)
-            store.publish(seed, version, meta)
+            store.publish(version, meta)
             raise BrokenGenerationChain(meta['generation'], waiting.observed) from None
     if ref['source_generation'] != meta['generation'] or int(ref['committed_generation']) <= int(meta['generation']):
         raise ValueError('non-advancing writer reference')
@@ -265,8 +272,8 @@ def next_step(store, io, seed, now, *, frozen=None):
     meta.pop('observed_source_generation', None)
     meta.update(generation=ref['committed_generation'], root=store.put_wire(branch.root),
                 control=store.put_wire(runtime.pack_checkpoint(physical)[0]))
-    store.publish(seed, version, meta)
-    lag = (now - model.date(ref['acquisition_through'])).total_seconds()
+    store.publish(version, meta)
+    lag = (utcnow() - model.date(ref['acquisition_through'])).total_seconds()
     return {'event': 'growth.independent_writer_verified', **receipt, 'seed_generation': seed,
             'source_generation': ref['source_generation'],
             'committed_generation': meta['generation'], 'acquisition_through': ref['acquisition_through'],
@@ -281,7 +288,7 @@ def catch_up(store, io, seed, *, emit, clock=time.monotonic, utcnow=lambda: dt.d
     longest, frozen = 0, {}
     for _ in range(12):
         try:
-            result = next_step(store, step_reader(io), seed, utcnow(), frozen=frozen)
+            result = next_step(store, step_reader(io), seed, utcnow, frozen=frozen)
         except NoNextCut:
             emit({'event': 'growth.trial_awaiting_reference', 'full_writer_parity': False})
             break
@@ -297,8 +304,9 @@ def catch_up(store, io, seed, *, emit, clock=time.monotonic, utcnow=lambda: dt.d
 
 def main():
     io = SourceOnly()
+    seed = os.environ['GROWTH_SEED_GENERATION']
     try:
-        return catch_up(PrivateData(io), io, os.environ['GROWTH_SEED_GENERATION'],
+        return catch_up(PrivateData(io, seed), io, seed,
                         emit=lambda result: print(json.dumps(result), flush=True))
     finally:
         io.http.close()

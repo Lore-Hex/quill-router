@@ -293,6 +293,7 @@ def test_schema_registration_is_not_a_fake_customer_or_conversion():
 
 def test_a_run_holds_the_lease_and_gives_it_back(monkeypatch):
     saved = []
+    now = NOW
 
     class Bucket:
         def __init__(self):
@@ -301,7 +302,7 @@ def test_a_run_holds_the_lease_and_gives_it_back(monkeypatch):
         def load(self, name):
             if name != 'lock.json.gz':
                 raise ValueError('the run fails here')
-            return {'until': '2025-01-01T00:00:00Z'}, self.generations[name]
+            return {'until': (now - dt.timedelta(seconds=1)).isoformat()}, self.generations[name]
 
         def save(self, name, value, generation):
             expected = self.generations.get(name)
@@ -313,10 +314,12 @@ def test_a_run_holds_the_lease_and_gives_it_back(monkeypatch):
             return new_gen
     monkeypatch.setattr(runtime, 'Sources', Bucket)
     with pytest.raises(ValueError, match='fails here'):
-        runtime.main()
+        runtime.main(utcnow=lambda: now)
     (acq_old, acq_new, held), (rel_old, rel_new, given_back) = saved
     assert (acq_old, acq_new) == ('1', '2')
     assert (rel_old, rel_new) == ('2', '3')
+    assert held == now + dt.timedelta(minutes=10)
+    assert given_back == now
     assert held - given_back == runtime.LEASE == dt.timedelta(minutes=10)
 
 
@@ -394,7 +397,7 @@ def _before_job_fixture(
             ],
         })
     return {'spec': {'template': {'spec': {'template': {'spec': {
-        'timeoutSeconds': timeout,
+        'timeoutSeconds': str(timeout),  # As gcloud prints it.
         'containers': containers,
     }}}}}}
 
@@ -503,40 +506,60 @@ def test_worker_release_preserves_main_ci_gate_and_existing_configuration():
 
     # Terraform limits stay aligned with the workflow, lease, and trial run budget.
     shadow = Path('ops/growth-partition-shadow/main.tf').read_text()
-    assert 'limits = { cpu = "2", memory = "8Gi" }' in shadow
-    assert 'timeout         = "540s"' in shadow
+    assert re.search(r'limits\s*=\s*\{\s*cpu\s*=\s*"2",\s*memory\s*=\s*"8Gi"\s*\}', shadow)
+    assert re.search(r'timeout\s*=\s*"540s"', shadow)
     replay = Path('ops/growth-source-replay')
     seed = (replay / 'main.tf').read_text().split('"trusted-router-growth-seed-inventory"')[1]
-    assert seed.count('limits = {') == 1 and 'limits = { cpu = "1", memory = "4Gi" }' in seed
+    assert len(re.findall(r'limits\s*=\s*\{', seed)) == 1
+    assert re.search(r'limits\s*=\s*\{\s*cpu\s*=\s*"1",\s*memory\s*=\s*"4Gi"\s*\}', seed)
     trial = (replay / 'trial.tf').read_text()
-    assert 'limits = { cpu = "2", memory = "8Gi" }' in trial
+    assert re.search(r'limits\s*=\s*\{\s*cpu\s*=\s*"2",\s*memory\s*=\s*"8Gi"\s*\}', trial)
     trial_timeouts = re.findall(r'timeout\s*=\s*"(\d+)s"', trial)
     assert trial_timeouts == ['540']
     trial_timeout = int(trial_timeouts[0])
     assert 2 * 121 <= writer_trial.RUN_SECONDS < 300 < trial_timeout < runtime.LEASE.total_seconds()
     assert job['env']['SHADOW_JOB'] == 'trusted-router-growth-partition-shadow'
-    assert 'continue-on-error' not in steps[-1] and 'if' not in steps[-1]
-    assert steps[-1]['run'].startswith('set -euo pipefail\n')  # A failed update fails the run.
-    assert 'image   = local.image' in shadow and f'name     = "{job["env"]["JOB"]}"' in shadow
+
+    # Failure propagation: no job or step swallows errors, shadow runs after worker update,
+    # and no step after the update has an `if` letting it run after a failure.
+    for job_def in workflow['jobs'].values():
+        assert 'continue-on-error' not in job_def
+        for step in job_def['steps']:
+            assert 'continue-on-error' not in step
+            if 'run' in step:
+                assert step['run'].startswith('set -euo pipefail\n')
+    update_idx = next(i for i, s in enumerate(steps) if 'gcloud run jobs update "$JOB"' in s.get('run', ''))
+    shadow_idx = next(i for i, s in enumerate(steps) if 'gcloud run jobs update "$SHADOW_JOB"' in s.get('run', ''))
+    assert shadow_idx > update_idx
+    for after_step in steps[update_idx + 1:]:
+        assert 'if' not in after_step
+
+    # Directory future allowance matches the worker's --task-timeout plus 5 minutes for clocks.
+    worker_timeouts = re.findall(r'--task-timeout\s+(\d+)s', steps[update_idx]['run'])
+    assert worker_timeouts == ['540']
+    assert runtime.MAX_BILLING_DIRECTORY_FUTURE == dt.timedelta(seconds=int(worker_timeouts[0])) + dt.timedelta(minutes=5)
+
+    assert re.search(r'image\s*=\s*local\.image', shadow)
+    assert re.search(rf'name\s*=\s*"{re.escape(job["env"]["JOB"])}"', shadow)
     assert 'data.google_cloud_run_v2_job.sync.template[0].template[0].containers[0].image' in shadow
-    assert 'ignore_changes = [client, client_version]' in shadow  # What a gcloud update leaves behind.
+    assert re.search(r'ignore_changes\s*=\s*\[client,\s*client_version\]', shadow)  # What a gcloud update leaves behind.
     assert 'growth-sync@sha256:[0-9a-f]{64}$", local.image' in shadow
 
 
 @pytest.mark.parametrize(
-    ('tag', 'cpu', 'memory', 'timeout', 'gateway', 'owners', 'reverse_env', 'with_decoy'),
+    ('image_suffix', 'cpu', 'memory', 'timeout', 'gateway', 'owners', 'reverse_env', 'with_decoy'),
     [
-        ('a', '1', '4Gi', 240, 'true', 'false', False, True),
-        ('c', '4', '16Gi', 480, 'false', 'true', True, True),
-        ('d', '2', '8Gi', 300, 'true', 'true', False, False),
-        ('e', '1', '2Gi', 180, 'false', 'false', True, False),
+        ('@sha256:' + 'a' * 64, '1', '4Gi', 240, 'true', 'false', False, True),
+        ('@sha256:' + 'c' * 64, '4', '16Gi', 480, 'false', 'true', True, True),
+        ('@sha256:' + 'd' * 64, '2', '8Gi', 300, 'true', 'true', False, False),
+        (':2026.12.26-rc_1', '1000m', '512Mi', 1, 'false', 'false', True, False),
     ],
 )
 def test_worker_release_updates_and_rolls_back_varied_configurations(
-    tmp_path, tag, cpu, memory, timeout, gateway, owners, reverse_env, with_decoy,
+    tmp_path, image_suffix, cpu, memory, timeout, gateway, owners, reverse_env, with_decoy,
 ):
     _, job = _load_growth_deploy_workflow()
-    old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + tag * 64
+    old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync' + image_suffix
     before_job = _before_job_fixture(
         image=old_image, cpu=cpu, memory=memory, timeout=timeout,
         gateway=gateway, owners=owners, reverse_env=reverse_env, with_decoy=with_decoy,
@@ -567,6 +590,7 @@ def test_worker_release_updates_and_rolls_back_varied_configurations(
     }
     timeout_s = int(str(forward_flags['--task-timeout']).removesuffix('s'))
     assert timeout_s + 60 == runtime.LEASE.total_seconds()
+    assert runtime.MAX_BILLING_DIRECTORY_FUTURE == dt.timedelta(seconds=timeout_s) + dt.timedelta(minutes=5)
     assert calls[2][:4] == ['run', 'jobs', 'execute', job['env']['JOB']]
     assert _parse_gcloud_flags(calls[2][4:]) == {
         '--project': 'quill-cloud-proxy', '--region': 'us-central1', '--wait': True,
@@ -642,21 +666,73 @@ def test_worker_release_wires_collector_flag_inputs(
         ('missing_image', None),
         ('null_image', None),
         ('empty_image', None),
+        ('non_string_image', None),
+        ('wrong_project_image', None),
+        ('wrong_region_image', None),
+        ('wrong_repo_image', None),
+        ('unpinned_image', None),
+        ('short_digest_image', None),
+        ('uppercase_digest_image', None),
+        ('empty_tag_image', None),
+        ('bad_tag_space_image', None),
+        ('bad_tag_dash_image', None),
+        ('newline_image', None),
         ('missing_cpu', None),
         ('null_cpu', None),
         ('empty_cpu', None),
+        ('non_string_cpu', None),
+        ('zero_cpu', None),
+        ('zero_milli_cpu', None),
+        ('decimal_cpu', None),
+        ('negative_cpu', None),
+        ('uppercase_milli_cpu', None),
+        ('word_cpu', None),
+        ('newline_cpu', None),
         ('missing_memory', None),
         ('null_memory', None),
         ('empty_memory', None),
+        ('non_string_memory', None),
+        ('zero_gi_memory', None),
+        ('zero_mi_memory', None),
+        ('bad_unit_g_memory', None),
+        ('bad_unit_gb_memory', None),
+        ('bad_unit_ki_memory', None),
+        ('lowercase_unit_memory', None),
+        ('decimal_memory', None),
+        ('negative_memory', None),
+        ('bare_number_memory', None),
+        ('newline_memory', None),
         ('missing_timeout', None),
         ('null_timeout', None),
         ('empty_timeout', None),
+        ('zero_timeout', None),
+        ('decimal_timeout', None),
+        ('bool_timeout', None),
+        ('newline_timeout', None),
         ('malformed_timeout_suffix', None),
         ('malformed_timeout_negative', None),
         ('malformed_old_gateway', None),
         ('empty_old_gateway', None),
+        ('no_value_old_gateway', None),
+        ('null_value_old_gateway', None),
+        ('secret_ref_old_gateway', None),
+        ('value_and_secret_ref_old_gateway', None),
+        ('duplicate_old_gateway', None),
+        ('bool_true_old_gateway', None),
+        ('bool_false_old_gateway', None),
+        ('int_old_gateway', None),
         ('malformed_old_owners', None),
         ('empty_old_owners', None),
+        ('no_value_old_owners', None),
+        ('null_value_old_owners', None),
+        ('secret_ref_old_owners', None),
+        ('value_and_secret_ref_old_owners', None),
+        ('duplicate_old_owners', None),
+        ('bool_true_old_owners', None),
+        ('bool_false_old_owners', None),
+        ('int_old_owners', None),
+        ('non_array_env', None),
+        ('non_object_env_entry', None),
         ('none', {'gateway_attempts': 'maybe'}),
         ('none', {'gateway_attempts': ''}),
         ('none', {'billing_owners': 'maybe'}),
@@ -665,7 +741,8 @@ def test_worker_release_wires_collector_flag_inputs(
 )
 def test_worker_release_stops_before_update_on_missing_or_malformed_field(tmp_path, defect, inputs):
     _, job = _load_growth_deploy_workflow()
-    old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64
+    repo = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync'
+    old_image = repo + '@sha256:' + 'a' * 64
     before_job = _before_job_fixture(
         image=old_image, cpu='2', memory='8Gi', timeout=300,
         gateway='true', owners='false', with_decoy=False,
@@ -673,48 +750,110 @@ def test_worker_release_stops_before_update_on_missing_or_malformed_field(tmp_pa
     spec = before_job['spec']['template']['spec']['template']['spec']
     container = spec['containers'][0]
     limits = container['resources']['limits']
+    image_cases = {
+        'null_image': None,
+        'empty_image': '',
+        'non_string_image': 123,
+        'wrong_project_image': 'us-central1-docker.pkg.dev/other-project/trusted-router/growth-sync@sha256:' + 'a' * 64,
+        'wrong_region_image': 'us-east1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64,
+        'wrong_repo_image': 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/other@sha256:' + 'a' * 64,
+        'unpinned_image': repo,
+        'short_digest_image': repo + '@sha256:' + 'a' * 63,
+        'uppercase_digest_image': repo + '@sha256:' + 'A' * 64,
+        'empty_tag_image': repo + ':',
+        'bad_tag_space_image': repo + ':bad tag',
+        'bad_tag_dash_image': repo + ':-bad',
+        'newline_image': repo + ':v1\n',
+    }
+    cpu_cases = {
+        'null_cpu': None, 'empty_cpu': '', 'non_string_cpu': 2, 'zero_cpu': '0',
+        'zero_milli_cpu': '0m', 'decimal_cpu': '1.5', 'negative_cpu': '-1',
+        'uppercase_milli_cpu': '2000M', 'word_cpu': '2cores', 'newline_cpu': '2\n',
+    }
+    memory_cases = {
+        'null_memory': None, 'empty_memory': '', 'non_string_memory': 8, 'zero_gi_memory': '0Gi',
+        'zero_mi_memory': '0Mi', 'bad_unit_g_memory': '8G', 'bad_unit_gb_memory': '8GB',
+        'bad_unit_ki_memory': '8Ki', 'lowercase_unit_memory': '8gi', 'decimal_memory': '1.5Gi',
+        'negative_memory': '-8Gi', 'bare_number_memory': '8192', 'newline_memory': '8Gi\n',
+    }
+    timeout_cases = {
+        'null_timeout': None, 'empty_timeout': '', 'zero_timeout': '0', 'decimal_timeout': '300.5',
+        'bool_timeout': True, 'newline_timeout': '300\n',
+        'malformed_timeout_suffix': '300s', 'malformed_timeout_negative': '-1',
+    }
     if defect == 'missing_image':
         del container['image']
-    elif defect == 'null_image':
-        container['image'] = None
-    elif defect == 'empty_image':
-        container['image'] = ''
+    elif defect in image_cases:
+        container['image'] = image_cases[defect]
     elif defect == 'missing_cpu':
         del limits['cpu']
-    elif defect == 'null_cpu':
-        limits['cpu'] = None
-    elif defect == 'empty_cpu':
-        limits['cpu'] = ''
+    elif defect in cpu_cases:
+        limits['cpu'] = cpu_cases[defect]
     elif defect == 'missing_memory':
         del limits['memory']
-    elif defect == 'null_memory':
-        limits['memory'] = None
-    elif defect == 'empty_memory':
-        limits['memory'] = ''
+    elif defect in memory_cases:
+        limits['memory'] = memory_cases[defect]
     elif defect == 'missing_timeout':
         del spec['timeoutSeconds']
-    elif defect == 'null_timeout':
-        spec['timeoutSeconds'] = None
-    elif defect == 'empty_timeout':
-        spec['timeoutSeconds'] = ''
-    elif defect == 'malformed_timeout_suffix':
-        spec['timeoutSeconds'] = '300s'
-    elif defect == 'malformed_timeout_negative':
-        spec['timeoutSeconds'] = -1
-    elif defect == 'malformed_old_gateway':
-        container['env'][0]['value'] = 'yes'
-    elif defect == 'empty_old_gateway':
-        container['env'][0]['value'] = ''
-    elif defect == 'malformed_old_owners':
-        container['env'][1]['value'] = 'yes'
-    elif defect == 'empty_old_owners':
-        container['env'][1]['value'] = ''
+    elif defect in timeout_cases:
+        spec['timeoutSeconds'] = timeout_cases[defect]
+    elif defect == 'non_array_env':
+        container['env'] = {'GROWTH_GATEWAY_ATTEMPTS_ENABLED': 'true'}
+    elif defect == 'non_object_env_entry':
+        container['env'].append('not-an-entry')
+    elif defect != 'none':
+        idx = 0 if defect.endswith('_old_gateway') else 1
+        kind = defect.removesuffix('_old_gateway').removesuffix('_old_owners')
+        name = container['env'][idx]['name']
+        if kind == 'malformed':
+            container['env'][idx]['value'] = 'yes'
+        elif kind == 'empty':
+            container['env'][idx]['value'] = ''
+        elif kind == 'no_value':
+            container['env'][idx] = {'name': name}
+        elif kind == 'null_value':
+            container['env'][idx] = {'name': name, 'value': None}
+        elif kind == 'secret_ref':
+            container['env'][idx] = {'name': name, 'valueFrom': {'secretKeyRef': {'name': 's', 'key': 'latest'}}}
+        elif kind == 'value_and_secret_ref':
+            container['env'][idx] = {
+                'name': name, 'value': 'true', 'valueFrom': {'secretKeyRef': {'name': 's', 'key': 'latest'}},
+            }
+        elif kind == 'duplicate':
+            container['env'].append({'name': name, 'value': 'true'})
+        elif kind == 'bool_true':
+            container['env'][idx]['value'] = True
+        elif kind == 'bool_false':
+            container['env'][idx]['value'] = False
+        elif kind == 'int':
+            container['env'][idx]['value'] = 1
+        else:
+            pytest.fail(f'unhandled defect: {defect}')
 
     results, calls, _, _ = _run_workflow_steps(
         tmp_path, job, before_job=before_job, inputs=inputs, execute_exit=0,
     )
     assert [r.returncode for r in results] == [0, 1]
     assert len(calls) == 1 and calls[0][:3] == ['run', 'jobs', 'describe']
+
+
+def test_worker_release_defaults_absent_env_list_to_false(tmp_path):
+    _, job = _load_growth_deploy_workflow()
+    old_image = 'us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:' + 'a' * 64
+    before_job = _before_job_fixture(
+        image=old_image, cpu='2', memory='8Gi', timeout=540,
+        gateway=None, owners=None, with_decoy=False,
+    )
+    del before_job['spec']['template']['spec']['template']['spec']['containers'][0]['env']
+    results, calls, _, _ = _run_workflow_steps(
+        tmp_path, job, before_job=before_job, execute_exit=0, run_shadow=False,
+    )
+    assert [r.returncode for r in results] == [0, 0], [r.stderr for r in results]
+    flags = _parse_gcloud_flags(calls[1][4:])
+    assert _parse_env_vars(str(flags['--update-env-vars'])) == {
+        'GROWTH_GATEWAY_ATTEMPTS_ENABLED': 'false',
+        'GROWTH_BILLING_OWNERS_ENABLED': 'false',
+    }
 
 
 @pytest.mark.parametrize('cell,label', [('run_request', 'Run my first API request'),

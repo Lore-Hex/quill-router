@@ -66,7 +66,7 @@ resource "google_storage_bucket_iam_member" "trial_pointer" {
   member   = google_service_account.reader.member
   condition {
     title      = "ReplaceOnlyTrialManifest"
-    expression = "resource.name == '${local.trial_obj}trial-v1/manifest-${var.trial_seed_generation}'"
+    expression = "resource.name == '${local.trial_obj}trial-v1/${var.trial_seed_generation}/manifest'"
   }
 }
 resource "google_cloud_run_v2_job" "trial" {
