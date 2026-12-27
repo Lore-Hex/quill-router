@@ -478,22 +478,55 @@
       "cached_input_token_price_per_m": 24000
     },
     {
-      "display_name": "z-ai/glm-5.4",
+      "display_name": "GLM-5.4",
       "title": "zai-org/GLM-5.4",
       "model_type": "chat",
-      "input_modalities": [],
-      "output_modalities": [],
-      "endpoints": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
       "status": 1,
       "id": "z-ai/glm-5.4",
       "upstream_id": "zai-org/GLM-5.4",
       "routable": false,
-      "routable_reason": "awaiting-gateway-support"
+      "routable_reason": "provider-canary-failed",
+      "context_length": 262144,
+      "max_output_tokens": 131072,
+      "supported_parameters": [
+        "tools",
+        "tool_choice",
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "reasoning",
+        "reasoning_effort",
+        "include_reasoning",
+        "structured_outputs",
+        "response_format"
+      ],
+      "supported_features": [
+        "function-calling",
+        "reasoning",
+        "reasoning-effort",
+        "structured-outputs",
+        "response-format"
+      ],
+      "supports_reasoning": true,
+      "input_token_price_per_m": 1120000,
+      "output_token_price_per_m": 3520000,
+      "cached_input_token_price_per_m": 208000
     }
   ],
   "source": "https://api.river.ai/v1/models",
   "pricing_source": "https://console.river.ai/api/public/pricing",
-  "generated_at": "2026-12-27T13:47:02Z",
+  "generated_at": "2026-12-27T14:46:26Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }
