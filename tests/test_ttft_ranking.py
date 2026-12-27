@@ -7,28 +7,30 @@ from fastapi.testclient import TestClient
 from tests.fixture_routes import serve_on_fixture_route
 from trusted_router import dashboard
 from trusted_router.config import Settings
-from trusted_router.provider_contracts import PEANUT_ID
+from trusted_router.provider_contracts import PEANUT_ID, WALNUT_ID
 
 PATH = "/ultra-low-latency-llm-api"
 
 
+@pytest.mark.parametrize("model", [PEANUT_ID, WALNUT_ID])
 def test_local_model_joins_public_host_without_changing_long_output_ranks(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, model: str,
 ) -> None:
-    sample = dict(model=PEANUT_ID, provider="hixtube", sample_count=10, rank_eligible=True,
+    sample = dict(model=model, provider="hixtube", sample_count=10, rank_eligible=True,
                   ttft_sample_count=10, p50_ttft_ms=180, p95_ttft_ms=300, throughput_sample_count=2,
                   p50_tokens_per_second=123.4, p50_completion_ms=2000)
     snapshot = {"models": [sample, dict(sample, provider="trustedrouter", p50_ttft_ms=1)]}
     monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: (snapshot, "7d"))
     page = BeautifulSoup(client.get(PATH).text, "html.parser")
     [row] = page.select(".ttft tbody tr")
+    assert row.select_one(f'a[href="/models/{model}"]')
     assert row.select_one('a[href="/providers/hixtube"]')
     assert "180 ms" in row.text and "Trusted" in row.text
     speed = BeautifulSoup(client.get("/leaderboard/ultrafast").text, "html.parser")
     assert not speed.select(".ultra-metrics, #ultra-heading, #method, .ultra-head")
-    short = speed.select_one('#short-output a[href="/models/hixtube/peanut"]')
+    short = speed.select_one(f'#short-output a[href="/models/{model}"]')
     assert short and "123.4" in short.find_parent("li").text
-    assert not speed.select_one('.ultra-row a[href="/models/hixtube/peanut"]')
+    assert not speed.select_one(f'.ultra-row a[href="/models/{model}"]')
     sample.update(throughput_sample_count=1, sample_count=9)
     settings = Settings(environment="test")
     assert not dashboard._latency_ranking(settings)["routes"]
