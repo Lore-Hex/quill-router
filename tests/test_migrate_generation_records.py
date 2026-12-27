@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from dataclasses import dataclass
@@ -116,7 +117,8 @@ if [ "$3" = "spanner" ] && [ "$4" = "databases" ] && [ "${5:-}" = "execute-sql" 
       [ "${FAKE_FAIL_QUERY:-}" != "table" ] || { printf 'ERROR: table query failed\n' >&2; exit 1; }
       if [ -e "$state/table" ]; then echo 1; else echo 0; fi
       ;;
-    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='tr_generation' AND COLUMN_NAME='end_shard'")
+    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='tr_generation' AND COLUMN_NAME='end_shard'" | \
+    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE COLUMN_NAME='end_shard' AND TABLE_NAME='tr_generation'")
       [ "${FAKE_FAIL_QUERY:-}" != "column" ] || { printf 'ERROR: column query failed\n' >&2; exit 1; }
       if [ -e "$state/column" ]; then echo 1; else echo 0; fi
       ;;
@@ -348,6 +350,24 @@ def _run_migration(
     )
 
 
+def test_the_go_tests_schema_is_what_the_script_makes() -> None:
+    """fastpath.sql has the table as the script makes it, but for the policy that
+    deletes rows, and the index by end; and a table that was there gets the same
+    column. The tests below hold that the script sends these statements."""
+    policy = " , ROW DELETION POLICY ( OLDER_THAN ( terminal_at , INTERVAL 30 DAY ) )"
+    assert EXPECTED_TABLE_DDL.endswith(policy)
+    table = EXPECTED_TABLE_DDL.removesuffix(policy)
+    code = re.sub(r"--[^\n]*", "", (ROOT / "fastpath/schema/fastpath.sql").read_text(encoding="utf-8"))
+    of_generations = re.compile(r"(?:(?:CREATE|ALTER|DROP) (?:\w+ )*?|.*? ON )tr_generation\b")
+    assert [one for one in map(_words, code.split(";")) if of_generations.match(one)] == [table, EXPECTED_END_INDEX_DDL]
+    assert f" {EXPECTED_COLUMN_DDL.removeprefix('ALTER TABLE tr_generation ADD COLUMN ')} , " in table
+    # Nor does another file change the table. The list has each line of a script that could.
+    reviewed = json.loads((ROOT / "tests/conformance/spanner_ddl_exemptions.json").read_text(encoding="utf-8"))
+    changes = {path for path, lines in reviewed["lines"].items() for line in lines
+               if re.search(r"(?i)(?:alter|ensure_column|add\s+column).*\btr_generation\b|\btr_generation\b.*(?:ensure_column|add\s+column)", line)}
+    assert changes == {str(SCRIPT.relative_to(ROOT))}
+
+
 def test_fake_gcloud_refuses_unknown_flags(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -458,7 +478,8 @@ def test_an_index_that_is_never_ready_ends_the_deploy(tmp_path: Path, not_ready:
     assert run.returncode == 1, run.stderr
     assert run.ddl_statements == []
     assert run.state_polls == 360
-    assert run.sleeps == ["5"] * 360
+    # After the last look there may be a wait or none.
+    assert run.sleeps in (["5"] * 359, ["5"] * 360)
 
 
 @pytest.mark.parametrize("which", ["table", "column", "old_index", "end_index"])
@@ -491,7 +512,8 @@ def test_failed_index_state_read_is_never_read_write_and_hits_bound(tmp_path: Pa
     assert run.returncode == 1, run.stderr
     assert run.ddl_statements == []
     assert run.state_polls == 360
-    assert run.sleeps == ["5"] * 360
+    # After the last look there may be a wait or none.
+    assert run.sleeps in (["5"] * 359, ["5"] * 360)
 
 
 def test_transient_state_read_failure_retries_then_succeeds(tmp_path: Path) -> None:

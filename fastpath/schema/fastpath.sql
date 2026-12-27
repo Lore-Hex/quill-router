@@ -191,8 +191,9 @@ CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_mark
 -- columns, types and nullability. Production's 30-day row deletion policy on
 -- terminal_at is left out, as it is from tr_reservation and
 -- tr_gateway_authorization here. The auditor inserts a marked settle's
--- (-write-settles), and the service reads it by primary key; a test holds the two
--- equal, and the migration leaves it alone.
+-- (-write-settles), and the service reads it by primary key.
+-- tests/test_migrate_generation_records.py holds the two equal, and the migration
+-- leaves it alone.
 CREATE TABLE tr_generation (
   generation_id STRING(128) NOT NULL,
   workspace_id STRING(64) NOT NULL,
@@ -205,8 +206,8 @@ CREATE TABLE tr_generation (
 
 -- Production's sharded delivery-check index on tr_generation
 -- (docs/design/fast-admission-time-ordered-indexes.md, index 1), as
--- scripts/deploy/migrate_generation_records.sh makes it, word for word; a test
--- holds the two equal, and the migration leaves it alone.
+-- scripts/deploy/migrate_generation_records.sh makes it, word for word; the same
+-- test holds the two equal, and the migration leaves it alone.
 CREATE INDEX tr_generation_by_end ON tr_generation(end_shard, terminal_at DESC);
 
 -- Production's settle intents, as scripts/deploy/migrate_typed_counters.sh

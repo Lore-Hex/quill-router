@@ -199,12 +199,6 @@ func deployScript(t *testing.T, name string) []byte {
 	return b
 }
 
-// tokens is a text's words and signs, one space between them, however it is
-// laid out.
-func tokens(text string) string {
-	return strings.Join(regexp.MustCompile(`\w+|[^\w\s]`).FindAllString(text, -1), " ")
-}
-
 // ourStatement is fastpath.sql's statement that begins with prefix, its
 // whitespace made single spaces.
 func ourStatement(t *testing.T, prefix string) string {
@@ -315,58 +309,6 @@ func TestGatewayAuthorizationIsProductions(t *testing.T) {
 		if len(found) > 0 {
 			t.Errorf("%s adds a column to tr_gateway_authorization the test does not read: %q", path, found)
 		}
-	}
-}
-
-// TestGenerationIsProductions holds fastpath.sql's tr_generation and its index
-// by end to what scripts/deploy/migrate_generation_records.sh makes (without
-// the row deletion policy), token by token, checks that every column the script
-// adds to tr_generation is in fastpath.sql's table, and checks no other deploy
-// script adds a column to it. tests/test_migrate_generation_records.py
-// runs the script.
-func TestGenerationIsProductions(t *testing.T) {
-	const scriptName = "migrate_generation_records.sh"
-	script := tokens(string(deployScript(t, scriptName)))
-	made := regexp.MustCompile(`" (CREATE TABLE tr_generation \( [^"]*? \) PRIMARY KEY \( generation_id \)) , ROW DELETION POLICY `).
-		FindAllStringSubmatch(script, -1)
-	if len(made) != 1 {
-		t.Fatalf("the script makes tr_generation %d times", len(made))
-	}
-	want := made[0][1]
-	ours := tokens(ourStatement(t, "CREATE TABLE tr_generation "))
-	if ours != want {
-		t.Fatalf("fastpath.sql's tr_generation:\n%s\nproduction's:\n%s", ours, want)
-	}
-	added := regexp.MustCompile(`" ALTER TABLE tr_generation ADD COLUMN ([^"]+) "`).FindAllStringSubmatch(script, -1)
-	if len(added) == 0 {
-		t.Fatal("the script adds no column to tr_generation: the pattern no longer matches it")
-	}
-	for _, m := range added {
-		if !strings.Contains(ours, " "+m[1]+" , ") {
-			t.Errorf("production adds %q to tr_generation, and fastpath.sql lacks it", m[1])
-		}
-	}
-	scripts, err := filepath.Glob(filepath.Join("..", "..", "scripts", "deploy", "*.sh"))
-	if err != nil || len(scripts) == 0 {
-		t.Fatalf("the scripts: %v %v", scripts, err)
-	}
-	adds := regexp.MustCompile(`(?im)^.*(ensure_column|add\s+column).*\btr_generation\b.*$|` +
-		`^.*\btr_generation\b.*(ensure_column|add\s+column).*$`)
-	for _, path := range scripts {
-		found := adds.FindAll(deployScript(t, filepath.Base(path)), -1)
-		if filepath.Base(path) == scriptName && len(found) == len(added) {
-			continue
-		}
-		if len(found) > 0 {
-			t.Errorf("%s adds a column to tr_generation the test does not read: %q", path, found)
-		}
-	}
-	madeIndex := regexp.MustCompile(`" (CREATE INDEX tr_generation_by_end [^"]*) "`).FindAllStringSubmatch(script, -1)
-	if len(madeIndex) != 1 {
-		t.Fatalf("the script makes tr_generation_by_end %d times", len(madeIndex))
-	}
-	if got, want := tokens(ourStatement(t, "CREATE INDEX tr_generation_by_end ")), madeIndex[0][1]; got != want {
-		t.Errorf("fastpath.sql's tr_generation_by_end:\n%s\nproduction's:\n%s", got, want)
 	}
 }
 
