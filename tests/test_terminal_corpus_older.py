@@ -488,17 +488,25 @@ def test_every_observed_additional_cost_is_charged(
         obs.route_word for _, obs, _ in costly}
 
 
+def _charge_by_tokens(case: older.OlderCase, input_rate: int, output_rate: int) -> int:
+    """What a settle's tokens cost: each kind is rounded by itself, and a charge
+    is a microdollar at least."""
+    reported = GatewaySettleRequest.model_validate(case.body)
+    return max(1, sum((tokens * rate + 500_000) // 1_000_000 for tokens, rate in (
+        (reported.input_count, input_rate), (reported.output_count, output_rate))))
+
+
 def test_every_observed_audio_and_video_token_is_charged(
     corpus: list[older.OlderCase], replay_bundle: older_replay.ReplayBundle,
 ) -> None:
     metered = [(case, obs) for case, obs in _observed_settles(corpus, replay_bundle)
-               if obs.route_word in ("audio.speech", "audio.transcriptions", "videos")
+               if case.authorization_requirement.pricing_fixture in ("speech_tokens", "transcription_tokens", "video_token_guard")
                and not case.body.get("additional_cost_microdollars")]
     for case, obs in metered:
         endpoint = MODEL_ENDPOINTS[older_replay.primary_endpoint_id(case.authorization_requirement)]
-        price = (case.body["actual_input_tokens"] * endpoint.prompt_price_microdollars_per_million_tokens
-                 + case.body["actual_output_tokens"] * endpoint.completion_price_microdollars_per_million_tokens)
-        assert obs.charge_microdollars == (price + 500_000) // 1_000_000 > 0, case.tag
+        assert obs.charge_microdollars == _charge_by_tokens(
+            case, endpoint.prompt_price_microdollars_per_million_tokens,
+            endpoint.completion_price_microdollars_per_million_tokens), case.tag
     assert {obs.route_word for _, obs in metered} == {"audio.speech", "audio.transcriptions", "videos"}
 
 
@@ -521,7 +529,8 @@ def test_observed_audio_is_charged_the_prices_of_its_admission(
     assert [obs.charge_microdollars for obs in later.observations] == [obs.charge_microdollars for _, obs in metered]
     # A hold made at the new prices is charged those.
     anew = older_replay.replay_cases(cases)
-    assert [obs.charge_microdollars for obs in anew.observations] == [45_000] * len(metered)
+    assert [obs.charge_microdollars for obs in anew.observations] == [
+        _charge_by_tokens(case, 90_000_000, 90_000_000) for case in cases]
 
 
 @pytest.mark.parametrize(("route", "body", "fixture"), [
@@ -533,6 +542,10 @@ def test_observed_audio_is_charged_the_prices_of_its_admission(
     ("audio.transcriptions", {}, "transcription_audio_quote"),
     ("videos", {"output_tokens": 250}, "video_token_guard"),
     ("videos", {"actual_input_tokens": 250}, "video_fixed_price"),
+    # What was counted goes before the estimate, also when it is nothing.
+    ("videos", {"actual_output_tokens": 0, "output_tokens": 250}, "video_fixed_price"),
+    ("audio.speech", {"actual_output_tokens": 0, "output_tokens": 250}, "speech_character_quote"),
+    ("audio.transcriptions", {"actual_input_tokens": 0, "input_tokens": 250}, "transcription_audio_quote"),
 ])
 def test_tokens_are_seen_in_whichever_field_reports_them(route: str, body: dict[str, Any], fixture: str) -> None:
     assert older._authorization_that_fits(route, body).pricing_fixture == fixture

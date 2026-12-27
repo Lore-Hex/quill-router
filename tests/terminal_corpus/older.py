@@ -2933,8 +2933,9 @@ def _authorization_that_fits(route_word: str, body: dict[str, Any]) -> Authoriza
     settle is refused before anything is charged."""
     fits = ROUTE_AUTHORIZATION_REQUIREMENTS.get(route_word, DEFAULT_AUTHORIZATION_REQUIREMENT)
     cost = body.get("additional_cost_microdollars") or 0
-    output = max(body.get(name) or 0 for name in ("actual_output_tokens", "output_tokens"))
-    tokens = max(output, *(body.get(name) or 0 for name in ("actual_input_tokens", "input_tokens")))
+    reported = GatewaySettleRequest.model_validate({"authorization_id": "gwa_fits", **body})
+    output = reported.output_count
+    tokens = output + reported.input_count
     if route_word == "audio.speech":
         fits = _SPEECH_METERED_AUTH if tokens else _SPEECH_QUOTE_AUTH
     elif route_word == "audio.transcriptions":
