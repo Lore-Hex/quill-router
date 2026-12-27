@@ -1,13 +1,36 @@
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from trusted_router import pool_portal
 from trusted_router.config import Settings
+from trusted_router.routes import pool_prices
 from trusted_router.routes.pool_prices import register_pool_prices
 from trusted_router.token_auction.views import MinuteHistory, TapeRound, ViewTimeout
+
+
+class _Clock:
+    now = datetime(2026, 12, 11, 3, 0, 30, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    # The cache holds one clock minute. On the real clock a minute can end
+    # between two requests, and the second one then reads the exchange again.
+    clock = _Clock()
+
+    class _Datetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.now
+
+    monkeypatch.setattr(pool_prices, "datetime", _Datetime)
+    # An entry also expires after some seconds. Only the minute moves here.
+    monkeypatch.setattr(pool_prices, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    return clock
 
 
 def _client(*, enabled=True):
@@ -50,6 +73,22 @@ def test_public_market_data_only_and_per_book_cache(monkeypatch):
     assert calls == ["advanced", "advanced-open"]
 
 
+def test_the_next_minute_reads_the_exchange_again(monkeypatch, clock):
+    ends = []
+
+    def read(book: str, *, end: datetime):
+        ends.append(end)
+        return MinuteHistory((), None, True)
+
+    monkeypatch.setattr(pool_portal, "pool_exchange", lambda _: SimpleNamespace(views=SimpleNamespace(minute_history=read)))
+    client = _client()
+    for now in (clock.now, clock.now + timedelta(seconds=29), clock.now + timedelta(seconds=30)):
+        clock.now = now
+        assert client.get("/v1/pool/prices").status_code == 200
+    first = datetime(2026, 12, 11, 3, 0, tzinfo=UTC)
+    assert ends == [first, first + timedelta(minutes=1)]
+
+
 def test_missing_exchange_and_failure_do_not_report_no_trades(monkeypatch):
     calls = []
 
@@ -78,15 +117,6 @@ def test_cached_snapshot_survives_gzip_then_identity(monkeypatch):
                                    for i in range(1, 200)), None, True)
 
     monkeypatch.setattr(pool_portal, "pool_exchange", lambda _: SimpleNamespace(views=SimpleNamespace(minute_history=read)))
-    # One minute throughout, so every request is served from the same cache entry.
-    from trusted_router.routes import pool_prices
-
-    class _Frozen(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2026, 12, 11, 3, 0, 30, tzinfo=UTC)
-
-    monkeypatch.setattr(pool_prices, "datetime", _Frozen)
     app = FastAPI()
     register_pool_prices(app, Settings(auction_enabled=True, auction_database_url="postgresql://unused@127.0.0.1:9/unused"))
     app.add_middleware(GZipMiddleware, minimum_size=1_000)
