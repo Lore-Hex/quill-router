@@ -426,6 +426,16 @@ def test_river_model_held_for_gateway_support_is_sold_only_after_a_live_test(
         assert row["cached_input_token_price_per_m"] == 208_000
         assert row["context_length"] == 262_144
 
+    # A held model that River drops was never sold: it must not count as a lost route.
+    rows.pop()
+    pricing["inference"].pop()
+    for _ in range(3):
+        cat.write_provider_manifest(cat.fetch())
+    gone = next(r for r in json.loads(path.read_text())["models"] if r["id"] == "new-org/future-model")
+    assert gone["routable"] is False
+    assert gone["missing_since"]
+    assert gone["routable_reason"] == "awaiting-gateway-support"
+
 
 def test_subquadratic_no_store_scope_eligibility_and_savant_snap_contracts(client) -> None:
     provider = PROVIDERS["subquadratic"]

@@ -882,9 +882,6 @@ def reconcile_manifest_tombstones(
     discovery_managed_reasons = {
         "account-unfunded",
         "awaiting-canary",
-        # River's reader sets this on every priced model it does not know. Once
-        # the model is added there, a live test decides, as for a new model.
-        "awaiting-gateway-support",
         "awaiting-price",
         "delisted-upstream",
         "price-unavailable",
@@ -909,6 +906,10 @@ def reconcile_manifest_tombstones(
     # and test request like any other. One that is gone keeps the reason: it was
     # never sold, and must not count as a lost route in guard_manifest_prune.
     retired_hold_reasons = {"decision-model-namespace-unsupported"}
+    # River's reader sets this again on every refresh for each priced model it
+    # does not know. Once the model is added there, a live test decides, as for
+    # a new model. One that is gone keeps the reason, as above.
+    renewed_hold_reasons = {"awaiting-gateway-support"}
     today = missing_date or datetime.now(UTC).date().isoformat()
     existing_ids = {
         row["id"]
@@ -954,7 +955,7 @@ def reconcile_manifest_tombstones(
                 row.pop("missing_since", None)
                 if present_operator_hold:
                     row.pop("unresolved_since", None)
-                elif old_operator_hold and old_reason not in retired_hold_reasons:
+                elif old_operator_hold and old_reason not in retired_hold_reasons | renewed_hold_reasons:
                     row["routable"] = False
                     row["routable_reason"] = old_reason
                 elif (
@@ -1010,7 +1011,6 @@ def reconcile_manifest_tombstones(
             and reason not in discovery_managed_reasons
         )
         classified_hold = row.get("routable") is False and reason in {
-            "awaiting-gateway-support",
             "provider-canary-failed", "vertex-metadata-unavailable",
             "vertex-price-context-incomplete", "unsupported-vertex-api",
             VOXTRAL_HOLD,
