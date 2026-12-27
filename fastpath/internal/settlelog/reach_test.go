@@ -63,13 +63,18 @@ type publisher interface {
 // watches them itself.
 func bothTopics(t *testing.T, watch bool) []*watched {
 	t.Helper()
+	return bothTopicsBy(t, watch, time.Now)
+}
+
+func bothTopicsBy(t *testing.T, watch bool, clock func() time.Time) []*watched {
+	t.Helper()
 	down, up := &lostTopic{}, &lostTopic{}
-	log, err := openLog(down.publish, "settle-log", settings, time.Now)
+	log, err := openLog(down.publish, "settle-log", settings, clock)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(log.Stop)
-	records, err := openRecords(up.publish, "records", settings, time.Now)
+	records, err := openRecords(up.publish, "records", settings, clock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,6 +294,70 @@ func TestARecordNeverSentSaysNothing(t *testing.T) {
 	})
 }
 
+// TestARecordNeverSentIsNoAnswer: it hides no failure from before it, and does
+// not bring a lost topic back, for Pub/Sub answered nothing.
+func TestARecordNeverSentIsNoAnswer(t *testing.T) {
+	down := errors.New("no answer")
+	for _, unsent := range []struct {
+		name string
+		late bool // each look at the clock is a deadline after the one before
+		data []byte
+		want error
+	}{
+		{"its deadline passed", true, []byte("x"), ErrDeadline},
+		{"too large for a request", false, make([]byte, maxBatchBytes), ErrTooLarge},
+	} {
+		bubble.Test(t, func(t *testing.T) {
+			var late atomic.Bool
+			var looks atomic.Int64
+			clock := func() time.Time {
+				if !late.Load() {
+					return time.Now()
+				}
+				return time.Now().Add(time.Duration(looks.Add(1)) * settings.Deadline)
+			}
+			for _, w := range bothTopicsBy(t, true, clock) {
+				var calls atomic.Int64
+				answer := down
+				w.topic.call = func(context.Context) error {
+					calls.Add(1)
+					return answer
+				}
+				for i, step := range []struct {
+					key   string // of the record sent, or of the one that is not
+					sent  bool
+					err   error
+					lost  bool
+					turns int64
+				}{
+					{"a", true, down, false, 0},
+					{"c", false, nil, false, 0},
+					{"b", true, down, true, 1},
+					{"c", false, nil, true, 1},
+					{"a", false, nil, true, 1},
+					{"c", true, nil, false, 2},
+				} {
+					before, data, want := calls.Load(), []byte("x"), step.err
+					if answer = step.err; !step.sent {
+						data, want = unsent.data, unsent.want
+						late.Store(unsent.late)
+					}
+					err := w.send(step.key, data)
+					late.Store(false)
+					if !errors.Is(err, want) || (calls.Load() != before) != step.sent {
+						t.Fatalf("%s: %s, step %d: %v after %d calls; want %v, and a call: %v",
+							unsent.name, w.name, i, err, calls.Load()-before, want, step.sent)
+					}
+					if lost := w.Lost(); (lost != nil) != step.lost || w.turns.Load() != step.turns {
+						t.Errorf("%s: %s, step %d: lost %v after %d turns; want lost %v after %d",
+							unsent.name, w.name, i, lost, w.turns.Load(), step.lost, step.turns)
+					}
+				}
+			}
+		})
+	}
+}
+
 // TestAPauseBeforeACallSaysNothing: this process stood still as it looked for a
 // record's time, and no call was made if none was left. Nor is one counted.
 func TestAPauseBeforeACallSaysNothing(t *testing.T) {
@@ -439,13 +508,14 @@ func hedgeNotMade(t *testing.T, after time.Duration) {
 			time.Sleep(after) // the hedge's look at the clock ends half of the deadline after it
 			return down
 		}}
-		// At the hedge's own time the only look at the clock is the hedge's,
-		// right before its call.
+		// At the hedge's own time the clock is looked at twice: as the wait
+		// for it ends, and right before its call. This process stands still
+		// at the second.
 		var began time.Time
-		var late atomic.Int64
+		var looks, late atomic.Int64
 		clock := func() time.Time {
 			now := time.Now()
-			if now.Equal(began.Add(once.Hedge)) {
+			if now.Equal(began.Add(once.Hedge)) && looks.Add(1) == 2 {
 				late.Add(1)
 				time.Sleep(once.Deadline)
 			}
@@ -460,8 +530,9 @@ func hedgeNotMade(t *testing.T, after time.Duration) {
 		log.calls.tenths = credit
 		for n, key := range []string{"a", "b"} {
 			began = time.Now()
-			if err := wait(t, log.Publish(key, []byte("x"), nil)); !errors.Is(err, down) {
-				t.Errorf("%s: %v, want its call's own failure", key, err)
+			looks.Store(0)
+			if err := wait(t, log.Publish(key, []byte("x"), nil)); !errors.Is(err, down) || looks.Load() != 2 {
+				t.Errorf("%s: %v after %d looks at the clock at the hedge's time; want its call's own failure after 2", key, err, looks.Load())
 			}
 			if tries := int64(n + 1); calls.Load() != tries || late.Load() != tries {
 				t.Errorf("%s: %d calls, %d hedges with no time left; want %d of each", key, calls.Load(), late.Load(), tries)
