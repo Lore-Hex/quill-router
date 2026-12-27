@@ -2144,11 +2144,11 @@ _ERROR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 
 def _probe_response_error(response: httpx.Response, *, operation: str) -> str:
     error_type, _status, _message = _response_error(response)
-    if is_router_origin_error(error_type):
-        return error_type
     # Some answers carry the provider's own words here.
     if not _ERROR_CODE.fullmatch(error_type):
         error_type = f"http_{response.status_code}"
+    if is_router_origin_error(error_type):
+        return error_type
     return f"{operation}_{error_type}"
 
 

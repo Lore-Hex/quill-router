@@ -9,9 +9,9 @@ from typing import Any
 import httpx
 import pytest
 
-from trusted_router.catalog import MODEL_ENDPOINTS, endpoints_for_model
+from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, endpoints_for_model
 from trusted_router.config import Settings
-from trusted_router.media_discovery import VIDEO_MODEL_IDS, media_discovery
+from trusted_router.media_discovery import media_discovery
 from trusted_router.storage_models import SyntheticProbeSample
 from trusted_router.synthetic import video_generation
 from trusted_router.synthetic.media_probes import media_file
@@ -38,9 +38,10 @@ def _mp4() -> bytes:
 
 def _video_models_on_sale() -> set[str]:
     return {
-        endpoint.model_id
-        for endpoint in MODEL_ENDPOINTS.values()
-        if endpoint.usage_type == "Credits" and endpoint.model_id in VIDEO_MODEL_IDS
+        model.id
+        for model in MODELS.values()
+        if "video" in model.output_modalities
+        and any(endpoint.usage_type == "Credits" for endpoint in endpoints_for_model(model.id))
     }
 
 

@@ -103,13 +103,22 @@ from trusted_router import refreshed_data
 refreshed_data.PROVIDER_MODELS = Path({str(lists)!r})
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.synthetic.video_generation import daily_video_profiles
-print(json.dumps([sorted(MODEL_ENDPOINTS), [profile.model for profile in daily_video_profiles()]]))
+from trusted_router.routes.internal.gateway import _endpoint_for_id_compat, _model_for_authorized_endpoint
+# A job that was running when its route left still finds its price and model.
+left = [_endpoint_for_id_compat(route) for route in ("kling/v3-pro@venice/prepaid", "openai/sora-2@openai/prepaid")]
+settles = [[route.id, route.upstream_id, _model_for_authorized_endpoint(route).id] for route in left]
+print(json.dumps([sorted(MODEL_ENDPOINTS), [profile.model for profile in daily_video_profiles()], settles]))
 """
     done = subprocess.run(  # noqa: S603 - our own interpreter and script.
         [sys.executable, "-c", script], capture_output=True, text=True, check=True, cwd=ROOT,
     )
-    endpoints, checked = json.loads(done.stdout.splitlines()[-1])
+    endpoints, checked, settles = json.loads(done.stdout.splitlines()[-1])
     assert "kling/v3-pro@venice/prepaid" not in endpoints
     assert "kling/v3-pro" not in checked
     assert "pixverse/c1@venice/prepaid" in endpoints
     assert "pixverse/c1" in checked
+    assert "openai/sora-2@openai/prepaid" not in endpoints
+    assert settles == [
+        ["kling/v3-pro@venice/prepaid", KLING, "kling/v3-pro"],
+        ["openai/sora-2@openai/prepaid", "sora-2", "openai/sora-2"],
+    ]

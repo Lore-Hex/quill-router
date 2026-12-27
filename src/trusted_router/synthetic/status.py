@@ -989,7 +989,7 @@ def _components(
                 # A check stores its last try only (media_rotation.py), so one
                 # sample is a confirmed failure.
                 status = "down"
-        if not current_samples and component_samples:
+        elif not current_samples and component_samples:
             status = "unknown"
         latencies = [
             sample.latency_milliseconds

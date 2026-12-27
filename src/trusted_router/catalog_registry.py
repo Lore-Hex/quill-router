@@ -1804,13 +1804,15 @@ _NATIVE_VIDEO_UPSTREAM_IDS = {
     "decart/lucy-vton-3.5": (("decart", "lucy-vton-3.5"),),
     "decart/lucy-restyle-2": (("decart", "lucy-restyle-2"),),
 }
+# A video takes minutes to make, so a job can finish on a release that no longer
+# sells its route. It settles or refunds with these.
+_WITHDRAWN_VIDEO_ENDPOINTS: dict[str, ModelEndpoint] = {}
 for _model_id, _native_routes in _NATIVE_VIDEO_UPSTREAM_IDS.items():
     for _provider_slug, _upstream_id in _native_routes:
         # Video routes honor scheduled retirements like every other route.
-        if provider_model_retired(_provider_slug, _model_id, _upstream_id, at=CATALOG_RESOLVED_AT):
-            continue
+        _withdrawn = provider_model_retired(_provider_slug, _model_id, _upstream_id, at=CATALOG_RESOLVED_AT)
         _endpoint_id = f"{_model_id}@{_provider_slug}/prepaid"
-        MODEL_ENDPOINTS[_endpoint_id] = ModelEndpoint(
+        (_WITHDRAWN_VIDEO_ENDPOINTS if _withdrawn else MODEL_ENDPOINTS)[_endpoint_id] = ModelEndpoint(
             id=_endpoint_id,
             model_id=_model_id,
             provider=_provider_slug,
@@ -1819,12 +1821,11 @@ for _model_id, _native_routes in _NATIVE_VIDEO_UPSTREAM_IDS.items():
         )
 _unlisted_venice_videos = unlisted_videos()
 for _model_id, _upstream_id in _VENICE_VIDEO_UPSTREAM_IDS.items():
-    if provider_model_retired("venice", _model_id, _upstream_id, at=CATALOG_RESOLVED_AT):
-        continue
-    if _upstream_id in _unlisted_venice_videos:
-        continue
+    _withdrawn = _upstream_id in _unlisted_venice_videos or provider_model_retired(
+        "venice", _model_id, _upstream_id, at=CATALOG_RESOLVED_AT
+    )
     _endpoint_id = f"{_model_id}@venice/prepaid"
-    MODEL_ENDPOINTS[_endpoint_id] = ModelEndpoint(
+    (_WITHDRAWN_VIDEO_ENDPOINTS if _withdrawn else MODEL_ENDPOINTS)[_endpoint_id] = ModelEndpoint(
         id=_endpoint_id,
         model_id=_model_id,
         provider="venice",
@@ -1922,6 +1923,7 @@ HELD_PREPAID_SETTLEMENT_ENDPOINTS = {
     if endpoint.usage_type == "Credits" and endpoint.provider in PREPAID_PROVIDER_HOLD_REASONS
 }
 HELD_PREPAID_SETTLEMENT_ENDPOINTS.update(_HELD_DECISION_ENDPOINTS)
+HELD_PREPAID_SETTLEMENT_ENDPOINTS.update(_WITHDRAWN_VIDEO_ENDPOINTS)
 # Closed-weight reseller routes are refused at admission for every usage type.
 # Requests authorized by a control plane that still listed one must settle or
 # refund at the tariff they were quoted, so archive them settlement-only. This

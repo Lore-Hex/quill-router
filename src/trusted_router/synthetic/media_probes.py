@@ -125,9 +125,11 @@ async def speech_route_probe(
 
 def valid_speech(audio: bytes, audio_format: str) -> bool:
     if audio_format == "mp3":
-        # An ID3 tag, or an MPEG frame's eleven sync bits.
-        framed = audio[:3] == b"ID3" or (audio[:1] == b"\xff" and audio[1:2] >= b"\xe0")
-        return framed and len(audio) >= _MIN_MP3_BYTES
+        if audio[:3] == b"ID3" and len(audio) > 10:
+            # A tag comes first; its length has seven bits in each byte.
+            audio = audio[10 + sum((byte & 127) << 7 * (3 - n) for n, byte in enumerate(audio[6:10])) :]
+        # An MPEG frame starts with eleven set bits.
+        return audio[:1] == b"\xff" and audio[1:2] >= b"\xe0" and len(audio) >= _MIN_MP3_BYTES
     if audio_format == "wav":
         audio = _wav_sound(audio)
     # Silence is as broken as no audio at all.

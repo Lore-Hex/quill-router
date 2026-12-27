@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
-from trusted_router.catalog import MODEL_ENDPOINTS
+from trusted_router.catalog import MODEL_ENDPOINTS, endpoints_for_model
 from trusted_router.config import Settings
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
 from trusted_router.speech import SPEECH_MODELS
@@ -44,21 +44,24 @@ def _wav(sound: bytes, *, size: int | None = None, after: bytes = b"") -> bytes:
     )
 
 
+# 6,000 bytes of tag.
+_ID3 = b"ID3\x04\x00\x00" + bytes([0, 0, 6000 >> 7, 6000 & 127]) + b"\x01" * 6_000
 # 00:17 UTC, when both an image model and an audio model have their turn.
 MIDNIGHT_RUN = datetime(2026, 12, 28, 0, 17, tzinfo=UTC)
 
 
 def _on_sale(model_ids: Any) -> set[str]:
     return {
-        endpoint.model_id
-        for endpoint in MODEL_ENDPOINTS.values()
-        if endpoint.usage_type == "Credits" and endpoint.model_id in model_ids
+        model_id
+        for model_id in model_ids
+        if any(endpoint.usage_type == "Credits" for endpoint in endpoints_for_model(model_id))
     }
 
 
 # --- Which routes are checked -------------------------------------------------
 
 
+@pytest.mark.live_catalog
 def test_every_media_model_on_sale_is_in_a_rotation() -> None:
     for routes, model_ids in (
         (media_routes.image_routes(), IMAGE_MODEL_ID_SET),
@@ -103,6 +106,7 @@ def test_an_image_every_six_hours_and_audio_every_four() -> None:
     [(minute, hours)] = re.findall(r'^MEDIA_CHECK_SCHEDULE="(\d+) ([\d,]+) \* \* \*"$', lib, re.M)
     starts = [int(hour) for hour in hours.split(",")]
 
+    assert (media_rotation.IMAGE_EVERY_HOURS, media_rotation.AUDIO_EVERY_HOURS) == (6, 4)
     for routes, every in ((media_routes.image_routes(), 6), (media_routes.audio_routes(), 4)):
         def due(now: datetime, routes: Any = routes, every: int = every) -> list[MediaRoute]:
             return media_rotation.in_turn(routes, now, every_hours=every)
@@ -249,7 +253,8 @@ def test_the_speech_sentence_suits_every_model() -> None:
         ("fish-audio/s2-pro", "wav", _wav(b"\x01" * 20_000, size=0)),
         ("fish-audio/s2-pro", "wav", _wav(b"\x01" * 20_000, size=0xFFFFFFFF)),
         ("elevenlabs/eleven-v4", "pcm", b"\x01" * 20_000),
-        ("minimax/speech-2.8-hd", "mp3", b"ID3" + b"\x01" * 5_000),
+        ("minimax/speech-2.8-hd", "mp3", b"\xff\xfb" + b"\x01" * 5_000),
+        ("minimax/speech-2.8-hd", "mp3", _ID3 + b"\xff\xfb" + b"\x01" * 5_000),
     ],
 )
 async def test_speech_route_probe_uses_the_model_own_voice_and_format(
@@ -283,6 +288,8 @@ async def test_speech_route_probe_uses_the_model_own_voice_and_format(
         ("pcm", b"\x01" * 9_000),
         ("mp3", b'{"error":"no"}' * 500),
         ("mp3", b"\xff\xfb" + b"\x01" * 100),
+        ("mp3", _ID3),  # a tag and no sound
+        ("mp3", b"ID3"),
     ],
 )
 def test_broken_audio_is_not_speech(audio_format: str, audio: bytes) -> None:
@@ -539,6 +546,7 @@ def test_a_route_result_changes_nothing_public(kind: str) -> None:
     assert json.dumps(with_sample, default=str) == json.dumps(without, default=str)
 
 
+@pytest.mark.live_catalog
 def test_text_checks_leave_image_models_to_the_image_check() -> None:
     from trusted_router.catalog import MODELS
     from trusted_router.image_generation import IMAGE_MODEL_ID_SET

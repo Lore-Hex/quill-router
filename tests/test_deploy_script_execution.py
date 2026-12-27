@@ -3987,6 +3987,22 @@ def test_combined_synthetic_refresh_preserves_security_boundaries(tmp_path: Path
     assert not _soak_calls(run, "run", "jobs", "update")
 
 
+def test_synthetic_refresh_fails_when_the_media_hours_are_not_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At the old hours most audio models never have a turn."""
+    script = "scripts/deploy/synthetic_image_refresh.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    failure = "scheduler jobs update http trusted-router-image-generation-\tERROR: UNAVAILABLE: Retry later"
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES, script, replace(fixture, failures=(*fixture.failures, failure))
+    )
+    run = _run_synthetic(DeployScriptHarness(tmp_path / "media-hours"), script)
+
+    assert run.returncode != 0, summarise(run)
+    assert "keeps its old hours" in run.stderr
+
+
 def _write_stateful_refresh_gcloud(harness: DeployScriptHarness) -> Path:
     stub = harness.write_script(
         "scripts/deploy/_test_refresh_gcloud.sh",
@@ -4032,6 +4048,10 @@ elif args[:4] == ["artifacts", "docker", "images", "describe"]:
 elif args[:3] == ["scheduler", "jobs", "describe"]:
     print(f"ERROR: (gcloud.scheduler.jobs.describe) NOT_FOUND: {args[3]}", file=sys.stderr)
     raise SystemExit(1)
+elif args[:5] == [
+    "scheduler", "jobs", "update", "http", "trusted-router-image-generation-us-central1-every-six-hours",
+]:
+    pass
 elif args[:3] == ["run", "jobs", "describe"]:
     job = args[3]
     if "spend-lease-soak" in job:
