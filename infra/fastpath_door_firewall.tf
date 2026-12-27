@@ -10,16 +10,17 @@
 # VPC egress"). A service's tag is set by its deploy script
 # (scripts/deploy/rollout.sh, settle_drain_worker.sh, internal_surface.sh).
 #
-# The rules name the subnet the nodes are in and not their addresses, so that a
-# new node is covered before it starts. Nothing else there takes calls on the
-# port: another service of the network that is to do so takes another port, or
-# has a rule of its own.
+# The rules name the subnets that nodes are in, or will be, and not their
+# addresses, so that a new node is covered before it starts. Nothing else there
+# takes calls on the port: another service of the network that is to do so
+# takes another port, or has a rule of its own.
 locals {
   # The port in each node's address (fastpath_node_startup.sh.tftpl).
   fastpath_door_port       = 8080
   fastpath_door_client_tag = "tr-fastpath-client"
-  # The default network's subnet in us-central1, where each node is.
-  fastpath_door_range = "10.128.0.0/20"
+  # The default network's subnet in us-central1, where each node is, and in
+  # us-east4, where the second region's will be.
+  fastpath_door_ranges = ["10.128.0.0/20", "10.150.0.0/20"]
   # Whether the rule that refuses everyone else is on. Off, the two allow rules
   # change nothing: a network without an egress rule allows everything out.
   # docs/runbooks/fastpath-deploy.md, "The nodes' internal port", has what must
@@ -40,7 +41,7 @@ resource "google_compute_firewall" "fastpath_door_services" {
     ports    = [tostring(local.fastpath_door_port)]
   }
 
-  destination_ranges = [local.fastpath_door_range]
+  destination_ranges = local.fastpath_door_ranges
   target_tags        = [local.fastpath_door_client_tag]
 }
 
@@ -57,7 +58,7 @@ resource "google_compute_firewall" "fastpath_door_machines" {
     ports    = [tostring(local.fastpath_door_port)]
   }
 
-  destination_ranges = [local.fastpath_door_range]
+  destination_ranges = local.fastpath_door_ranges
   target_service_accounts = [
     google_service_account.fastpath_node.email,
     google_service_account.fastpath_loadgen.email,
@@ -78,7 +79,7 @@ resource "google_compute_firewall" "fastpath_door_closed" {
     ports    = [tostring(local.fastpath_door_port)]
   }
 
-  destination_ranges = [local.fastpath_door_range]
+  destination_ranges = local.fastpath_door_ranges
 
   # Never on before both that let a caller through.
   depends_on = [

@@ -177,6 +177,46 @@ def balance_state(db):
     return credits["reserved"], credits["total_usage"]
 
 
+@pytest.mark.parametrize("combined", [False, True])
+def test_peanut_fresh_hold_round_trips(combined):
+    _, db, body, call = fixture()
+    if not combined:
+        del body["peanut_open_ms"]
+    reads, batches = db.transaction_execute_sql_calls, db.transaction_batch_update_calls
+    reply, _ = call("authorize", body)
+    assert ("peanut_open_v1" in reply) == combined
+    assert db.transaction_batch_update_calls - batches == 1
+    assert db.transaction_execute_sql_calls - reads == (0 if combined else 1)
+
+
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("exhausted", [None, "workspace", "key"])
+def test_peanut_replay_precedes_counter_refusals(combined, exhausted):
+    _, db, body, call = fixture()
+    if not combined:
+        del body["peanut_open_ms"]
+    first, _ = call("authorize", body)
+    held = balance_state(db)
+    assert held[0] > 0 and held[1] == 0
+    key_row, = db.typed["tr_key_limit"].values()
+    key_held = key_row["reserved"]
+    assert key_held > 0
+    if exhausted == "workspace":
+        db.typed[CREDIT_BALANCE_TABLE][("peanut-test", 0)]["total_credits"] = held[0]
+    elif exhausted == "key":
+        key_row["limit_micro"] = key_held
+    replay, _ = call("authorize", body)
+    assert replay["data"]["idempotent_replay"]
+    assert replay["data"]["authorization_id"] == first["data"]["authorization_id"]
+    assert "peanut_open_v1" not in replay
+    with pytest.raises(HTTPException) as conflict:
+        call("authorize", dict(body, max_output_tokens=128))
+    assert conflict.value.status_code == 409
+    assert balance_state(db) == held and len(db.gateway_authorizations) == 1
+    current_key, = db.typed["tr_key_limit"].values()
+    assert current_key["reserved"] == key_held
+
+
 @pytest.mark.parametrize("continued", [False, True])
 def test_crash_before_or_after_confirmed_delivery(continued):
     _, db, body, call = fixture()
