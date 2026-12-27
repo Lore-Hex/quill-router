@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from tests.fakes.spanner import make_fake_store  # noqa: F401 - the pilot fixtures use it
 from tests.test_edge_policy_publish import Clock, _publisher, _settings, key  # noqa: F401 - key is a fixture
+from tests.test_fastpath_lists import env_vars_of
 from tests.test_fastpath_pilot_route import WORKSPACE, _body, _pilot, _request, _seed
 from trusted_router.config import Settings
 from trusted_router.edge_policy import parse_edge_policy
@@ -399,8 +400,7 @@ def test_the_heartbeat_rules_setting_is_a_literal_on_in_rollout_beside_the_field
     script = "\n".join(lines)
     assert re.findall(r"TR_FASTPATH_HEARTBEAT_RULES[^\n]*", script, re.I) == ['TR_FASTPATH_HEARTBEAT_RULES=true"']
     assert re.findall(r'"TR_FASTPATH_HEARTBEAT_FIELDS=[^"]*"', script) == ['"TR_FASTPATH_HEARTBEAT_FIELDS=true"']
-    [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", "\n".join(lines), re.M | re.S)
-    assert '  "TR_FASTPATH_HEARTBEAT_RULES=true"' in array.splitlines()
+    assert '  "TR_FASTPATH_HEARTBEAT_RULES=true"' in env_vars_of("\n".join(lines)).splitlines()
 
 
 def test_the_admission_passes_a_ceiling_only_when_there_is_one(monkeypatch: pytest.MonkeyPatch) -> None:

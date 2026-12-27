@@ -22,6 +22,7 @@ import pytest
 from fastapi import HTTPException
 
 from tests.fakes.spanner import make_fake_store
+from tests.test_fastpath_lists import env_vars_of
 from trusted_router import (
     catalog,
     config,
@@ -663,8 +664,7 @@ def test_setting_defaults_false_and_rollout_turns_it_on(monkeypatch: pytest.Monk
     assert Settings(_env_file=None, environment="test").fastpath_full_record is True
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
     # A line of its own, no comment, of the variables that every region has.
-    [every_region] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", rollout, re.M | re.S)
-    assert re.findall(r'^ *"(TR_FASTPATH_FULL_RECORD=.*)"$', every_region, re.M) == ["TR_FASTPATH_FULL_RECORD=true"]
+    assert re.findall(r'^ *"(TR_FASTPATH_FULL_RECORD=.*)"$', env_vars_of(rollout), re.M) == ["TR_FASTPATH_FULL_RECORD=true"]
     assert rollout.count("TR_FASTPATH_FULL_RECORD=") == 1
 
 

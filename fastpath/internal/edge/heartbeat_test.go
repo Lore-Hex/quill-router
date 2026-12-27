@@ -9761,6 +9761,9 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		gotDiffClasses := map[string]string{}
 		gotServed := map[string]bool{}
 
+		// One heartbeat: its end, and the lines of owners' answers that are not
+		// as the rules have them. Each of those, and no other, is in the minute's
+		// diffs, which page.
 		runOne := func(body, pyResp string, fn func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer) (hbEndEvent, []string) {
 			var (
 				ev    hbEndEvent
@@ -9786,6 +9789,14 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				ev = h.waitEnd()
 				h.edge.WaitHeartbeats(context.Background())
 				diffs = h.diffLines()
+				counted := map[string]int64{}
+				if ev.diffClass != "" {
+					counted[ev.diffClass] = 1
+				}
+				lines := parsedLines(t, h.logs)
+				if len(lines) != 1 || !maps.Equal(lines[0].ByName["diffs"], counted) {
+					t.Fatalf("minute = %+v, want diffs %v", lines, counted)
+				}
 			})
 			return ev, diffs
 		}
@@ -9797,8 +9808,18 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				"STATUS", string(st)).Replace(want.OwnerDiffLine)
 			return slices.Equal(got, []string{"<3>" + line})
 		}
+		endsAs := func(ev hbEndEvent, end, diffClass string) {
+			t.Helper()
+			if ev.end != end || ev.diffClass != diffClass {
+				t.Fatalf("end %q, diff %q; want %q, %q", ev.end, ev.diffClass, end, diffClass)
+			}
+		}
 		// Nor has the list one that a front door might come to give.
 		for _, st := range append(slices.Clone(frontdoor.HeartbeatStatuses), "", frontdoor.Busy, "new") {
+			asked, notTheRules := "asked."+string(st), "owner_"+string(st)
+			if !slices.Contains(frontdoor.HeartbeatStatuses, st) {
+				asked = "asked.unknown"
+			}
 			switch st {
 			case frontdoor.Accepted:
 				evFresh, dFresh := runOne(vec.RequestBody, pySeq1, func(hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
@@ -9811,6 +9832,7 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				if len(dFresh) != 0 {
 					t.Fatalf("fresh accept wrote %v", dFresh)
 				}
+				endsAs(evFresh, "answered.accepted", "")
 				gotServed[evFresh.end] = true
 
 				evReplay, dReplay := runOne(vec.RequestBody, pySeq1, func(hb frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
@@ -9823,14 +9845,16 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				if len(dReplay) != 0 {
 					t.Fatalf("replay accept wrote %v", dReplay)
 				}
+				endsAs(evReplay, "answered.replay", "")
 				gotServed[evReplay.end] = true
 
 				evBad, dBad := runOne(vec.RequestBody, pySeq1, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
 					return frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: deadline}
 				})
-				if !isTheLine(frontdoor.Accepted, 1, dBad) || evBad.diffClass == "" {
+				if !isTheLine(frontdoor.Accepted, 1, dBad) {
 					t.Fatalf("inconsistent accepted: diffs=%q ev=%+v", dBad, evBad)
 				}
+				endsAs(evBad, asked, notTheRules)
 				gotAsked[evBad.end] = true
 				gotNotTheRules[evBad.end] = true
 				gotDiffClasses[evBad.end] = evBad.diffClass
@@ -9845,14 +9869,16 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				if len(dGood) != 0 {
 					t.Fatalf("valid stale wrote %v", dGood)
 				}
+				endsAs(evGood, "answered.owner_"+ownerRuleStaleSeq, "")
 				gotServed[evGood.end] = true
 
 				evBad, dBad := runOne(vec.RequestBody, pySeq1, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
 					return frontdoor.HeartbeatAnswer{Status: frontdoor.Stale}
 				})
-				if !isTheLine(frontdoor.Stale, 1, dBad) || evBad.diffClass == "" {
+				if !isTheLine(frontdoor.Stale, 1, dBad) {
 					t.Fatalf("inconsistent stale: diffs=%q ev=%+v", dBad, evBad)
 				}
+				endsAs(evBad, asked, notTheRules)
 				gotAsked[evBad.end] = true
 				gotNotTheRules[evBad.end] = true
 				gotDiffClasses[evBad.end] = evBad.diffClass
@@ -9868,14 +9894,16 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 					if len(dGood) != 0 {
 						t.Fatalf("valid rejected (%s) wrote %v", rule, dGood)
 					}
+					endsAs(evGood, "answered.owner_"+rule, "")
 					gotServed[evGood.end] = true
 				}
 				evBad, dBad := runOne(seq2Body, pySeq2, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
 					return frontdoor.HeartbeatAnswer{Status: frontdoor.Rejected}
 				})
-				if !isTheLine(frontdoor.Rejected, 2, dBad) || evBad.diffClass == "" {
+				if !isTheLine(frontdoor.Rejected, 2, dBad) {
 					t.Fatalf("inconsistent rejected: diffs=%q ev=%+v", dBad, evBad)
 				}
+				endsAs(evBad, asked, notTheRules)
 				gotAsked[evBad.end] = true
 				gotNotTheRules[evBad.end] = true
 				gotDiffClasses[evBad.end] = evBad.diffClass
@@ -9884,9 +9912,10 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				evBad, dBad := runOne(vec.RequestBody, pySeq1, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
 					return frontdoor.HeartbeatAnswer{Status: frontdoor.Invalid}
 				})
-				if !isTheLine(frontdoor.Invalid, 1, dBad) || evBad.diffClass == "" {
+				if !isTheLine(frontdoor.Invalid, 1, dBad) {
 					t.Fatalf("invalid: diffs=%q ev=%+v", dBad, evBad)
 				}
+				endsAs(evBad, asked, notTheRules)
 				gotAsked[evBad.end] = true
 				gotNotTheRules[evBad.end] = true
 				gotDiffClasses[evBad.end] = evBad.diffClass
@@ -9895,9 +9924,10 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 				evPass, dPass := runOne(vec.RequestBody, pySeq1, func(frontdoor.HeartbeatOf) frontdoor.HeartbeatAnswer {
 					return frontdoor.HeartbeatAnswer{Status: st}
 				})
-				if len(dPass) != 0 || evPass.diffClass != "" {
+				if len(dPass) != 0 {
 					t.Fatalf("status %q wrote %v, ev=%+v", st, dPass, evPass)
 				}
+				endsAs(evPass, asked, "")
 				gotAsked[evPass.end] = true
 			}
 		}
@@ -10180,28 +10210,65 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		delete(preOwner, "PassNone")
 		ownerRules := stringConsts(hbFile, "ownerRule", "")
 
-		unquoteLit := func(expr ast.Expr) (string, bool) {
-			lit, ok := expr.(*ast.BasicLit)
-			if !ok || lit.Kind != gotoken.STRING {
-				return "", false
+		// The package's string constants by name, so that an end reads the same
+		// written out, as a constant, or as a sum of both.
+		named := map[string]ast.Expr{}
+		files, err := filepath.Glob("*.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range files {
+			if strings.HasSuffix(path, "_test.go") {
+				continue
 			}
-			s, err := strconv.Unquote(lit.Value)
-			if err != nil {
-				return "", false
+			ast.Inspect(parseGo(path), func(n ast.Node) bool {
+				gd, ok := n.(*ast.GenDecl)
+				if !ok || gd.Tok != gotoken.CONST {
+					return true
+				}
+				for _, spec := range gd.Specs {
+					vs := spec.(*ast.ValueSpec)
+					for i, name := range vs.Names {
+						if i < len(vs.Values) {
+							named[name.Name] = vs.Values[i]
+						}
+					}
+				}
+				return true
+			})
+		}
+		var textOf func(ast.Expr) (string, bool)
+		textOf = func(expr ast.Expr) (string, bool) {
+			switch x := expr.(type) {
+			case *ast.ParenExpr:
+				return textOf(x.X)
+			case *ast.Ident:
+				if value, ok := named[x.Name]; ok {
+					return textOf(value)
+				}
+			case *ast.BinaryExpr:
+				left, ok := textOf(x.X)
+				right, also := textOf(x.Y)
+				return left + right, ok && also && x.Op == gotoken.ADD
+			case *ast.BasicLit:
+				if x.Kind == gotoken.STRING {
+					s, err := strconv.Unquote(x.Value)
+					return s, err == nil
+				}
 			}
-			return s, true
+			return "", false
 		}
 
 		collectEnds := func(node ast.Node) (literals map[string]bool, prefixes map[string]bool) {
 			literals = map[string]bool{}
 			prefixes = map[string]bool{}
 			recordExpr := func(expr ast.Expr) {
-				if s, ok := unquoteLit(expr); ok && s != "" {
+				if s, ok := textOf(expr); ok && s != "" {
 					literals[s] = true
 					return
 				}
 				if bin, ok := expr.(*ast.BinaryExpr); ok && bin.Op == gotoken.ADD {
-					if s, ok := unquoteLit(bin.X); ok {
+					if s, ok := textOf(bin.X); ok {
 						prefixes[s] = true
 					}
 				}

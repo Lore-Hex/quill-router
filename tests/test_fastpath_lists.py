@@ -134,12 +134,19 @@ def test_each_list_is_one_the_settings_accept() -> None:
 SHADOWED = "TR_ASYNC_SETTLE_SHADOW_WORKSPACES"
 
 
+def env_vars_of(rollout: str) -> str:
+    """The lines of rollout.sh's ENV_VARS, a remark after either bracket or none."""
+    remark = r"[ \t]*(?:#[^\n]*)?"
+    [array] = re.findall(rf"^ENV_VARS=\({remark}\n(.*?)^\){remark}$", rollout, re.M | re.S)
+    return str(array)
+
+
 def _every_region() -> dict[str, str]:
     """What rollout.sh gives every region's router for the fast path, with the
     lists in it, and whom async settle shadows: the lines of their own alone, and
     each name once."""
     rollout = ROLLOUT.read_text(encoding="utf-8")
-    [array] = re.findall(r"^ENV_VARS=\([ \t]*(?:#[^\n]*)?\n(.*?)^\)$", rollout, re.M | re.S)
+    array = env_vars_of(rollout)
     lines = re.findall(rf'^ *"(TR_FASTPATH_[A-Z0-9_]+|{SHADOWED})=(.*)"$', array, re.M)
     values = dict(lines)
     assert len(values) == len(lines)
@@ -222,7 +229,7 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     for name, value in deployed.items():
         monkeypatch.setenv(name, value)
     # The edge's settles need async settle admitted, as every region has it.
-    [array] = re.findall(r"^ENV_VARS=\([ \t]*(?:#[^\n]*)?\n(.*?)^\)$", ROLLOUT.read_text(encoding="utf-8"), re.M | re.S)
+    array = env_vars_of(ROLLOUT.read_text(encoding="utf-8"))
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
         [value] = re.findall(rf'^ *"{name}=(.*)"$', array, re.M)
         assert value == "true", name
@@ -301,7 +308,7 @@ def _edge_heartbeats_for_rollout(
 
     # Without its comments, those after a command too.
     script = "\n".join(re.sub(r"(^|\s)#.*", "", line) for line in rollout_text.splitlines())
-    [array] = re.findall(r"^ENV_VARS=\([ \t]*(?:#[^\n]*)?\n(.*?)^\)$", rollout_text, re.M | re.S)
+    array = env_vars_of(rollout_text)
     entries = []
     for item in shlex.split(array, comments=True):
         key, eq, value = item.partition("=")

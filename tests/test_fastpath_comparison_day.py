@@ -3019,6 +3019,28 @@ def test_an_owners_answer_that_is_not_as_the_rules_have_it_is_wrong_by_its_line_
     assert two["wrong"] == ({word: 1, "differs": 1} if word == "asked.accepted" else {"differs": 2}), two
 
 
+@pytest.mark.parametrize("counted", [
+    {"asked.accepted": 2},
+    {"asked.accepted": 2, "asked.stale": 1},
+    {"asked.accepted": 1, "asked.stale": 1, "asked.rejected": 1, "asked.invalid": 1},
+    {"differs": 2, "asked.invalid": 3},
+])
+@pytest.mark.parametrize("lost", [0, 1])
+def test_each_answer_that_is_not_as_the_rules_have_it_is_one_disagreement(counted: dict[str, int], lost: int) -> None:
+    """However many there are of a kind or of kinds, a line of one whose count is
+    there is no other, and one whose count was lost is one more."""
+    names = [word for word, n in counted.items() for _ in range(n)] + ["asked.retry"] * lost
+    told = [
+        _diff(f"gwa-{n}", "edge_heartbeat", at=START + 3 * MINUTE + n, owner=_owner_of(word) if word != "asked.retry" else "stale")
+        for n, word in enumerate(names)
+    ]
+    found = _read_settle_size([*_settle_size(of="edge_heartbeat", **counted), *told], of="edge_heartbeat")
+    wrong = dict(counted)
+    if lost:
+        wrong["differs"] = wrong.get("differs", 0) + lost
+    assert found["whole"] and not found["counts"] and found["wrong"] == wrong, found
+
+
 @pytest.mark.parametrize("word", ["answered.usage_exceeds_cap", "answered.heartbeats_disabled", "asked.retry", "unwritten"])
 def test_a_size_of_step_14_counts_the_owners_verdicts_and_not_what_the_edge_refused_by_itself(word: str) -> None:
     """A thousand refusals would tell nothing of how it asks a lease's owner."""
@@ -3168,9 +3190,9 @@ def test_a_size_reads_every_end_that_the_edge_writes_of_a_settle_and_no_other() 
 
 
 def test_a_size_reads_every_end_that_the_edge_writes_of_a_heartbeat_and_no_other() -> None:
-    """Held to the shared vocabulary file checked by Go's runtime and AST test
-    (TestEdgeHeartbeatVocabularyAndHeldBack in fastpath/internal/edge/heartbeat_test.go),
-    and directly to frontdoor.HeartbeatStatuses in fastpath/internal/frontdoor/answers.go."""
+    """Held to the shared file of its words, to which the edge's own test holds
+    what it writes, a status that a front door may come to give too
+    (TestEdgeHeartbeatVocabularyAndHeldBack in fastpath/internal/edge/heartbeat_test.go)."""
     root = Path(__file__).resolve().parents[1]
     shared = json.loads((root / "fastpath" / "testdata" / "edge_heartbeat_words_v1.json").read_text(encoding="utf-8"))
     assert comparison_day.EDGE_HEARTBEAT_WORDS == set(shared["totals"])
@@ -3184,17 +3206,6 @@ def test_a_size_reads_every_end_that_the_edge_writes_of_a_heartbeat_and_no_other
         None,
         comparison_day.EDGE_HEARTBEAT_HELD_BACK_WORDS,
     )
-
-    # Read Go's own frontdoor.HeartbeatStatuses list (immune to line wrapping) so
-    # adding a status there without updating comparison_day.py fails here too.
-    answers = (root / "fastpath" / "internal" / "frontdoor" / "answers.go").read_text(encoding="utf-8")
-    const_values = dict(re.findall(r"\b(\w+)\s+Status\s*=\s*\"([^\"]*)\"", answers))
-    [block] = re.findall(r"var\s+HeartbeatStatuses\s*=\s*\[\]Status\s*\{(.*?)\}", answers, re.S)
-    stripped = re.sub(r"//[^\n]*", "", block)
-    names = [part.strip() for part in stripped.split(",") if part.strip()]
-    assert names and all(name in const_values for name in names), names
-    go_asked = {f"asked.{const_values[name]}" for name in names} | {"asked.unknown"}
-    assert comparison_day.EDGE_HEARTBEAT_ASKED == go_asked
 
 
 def test_heartbeat_size_no_least_checks_completeness_and_errors_with_quiet_routers(

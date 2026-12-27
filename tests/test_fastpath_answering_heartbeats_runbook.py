@@ -8,7 +8,7 @@ import inspect
 import json
 import os
 import re
-import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +30,7 @@ from tests.test_fastpath_answering_settles_runbook import (
 from trusted_router.config import Settings
 from trusted_router.services import edge_policy_publisher
 
+BASH = shutil.which("bash") or "/bin/bash"
 SECTION = RUNBOOK.split("\n## Answering heartbeats\n", 1)[1].split("\n## ", 1)[0]
 SETTLES = RUNBOOK.split("\n## Answering settles\n", 1)[1].split("\n## ", 1)[0]
 TEXT = " ".join(SECTION.split())
@@ -41,10 +42,20 @@ def _block(starts: str) -> str:
 
 
 def _read_of(*names: str) -> list[str]:
-    """The words of the section's one command that has these, however it is wrapped."""
-    commands = [shlex.split(b.replace("\\\n", " "), comments=True)
-                for b in re.findall(r"^ *```bash\n(.*?)^ *```$", SECTION, flags=re.M | re.S)]
-    [found] = [words for words in commands if words[0] == "python3" and set(names) <= set(words)]
+    """The words of the section's one python3 command that has these, as a shell
+    that runs its block gives them: a line that lost its end is an error there."""
+    commands = []
+    for block in re.findall(r"^ *```bash\n(.*?)^ *```$", SECTION, flags=re.M | re.S):
+        if not re.match(r"\s*python3 ", block):
+            continue
+        done = subprocess.run(  # noqa: S603
+            [BASH, "-euo", "pipefail", "-c", "python3() { printf '%s\\0' python3 \"$@\"; }\n" + block],
+            capture_output=True, text=True, check=False)
+        assert done.returncode == 0, (block, done.stderr)
+        words = done.stdout.split("\0")[:-1]
+        assert words.count("python3") == 1, block
+        commands.append(words)
+    [found] = [words for words in commands if set(names) <= set(words)]
     return found
 
 
