@@ -69,13 +69,13 @@ TR_FASTPATH_SETTLE_MARK_PERCENT="100"
 # each is one that the pilot covers and whose settles are marked, and the
 # percent is of all workspaces by a hash of the id (requiring settle marks at
 # 100). Rendered by rollout.sh, for Python's own admissions and, through the
-# edge policy, for the edge's. A tenth, the first size; a hundredth of its
-# streams keep their heartbeats on the row as the reference.
+# edge policy, for the edge's. A half, the size after the tenth; a hundredth
+# of its streams keep their heartbeats on the row as the reference.
 # docs/runbooks/fastpath-deploy.md, "Marking heartbeats", has the steps, and
 # how to stop: empty and 0 here stop new second marks, and live second-marked
 # streams keep theirs until they end.
 TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES=""
-TR_FASTPATH_HEARTBEAT_MARK_PERCENT="10"
+TR_FASTPATH_HEARTBEAT_MARK_PERCENT="50"
 
 # TR_FASTPATH_NOT_STREAMING_PERCENT: share of workspaces, by a hash of the id
 # at step 17, whose leased non-streaming chat and responses requests freeze
