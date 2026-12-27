@@ -355,7 +355,7 @@ def test_every_key_creator_stores_the_field() -> None:
 
 def _soft_caps_in(rollout: str) -> str:
     # The ENV_VARS array's own entry line; a comment or note that names the setting is not it.
-    [mode] = re.findall(r'(?m)^\s*"TR_FASTPATH_PILOT_SOFT_CAPS=([^"]*)"\s*$', env_vars_of(rollout))
+    [mode] = [value for name, value in env_vars_of(rollout) if name == "TR_FASTPATH_PILOT_SOFT_CAPS"]
     return mode
 
 

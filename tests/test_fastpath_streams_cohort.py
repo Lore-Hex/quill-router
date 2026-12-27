@@ -398,8 +398,8 @@ def test_the_heartbeat_rules_setting_is_a_literal_on_in_rollout_beside_the_field
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
     script = code_of(rollout)
     assert re.findall(r"TR_FASTPATH_HEARTBEAT_RULES", script, re.I) == ["TR_FASTPATH_HEARTBEAT_RULES"]
-    assert re.findall(r'"TR_FASTPATH_HEARTBEAT_FIELDS=[^"]*"', script) == ['"TR_FASTPATH_HEARTBEAT_FIELDS=true"']
-    assert '  "TR_FASTPATH_HEARTBEAT_RULES=true"' in env_vars_of(rollout).splitlines()
+    assert re.findall(r"TR_FASTPATH_HEARTBEAT_FIELDS=", script, re.I) == ["TR_FASTPATH_HEARTBEAT_FIELDS="]
+    assert {("TR_FASTPATH_HEARTBEAT_RULES", "true"), ("TR_FASTPATH_HEARTBEAT_FIELDS", "true")} <= set(env_vars_of(rollout))
 
 
 def test_the_admission_passes_a_ceiling_only_when_there_is_one(monkeypatch: pytest.MonkeyPatch) -> None:

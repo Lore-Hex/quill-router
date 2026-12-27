@@ -10,7 +10,6 @@ import inspect
 import os
 import re
 import runpy
-import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -144,22 +143,35 @@ def code_of(script: str) -> str:
         check=True, capture_output=True, text=True, encoding="utf-8").stdout
 
 
-def env_vars_of(rollout: str) -> str:
-    """The settings of rollout.sh's ENV_VARS, each `  "NAME=value"` on a line of
-    its own, however the script lays them out, quotes them or remarks on them."""
-    word = r"""(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'()#])+"""
-    [array] = re.findall(rf"^ *ENV_VARS=\(({word}(?: {word})*)\);?$", code_of(rollout), re.M)
-    return "".join(f'  "{setting}"\n' for setting in shlex.split(array))
+@functools.cache
+def env_vars_of(rollout: str) -> tuple[tuple[str, str], ...]:
+    """The settings of rollout.sh's ENV_VARS, each name with its value, as Bash
+    itself reads them, however the script lays them out, quotes them or remarks
+    on them. What a shell would put in is as it is written: `${NAME}`."""
+    [array] = re.findall(r"^ *(?:(?:declare|readonly|typeset)(?: -\w+)* )?ENV_VARS=(\(.*\));?$", code_of(rollout), re.M)
+    kept = {"$": "\ue000", "`": "\ue001"}  # so that nothing of it is put in, or runs
+    for mark, stand_in in kept.items():
+        array = array.replace(mark, stand_in)
+    given = subprocess.run(  # noqa: S603
+        ["bash", "+B", "-fc", f"given={array}; printf '%s\\0' \"${{given[@]}}\""],  # noqa: S607
+        check=True, capture_output=True, text=True, encoding="utf-8").stdout
+    for mark, stand_in in kept.items():
+        given = given.replace(stand_in, mark)
+    settings = [setting.partition("=") for setting in given.split("\0")[:-1]]
+    assert settings and all(name and equals for name, equals, _ in settings), settings
+    return tuple((name, value) for name, _, value in settings)
 
 
 @pytest.mark.parametrize("written", [
-    'ENV_VARS=(\n  "A=1"\n  "B=${B}"\n)\n',
-    'ENV_VARS=(  # NO=1 comes with a later step\n  "A=1"  # not NO=2\n  # "NO=3"\n  "B=${B}"\n)  # "NO=4"\n',
-    """ENV_VARS=(A=1 'B=${B}')\n""",
+    'ENV_VARS=(\n  "A=1"\n  "B=${B}"\n  "C=https://c.test/#d"\n  \'D={"e": [1, 2]}\'\n)\n',
+    'ENV_VARS=(  # NO=1 comes with a later step\n  "A=1"  # not NO=2\n  # "NO=3"\n  "B=${B}"\n'
+    '  "C=https://c.test/#d" "D={\\"e\\": [1, 2]}"\n)  # "NO=4"\n',
+    """declare -a ENV_VARS=(A=1 'B=${B}' C=https://c.test/#d D='{"e": [1, 2]}')\n""",
+    """ENV_VARS=("A"=1 \\\n  B="${B}" "C=https:"//c.test/#d D={\\"e\\":\\ [1,\\ 2]})\n""",
 ])
 def test_the_settings_are_read_as_bash_reads_them(written: str) -> None:
     around = "#!/usr/bin/env bash\n# ENV_VARS=(NO=5)\nset -euo pipefail\n" + written + 'deploy "${ENV_VARS[@]}"  # NO=6\n'
-    assert env_vars_of(around) == '  "A=1"\n  "B=${B}"\n'
+    assert env_vars_of(around) == (("A", "1"), ("B", "${B}"), ("C", "https://c.test/#d"), ("D", '{"e": [1, 2]}'))
     assert "NO=" not in code_of(around)
 
 
@@ -167,9 +179,8 @@ def _every_region() -> dict[str, str]:
     """What rollout.sh gives every region's router for the fast path, with the
     lists in it, and whom async settle shadows: the lines of their own alone, and
     each name once."""
-    rollout = ROLLOUT.read_text(encoding="utf-8")
-    array = env_vars_of(rollout)
-    lines = re.findall(rf'^ *"(TR_FASTPATH_[A-Z0-9_]+|{SHADOWED})=(.*)"$', array, re.M)
+    lines = [(name, value) for name, value in env_vars_of(ROLLOUT.read_text(encoding="utf-8"))
+             if re.fullmatch(rf"TR_FASTPATH_[A-Z0-9_]+|{SHADOWED}", name)]
     values = dict(lines)
     assert len(values) == len(lines)
     lists = _assignments()
@@ -245,11 +256,10 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     for name, value in deployed.items():
         monkeypatch.setenv(name, value)
     # The edge's settles need async settle admitted, as every region has it.
-    array = env_vars_of(ROLLOUT.read_text(encoding="utf-8"))
+    given = env_vars_of(ROLLOUT.read_text(encoding="utf-8"))
     for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
-        [value] = re.findall(rf'^ *"{name}=(.*)"$', array, re.M)
-        assert value == "true", name
-        monkeypatch.setenv(name, value)
+        assert [value for one, value in given if one == name] == ["true"], name
+        monkeypatch.setenv(name, "true")
     settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
     assert settings.fastpath_marked_settles and settings.fastpath_settle_followups
     assert settings.fastpath_heartbeat_rules and settings.fastpath_marked_heartbeats
@@ -323,11 +333,7 @@ def _edge_heartbeats_for_rollout(
     assert looked_at.isdisjoint(set(_STEP14_TEST_OVERRIDES) | _STEP14_TEST_DELETED)
 
     script = code_of(rollout_text)
-    entries = []
-    for item in shlex.split(env_vars_of(rollout_text)):
-        key, eq, value = item.partition("=")
-        assert eq == "=", item
-        entries.append((key, value))
+    entries = env_vars_of(rollout_text)
     # No duplicate keys in ENV_VARS even across different letter cases.
     assert len({key.upper() for key, _ in entries}) == len(entries)
     literal = [(key, value) for key, value in entries if "$" not in value and "`" not in value]
@@ -378,7 +384,7 @@ def test_a_withholding_setting_in_any_case_in_rollout_withholds_step_14(
     """A withholding setting written in lowercase or mixed case in rollout.sh is
     recognized by the real Settings loader and caught by the deploy test."""
     base = ROLLOUT.read_text(encoding="utf-8")
-    mutated, arrays = re.subn(r"^\s*ENV_VARS=\(", lambda head: f"{head[0]}\n{line}\n", base, flags=re.M)
+    mutated, arrays = re.subn(r"^[^#\n]*\bENV_VARS=\(", lambda head: f"{head[0]}\n{line}\n", base, flags=re.M)
     assert arrays == 1
     assert _edge_heartbeats_for_rollout(mutated, monkeypatch, 10) == {"fastpath_edge_heartbeats": {}}
     # Adding it outside ENV_VARS (via ENV_VARS+=) is also refused.

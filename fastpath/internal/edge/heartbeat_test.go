@@ -308,6 +308,7 @@ type hbHarness struct {
 	logs     *logLines
 	diffMu   sync.Mutex
 	diffs    []string
+	classes  atomic.Int64 // how many ends had a class of difference
 	endedCh  chan hbEndEvent
 	upMu     sync.Mutex
 	upSaw    []hbSeenRequest
@@ -710,11 +711,37 @@ func newHeartbeatHarness(t *testing.T, opts hbOpts) *hbHarness {
 	e.policy.current.Store(&heldPolicy{policy: pol, claims: polClaims})
 	e.poller.current.Store(hold(snap, snapClaims))
 	if e.heartbeats != nil {
+		words := heartbeatWords(t)
 		e.heartbeats.ended = func(number int64, authID string, seq int64, end, diffClass string) {
+			// A class is what pages, so an end has one if, and only if, it is a difference.
+			_, notTheRules := words.OwnerDiffClasses[end]
+			if differs := end == "differs" || notTheRules; differs != (diffClass != "") {
+				t.Errorf("%s of %s has the class %q", end, authID, diffClass)
+			} else if differs {
+				h.classes.Add(1)
+			}
 			h.endedCh <- hbEndEvent{number: number, authID: authID, seq: seq, end: end, diffClass: diffClass}
 		}
 	}
 	h.edge = e
+	if e.heartbeats != nil {
+		t.Cleanup(func() { // no minute has a class that is none of its ends'
+			e.heartbeats.flush(false)
+			var counted int64
+			lines := parsedLines(t, h.logs)
+			if len(lines) == 0 {
+				return // the test has a log of its own
+			}
+			for _, line := range lines {
+				for _, n := range line.ByName["diffs"] {
+					counted += n
+				}
+			}
+			if had := h.classes.Load(); counted != had {
+				t.Errorf("the minutes count %d differences, and %d ends had a class", counted, had)
+			}
+		})
+	}
 	t.Cleanup(e.FlushPasses)
 	if opts.startRun {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -9912,14 +9939,16 @@ func TestAHeartbeatIsCountedWholeInTheMinuteThatItEndsIn(t *testing.T) {
 				last.ByName["diffs"][kind.diff] = 1
 			}
 			want = append(want, last)
-			totals := heartbeatTotals(t, h.logs)
-			for i, got := range parsedLines(t, h.logs) {
+			totals, lines := heartbeatTotals(t, h.logs), parsedLines(t, h.logs)
+			if len(lines) != len(want) || len(totals) != len(want) {
+				t.Fatalf("%s: %d minutes and %d totals, want %d of each", kind.end, len(lines), len(totals), len(want))
+			}
+			for i, got := range lines {
 				wantTotals := map[string]int64{"arrived": 1}
 				if i == len(want)-1 {
 					wantTotals[kind.end] = 1
 				}
-				if len(totals) != len(want) || i >= len(want) || !maps.Equal(totals[i], wantTotals) ||
-					!maps.Equal(got.Counts, want[i].Counts) || !maps.EqualFunc(got.ByName, want[i].ByName, maps.Equal) {
+				if !maps.Equal(totals[i], wantTotals) || !maps.Equal(got.Counts, want[i].Counts) || !maps.EqualFunc(got.ByName, want[i].ByName, maps.Equal) {
 					t.Fatalf("%s: minute %d of %d is %+v, totals %v", kind.end, i, len(want), got, totals)
 				}
 			}
@@ -9962,7 +9991,9 @@ func checkGo(t *testing.T, dir string, from goModule) checkedGo {
 		t.Fatal(err)
 	}
 	fset := gotoken.NewFileSet()
-	got := checkedGo{files: map[string]*ast.File{}, info: &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}}
+	got := checkedGo{files: map[string]*ast.File{}, info: &types.Info{
+		Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{},
+	}}
 	var files []*ast.File
 	for _, path := range paths {
 		if strings.HasSuffix(path, "_test.go") {
@@ -9990,6 +10021,85 @@ func (c checkedGo) text(expr ast.Expr) (string, bool) {
 		return "", false
 	}
 	return constant.StringVal(value), true
+}
+
+// endGivers are the functions whose callers name the end that they pass on.
+var endGivers = []string{"finish", "finishWithReason", "passObservedHeartbeat"}
+
+// begins gives what a string expression is worth, or what it is known to begin
+// with: of a sum, what its first part gives, and of a variable, what each value
+// that the file gives it does. A parameter of endGivers has its callers' values,
+// and what (*heartbeats).answer returned has those of its returns: they are read
+// there. A word that is made in another way is an error.
+func (c checkedGo) begins(t *testing.T, file *ast.File, expr ast.Expr, value func(text string, whole bool)) {
+	t.Helper()
+	read := map[types.Object]bool{} // so that x = x + "y" ends
+	var from func(ast.Expr, func(string, bool))
+	from = func(expr ast.Expr, value func(string, bool)) {
+		expr = ast.Unparen(expr)
+		if text, ok := c.text(expr); ok {
+			value(text, true)
+			return
+		}
+		if sum, ok := expr.(*ast.BinaryExpr); ok {
+			from(sum.X, func(text string, _ bool) { value(text, false) })
+			return
+		}
+		id, ok := expr.(*ast.Ident)
+		if !ok {
+			t.Errorf("an end's word is made in a way that is not read here: %T", expr)
+			return
+		}
+		of := c.info.ObjectOf(id)
+		if read[of] {
+			return
+		}
+		read[of] = true
+		known := false
+		is := func(name ast.Expr) bool {
+			id, ok := name.(*ast.Ident)
+			return ok && c.info.ObjectOf(id) == of
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.FuncDecl:
+				for _, field := range x.Type.Params.List {
+					for _, name := range field.Names {
+						known = known || is(name) && slices.Contains(endGivers, x.Name.Name)
+					}
+				}
+			case *ast.AssignStmt:
+				for i, name := range x.Lhs {
+					if !is(name) {
+						continue
+					}
+					known = true
+					if len(x.Rhs) == len(x.Lhs) {
+						from(x.Rhs[i], value)
+					} else if call, ok := x.Rhs[0].(*ast.CallExpr); !ok || !isCallOf(call, "answer") {
+						t.Errorf("%s is one of several values that are not read here", id.Name)
+					}
+				}
+			case *ast.ValueSpec:
+				for i, name := range x.Names {
+					if is(name) && len(x.Values) == len(x.Names) {
+						known = true
+						from(x.Values[i], value)
+					}
+				}
+			}
+			return true
+		})
+		if !known {
+			t.Errorf("no value of %s is read here", id.Name)
+		}
+	}
+	from(expr, value)
+}
+
+func isCallOf(call *ast.CallExpr, method string) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == method
 }
 
 // strings gives the package's string constants whose names begin so, by name;
@@ -10026,6 +10136,24 @@ type edgeHeartbeatWordsFile struct {
 	Totals           []string          `json:"totals"`
 }
 
+// heartbeatWords reads the words that Go and Python share.
+func heartbeatWords(t *testing.T) edgeHeartbeatWordsFile {
+	t.Helper()
+	words, err := readHeartbeatWords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return words
+}
+
+var readHeartbeatWords = sync.OnceValues(func() (words edgeHeartbeatWordsFile, err error) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_heartbeat_words_v1.json"))
+	if err == nil {
+		err = json.Unmarshal(raw, &words)
+	}
+	return words, err
+})
+
 func sortedKeys[V any](m map[string]V) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
@@ -10040,14 +10168,7 @@ func sortedKeys[V any](m map[string]V) []string {
 // status (plus the empty fallback) and every held-back eligibility branch, and
 // inspecting the Go AST (not line patterns) so line wrapping never breaks it.
 func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_heartbeat_words_v1.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var want edgeHeartbeatWordsFile
-	if err := json.Unmarshal(raw, &want); err != nil {
-		t.Fatal(err)
-	}
+	want := heartbeatWords(t)
 
 	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
 	baseRow := vec.Row.toSettleRow(t)
@@ -10498,19 +10619,18 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		delete(preOwner, "PassNone")
 		ownerRules := edge.strings(t, "ownerRule", "")
 
-		collectEnds := func(node ast.Node) (literals map[string]bool, prefixes map[string]bool) {
+		collectEnds := func(file *ast.File, node ast.Node) (literals map[string]bool, prefixes map[string]bool) {
 			literals = map[string]bool{}
 			prefixes = map[string]bool{}
 			recordExpr := func(expr ast.Expr) {
-				if s, ok := edge.text(expr); ok && s != "" {
-					literals[s] = true
-					return
-				}
-				if bin, ok := expr.(*ast.BinaryExpr); ok && bin.Op == gotoken.ADD {
-					if s, ok := edge.text(bin.X); ok {
-						prefixes[s] = true
+				edge.begins(t, file, expr, func(text string, whole bool) {
+					switch {
+					case !whole:
+						prefixes[text] = true
+					case text != "":
+						literals[text] = true
 					}
-				}
+				})
 			}
 			ast.Inspect(node, func(n ast.Node) bool {
 				switch x := n.(type) {
@@ -10553,7 +10673,7 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 		allLits := map[string]bool{"arrived": true}
 		allPrefs := map[string]bool{}
 		for _, f := range []*ast.File{hbFile, cmpFile} {
-			lits, prefs := collectEnds(f)
+			lits, prefs := collectEnds(f, f)
 			maps.Copy(allLits, lits)
 			maps.Copy(allPrefs, prefs)
 		}
@@ -10581,8 +10701,8 @@ func TestEdgeHeartbeatVocabularyAndHeldBack(t *testing.T) {
 
 		// Held-back ends are the ends reachable from compare and compareVerdict
 		// for an already-read eligible open second-marked row.
-		cmpLits, cmpPrefs := collectEnds(findFunc(cmpFile, "compare"))
-		cvLits, cvPrefs := collectEnds(findFunc(cmpFile, "compareVerdict"))
+		cmpLits, cmpPrefs := collectEnds(cmpFile, findFunc(cmpFile, "compare"))
+		cvLits, cvPrefs := collectEnds(cmpFile, findFunc(cmpFile, "compareVerdict"))
 		maps.Copy(cmpLits, cvLits)
 		maps.Copy(cmpPrefs, cvPrefs)
 		if !maps.Equal(cmpPrefs, map[string]bool{"passed.": true}) {

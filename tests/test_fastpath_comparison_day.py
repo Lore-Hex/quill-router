@@ -3019,6 +3019,29 @@ def test_owner_disagreement_near_either_size_boundary_without_detail_line_fails(
     assert earlier["whole"] and earlier["counts"] and earlier["wrong"] == {}, (word, earlier)
 
 
+@pytest.mark.parametrize("word", ("differs", "asked.accepted", "asked.stale", "asked.rejected", "asked.invalid"))
+@pytest.mark.parametrize(("first_with_it", "is_of_it"), [
+    (START - 10 * MINUTE - 1, False), (START - 10 * MINUTE, True),
+    (SETTLE_SIZE_END + 10 * MINUTE, True), (SETTLE_SIZE_END + 10 * MINUTE + 1, False),
+])
+def test_ten_minutes_on_either_side_are_of_a_size_to_the_moment(word: str, first_with_it: int, is_of_it: bool) -> None:
+    """The totals that first have the word were written then, and one says
+    nothing of it at each other moment that counts: only what was there more
+    than ten minutes before, or came more than ten minutes after, is another's."""
+    moments = {START + at for at in (-11 * MINUTE, -10 * MINUTE - 1, -10 * MINUTE, -MINUTE, MINUTE)}
+    moments |= set(range(START + 5 * MINUTE, SETTLE_SIZE_END, 5 * MINUTE))
+    moments |= {SETTLE_SIZE_END + at for at in (MINUTE, 10 * MINUTE, 10 * MINUTE + 1, 11 * MINUTE)}
+    lines = [
+        _line(at, of="edge_heartbeat", held_back={"same": 13 if at > START + MINUTE else 3},
+              **{"answered.accepted": 1050 if at > START + MINUTE else 50, "same": 233 if at > START + MINUTE else 23},
+              **({word: 1} if at >= first_with_it else {}))
+        for at in sorted(moments)
+    ]
+    found = _read_settle_size(lines, of="edge_heartbeat")
+    assert found["wrong"] == ({word: 1} if is_of_it else {}), found
+    assert found["whole"] is found["counts"] is not is_of_it, found
+
+
 @pytest.mark.parametrize("word", ["asked.accepted", "asked.retry"])
 @pytest.mark.parametrize("owner", [None, "accepted", "stale", "rejected", "invalid"])
 def test_an_owners_answer_that_is_not_as_the_rules_have_it_is_wrong_by_its_line_too(word: str, owner: str | None) -> None:

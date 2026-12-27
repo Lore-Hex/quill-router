@@ -44,18 +44,22 @@ def _block(starts: str) -> str:
 def _read_of(*names: str) -> list[str]:
     """The words of the section's one python3 command that has these. A shell runs
     each of its blocks with stand-ins that tell what they were given, and has no
-    other program: a line that lost its end is an error there."""
-    stand_ins = """exec 3>&1 >/dev/null
-        python3() { printf '%s\\0' "$#" "$@" >&3; }
-        gcloud() { :; }
-        """
+    other program: a line that lost its end is an error there. The block of a
+    command that fails fails with it."""
     commands = []
     for block in re.findall(r"^ *```bash\n(.*?)^ *```$", SECTION, flags=re.M | re.S):
-        done = subprocess.run(  # noqa: S603
-            [BASH, "-euo", "pipefail", "-c", stand_ins + block],
-            capture_output=True, text=True, check=False, env={"PATH": "/nonexistent"})
-        assert done.returncode == 0, (block, done.stderr)
-        said = done.stdout.split("\0")[:-1]
+        ended = {}
+        for status in (0, 3):
+            stand_ins = f"""exec 3>&1 >/dev/null
+                python3() {{ printf '%s\\0' "$#" "$@" >&3; return {status}; }}
+                gcloud() {{ :; }}
+                """
+            ended[status] = subprocess.run(  # noqa: S603
+                [BASH, "-euo", "pipefail", "-c", stand_ins + block],
+                capture_output=True, text=True, check=False, env={"PATH": "/nonexistent"})
+        assert ended[0].returncode == 0, (block, ended[0].stderr)
+        said = ended[0].stdout.split("\0")[:-1]
+        assert (ended[3].returncode != 0) is bool(said), (block, ended[3].returncode)
         while said:
             count = int(said.pop(0))
             commands.append(["python3", *said[:count]])

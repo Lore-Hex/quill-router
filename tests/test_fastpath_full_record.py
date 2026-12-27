@@ -663,8 +663,8 @@ def test_setting_defaults_false_and_rollout_turns_it_on(monkeypatch: pytest.Monk
     monkeypatch.setenv("TR_FASTPATH_FULL_RECORD", "true")
     assert Settings(_env_file=None, environment="test").fastpath_full_record is True
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
-    # A line of its own, no comment, of the variables that every region has.
-    assert re.findall(r'^ *"(TR_FASTPATH_FULL_RECORD=.*)"$', env_vars_of(rollout), re.M) == ["TR_FASTPATH_FULL_RECORD=true"]
+    # One of the variables that every region has, and no comment.
+    assert [value for name, value in env_vars_of(rollout) if name == "TR_FASTPATH_FULL_RECORD"] == ["true"]
     assert code_of(rollout).count("TR_FASTPATH_FULL_RECORD=") == 1
 
 
