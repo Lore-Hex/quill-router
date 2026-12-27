@@ -32,6 +32,8 @@ _spec.loader.exec_module(comparison_day)
 
 BASH = shutil.which("bash") or "/bin/bash"
 NODES = ("tr-fastpath-19", "tr-fastpath-20")
+# What the look at the routers has, and no other block of a section, whichever settings it shows.
+LOOK = "resolve_active_revision.py"
 
 
 def _block(starts: str) -> str:
@@ -51,15 +53,15 @@ def _value(words: list[str], flag: str) -> str:
 
 
 def _reads_of(section: str, *names: str) -> list[list[str]]:
-    """A section's python3 commands that have these words. A shell runs each
-    block that says them all as an operator's does, under no option that the block
-    does not set, with stand-ins that tell what they were given, and has no other
-    program: a line that lost its end is an error there. A block in which any one
-    of its commands fails, fails. The stand-ins answer nothing, so a block that
-    reads their answers has a test, and stand-ins, of its own."""
+    """A section's python3 commands that have these words. A shell runs each of
+    its blocks as an operator's does, under no option that the block does not
+    set, with stand-ins that tell what they were given, and has no other program:
+    a line that lost its end is an error there. A block in which any one of its
+    commands fails, fails. The stand-ins answer nothing, so the look at the
+    routers, which reads answers, is run by _look_at_the_routers alone."""
     commands = []
     for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, flags=re.M | re.S):
-        if not all(name in block for name in names):
+        if LOOK in block:
             continue
 
         def run(fails: str, block: str = block) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
@@ -158,7 +160,7 @@ exec {shlex.quote(sys.executable)} -IS {shlex.quote(str(tmp_path / "gcloud.py"))
     gcloud.chmod(0o755)
     path = os.pathsep.join([str(tmp_path), str(Path(sys.executable).parent), "/usr/bin", "/bin"])
     return subprocess.run(  # noqa: S603
-        ["/bin/bash", "-c", block or _block("TR_READ_ONLY")],
+        ["/bin/bash", "-c", block or _block(LOOK)],
         cwd=ROOT, env={"PATH": path}, capture_output=True, text=True, check=False,
     )
 

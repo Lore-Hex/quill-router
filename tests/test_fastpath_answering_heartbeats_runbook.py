@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from tests.test_fastpath_answering_settles_runbook import (
+    LOOK,
     MINUTE,
     NODES,
     READER,
@@ -65,7 +66,7 @@ def _read_of(*names: str) -> list[str]:
 ])
 def test_the_look_at_the_routers_shows_what_each_publishes(tmp_path: Path, env: dict[str, str], shown: str) -> None:
     done = _look_at_the_routers(
-        tmp_path, _env_of(**{"TR_FASTPATH_EDGE_HEARTBEATS": "true", **env}), block=_block("TR_READ_ONLY"))
+        tmp_path, _env_of(**{"TR_FASTPATH_EDGE_HEARTBEATS": "true", **env}), block=_block(LOOK))
     assert done.returncode == 0 and not done.stderr, done
     assert done.stdout.splitlines() == [f"{region} {revision} {shown}" for region, revision in ROUTERS.items()]
     if not env:
@@ -83,7 +84,7 @@ def test_the_look_at_the_routers_shows_a_setting_that_is_read_from_a_secret(
     """Its value stands elsewhere. Shown as none, or as a literal alone that is
     there too, the edge would answer unseen, or withhold its answers."""
     done = _look_at_the_routers(
-        tmp_path, _env_of(name.lower(), **({name: "0"} if literal else {})), block=_block("TR_READ_ONLY"))
+        tmp_path, _env_of(name.lower(), **({name: "0"} if literal else {})), block=_block(LOOK))
     lines = done.stdout.splitlines()
     assert done.returncode == 0 and len(lines) == len(ROUTERS), done
     shown = f"[{'0'!r}, " if literal else "["
@@ -97,7 +98,7 @@ def test_the_look_shows_the_one_region_that_is_not_as_the_others(tmp_path: Path,
         tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true", TR_FASTPATH_EDGE_HEARTBEAT_PERCENT="0"),
         elsewhere={f"trusted-router/{region}": _env_of(
             TR_FASTPATH_EDGE_HEARTBEATS="true", TR_FASTPATH_EDGE_HEARTBEAT_PERCENT="100")},
-        block=_block("TR_READ_ONLY"))
+        block=_block(LOOK))
     assert done.stdout.splitlines() == [
         f"{at} {revision} [[], [], [], ['true'], [], ['{'100' if at == region else '0'}']]" for at, revision in ROUTERS.items()]
 
@@ -107,7 +108,7 @@ def test_the_look_has_each_setting_that_withholds_the_answers(tmp_path: Path) ->
     Each setting that a router has says its own name here, so what is printed
     says which of them the look reads."""
     every = {f"TR_{name.upper()}": f"<TR_{name.upper()}>" for name in Settings.model_fields}
-    done = _look_at_the_routers(tmp_path, _env_of(**every), block=_block("TR_READ_ONLY"))
+    done = _look_at_the_routers(tmp_path, _env_of(**every), block=_block(LOOK))
     [line] = {line.split(" ", 2)[2] for line in done.stdout.splitlines()}
     shown = re.findall(r"<(TR_\w+)>", line)
     assert sorted(shown) == sorted(settings_of_the_heartbeats_answers() | {"TR_FASTPATH_EDGE_HEARTBEATS", "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT"})
@@ -128,7 +129,7 @@ def test_a_stop_is_seen_by_the_same_look(tmp_path: Path, monkeypatch: pytest.Mon
     name, value = _stop_assignment()
     done = _look_at_the_routers(
         tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true", **{name: value}),
-        block=_block("TR_READ_ONLY"))
+        block=_block(LOOK))
     [shown] = {line.split(" ", 2)[2] for line in done.stdout.splitlines()}
     assert f"prints `{shown}` of each" in TEXT.split("**To stop**", 1)[1]
 
@@ -162,14 +163,14 @@ def test_a_stop_is_seen_by_the_same_look(tmp_path: Path, monkeypatch: pytest.Mon
 def test_the_look_at_the_routers_fails_while_two_revisions_serve(tmp_path: Path, region: str) -> None:
     """One of the two may still publish what the other has stopped."""
     done = _look_at_the_routers(
-        tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true"), split=f"trusted-router/{region}", block=_block("TR_READ_ONLY"))
+        tmp_path, _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true"), split=f"trusted-router/{region}", block=_block(LOOK))
     assert done.returncode != 0 and f"{region} " not in done.stdout
 
 
 @pytest.mark.parametrize("fails", ["run services describe", "run revisions describe", "--region=southamerica-east1"])
 def test_the_look_at_the_routers_fails_when_a_read_does(tmp_path: Path, fails: str) -> None:
     env = _env_of(TR_FASTPATH_EDGE_HEARTBEATS="true")
-    assert _look_at_the_routers(tmp_path, env, fails=fails, block=_block("TR_READ_ONLY")).returncode != 0
+    assert _look_at_the_routers(tmp_path, env, fails=fails, block=_block(LOOK)).returncode != 0
 
 
 def _words() -> list[str]:
