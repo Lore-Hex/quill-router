@@ -359,6 +359,9 @@ front door published there may be the one that the other cell's work waits for.
 | 10 | us-east4 in the edge's backend, not preferred, and in Python's list | 9, the balancer's behaviour measured, and how the two policies below follow the traffic | out of both |
 | 11 | The first planned day | a week of 10 | turn it round |
 
+Step 7 may come before 5 and 6 are on every node: nothing reads or writes what it
+makes until a node there starts, and that is step 8.
+
 **Before a node of the second cell is made**, since it finishes the other
 cell's packs from its first minute: every node of the first cell answers with
 the release and the settings that the script renders now, and a test shows that

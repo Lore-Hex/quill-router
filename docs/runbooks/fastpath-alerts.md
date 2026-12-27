@@ -1020,9 +1020,9 @@ such a lease has at most some days left.
 **Who runs it.** A person, with a login that may read the archive's bucket and
 the subscription's metric in Cloud Monitoring, and read and write the database
 (`roles/spanner.databaseUser`). One that can only read it gets as far as the
-question, and fails at the first write. The nodes' account may read neither the
-bucket nor the metric, on purpose. Use the `fastpathctl` of the release that the
-nodes run, or, while its usage has no `refill`, of the newest release.
+question, and fails at the first write. The nodes' account may not read the
+bucket, on purpose. Use the `fastpathctl` of the release that the nodes run, or,
+while its usage has no `refill`, of the newest release.
 
 1. Read the lease. The alert has its id alone, and this finds the rest:
 
@@ -1101,18 +1101,20 @@ nodes run, or, while its usage has no `refill`, of the newest release.
      and the metrics nothing but their three names:
 
      ```bash
+     (set -o pipefail
      for M in "subscription/seek_request_count subscription_id=\"${ARCHIVE:?}\"" "subscription/config_updates_count subscription_id=\"${ARCHIVE:?}\"" "topic/config_updates_count topic_id=\"${TOPIC:?}\""; do
        echo "${M%% *}:"
-       curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+       curl -sS --fail-with-body -G -H "Authorization: Bearer $(gcloud auth print-access-token)" https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
          --data-urlencode "filter=metric.type=\"pubsub.googleapis.com/${M%% *}\" AND resource.labels.${M#* }" \
          --data-urlencode "interval.startTime=FROM" --data-urlencode "interval.endTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" |
-         jq -r '.error.message // if [.executionErrors, .unreachable, .nextPageToken] | any(. != null and . != [] and . != "") then "incomplete" else empty end, (.timeSeries[]? | (.metric.labels.operation_type // "seek") as $what | select($what != "get" and $what != "get_iam_policy") | .points[] | select(.value.int64Value != "0") | "\(.interval.endTime) \($what)")'
-     done
+         jq -nr '[inputs] | if map(type) == ["object"] then .[0] else error("no answer") end | .error.message // if [.executionErrors, .unreachable, .nextPageToken] | any(. != null and . != [] and . != "") then "incomplete" else empty end, (.timeSeries[]? | (.metric.labels.operation_type // "seek") as $what | select($what != "get" and $what != "get_iam_policy") | .points[] | select(.value.int64Value != "0") | "\(.interval.endTime) \($what)")' || echo incomplete
+     done)
      ```
 
      Anything else that either prints makes the answer no, whatever the change was
      for. A longer retention, say, does not bring back what had expired before it.
-     `incomplete` is no answer: ask again. It is also no while https://status.cloud.google.com shows an incident of Cloud
+     `incomplete` is no answer, with or without a reason before it: ask again. It
+     is also no while https://status.cloud.google.com shows an incident of Cloud
      Logging, Cloud Monitoring or Pub/Sub that is not over: an empty answer proves
      nothing then. Run the refill again when it is.
    - **Nobody deleted or replaced an object of the archive.** The bucket refuses

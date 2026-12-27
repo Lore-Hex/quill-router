@@ -8,6 +8,8 @@ import re
 from datetime import timedelta
 from pathlib import Path
 
+from tests.test_fastpath_p1 import _active_terraform
+
 ROOT = Path(__file__).resolve().parents[1]
 FASTPATH = ROOT / "infra" / "fastpath.tf"
 POLICIES = ROOT / "infra" / "fastpath_alerts.tf"
@@ -118,6 +120,11 @@ condition_threshold {{
     count = 1
   }}
 }}""".splitlines()[1:]
+
+
+def _channels(tf: str) -> list[str]:
+    """Whom the policies notify, each as its setting in force gives them, whole."""
+    return [value.strip() for value in re.findall(r"^\s*notification_channels\s*=(.*)$", _active_terraform(tf), re.M)]
 
 
 def _policy_display_name(policy: str) -> str:
@@ -336,14 +343,8 @@ def test_the_channels_are_read_not_managed() -> None:
         "    data.google_monitoring_notification_channel.fastpath_oncall.name,\n"
         "  ]"
     ) in tf
-    assert tf.count("notification_channels = local.fastpath_alert_channels") == 10
-    assert (
-        tf.count(
-            "notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key)"
-            " ? [] : local.fastpath_alert_channels"
-        )
-        == 1
-    )
+    by_kind = "contains(local.fastpath_alert_kinds_unnotified, each.key) ? [] : local.fastpath_alert_channels"
+    assert sorted(_channels(tf)) == [by_kind, *["local.fastpath_alert_channels"] * 10]
 
 
 def test_the_auditor_has_its_own_tighter_policies() -> None:
@@ -380,7 +381,7 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
     for policy in (lag, no_acks):
         assert not re.search(rf"^ *enabled *=(?! *true{_TRAILING}$)|^  (for_each|count) *=|^ *dynamic ", policy, re.M)  # On, and one.
         assert 'severity     = "ERROR"' in policy
-        assert "notification_channels = local.fastpath_alert_channels" in policy
+        assert _channels(policy) == ["local.fastpath_alert_channels"]
         assert "docs/runbooks/fastpath-alerts.md" in policy
     # The ten-minute policy no longer watches the auditor's subscription.
     assert 'name                       = "auditor"' in fastpath
@@ -473,7 +474,7 @@ def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
         assert 60 <= int(duration) == 300 < 86400
         (auto_close,) = re.findall(r'^\s+auto_close\s+= "(\d+)s"$', policy, re.M)
         assert int(auto_close) == expected_auto_close
-        assert "notification_channels = local.fastpath_alert_channels" in policy
+        assert _channels(policy) == ["local.fastpath_alert_channels"]
 
 
 def test_the_record_lag_policies_match_the_runbook_headings_and_list() -> None:
@@ -524,7 +525,7 @@ def test_the_ten_minute_lag_policy_keeps_its_subscriptions_and_threshold() -> No
     assert not re.search(rf"^ *enabled *=(?! *true{_TRAILING}$)|^  (for_each|count) *=|^ *dynamic ", lag, re.M)  # On, and one.
     assert re.search(r'^  severity\s+= "ERROR"$', lag, re.M)
     assert re.search(r'^\s+auto_close\s+= "1800s"$', lag, re.M)
-    assert "notification_channels = local.fastpath_alert_channels" in lag
+    assert _channels(lag) == ["local.fastpath_alert_channels"]
 
 
 def test_the_record_topics_31_days_and_its_two_pages_match_the_calendar() -> None:
@@ -826,7 +827,7 @@ def test_settle_differs_alert_matches_go_line_and_rejects_other_lines() -> None:
     assert policy.count("condition_matched_log {") == 1
     assert "filter = local.fastpath_settle_differs_filter" in policy
     assert re.search(r'notification_rate_limit \{\n\s+period = "300s"\n\s+\}\n\s+auto_close = "1800s"', policy)
-    assert "notification_channels = local.fastpath_alert_channels" in policy
+    assert _channels(policy) == ["local.fastpath_alert_channels"]
     assert "docs/runbooks/fastpath-alerts.md" in policy
 
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")

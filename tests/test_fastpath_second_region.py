@@ -18,7 +18,7 @@ SECOND = _active_terraform((ROOT / "infra" / "fastpath_second_region.tf").read_t
 RULE = (ROOT / "fastpath" / "internal" / "settlelog" / "settlelog.go").read_text(encoding="utf-8")
 RUNBOOK = (ROOT / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
 PROJECT = "quill-cloud-proxy"
-BLOCK = re.compile(r"^(\S[^\n]*?) *\{\n(.*?)^\}$", re.M | re.S)
+BLOCK = re.compile(r"^(\S[^\n]*?) *\{[ \t]*\n(.*?)^\}[ \t]*$", re.M | re.S)
 
 # Every block of the second region's file, and the lines in which it is not
 # like the first region's: what it is called, what it is of, and how many.
@@ -58,7 +58,7 @@ def _split(tf: str, resource: str) -> tuple[list[str], list[str]]:
     kind, name = resource.split(".")
     (body,) = [body for header, body in BLOCK.findall(tf) if header == f'resource "{kind}" "{name}"']
     # A list or map over several lines is one setting.
-    body = re.sub(r"^  \w+ = (?:\{\n.*?^  \}|\[\n.*?^  \])$", lambda m: " ".join(m[0].split()), body, flags=re.M | re.S)
+    body = re.sub(r"^  \w+ = (?:\{[ \t]*\n.*?^  \}|\[[ \t]*\n.*?^  \])[ \t]*$", lambda m: " ".join(m[0].split()), body, flags=re.M | re.S)
     lines = [" ".join(line.split()) for line in body.splitlines() if line.strip()]
     own = [line for line in lines if re.match(r"(for_each|name|topic|bucket|subscription|depends_on) = ", line)
            and line != "for_each = each.key == \"settle-log\" ? [1] : []"]  # The retention rule's, inside.
@@ -144,12 +144,20 @@ def test_each_grant_is_the_first_regions_on_the_second_regions_own() -> None:
     assert viewer[0] == subscriber[0]
     assert [line.replace("roles/pubsub.viewer", "roles/pubsub.subscriber") for line in viewer[1]] == subscriber[1]
     assert 'role = "roles/pubsub.viewer"' in viewer[1]
+    # And it is made only once it may.
+    (node,) = [body for header, body in BLOCK.findall(FIRST) if header == 'resource "google_compute_instance" "fastpath_node"']
+    (needs,) = re.findall(r"^  depends_on = \[(.*?)\]", node, re.M | re.S)
+    assert {f"{OF_READER}.fastpath_node_{name}" for name in ("subscription_viewer", "subscriber")} <= {
+        one.strip() for one in needs.split(",")}
 
 
-# Each says what it was asked, a call a line with a tab after each argument. No answer, so no read goes on.
+# Each says what it was asked, a call a line with a tab after each argument, and
+# answers with the number of its call, as a refusal in what a metric is asked for.
 STUB = """#!/usr/bin/env bash
 [ "${0##*/}/$#/$1/$2" = "gcloud/2/auth/print-access-token" ] && echo a-token && exit
 { printf '%s\\t' "${0##*/}" "$@"; echo; } >>"$ASKED"
+N=$(( $(wc -l <"$ASKED") ))
+case "${0##*/}" in curl) echo "{\\"error\\": {\\"message\\": \\"answer $N\\"}}" ;; *) echo "answer $N" ;; esac
 """
 
 
@@ -189,13 +197,18 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
                      _name("google_pubsub_subscription.fastpath_second_archive", **{"each.key": "settle-log"}),
                      _name(ARCHIVES, **{"each.value.name": "settle-log-us-east4"})),
     }[region]
+    said = []
     for read in reads:
-        assert run(names.replace("REGION", region) + read).returncode == 0, read
+        done = run(names.replace("REGION", region) + read)
+        assert (done.returncode, done.stderr) == (0, ""), read
+        said += [line for line in done.stdout.splitlines() if not line.endswith(":")]
+    # Whoever runs them sees what each was answered.
+    assert said == [f"answer {n}" for n in range(1, 11)]
     log, of_topic, of_archive = 'logName:"cloudaudit.googleapis.com', f"projects/{PROJECT}/topics/{topic}", f"projects/{PROJECT}/subscriptions/{archive}"
     of = f"--project={PROJECT}"
 
     def metric(name: str, label: str, resource: str) -> list[str]:
-        return ["curl", "-sS", "-G", "-H", "Authorization: Bearer a-token",
+        return ["curl", "-sS", "--fail-with-body", "-G", "-H", "Authorization: Bearer a-token",
                 f"https://monitoring.googleapis.com/v3/projects/{PROJECT}/timeSeries",
                 "--data-urlencode", f'filter=metric.type="pubsub.googleapis.com/{name}" AND resource.labels.{label}="{resource}"',
                 "--data-urlencode", "interval.startTime=FROM", "--data-urlencode", "interval.endTime=NOW"]
@@ -226,6 +239,23 @@ def test_a_refill_is_checked_against_its_own_regions_archive(tmp_path: Path, reg
     ]
 
 
+def _metrics_read(tmp_path: Path, answer: str, code: int = 0) -> subprocess.CompletedProcess[str]:
+    (read,) = [block for block in re.findall(r"```bash\n(.*?)```", RUNBOOK, re.S) if "seek_request_count" in block]
+    (tmp_path / "gcloud").write_text("#!/usr/bin/env bash\necho a-token\n", encoding="utf-8")
+    (tmp_path / "curl").write_text(f"#!/usr/bin/env bash\nprintf %s \"$ANSWER\"\nexit {code}\n", encoding="utf-8")
+    for tool in ("gcloud", "curl"):
+        (tmp_path / tool).chmod(0o755)
+    return subprocess.run(["bash", "-c", read], capture_output=True, text=True,  # noqa: S603, S607
+                          env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "ANSWER": answer,
+                               "TOPIC": "a-topic", "ARCHIVE": "an-archive"})
+
+
+def _each_metric(said: list[str]) -> list[str]:
+    return [line for name in (
+        "subscription/seek_request_count", "subscription/config_updates_count", "topic/config_updates_count",
+    ) for line in (f"{name}:", *said)]
+
+
 def _points(newest: str, older: str = "0", **labels: str) -> dict[str, object]:
     return {"metric": {"labels": labels}, "points": [
         {"interval": {"endTime": "T2"}, "value": {"int64Value": newest}},
@@ -251,15 +281,17 @@ def _points(newest: str, older: str = "0", **labels: str) -> dict[str, object]:
 def test_the_metrics_read_names_each_change_and_each_answer_that_is_none(
     tmp_path: Path, answer: dict[str, object], said: list[str],
 ) -> None:
-    (read,) = [block for block in re.findall(r"```bash\n(.*?)```", RUNBOOK, re.S) if "seek_request_count" in block]
-    (tmp_path / "gcloud").write_text("#!/usr/bin/env bash\necho a-token\n", encoding="utf-8")
-    (tmp_path / "curl").write_text("#!/usr/bin/env bash\nprintf %s \"$ANSWER\"\n", encoding="utf-8")
-    for tool in ("gcloud", "curl"):
-        (tmp_path / tool).chmod(0o755)
-    ran = subprocess.run(["bash", "-c", read], capture_output=True, text=True,  # noqa: S603, S607
-                         env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "ANSWER": json.dumps(answer),
-                              "TOPIC": "a-topic", "ARCHIVE": "an-archive"})
+    ran = _metrics_read(tmp_path, json.dumps(answer))
     assert (ran.returncode, ran.stderr) == (0, "")
-    assert ran.stdout.splitlines() == [line for name in (
-        "subscription/seek_request_count", "subscription/config_updates_count", "topic/config_updates_count",
-    ) for line in (f"{name}:", *said)]
+    assert ran.stdout.splitlines() == _each_metric(said)
+
+
+@pytest.mark.parametrize(("answer", "code", "said"), [
+    ("", 0, []), ("", 7, []),  # Nothing came, or no one was reached.
+    ("[]", 0, []), ("null", 0, []), ("{}{}", 0, []), ("<html>", 0, []),
+    # What a refused request has for a body, which curl gives with its own failure.
+    ("{}", 22, []), ("<html>", 22, []), ('{"error": {"message": "refused"}}', 22, ["refused"]),
+])
+def test_the_metrics_read_takes_no_answer_for_no_change(tmp_path: Path, answer: str, code: int, said: list[str]) -> None:
+    ran = _metrics_read(tmp_path, answer, code)
+    assert ran.stdout.splitlines() == _each_metric([*said, "incomplete"])
