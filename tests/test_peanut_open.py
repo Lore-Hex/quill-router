@@ -28,7 +28,7 @@ from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_models import CreditAccount, Workspace
 
 
-def fixture(balance=1_000_000, *, native=None, model=PEANUT_ID, namespace="peanut-test"):
+def fixture(balance=1_000_000, *, native=None, model=PEANUT_ID, namespace="peanut-test", capped=True, gateway_key=False):
     store, db = native if native is not None else make_fake_store(request_record_write_mode="typed")
     workspace = Workspace(id=namespace, name="Local model", owner_user_id=namespace + "-owner")
     store._write_entity("workspace", workspace.id, workspace)
@@ -43,10 +43,11 @@ def fixture(balance=1_000_000, *, native=None, model=PEANUT_ID, namespace="peanu
         with db.batch() as batch:
             batch.insert_or_update(CREDIT_BALANCE_TABLE, columns=tuple(row)[:5], values=[tuple(row.values())[:5]])
     _, key = store.api_keys.create(
-        workspace_id=workspace.id, name="test", creator_user_id=workspace.owner_user_id, limit_microdollars=1_000_000,
+        workspace_id=workspace.id, name="test", creator_user_id=workspace.owner_user_id,
+        limit_microdollars=1_000_000 if capped else None,
     )
     signer, boot = _boot(namespace, "sha256:" + "11" * 32)
-    store.observe_gateway_boot(replace(boot, declares_usage_heartbeat=True))
+    store.observe_gateway_boot(replace(boot, declares_usage_heartbeat=True, declares_idempotency_key_source=gateway_key))
     configure_store(store)
     settings = Settings(environment="test", stage_d_eligibility_enabled=True, stage_d_pilot_workspace_ids=workspace.id,
                         spend_lease_accepted_gcp_image_digests=boot.image_digest)
@@ -71,6 +72,8 @@ def fixture(balance=1_000_000, *, native=None, model=PEANUT_ID, namespace="peanu
         beat = GatewayHeartbeatRequest.model_validate_json(raw)
         return gateway._heartbeat_gateway_sync(req, beat, settings, raw, Compared()), raw
 
+    if gateway_key:
+        base.update(idempotency_key="tr-gateway-" + "b" * 32, idempotency_key_source="gateway")
     return store, db, base, call
 
 
