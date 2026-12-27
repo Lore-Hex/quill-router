@@ -1228,6 +1228,15 @@ def test_each_seed_has_its_own_prefix_and_survives_prior_seed_expiry(monkeypatch
     [target] = schedule.blocks('http_target')
     [caller] = target.blocks('oauth_token')
     assert caller.get('service_account_email') == 'google_service_account.trigger.email'
+    # It starts this job, and only once the trial's own switch is on: the reader beside it has another.
+    assert (target.get('http_method'), target.get('uri')) == ('POST', (
+        'https://run.googleapis.com/v2/projects/quill-cloud-proxy/locations/us-central1/jobs/trusted-router-growth-writer-trial:run'))
+    for on in (False, True):
+        for readers in (False, True):
+            [schedule] = terraform_eval.Infra(folder=folder, var={
+                'trial_seed_generation': g_new, 'trial_schedule': on, 'enable_schedule': readers,
+            }).of('google_cloud_scheduler_job.trial').values()
+            assert ('paused' in schedule.body.given and schedule.get('paused')) is (not on)
     [worker] = inner.blocks('containers')
     env = []
     for one in worker.blocks('env'):

@@ -35,9 +35,10 @@
 # DIRECTORY STALE. Acquisition and usage keep committing while the billing-owner
 # directory has been too old, or could not be read, for an hour or more (for
 # example when clickhouse/refresh_workspace_directory.py stops refreshing or hits
-# its limit). It is good for an hour after its rows' own time, so the mail comes
-# at the latest two hours after the last healthy read. Reads all committed lines,
-# including replans. One notification a day while it lasts.
+# its limit). It is good for an hour after its rows' own time, so the line that
+# fires it is at the latest that of the first run that commits two hours or more
+# after the last healthy read. Reads all committed lines, including replans. One
+# notification a day while it lasts.
 
 locals {
   growth_export_committed_filter = join(" AND ", [

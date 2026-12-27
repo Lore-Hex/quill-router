@@ -364,6 +364,7 @@ def _eval_workflow_env(env_map: dict[str, object] | None, inputs: dict[str, str]
     for key, raw in (env_map or {}).items():
         text = str(raw)
         text = re.sub(r'\$\{\{\s*(?:github\.event\.)?inputs\.([A-Za-z0-9_]+)\s*\}\}', lambda m: inputs.get(m[1], ''), text)
+        text = re.sub(r'\$\{\{\s*github\.sha\s*\}\}', _SHA, text)
         text = re.sub(r'\$\{\{\s*(?:github\.token|secrets\.GITHUB_TOKEN)\s*\}\}', 'test-token', text)
         assert '${{' not in text, f'unevaluated expression in workflow env {key}: {text!r}'
         resolved[key] = text
@@ -992,6 +993,9 @@ def test_worker_release_wires_collector_flag_inputs(
         ('newline_timeout', None),
         ('malformed_timeout_suffix', None),
         ('malformed_timeout_negative', None),
+        ('number_zero_timeout', None),
+        ('number_decimal_timeout', None),
+        ('number_negative_timeout', None),
         ('malformed_old_gateway', None),
         ('empty_old_gateway', None),
         ('no_value_old_gateway', None),
@@ -1072,6 +1076,7 @@ def test_worker_release_stops_before_update_on_missing_or_malformed_field(tmp_pa
         'null_timeout': None, 'empty_timeout': '', 'zero_timeout': '0', 'decimal_timeout': '300.5',
         'bool_timeout': True, 'newline_timeout': '300\n',
         'malformed_timeout_suffix': '300s', 'malformed_timeout_negative': '-1',
+        'number_zero_timeout': 0, 'number_decimal_timeout': 300.5, 'number_negative_timeout': -1,
     }
     if defect == 'missing_image':
         del container['image']

@@ -210,13 +210,13 @@ def _billing_directory_log(value, run_at):
     if os.environ.get('GROWTH_BILLING_OWNERS_ENABLED') != 'true':
         # A run that only replans saves the state of the last one that read it.
         return {'billing_owner_status': 'disabled'}
+    stale_since = _billing_directory_stale_since(value)
     if status == 'current':
-        observed = _billing_directory_observed_at(value.get('billing_owners', ()))
-        if observed is None or run_at - observed <= MAX_BILLING_DIRECTORY_AGE:
+        # As saved. A run that only replans may come when it no longer is.
+        if stale_since is None or run_at <= stale_since:
             return {'billing_owner_status': 'current', 'billing_directory_stale_seconds': 0}
         status = 'stale'
     fields = {'billing_owner_status': status}
-    stale_since = _billing_directory_stale_since(value)
     if status in {'stale', 'unavailable'} and stale_since is not None:
         fields['billing_directory_stale_seconds'] = max(0, int((run_at - stale_since).total_seconds()))
     return fields

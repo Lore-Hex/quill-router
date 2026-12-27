@@ -268,7 +268,8 @@ def test_directory_stale_alert_fires_after_an_hour_and_not_when_current_or_disab
     last = (run_at - dt.timedelta(hours=1, seconds=stale_seconds, microseconds=999_999)).isoformat()
     if status == "current":
         checkpoint["billing_owners"] = [{"billing_owner_observed_at": run_at.isoformat()}]
-    if use_read_at:
+        checkpoint["billing_directory_read_at"] = run_at.isoformat()
+    elif use_read_at:
         checkpoint["billing_directory_read_at"] = last
     else:
         checkpoint["billing_owners"] = [{"billing_owner_observed_at": last}]
@@ -282,14 +283,17 @@ def test_directory_stale_alert_fires_after_an_hour_and_not_when_current_or_disab
         assert not _mailed("growth_export_directory_stale", line)
 
 
-def _directory_run(monkeypatch, capsys, checkpoint: dict, run_at: dt.datetime, directory, *, replans: bool = False) -> tuple[dict, dict]:
-    """The state after one run, and what the line of its save says, when the directory answers this."""
+def _directory_run(
+    monkeypatch, capsys, checkpoint: dict, run_at: dt.datetime, directory, *, replans: bool = False, compact: bool = False,
+) -> tuple[dict, dict]:
+    """What the next run loads after this one, and what the line of its save says, when the directory answers this."""
     from scripts.axiom_growth import source_windows
 
     class Worker(FakeIO):
-        compact_index = False
+        compact_index = compact
         preflight_checkpoint = runtime.Sources.preflight_checkpoint
         save = runtime.Sources.save
+        load = runtime.Sources.load
 
         def usage(self, start, end, **kwargs):
             if replans:
@@ -297,8 +301,12 @@ def _directory_run(monkeypatch, capsys, checkpoint: dict, run_at: dt.datetime, d
             return []
 
         def write_wire(self, name, data, generation):
-            self.committed_through = runtime.unpack_checkpoint(data)["watermark"]
+            self.wire = data
+            self.committed_through = self.load(name)[0]["watermark"]
             return "2"
+
+        def read_wire(self, name):
+            return self.wire, "2"
 
         def billing_owners(self):
             if isinstance(directory, Exception):
@@ -309,10 +317,12 @@ def _directory_run(monkeypatch, capsys, checkpoint: dict, run_at: dt.datetime, d
     monkeypatch.setenv("GROWTH_BILLING_OWNERS_ENABLED", "true")
     worker = Worker()
     worker._prepared = None
-    after, _ = runtime.cycle(checkpoint, worker, run_at, generation="1")
+    runtime.cycle(checkpoint, worker, run_at, generation="1")
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     [saved] = [line for line in lines if line["event"] == "growth.checkpoint_committed"]
     assert saved.get("replanned", False) is replans
+    after, _ = worker.load("state.json.gz")
+    assert worker.compact_index is compact
     return after, saved
 
 
@@ -323,37 +333,52 @@ def _at(hour: int, minute: int, second: int = 0) -> dt.datetime:
     return _MIDNIGHT + dt.timedelta(hours=hour, minutes=minute, seconds=second)
 
 
+@pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("then", [[_at(0, 34)], RuntimeError("directory down"), [], None], ids=["old rows", "failed", "no rows", "replans"])
 def test_an_outage_counts_from_one_moment_however_a_run_meets_it(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], then: object,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], then: object, compact: bool,
 ) -> None:
     """Runs of every five minutes, and a directory that was last written at 00:34 and
-    read healthily until 01:30."""
+    read healthily until 01:30. Each run has what the one before it saved."""
     checkpoint = {**state(), "watermark": _at(0, 25).isoformat(), "repair_day": _at(0, 0).date().isoformat()}
     for minute in range(35, 91, 5):
-        checkpoint, saved = _directory_run(monkeypatch, capsys, checkpoint, _at(0, minute), [_at(0, 34)])
+        checkpoint, saved = _directory_run(monkeypatch, capsys, checkpoint, _at(0, minute), [_at(0, 34)], compact=compact)
         assert (saved["billing_owner_status"], saved["billing_directory_stale_seconds"]) == ("current", 0)
     # No rows leave the read alone to count from.
     since = _at(2, 30) if then == [] else _at(1, 34)
     for hour, minute, second in ((1, 35, 0), (2, 30, 0), (2, 33, 59), (2, 34, 0), (3, 29, 59), (3, 30, 0)):
         run_at = _at(hour, minute, second)
-        _, saved = _directory_run(monkeypatch, capsys, checkpoint, run_at, then or [], replans=then is None)
+        checkpoint, saved = _directory_run(monkeypatch, capsys, checkpoint, run_at, then or [], replans=then is None, compact=compact)
         assert saved["billing_owner_status"] == ("unavailable" if then == [] else "stale")
         assert saved["billing_directory_stale_seconds"] == max(0, int((run_at - since).total_seconds()))
         assert _mailed("growth_export_directory_stale", saved) is (run_at >= since + dt.timedelta(hours=1))
 
 
-def test_rows_that_are_old_whenever_they_come_are_an_outage(
+def test_an_outage_counts_from_the_last_healthy_read_if_its_rows_are_from_after_it(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The directory's clock may be ahead of the run's. A run that reads it and one that only replans agree on it."""
+    healthy = {**state(), "watermark": _at(0, 25).isoformat(), "repair_day": _at(0, 0).date().isoformat()}
+    healthy, _ = _directory_run(monkeypatch, capsys, healthy, _at(0, 30), [_at(0, 35, 30)])
+    for run_at, status, seconds in ((_at(1, 30), "current", 0), (_at(1, 30, 1), "stale", 1), (_at(1, 35), "stale", 300)):
+        _, replanned = _directory_run(monkeypatch, capsys, healthy, run_at, [], replans=True)
+        assert (replanned["billing_owner_status"], replanned["billing_directory_stale_seconds"]) == (status, seconds)
+        _, failed = _directory_run(monkeypatch, capsys, healthy, run_at, RuntimeError("directory down"))
+        assert (failed["billing_owner_status"], failed["billing_directory_stale_seconds"]) == ("stale", seconds)
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_rows_that_are_old_whenever_they_come_are_an_outage(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], compact: bool,
 ) -> None:
     """Their own time moves on with each, and the last healthy read does not. One
     that is far ahead of the clock would never be too old by its own time."""
     for written in (dt.timedelta(minutes=-61), dt.timedelta(hours=9)):
         checkpoint = {**state(), "watermark": _at(0, 25).isoformat(), "repair_day": _at(0, 0).date().isoformat()}
-        checkpoint, _ = _directory_run(monkeypatch, capsys, checkpoint, _at(0, 30), [_at(0, 30)])
+        checkpoint, _ = _directory_run(monkeypatch, capsys, checkpoint, _at(0, 30), [_at(0, 30)], compact=compact)
         for hour, minute, mailed in ((1, 31, False), (2, 29, False), (2, 30, True), (5, 0, True)):
             run_at = _at(hour, minute)
-            checkpoint, saved = _directory_run(monkeypatch, capsys, checkpoint, run_at, [run_at + written])
+            checkpoint, saved = _directory_run(monkeypatch, capsys, checkpoint, run_at, [run_at + written], compact=compact)
             assert saved["billing_owner_status"] == "stale"
             assert saved["billing_directory_stale_seconds"] == (run_at - _at(1, 30)).total_seconds()
             assert _mailed("growth_export_directory_stale", saved) is mailed
