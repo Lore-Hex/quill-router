@@ -1,9 +1,9 @@
 # The scheduled media checks (one image model every six hours, one speech,
 # transcription or music model every four, one video a day): two Cloud Run
-# jobs that scripts/deploy/synthetic.sh makes. A route that fails its check is
-# reported through the stored samples. A run that stops before it stores one
-# reports nothing: from 2026-12-28 00:17Z five runs in a row crashed at import
-# and nobody was told.
+# jobs that scripts/deploy/synthetic.sh makes. The control plane reports a
+# failed route from the samples that a run stores (synthetic/route_health.py).
+# A run that stops before it stores one reports nothing: from 2026-12-28 00:17Z
+# five runs in a row crashed at import and nobody was told.
 #
 # Cloud Run writes one ERROR line for each run of a job that did not succeed,
 # whatever the reason: a crash, a timeout, no memory, samples not taken. The
