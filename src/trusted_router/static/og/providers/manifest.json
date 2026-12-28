@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 124,
+    "model_count": 123,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 229,
+    "route_count": 227,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -1136,10 +1136,10 @@
   },
   "zero-g": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "0G Private Computer",
     "privacy": "Provider TEE claim",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "zero-g"
   },
