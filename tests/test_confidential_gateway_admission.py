@@ -6,7 +6,7 @@ from datetime import timedelta
 import pytest
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
-from trusted_router import provider_lifecycle
+from trusted_router import catalog_data, provider_lifecycle, routing_candidates
 from trusted_router.authorize_candidates import CandidateRequest, plan_route, resolve_candidates
 from trusted_router.catalog_data import (
     PRIVACY_TIER_CONFIDENTIAL,
@@ -15,6 +15,7 @@ from trusted_router.catalog_data import (
 )
 from trusted_router.catalog_deployment import apply_gateway_admission_holds
 from trusted_router.catalog_privacy import endpoint_e2ee, endpoint_meets_privacy_requirement
+from trusted_router.catalog_registry import MODEL_ENDPOINTS
 from trusted_router.config import Settings
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.provider_contracts import provider_model_available_from_gateway_region
@@ -122,3 +123,121 @@ def test_tinfoil_inkling_catalog_keeps_only_qualified_prepaid(region, available,
     for floor in [PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED]:
         assert gateway_supports_floor(managed, {floor})
         assert not any(gateway_supports_floor(e, {floor}) for e in (byok, wrong, other))
+
+
+# Only the gateway's Google builds admit this route; it is outside the shared table.
+_GOOGLE_ONLY_CONFIDENTIAL_ROUTES = frozenset({"z-ai/glm-5.3-flash@near-ai/prepaid"})
+
+
+def _unadmitted_confidential_endpoints() -> list[str]:
+    """Return current confidential endpoints refused by the gateway table."""
+    return sorted(
+        endpoint.id
+        for endpoint in MODEL_ENDPOINTS.values()
+        if endpoint.id not in _GOOGLE_ONLY_CONFIDENTIAL_ROUTES
+        and endpoint.catalog_is_current()
+        and endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
+        and not gateway_supports_floor(endpoint, {PRIVACY_TIER_CONFIDENTIAL})
+    )
+
+
+@pytest.mark.provider_health
+def test_every_route_shown_as_confidential_is_admitted_by_the_gateway():
+    unadmitted = _unadmitted_confidential_endpoints()
+    assert not unadmitted, (
+        "Confidential routes not admitted by the gateway: "
+        f"{unadmitted}. Add the route to confidential_routes.go in quill-cloud-proxy "
+        "after a review, release the gateway, then copy the table here."
+    )
+
+
+def test_unadmitted_confidential_endpoints_helper(monkeypatch):
+    model = "deepseek/deepseek-v4.1-flash-1214"
+    drop_routes(monkeypatch, model)
+    unreviewed = serve_on_fixture_route(
+        monkeypatch, model, "chutes", author="deepseek",
+        upstream_id="deepseek-ai/DeepSeek-V4.1-Flash-1214-UNREVIEWED-TEE",
+    )
+    assert unreviewed.id in _unadmitted_confidential_endpoints()
+
+    monkeypatch.setitem(
+        MODEL_ENDPOINTS,
+        unreviewed.id,
+        replace(unreviewed, catalog_valid_until=catalog_data._utc_now() - timedelta(seconds=1)),
+    )
+    assert unreviewed.id not in _unadmitted_confidential_endpoints()
+
+    admitted = serve_on_fixture_route(
+        monkeypatch, model, "chutes", author="deepseek",
+        upstream_id="deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+    )
+    assert admitted.id not in _unadmitted_confidential_endpoints()
+
+
+def test_privacy_candidates_prefer_graded_models_outside_preferred_providers(monkeypatch):
+    for endpoint_id in list(MODEL_ENDPOINTS):
+        monkeypatch.delitem(MODEL_ENDPOINTS, endpoint_id)
+    serve_on_fixture_route(
+        monkeypatch, "fixture/tinfoil-first", "tinfoil", author="fixture",
+        prompt_price_microdollars_per_million_tokens=100,
+        completion_price_microdollars_per_million_tokens=100,
+    )
+    serve_on_fixture_route(
+        monkeypatch, "fixture/tinfoil-second", "tinfoil", author="fixture",
+        prompt_price_microdollars_per_million_tokens=200,
+        completion_price_microdollars_per_million_tokens=200,
+    )
+    serve_on_fixture_route(
+        monkeypatch, "fixture/tinfoil-graded", "tinfoil", author="fixture",
+        prompt_price_microdollars_per_million_tokens=500,
+        completion_price_microdollars_per_million_tokens=500,
+    )
+    serve_on_fixture_route(
+        monkeypatch, "fixture/chutes-ungraded", "chutes", author="fixture",
+        prompt_price_microdollars_per_million_tokens=100,
+        completion_price_microdollars_per_million_tokens=100,
+    )
+    serve_on_fixture_route(
+        monkeypatch, "fixture/chutes-graded", "chutes", author="fixture",
+        prompt_price_microdollars_per_million_tokens=500,
+        completion_price_microdollars_per_million_tokens=500,
+    )
+    serve_on_fixture_route(
+        monkeypatch, "fixture/chutes-graded-byok", "chutes", author="fixture",
+        usage_type="BYOK",
+        prompt_price_microdollars_per_million_tokens=50,
+        completion_price_microdollars_per_million_tokens=50,
+    )
+
+    def candidate_ids() -> list[str]:
+        return [
+            model.id
+            for model in routing_candidates._privacy_candidate_models(
+                requirement=PRIVACY_TIER_CONFIDENTIAL,
+                preferred_providers=("tinfoil",),
+            )
+        ]
+
+    monkeypatch.setattr(routing_candidates, "GRADE_MEMBERS", {})
+    assert candidate_ids() == [
+        "fixture/tinfoil-first",
+        "fixture/tinfoil-second",
+        "fixture/tinfoil-graded",
+        "fixture/chutes-ungraded",
+        "fixture/chutes-graded",
+        "fixture/chutes-graded-byok",
+    ]
+
+    monkeypatch.setattr(
+        routing_candidates,
+        "GRADE_MEMBERS",
+        {"top": ("fixture/tinfoil-graded", "fixture/chutes-graded", "fixture/chutes-graded-byok")},
+    )
+    assert candidate_ids() == [
+        "fixture/tinfoil-first",
+        "fixture/tinfoil-second",
+        "fixture/tinfoil-graded",
+        "fixture/chutes-graded",
+        "fixture/chutes-ungraded",
+        "fixture/chutes-graded-byok",
+    ]
