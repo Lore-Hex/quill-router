@@ -20,7 +20,8 @@ and decide cache wait attributes, and release verification),
 then by `tr-fastpath-19` and `tr-fastpath-20` (the settle writer's flag and a
 longer stop), then by `tr-fastpath-21` and `tr-fastpath-22` (no root), then by
 `tr-fastpath-23` and `tr-fastpath-24` (the region's range), on the default network
-behind the project's NAT with no external address.
+behind the project's NAT with no external address. `tr-fastpath-25` is the first in
+`us-east4`, behind that region's own NAT.
 
 ## What is done by hand, once
 
