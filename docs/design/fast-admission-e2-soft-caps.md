@@ -718,9 +718,9 @@ in [`fastpath-deploy.md`](../runbooks/fastpath-deploy.md).
    fact.
 7. **Not in this change, and due with the change that sets `enforce`:**
    - **an alert for `key_cap.unread`.** A burst of it only passes more to
-     Python. A paging policy for it needs `infra/fastpath_alerts.tf`, which
-     this change does not touch; until then the gate and the pass mix show
-     it;
+     Python. Built since: `edge_decide_cap_unread`, by the rule of the
+     windows' alert (over 1% of a minute's reads on a node, at least three).
+     A node raises it once its release has it;
    - **the public docs.** They do not say the lifetime limit is exact, and
      should say what §4.5 says.
 

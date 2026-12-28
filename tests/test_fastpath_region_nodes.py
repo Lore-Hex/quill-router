@@ -123,6 +123,8 @@ def test_what_the_two_regions_nodes_run_differs_in_the_regions_facts_alone(
         # The two audits of the whole database, which one region runs.
         "fastpath-fleet-audit": ("true", "false"),
         "fastpath-compare-records": (None, "false"),
+        # The second region's minute cell check (docs/design/fast-admission-regions.md section 6).
+        "fastpath-cell-check": (None, "8b682b96-d8ef-4631-b0ee-bbf41816f1f8"),
     }
     assert _differ(flags, second_flags) == {
         "region": ("us-central1", "us-east4"),
