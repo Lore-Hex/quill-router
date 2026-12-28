@@ -39,7 +39,7 @@ resource "google_monitoring_alert_policy" "media_check_failed" {
   }
 
   documentation {
-    content   = "A run of a scheduled media check did not succeed. trusted-router-image-generation-us-central1 checks the image, speech, music and transcription models in turn; trusted-router-video-generation-us-central1 checks one video model a day. The job's name is on the log line. Read that run's log. A `Traceback` is a crash of the check: nothing was tested, and the next runs will probably crash too. On the video job, a JSON line with a `status` other than `up` means that the video's check did not pass (`error_type` says why), and one with an `ingest_status` other than 200 that the control plane did not confirm the sample. With neither, look for a missing setting, a timeout or a memory limit. infra/media_check_alerts.tf in Lore-Hex/quill-router."
+    content   = "A run of a scheduled media check did not succeed. trusted-router-image-generation-us-central1 checks the image, speech, music and transcription models in turn; trusted-router-video-generation-us-central1 checks one video model a day. The job's name is on the log line. Read that run's log. A `Traceback` is a crash of the check itself; an import error in it means that every run will crash until a new image is out. On the video job, a JSON line with a `status` other than `up` means that the video's check did not pass (`error_type` says why), and one with an `ingest_status` other than 200 that the control plane did not confirm the sample. With neither, look for a missing setting, a timeout or a memory limit. infra/media_check_alerts.tf in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 

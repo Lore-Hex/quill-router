@@ -14,6 +14,7 @@ def deployed_job(kind: str) -> str:
     script = (ROOT / "scripts" / "deploy" / "synthetic.sh").read_text(encoding="utf-8")
     [region] = re.findall(rf'^{kind}_region="([a-z0-9-]+)"$', script, re.MULTILINE)
     [name] = re.findall(rf'^{kind}_job_name="([a-z-]+)\$\{{{kind}_region\}}"$', script, re.MULTILINE)
+    assert f'gc run jobs deploy "${kind}_job_name" \\\n  --region "${kind}_region"' in script
     return f"{name}{region}"
 
 
