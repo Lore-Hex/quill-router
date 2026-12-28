@@ -159,6 +159,7 @@ def register_billing_routes(router: APIRouter) -> None:
         result = capture_paypal_order_for_workspace(
             order_id=order_id,
             workspace_id=principal.workspace.id,
+            capture_user_id=_principal_user_id(principal),
             settings=settings,
         )
         return {

@@ -80,6 +80,7 @@ from fastapi import HTTPException
 from trusted_router.config import Settings
 from trusted_router.errors import api_error
 from trusted_router.safe_logging import safe_log
+from trusted_router.services import paypal_funnel
 from trusted_router.services.abuse_tripwires import github_account_was_new, parse_time
 from trusted_router.services.email_typos import is_impossible_email
 from trusted_router.services.paused_topup import CHECKOUT_GUARD_BILLING_PAUSED
@@ -454,6 +455,7 @@ def check_paypal_checkout(
     workspace_id: str,
     initiating_user_id: str | None,
     credit_amount_cents: int,
+    charge_amount_cents: int | None = None,
     settings: Settings,
     now: dt.datetime | None = None,
 ) -> GuardSubject | None:
@@ -470,6 +472,10 @@ def check_paypal_checkout(
     enforced = _enforced(findings, settings)
     _report("checkout", subject, findings, enforced)
     if enforced:
+        paypal_funnel.refused(
+            "checkout", workspace_id, initiating_user_id, enforced,
+            credit_amount_cents, charge_amount_cents,
+        )
         raise _refusal(enforced, settings)
     return subject
 
@@ -480,6 +486,7 @@ def check_paypal_capture(
     workspace_id: str,
     settings: Settings,
     load_payer: Callable[[], PayPalPayerFacts] | None = None,
+    on_refusal: Callable[[Sequence[str]], None] | None = None,
     now: dt.datetime | None = None,
 ) -> GuardSubject | None:
     """Run right before TrustedRouter captures an approved PayPal order.
@@ -510,6 +517,11 @@ def check_paypal_capture(
     enforced = _enforced(findings, settings)
     _report("capture", subject, findings, enforced)
     if enforced:
+        if on_refusal is not None:
+            try:
+                on_refusal(enforced)
+            except Exception:  # Diagnostics cannot replace a refusal.
+                safe_log(log, logging.WARNING, "paypal_topup_guard.telemetry_failed")
         raise _refusal(enforced, settings)
     return subject
 
