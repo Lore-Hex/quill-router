@@ -103,18 +103,14 @@ def _first_floor() -> tuple[str, str]:
     """The section without the block of the last part's first item, and that block as
     the page shows it, which is what an operator copies."""
     lines = SECTION.splitlines(keepends=True)
-    after = SECTION.split(PARTS[-1], 1)[0].count("\n")
-    item, blocks = "", []
-    for token in MarkdownIt("commonmark").parse(SECTION):
-        if token.type == "list_item_open":
-            item = token.info
-        elif token.type in ("ordered_list_close", "heading_open"):
-            item = ""
-        elif token.type == "fence" and token.map and token.map[0] > after and item == "1":
-            assert token.info.strip() == "bash"
-            blocks.append(("".join(lines[:token.map[0]] + lines[token.map[1]:]), token.content))
-    [block] = blocks
-    return block
+    last = SECTION.split(PARTS[-1], 1)[0].count("\n")
+    tokens = [(token, *token.map) for token in MarkdownIt("commonmark").parse(SECTION) if token.map]
+    # The numbered items of the page's own list, and not of one within an item.
+    [(first, end)] = [(start, end) for token, start, end in tokens if start > last
+                      and token.type == "list_item_open" and token.level == 1 and token.info == "1"]
+    [found] = [("".join(lines[:start] + lines[stop:]), token.content) for token, start, stop in tokens
+               if token.type == "fence" and token.info.strip() == "bash" and first <= start < end]
+    return found
 
 
 def _read_of(*names: str) -> list[str]:
