@@ -7,8 +7,8 @@ credit row and boot Go reads) and settings (the case's edge policy):
 
 - ``go``: the case's ``tr_gateway_authorization`` row (payload and typed
   columns) and ``tr_reservation`` row are loaded into the Spanner fake as raw
-  rows, exactly the columns §5 says Go writes, every other column NULL, as an
-  edge decision would leave them. Python never authorizes.
+  rows, exactly the columns §5 says Go writes, every other stored column NULL
+  (`settled` false), as an edge decision would leave them. Python never authorizes.
 - ``python``: the case's request is sent through the app, which leases it and
   writes its own rows (the route's leased insert; for ``unknown_landed`` the
   insert's answer is lost and the route reads the row back).
@@ -102,8 +102,9 @@ FRONT_DOOR = "10.0.0.1:8080"
 EPOCH = real_dt.datetime(1970, 1, 1, tzinfo=real_dt.UTC)
 TTL = real_dt.timedelta(seconds=7_200)
 
-# §5: the columns Go's two inserts name. Every other column of either table
-# is NULL on a row Go writes (a column a Spanner insert does not name).
+# §5: the columns Go's two inserts name. Every other stored column of either
+# table is NULL on a row Go writes (a column a Spanner insert does not name);
+# Spanner computes the reservation's open_shard and open_expires_at itself.
 # `settled` is among them: G9 names settled=false explicitly rather than
 # relying on a column default. pricing_snapshot and heartbeat_seq hold a
 # value only on a stream's row (docs/design/fast-admission-streams.md
@@ -481,7 +482,7 @@ def _seed(case: dict[str, Any]) -> tuple[Any, Any]:
 
 def go_rows(case: dict[str, Any], *, lease_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """The two rows exactly as §5 has Go write them, from the golden: Go's
-    columns, every other column NULL (the reservation's settled false).
+    columns, every other stored column NULL (the reservation's settled false).
     When lease_id is supplied, models the updated column set that includes
     lease_id."""
     def stored(golden: dict[str, Any]) -> dict[str, Any]:

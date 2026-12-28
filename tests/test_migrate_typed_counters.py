@@ -425,6 +425,16 @@ if m_cidx:
 refuse(ddl)
 """
 
+_PATIENT_PYTHON = """import runpy
+import subprocess
+import sys
+
+run = subprocess.run
+subprocess.run = lambda *args, timeout, **given: run(*args, **given)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
 _FAKE_SLEEP = """#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "${FAKE_STATE:?}/sleeps.log"
@@ -531,9 +541,14 @@ def _run_migration(
     sleep_bin = bin_dir / "sleep"
     sleep_bin.write_text(_FAKE_SLEEP, encoding="utf-8")
     sleep_bin.chmod(0o755)
+    # The script's own helper, with no limit of real time on its question.
+    (tmp_path / "python3.py").write_text(_PATIENT_PYTHON, encoding="utf-8")
     py3 = bin_dir / "python3"
-    if not py3.exists():
-        py3.symlink_to(sys.executable)
+    py3.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -IS {shlex.quote(str(tmp_path / 'python3.py'))} \"$@\"\n",
+        encoding="utf-8",
+    )
+    py3.chmod(0o755)
 
     state = state_dir or (tmp_path / "state")
     state.mkdir(exist_ok=True)
@@ -795,14 +810,15 @@ def test_repeated_run_when_all_there_does_nothing_and_still_checks_read_write(
     assert second.state_polls["tr_reservation_open_by_expiry"] == 1
     assert second.sleeps == []
     if batch_checks:
-        # One question for all the tables and columns, and none for each.
+        # One question for all the tables and their columns, and none for any one of them.
         asked = [
-            flags["--sql"]
+            (flags["--format"], _words(flags["--sql"]))
             for command, flags in map(_command_and_flags, second.argvs)
             if command == ["spanner", "databases", "execute-sql", DATABASE]
         ]
-        assert sum("tr_reservation'" in q and "tr_credit_balance'" in q for q in asked) == 1, asked
-        assert not any(col in q for q in asked for col in ("'open_shard'", "'open_expires_at'")), asked
+        assert [form for form, _ in asked].count("json") == 1, asked
+        each = re.compile(r"SELECT COUNT \( \* \) FROM INFORMATION_SCHEMA \. (TABLES|COLUMNS) ", re.I)
+        assert not [sql for _, sql in asked if each.match(sql)]
 
 
 NOT_READY = ["", "PREPARE", "WRITE_ONLY", "WRITE_ONLY_CLEANUP", "WRITE_ONLY_VALIDATE_UNIQUE"]

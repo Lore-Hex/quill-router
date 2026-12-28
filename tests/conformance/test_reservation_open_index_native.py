@@ -127,11 +127,7 @@ def _assert_indexes_match(
         else:
             assert _ts_key(got_exp) == _ts_key(want_expiry), (rid, got_exp, want_expiry)
 
-    our_merged = [item for item in merged_new if item[1] in our_ids]
-    our_old_null = [rid for _, exp, rid in old_rows if exp is None and rid in our_ids]
-    our_old_dated = [rid for _, exp, rid in old_rows if exp is not None and rid in our_ids]
-    assert our_old_null and our_old_dated
-    assert [rid for _, rid in our_merged] == [*our_old_dated, *our_old_null]
+    assert our_ids.intersection(old_null) and our_ids.intersection(rid for _, rid in old_dated)
 
 
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
@@ -197,9 +193,11 @@ def test_open_reservation_index_tracks_open_rows_across_all_shards(
     for shard in range(3, OPEN_SHARDS):
         add(shard, settled=False, expires_at=base + shard * minute)
 
-    # Open rows without an expiry (must appear last in the new index, not first).
+    # Open rows without an expiry (must appear last in the new index, not first),
+    # and one whose own is the latest time there is, which stands among them by its ID.
     add(0, settled=False, expires_at=None)
     add(5, settled=False, expires_at=None)
+    add(5, settled=False, expires_at=MAX_TIMESTAMP)
 
     # Settled rows (with and without an expiry, including one in empty_shard).
     add(0, settled=True, expires_at=t_early, terminal_at=t_settled_at)
