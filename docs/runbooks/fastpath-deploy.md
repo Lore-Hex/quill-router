@@ -2660,8 +2660,9 @@ is what does. In order:
 
 1. Apply the pin with `local.fastpath_record_compare = true`. The policy is on
    from here and sees nothing yet.
-2. Restart every node onto the release ("Taking a pinned release"), and read from
-   each one's process that `-compare-records=false` is not in its arguments.
+2. Restart every us-central1 node onto the release ("Taking a pinned release"), and
+   read from each one's process that `-compare-records=false` is not in its arguments
+   (a node of another region has it on purpose).
 3. **Gate: a line from the owner, counted after the policy was changed.** A node
    that takes the key begins to read the hour before within a minute or two, and
    writes a window's line once it has read it, at most 200 packs and settles a
@@ -3021,8 +3022,8 @@ with S the start and E the end:
    It exits 0 and prints T (`at`) and the sample: the first after E that is
    less than the time since E, to the fraction of a second. It fails while
    there is none, and refuses an answer that is not whole or is of another
-   project or subscription. This is us-central1's settle log, the only one that
-   nodes write today. Each region with nodes has its own: another's is read in
+   project or subscription. This is us-central1's settle log. Each region with
+   nodes has its own, also one whose nodes serve no customer: another's is read in
    the same way, with `auditor-REGION` in the query and `--region REGION`, and
    each has to pass. No `gap` page is
    open, and none of `a record the auditor
@@ -3614,7 +3615,7 @@ The fleet audit (`docs/design/fast-admission-widening.md` §7,
 `fastpath-alerts.md`, "The fleet audit") runs on a node started with
 `-fleet-audit`, which the startup script passes when the instance attribute
 `fastpath-fleet-audit` is `true`. One literal, `local.fastpath_fleet_audit`
-in `infra/fastpath.tf`, sets the attribute on every node and enables the
+in `infra/fastpath.tf`, sets the attribute on every us-central1 node and enables the
 policy on the audit's lines' absence, so the two move together.
 
 Who owns the ring key `fleet-audit` ignores the flag: the ring picks the
@@ -3628,7 +3629,7 @@ by itself; the gate below is what does. In order:
 1. Pin a release whose command takes `-fleet-audit` ("A flag the unit
    passes"; `tests/test_fastpath_fleet_audit.py` refuses the literal `true`
    under a pin that does not).
-2. Bring the startup script that reads the attribute to every node, through
+2. Bring the startup script that reads the attribute to each of them, through
    nodes added under new names, as for the decide attribute: a node keeps
    the script it was created with.
 3. Set the literal `true` and apply. A node takes the flag only when its
@@ -3639,7 +3640,7 @@ by itself; the gate below is what does. In order:
    running command line from the process (`-fleet-audit` in it). A reset is
    not enough.
 4. **Gate: every node rewritten, then a line from the owner.** The step is
-   not done until every node's running command line carries `-fleet-audit`
+   not done until each of these nodes' running command line carries `-fleet-audit`
    and a line of the audit has been seen from the node that owns the key,
    within a minute or two of the last rewrite (a new owner begins within a
    minute; its first line is written as its pass begins):

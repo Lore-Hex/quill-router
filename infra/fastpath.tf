@@ -1067,7 +1067,7 @@ locals {
     fastpath-edge-decide              = "true"
   })
   # The fleet audit (docs/design/fast-admission-widening.md section 7): true
-  # gives every node fastpath-fleet-audit "true", so whichever node owns the
+  # gives each us-central1 node fastpath-fleet-audit "true", so whichever owns the
   # ring key fleet-audit audits every workspace the switch names, a pass an
   # hour, and turns on the policy on its summary line's absence
   # (infra/fastpath_alerts.tf). Off until its activation: a node from before
