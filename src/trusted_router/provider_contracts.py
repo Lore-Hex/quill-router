@@ -800,12 +800,13 @@ def provider_model_uses_passthrough_retail_price(
 # the two Azure Foundry deployments on the native Messages wire. Every
 # other provider's input count includes its cached subset. The synchronous
 # settle (settle_outbox_apply.normalized_prompt_accounting), the outbox repair
-# path, the async settle boundary, the frozen async billing snapshot
-# (billing_snapshot's prompt convention) and Stage D's delivered-usage billing
+# path, the async settle boundary and the frozen async billing snapshot
+# (billing_snapshot's prompt convention) all read this one rule, keyed on the
+# provider slug and the router model id, the two fields every one of them has.
+# A heartbeat is NOT on the settle wire: its input count is the whole prompt for
+# every provider, and Stage D's delivered-usage billing never asks this rule
 # (storage_gcp_stage_d.normalized_delivered_prompt: the heartbeat's running
-# charge and cap check, the reaper's snapshot booking and its generation) all
-# read this one rule, keyed on the provider slug and the router model id, the
-# two fields every one of them has.
+# charge and cap check, the reaper's snapshot booking and its generation).
 # tests/test_resold_claude_cache_accounting.py holds it to the enclave's
 # dispatch conditions over the whole catalog.
 CACHE_EXCLUSIVE_INPUT_PROVIDERS = frozenset({"anthropic"})

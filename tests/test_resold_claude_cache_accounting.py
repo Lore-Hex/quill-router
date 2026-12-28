@@ -13,14 +13,18 @@ caching was used.
 The rule every site reads now (provider_contracts.provider_input_excludes_cache)
 is keyed on the provider slug and the router model id, the two fields the
 settle path, the outbox repair path, the async settle boundary, the frozen
-billing snapshot, the fast path edge and Stage D's delivered-usage billing
-(the heartbeat's running charge and cap check, the reaper's snapshot booking
-and its generation) all have:
+billing snapshot and the fast path edge's settle all have:
 
     anthropic, or (amazon-bedrock or google-vertex) serving an anthropic/ model.
 
 These tests tie the rule to the enclave's dispatch conditions over the whole
 catalog, and hold the real settle path to the corrected amounts.
+
+A heartbeat is the exception: the enclave has added the cached tokens to its
+input count before it sends it, for every provider. Stage D's delivered-usage
+billing (the heartbeat's running charge and cap check, the reaper's snapshot
+booking and its generation) once read the rule above too and counted a Claude
+stream's cached tokens twice; the last part of this file holds it to one count.
 """
 # ruff: noqa: F811, F401 - env is the shared fixture of tests/test_async_settle_handler.py
 from __future__ import annotations
@@ -76,7 +80,6 @@ from trusted_router.storage_gcp_request_records import (
 from trusted_router.storage_gcp_stage_d import (
     HeartbeatResult,
     delivered_usage_charge_microdollars,
-    delivered_usage_cost_microdollars,
     heartbeat_gateway_atomic,
     normalized_delivered_prompt,
 )
@@ -525,36 +528,42 @@ def test_a_resold_claude_fixture_case_settles_on_the_real_path(env: Any, name: s
 
 # ------------------------------------------- Stage D delivered-usage billing --
 
-# The billing reviewer's scenario: a Stage D stream on Claude resold by
-# amazon-bedrock, input 2,000 beside 100,000 cache reads and 500 output
-# tokens, the enclave gone after a heartbeat, the reaper booking the
-# snapshot. Prices as the catalog's for that route when the scenario ran
-# ($2.321/M input, $0.2321/M cached, $11.606/M output), as a fixture.
+# A Stage D stream with a prompt of 102,000 tokens, 100,000 of them read from
+# the cache, and 500 output tokens, the enclave gone after a heartbeat, the
+# reaper booking the snapshot. The heartbeat's input count is the whole prompt.
+# Prices as the catalog's for Claude on amazon-bedrock when the scenario was
+# written ($2.321/M input, $0.2321/M cached, $11.606/M output), as a fixture.
 STREAM_USAGE = {
-    "input_tokens": 2_000, "output_tokens": 500, "cache_read_input_tokens": 100_000,
+    "input_tokens": 102_000, "output_tokens": 500, "cache_read_input_tokens": 100_000,
     "cache_creation_input_tokens": 0, "price_tier_input_tokens": 0, "reasoning_tokens": 0,
 }
 STREAM_TIER = PriceTier(None, 2_321_000, 11_606_000, 232_100)
 # 2,000 uncached at 2.321 = 4,642; 100,000 cached at 0.2321 = 23,210; 500 output at 11.606 = 5,803.
-EXCLUSIVE_STREAM_CHARGE = 4_642 + 23_210 + 5_803
-# Read as cache-inclusive: 0 uncached (2,000 - 100,000 clamped), the same cached and output.
-INCLUSIVE_STREAM_CHARGE = 0 + 23_210 + 5_803
+# With the cached tokens added to the input a second time it was 265,755, for a prompt of 202,000.
+STREAM_CHARGE = 4_642 + 23_210 + 5_803
 STREAM_NOW = datetime(2026, 9, 2, tzinfo=UTC)
 
+# Claude from Anthropic, from its resellers and on Azure's native wire, whose own counts
+# leave the cached tokens out of the input, and a model whose counts have them in it.
 STREAMS = [
-    ("anthropic/claude-sonnet-5", "amazon-bedrock", "us.anthropic.claude-sonnet-5", True),
-    ("anthropic/claude-sonnet-4.6", "google-vertex", "claude-sonnet-4-6", True),
-    ("openai/gpt-oss-120b", "amazon-bedrock", "openai.gpt-oss-120b", False),
+    ("anthropic/claude-haiku-4.5", "anthropic", "claude-haiku-4-5"),
+    ("anthropic/claude-sonnet-5", "amazon-bedrock", "us.anthropic.claude-sonnet-5"),
+    ("anthropic/claude-sonnet-4.6", "google-vertex", "claude-sonnet-4-6"),
+    ("anthropic/claude-sonnet-5.6", "azure", "claude-sonnet-5-6"),
+    ("openai/gpt-oss-120b", "amazon-bedrock", "openai.gpt-oss-120b"),
 ]
 
 
-def _stream_route(monkeypatch: pytest.MonkeyPatch, model_id: str, provider: str, upstream_id: str) -> ModelEndpoint:
+def _stream_route(
+    monkeypatch: pytest.MonkeyPatch, model_id: str, provider: str, upstream_id: str,
+    *, tiers: tuple[PriceTier, ...] = (STREAM_TIER,),
+) -> ModelEndpoint:
     drop_routes(monkeypatch, model_id)
     return serve_on_fixture_route(
         monkeypatch, model_id, provider, author=model_id.partition("/")[0], upstream_id=upstream_id,
-        prompt_price_microdollars_per_million_tokens=STREAM_TIER.prompt_price_microdollars_per_million_tokens,
-        completion_price_microdollars_per_million_tokens=STREAM_TIER.completion_price_microdollars_per_million_tokens,
-        price_tiers=(STREAM_TIER,), published_price_tiers=(STREAM_TIER,),
+        prompt_price_microdollars_per_million_tokens=tiers[0].prompt_price_microdollars_per_million_tokens,
+        completion_price_microdollars_per_million_tokens=tiers[0].completion_price_microdollars_per_million_tokens,
+        price_tiers=tiers, published_price_tiers=tiers,
     )
 
 
@@ -572,42 +581,61 @@ def _stream_authorization(
     )
 
 
-def test_normalized_delivered_prompt_reads_the_model_id() -> None:
-    exclusive, inclusive = (2_000, 102_000), (0, 2_000)
-    for provider in ("amazon-bedrock", "google-vertex"):
-        assert normalized_delivered_prompt(provider, STREAM_USAGE, model_id="anthropic/claude-x") == exclusive
-        assert normalized_delivered_prompt(provider, STREAM_USAGE, model_id="openai/gpt-oss-x") == inclusive
-        # The slug alone keeps the slug's answer.
-        assert normalized_delivered_prompt(provider, STREAM_USAGE) == inclusive
-    assert normalized_delivered_prompt("anthropic", STREAM_USAGE) == exclusive
-    assert normalized_delivered_prompt("anthropic", STREAM_USAGE, model_id="anthropic/claude-x") == exclusive
-    assert normalized_delivered_prompt("together", STREAM_USAGE, model_id="anthropic/claude-x") == inclusive
+def test_a_heartbeats_cached_tokens_are_in_its_input_once() -> None:
+    """The counts of two real heartbeats of a Claude stream (a cache write, then
+    a read of it): 33 tokens beside 12,935 cached ones, a prompt of 12,968."""
+    for cached in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+        usage = {**dict.fromkeys(STREAM_USAGE, 0), "input_tokens": 12_968, cached: 12_935}
+        assert normalized_delivered_prompt(usage) == (33, 12_968)
+    # Reads and writes together, none, and more than the prompt (no charge below zero).
+    for reported, read, written, uncached in ((90, 20, 10, 60), (90, 0, 0, 90), (50, 40, 20, 0)):
+        usage = {**STREAM_USAGE, "input_tokens": reported, "cache_read_input_tokens": read,
+                 "cache_creation_input_tokens": written}
+        assert normalized_delivered_prompt(usage) == (uncached, reported)
 
 
-@pytest.mark.parametrize(("model_id", "provider", "upstream_id", "exclusive"), STREAMS)
-def test_a_streams_delivered_usage_is_priced_in_the_selected_endpoints_convention(
-    model_id: str, provider: str, upstream_id: str, exclusive: bool, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.live_catalog
+def test_a_heartbeat_and_the_settle_of_one_answer_agree_for_every_route() -> None:
+    """Whatever a route's settle count leaves out, the heartbeat of the same
+    answer (2,000 uncached, 700 read, 300 written) comes to the same prompt."""
+    heartbeat = {**STREAM_USAGE, "input_tokens": 3_000, "cache_read_input_tokens": 700,
+                 "cache_creation_input_tokens": 300}
+    seen = set()
+    for provider, model_id in {(e.provider, e.model_id) for e in MODEL_ENDPOINTS.values()}:
+        excludes = provider_input_excludes_cache(provider, model_id)
+        settle = _settle_body(2_000 if excludes else 3_000, 700, 300)
+        uncached, total, _read, _written = normalized_prompt_accounting(provider, settle, model_id=model_id)
+        assert (uncached, total) == (2_000, 3_000) == normalized_delivered_prompt(heartbeat), (provider, model_id)
+        seen.add(excludes)
+    assert seen == {True, False}
+
+
+@pytest.mark.parametrize(("model_id", "provider", "upstream_id"), STREAMS)
+def test_a_streams_delivered_usage_is_priced_with_its_cached_tokens_once(
+    model_id: str, provider: str, upstream_id: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The heartbeat's running charge and the reaper's booking read the
-    delivered usage by the shared rule: Claude resold by amazon-bedrock or
-    google-vertex bills its 2,000 uncached input tokens (33,655 microdollars
-    at the fixture prices; the slug-only reading billed 29,013 and recorded a
-    2,000-token prompt); another publisher's model on the same reseller is
-    unchanged."""
     route = _stream_route(monkeypatch, model_id, provider, upstream_id)
     authorization = _stream_authorization(route)
     document = parse_pricing_snapshot(authorization.pricing_snapshot or "")
     charge = delivered_usage_charge_microdollars(authorization, document, provider, route.id, STREAM_USAGE)
-    uncached, total = normalized_delivered_prompt(provider, STREAM_USAGE, model_id=route.model_id)
-    if exclusive:
-        assert charge == EXCLUSIVE_STREAM_CHARGE == 33_655
-        assert (uncached, total) == (2_000, 102_000)
-    else:
-        assert charge == INCLUSIVE_STREAM_CHARGE == 29_013
-        assert (uncached, total) == (0, 2_000)
-    # What the slug-only reading computed for every one of them.
-    assert delivered_usage_cost_microdollars(document, provider, route.id, STREAM_USAGE) == 29_013
-    assert normalized_delivered_prompt(provider, STREAM_USAGE) == (0, 2_000)
+    assert charge == STREAM_CHARGE == 33_655
+
+
+@pytest.mark.parametrize(("model_id", "provider", "upstream_id"), STREAMS)
+@pytest.mark.parametrize(("prompt", "uncached_rate"), [(100_000, 1_000_000), (100_001, 5_000_000)])
+def test_cached_tokens_do_not_move_a_prompt_to_a_dearer_tier(
+    model_id: str, provider: str, upstream_id: str, prompt: int, uncached_rate: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prompt of 100,000 tokens, 90,000 of them cached, is in the tier up to
+    100,000; counted twice it would be 190,000 and five times as dear."""
+    tiers = (PriceTier(100_000, 1_000_000, 5_000_000, 100_000), PriceTier(None, 5_000_000, 25_000_000, 500_000))
+    route = _stream_route(monkeypatch, model_id, provider, upstream_id, tiers=tiers)
+    authorization = _stream_authorization(route)
+    document = parse_pricing_snapshot(authorization.pricing_snapshot or "")
+    usage = {**STREAM_USAGE, "input_tokens": prompt, "cache_read_input_tokens": 90_000, "output_tokens": 0}
+    charge = delivered_usage_charge_microdollars(authorization, document, provider, route.id, usage)
+    # The cached rate is a tenth of the input rate in either tier.
+    assert charge == ((prompt - 90_000) * uncached_rate + 90_000 * uncached_rate // 10) // 1_000_000
 
 
 def _seed_stream(db: FakeSpannerDatabase, authorization: GatewayAuthorization) -> None:
@@ -640,92 +668,66 @@ def _stream_heartbeat(db: FakeSpannerDatabase, route: ModelEndpoint) -> Heartbea
     )
 
 
-@pytest.mark.parametrize(("model_id", "provider", "upstream_id", "exclusive"), STREAMS)
-def test_the_reaper_books_a_streams_snapshot_in_the_selected_endpoints_convention(
-    model_id: str, provider: str, upstream_id: str, exclusive: bool, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("model_id", "provider", "upstream_id"), STREAMS)
+def test_the_reaper_books_a_streams_snapshot_with_its_cached_tokens_once(
+    model_id: str, provider: str, upstream_id: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The reviewer's scenario end to end: the heartbeat's running charge,
-    then the reaper's snapshot booking (actual_micro, the finalized cost and
-    the generation's prompt total) after the enclave is gone."""
+    """The scenario end to end: the heartbeat's running charge, then the
+    reaper's snapshot booking (actual_micro, the finalized cost and the
+    generation's prompt total) after the enclave is gone."""
     route = _stream_route(monkeypatch, model_id, provider, upstream_id)
     authorization = _stream_authorization(route)
     db = FakeSpannerDatabase(now=STREAM_NOW)
     _seed_stream(db, authorization)
-    charge = EXCLUSIVE_STREAM_CHARGE if exclusive else INCLUSIVE_STREAM_CHARGE
-    prompt_total = 102_000 if exclusive else 2_000
-
     heartbeat = _stream_heartbeat(db, route)
     assert heartbeat.accepted, heartbeat
-    assert heartbeat.running_micro == charge
+    assert heartbeat.running_micro == STREAM_CHARGE
 
     result = reap_expired_reservations_result(
         db, _ParamTypes, now=STREAM_NOW + timedelta(seconds=301), snapshot_booking_enabled=True)
     assert result.count == 1 and result.snapshot_bookings == 1 and result.outcome_counts["snapshot_booked"] == 1
-    assert db.reservations["reservation"]["actual_micro"] == charge
-    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["total_usage"] == charge
+    assert db.reservations["reservation"]["actual_micro"] == STREAM_CHARGE
+    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["total_usage"] == STREAM_CHARGE
     stored = db.gateway_authorizations["gwa-resold-claude-stream"]
     assert stored["finalization_outcome"] == "reaped_snapshot"
-    assert stored["finalized_cost_microdollars"] == charge
+    assert stored["finalized_cost_microdollars"] == STREAM_CHARGE
     (record,) = db.generation_records.values()
     generation = json.loads(record["payload"])
     assert generation["settled_from"] == "heartbeat"
-    assert generation["tokens_prompt"] == prompt_total
+    assert generation["tokens_prompt"] == 102_000
     assert generation["cached_input_tokens"] == 100_000
-    assert generation["total_cost_microdollars"] == charge
+    assert generation["total_cost_microdollars"] == STREAM_CHARGE
     # snapshot_generation, the reap's generation as the drain rebuilds it, agrees.
     from trusted_router.services.fastpath_frontdoor import ReapSnapshot
 
     with db.snapshot() as reader:
         reread = read_gateway_authorization(reader, _ParamTypes, authorization.id)
     assert reread is not None
-    rebuilt = snapshot_generation(reread, snapshot=ReapSnapshot(counts=STREAM_USAGE, endpoint=route.id, charge=charge))
-    assert rebuilt.tokens_prompt == prompt_total
+    rebuilt = snapshot_generation(reread, snapshot=ReapSnapshot(counts=STREAM_USAGE, endpoint=route.id, charge=STREAM_CHARGE))
+    assert rebuilt.tokens_prompt == 102_000
 
 
-@pytest.mark.parametrize(("model_id", "provider", "upstream_id", "exclusive"), STREAMS)
-def test_the_heartbeat_cap_reads_the_whole_prompt_of_a_resold_claude_stream(
-    model_id: str, provider: str, upstream_id: str, exclusive: bool, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("model_id", "provider", "upstream_id"), STREAMS)
+@pytest.mark.parametrize(("estimate", "accepted"), [(102_100, True), (102_099, False)])
+def test_the_heartbeat_cap_lends_what_the_whole_prompt_leaves(
+    model_id: str, provider: str, upstream_id: str, estimate: int, accepted: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The authorized-token cap reads the delivered prompt total in the
-    selected endpoint's convention: 102,000 tokens for resold Claude (as for
-    the anthropic slug), 2,000 for another publisher's model on the same
-    reseller. A prompt below its 102,000-token estimate lends the difference
-    to the output budget; one at or above it lends nothing (it never spends
-    the budget either: storage_gcp_stage_d.stage_d_ceiling_microdollars). So
-    with a 400-token output budget the 500 delivered output tokens refuse the
-    resold Claude stream's heartbeat and the other is admitted on the
-    100,000 tokens its 2,000-token prompt lends."""
+    """The authorized-token cap reads the delivered prompt as 102,000 tokens. A
+    prompt below its estimate lends the difference to the output budget; one at
+    or above it lends nothing (it never spends the budget either:
+    storage_gcp_stage_d.stage_d_ceiling_microdollars). So with a 400-token
+    output budget the 500 delivered output tokens need an estimate of 102,100.
+    A prompt read as 202,000 would lend nothing; one read as 2,000, 100,000."""
     route = _stream_route(monkeypatch, model_id, provider, upstream_id)
-    authorization = _stream_authorization(route, prompt_tokens=102_000, output_tokens=400)
+    authorization = _stream_authorization(route, prompt_tokens=estimate, output_tokens=400)
     db = FakeSpannerDatabase(now=STREAM_NOW)
     _seed_stream(db, authorization)
     heartbeat = _stream_heartbeat(db, route)
-    if exclusive:
-        assert not heartbeat.accepted and heartbeat.reason == "usage_exceeds_cap"
+    assert heartbeat.accepted is accepted
+    if accepted:
+        assert heartbeat.running_micro == STREAM_CHARGE
     else:
-        assert heartbeat.accepted and heartbeat.running_micro == INCLUSIVE_STREAM_CHARGE
-
-
-def test_every_delivered_prompt_caller_passes_the_model_id() -> None:
-    """Every call of normalized_delivered_prompt and of
-    delivered_usage_cost_microdollars in the router passes model_id=, so no
-    delivered-usage site reads the slug alone."""
-    import ast
-
-    from trusted_router import storage_gcp_authorize, storage_gcp_stage_d
-
-    calls: dict[str, int] = {}
-    for module in (storage_gcp_stage_d, storage_gcp_authorize):
-        assert module.__file__ is not None
-        tree = ast.parse(Path(module.__file__).read_text())
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", None)
-            if name in ("normalized_delivered_prompt", "delivered_usage_cost_microdollars"):
-                assert "model_id" in {keyword.arg for keyword in node.keywords}, (module.__name__, ast.unparse(node))
-                calls[name] = calls.get(name, 0) + 1
-    assert calls == {"normalized_delivered_prompt": 4, "delivered_usage_cost_microdollars": 1}
+        assert heartbeat.reason == "usage_exceeds_cap"
 
 
 def test_the_settle_path_passes_the_selected_endpoints_model_id() -> None:
