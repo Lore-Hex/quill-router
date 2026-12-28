@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
 from trusted_router.config import Settings
@@ -43,6 +44,8 @@ COMPACT_TRUSTEDROUTER_KEYS = (
     "available_privacy_tier",
     "zero_data_retention_available",
     "us_provider_available",
+    "prepaid_available",
+    "byok_available",
 )
 OMITTED = {"endpoints", "provider_policy"}
 ORCHESTRATION = {
@@ -279,12 +282,19 @@ def test_compact_list_reduces_trustedrouter_and_fits_the_size_budget(
     default_rows = default.json()["data"]
     compact_rows = body["data"]
     assert [row["id"] for row in compact_rows] == [row["id"] for row in default_rows]
+    assert compact_rows
     for row, default_row in zip(compact_rows, default_rows, strict=True):
         assert list(row) == list(default_row), row["id"]
         expected_keys = [
             key for key in COMPACT_TRUSTEDROUTER_KEYS if key in default_row["trustedrouter"]
         ]
         assert list(row["trustedrouter"]) == expected_keys, row["id"]
+        for flag in ("prepaid_available", "byok_available"):
+            assert isinstance(row["trustedrouter"][flag], bool), (row["id"], flag)
+            assert row["trustedrouter"][flag] == default_row["trustedrouter"][flag], (
+                row["id"],
+                flag,
+            )
         assert row == _compact(default_row), row["id"]
 
     size = len(compact.content)
@@ -458,6 +468,17 @@ def test_openapi_documents_the_include_and_view_parameters(client: TestClient) -
             ),
             "schema": {"type": "string", "enum": ["compact"]},
         },
+        {
+            "name": "output_modalities",
+            "in": "query",
+            "required": False,
+            "description": (
+                "Comma-separated output modalities (for example text, image, "
+                "video, speech, transcription, embeddings). Matches models "
+                "with ANY listed type; pass all to disable the filter."
+            ),
+            "schema": {"type": "string"},
+        },
     ]
     assert "?include=endpoints" in operation["description"]
     assert "?view=compact" in operation["description"]
@@ -529,3 +550,214 @@ def test_public_endpoints_route_is_gzip_encoded_on_request(client: TestClient) -
     assert "content-encoding" not in identity.headers
     assert compressed.headers["content-encoding"] == "gzip"
     assert compressed.content == identity.content
+
+
+def _model_ids(client: TestClient, query: str = "") -> set[str]:
+    path = f"/v1/models?{query}" if query else "/v1/models"
+    response = client.get(path, headers=IDENTITY)
+    assert response.status_code == 200
+    return {str(row["id"]) for row in response.json()["data"]}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "output_modalities=text,embeddings",
+        "output_modalities=text&output_modalities=embeddings",
+        "output_modalities=TEXT,EMBEDDINGS",
+        "output_modalities=text,%20embeddings",
+    ],
+)
+def test_output_modalities_filter_matches_any_requested_type(
+    client: TestClient,
+    query: str,
+) -> None:
+    text_ids = _model_ids(client, "output_modalities=text")
+    embedding_ids = _model_ids(client, "output_modalities=embeddings")
+
+    assert text_ids
+    assert embedding_ids
+    assert not (text_ids <= embedding_ids)
+    assert not (embedding_ids <= text_ids)
+    assert _model_ids(client, query) == text_ids | embedding_ids
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "output_modalities=all",
+        "output_modalities=ALL",
+        "output_modalities=text,all",
+    ],
+)
+def test_output_modalities_all_disables_the_filter(
+    client: TestClient,
+    query: str,
+) -> None:
+    all_ids = _model_ids(client)
+
+    assert all_ids
+    assert _model_ids(client, "output_modalities=text") < all_ids
+    assert _model_ids(client, query) == all_ids
+
+
+def test_output_modalities_noop_values_use_prebuilt_views(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    views = ("", "view=compact", "include=endpoints")
+    baselines = {
+        view: client.get(f"/v1/models?{view}" if view else "/v1/models", headers=IDENTITY)
+        for view in views
+    }
+    for baseline in baselines.values():
+        assert baseline.status_code == 200
+
+    def fail_encode(_data: object) -> Any:
+        raise AssertionError("prebuilt view should not re-encode the catalog")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(catalog_routes, "_encode_body", fail_encode)
+        for noop in ("output_modalities=all", "output_modalities=text,ALL", "output_modalities="):
+            for view, expected in baselines.items():
+                query = f"{noop}&{view}" if view else noop
+                response = client.get(f"/v1/models?{query}", headers=IDENTITY)
+                assert response.status_code == 200, query
+                assert response.content == expected.content, query
+                assert response.headers["etag"] == expected.headers["etag"], query
+
+    open_weights = client.get("/v1/models?open_weights=true", headers=IDENTITY)
+    combined = client.get("/v1/models?output_modalities=all&open_weights=true", headers=IDENTITY)
+    assert open_weights.status_code == 200
+    assert combined.status_code == 200
+    assert combined.content == open_weights.content
+    assert combined.headers["etag"] == open_weights.headers["etag"]
+    combined_rows = combined.json()["data"]
+    assert combined_rows
+    assert len(combined_rows) < len(baselines[""].json()["data"])
+    assert all(row["trustedrouter"]["open_weights"] for row in combined_rows)
+
+
+def test_output_modalities_text_and_image_keeps_all_text_and_active_image_models(
+    client: TestClient,
+) -> None:
+    text_ids = _model_ids(client, "output_modalities=text")
+    image_ids = _model_ids(client, "output_modalities=image")
+    combined_ids = _model_ids(client, "output_modalities=text,image")
+
+    assert text_ids
+    assert image_ids
+    assert text_ids <= combined_ids
+    assert combined_ids == text_ids | image_ids
+
+
+def test_image_only_model_without_endpoints_is_excluded_from_image_and_text_image(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_rows = client.get("/v1/models?output_modalities=image", headers=IDENTITY).json()["data"]
+    image_only_id = str(
+        next(
+            row["id"]
+            for row in image_rows
+            if {str(m).lower() for m in row["architecture"]["output_modalities"]} == {"image"}
+        )
+    )
+    before_image = _model_ids(client, "output_modalities=image")
+    before_text_image = _model_ids(client, "output_modalities=text,image")
+    assert image_only_id in before_image
+    assert image_only_id in before_text_image
+
+    original = catalog_routes.endpoints_for_model
+
+    def without_one(model_id: str) -> list[Any]:
+        return [] if model_id == image_only_id else original(model_id)
+
+    monkeypatch.setattr(catalog_routes, "endpoints_for_model", without_one)
+
+    after_image = _model_ids(client, "output_modalities=image")
+    after_text_image = _model_ids(client, "output_modalities=text,image")
+    assert image_only_id not in after_image
+    assert image_only_id not in after_text_image
+    assert after_image == before_image - {image_only_id}
+    assert after_text_image == before_text_image - {image_only_id}
+
+
+def _models_request(query: str) -> Request:
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/v1/models",
+        "query_string": query.encode(),
+        "headers": [],
+    }
+    return Request(scope)
+
+
+def test_mixed_text_and_image_row_without_endpoints_stays_for_text_and_text_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row: dict[str, Any] = {
+        "id": "synthetic/text-and-image",
+        "architecture": {"output_modalities": ["text", "image"]},
+        "trustedrouter": {},
+    }
+
+    def no_endpoints(_model_id: str) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(catalog_routes, "endpoints_for_model", no_endpoints)
+
+    assert catalog_routes._public_model_matches_filters(
+        row, _models_request("output_modalities=text,image")
+    )
+    assert catalog_routes._public_model_matches_filters(
+        row, _models_request("output_modalities=text")
+    )
+    assert not catalog_routes._public_model_matches_filters(
+        row, _models_request("output_modalities=image")
+    )
+
+
+def test_output_modalities_unknown_and_empty_values(client: TestClient) -> None:
+    nope = client.get("/v1/models?output_modalities=nope", headers=IDENTITY)
+    assert nope.status_code == 200
+    assert nope.json() == {"object": "list", "data": []}
+
+    text_ids = _model_ids(client, "output_modalities=text")
+    assert text_ids
+    assert _model_ids(client, "output_modalities=text,nope") == text_ids
+
+    all_ids = _model_ids(client)
+    assert all_ids
+    assert _model_ids(client, "output_modalities=") == all_ids
+
+
+def test_output_modalities_filter_combines_with_other_filters(client: TestClient) -> None:
+    union_ids = _model_ids(client, "output_modalities=text,embeddings")
+    open_weight_ids = _model_ids(client, "open_weights=true")
+    combined_ids = _model_ids(client, "output_modalities=text,embeddings&open_weights=true")
+
+    assert union_ids
+    assert open_weight_ids
+    assert combined_ids
+    assert combined_ids == (union_ids & open_weight_ids)
+    assert _model_ids(client, "output_modalities=all&open_weights=true") == open_weight_ids
+
+
+@pytest.mark.parametrize("query", ["", "view=compact", "include=endpoints"])
+def test_every_model_row_has_openai_object_and_owned_by(
+    client: TestClient,
+    query: str,
+) -> None:
+    path = f"/v1/models?{query}" if query else "/v1/models"
+    response = client.get(path, headers=IDENTITY)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["object"] == "list"
+    rows = body["data"]
+    assert rows
+    for row in rows:
+        assert {"id", "object", "owned_by"}.issubset(row), row
+        assert row["object"] == "model", row["id"]
+        assert row["owned_by"] == row["id"].split("/")[0], row["id"]

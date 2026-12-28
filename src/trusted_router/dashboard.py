@@ -7682,7 +7682,8 @@ def _llms_models_by_task(domain: str) -> list[str]:
         f"when [long prompts cost more](https://{domain}/docs#model-capabilities).",
         "- Vision: there is no input filter. Keep rows whose `architecture.input_modalities` includes `image`.",
         "- Other output types: `output_modalities` takes `image`, `video`, `speech`, `transcription` or "
-        f"`embeddings`, for example [image models]({models}?output_modalities=image).",
+        f"`embeddings`, for example [image models]({models}?output_modalities=image). "
+        "A comma-separated list returns models with any of the types (`all` disables the filter).",
         f"- Open weights: [filter by open weights]({models}?open_weights=true), or read `trustedrouter.open_weights`.",
         "",
     ]

@@ -1310,6 +1310,8 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
 
     return {
         "id": model.id,
+        "object": "model",
+        "owned_by": model.id.partition("/")[0],
         "name": model_display_name(model),
         "created": 0,
         "description": (
