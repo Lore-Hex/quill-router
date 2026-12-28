@@ -8,7 +8,6 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -30,12 +29,13 @@ from scripts.pricing.manifest import (
     write_discovered_chat_manifest,
 )
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router import refreshed_data
 
 SLUG = "byteplus"
 BASE_URL = "https://ark.ap-southeast.bytepluses.com/api/v3"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://docs.byteplus.com/en/docs/modelark/model-pricing"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/byteplus.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "byteplus.json"
 MANIFEST_STALE_FALLBACK = True
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}
@@ -98,12 +98,25 @@ def _usd(value: str) -> int:
     return int(amount)
 
 
+def _unwrap(cell: str) -> str:
+    """Drop the line breaks BytePlus puts around a whole cell, not those inside."""
+    return re.sub(r"^(?:<br>)?(.*?)(?:<br>)?$", r"\1", cell.strip()).strip()
+
+
+def _cells(line: str) -> list[str]:
+    """The cells of one table row. A row that does not close its last cell is refused, not cut."""
+    line = line.strip()
+    if len(line) < 2 or not line.startswith("|") or not line.endswith("|"):
+        raise RuntimeError("byteplus: unclosed pricing table row")
+    return [cell.strip() for cell in line[1:-1].split("|")]
+
+
 def _table(section: str, columns: int) -> list[list[str]]:
     rows = []
     for line in section.splitlines():
         if not line.startswith("|"):
             continue
-        cells = [c.strip().replace("\\-", "-") for c in line.strip()[1:-1].split("|")]
+        cells = [c.replace("\\-", "-") for c in _cells(line)]
         # The December tariff wraps individual values for presentation. Never
         # join text across an interior line break (it may be a second rate).
         cells = [re.sub(r"^<br>([^<>]+)<br>$", r"\1", c) for c in cells]
@@ -153,7 +166,7 @@ def _check_tier_table(heading: str, lines: list[str]) -> None:
         if is_row:
             if not previous_was_row:
                 tables.append([])
-            tables[-1].append([cell.strip() for cell in line.strip()[1:-1].split("|")])
+            tables[-1].append(_cells(line))
         previous_was_row = is_row
     if len(tables) != 1 or len(tables[0]) < 3:
         raise RuntimeError(f"byteplus: {heading} pricing table missing, split or empty")
@@ -360,26 +373,34 @@ def parse_prices(md: str) -> dict[str, ModelPrice]:
 def square_image_price(md: str, native: str) -> int:
     # Only quote text -> one 2048x2048 output. In particular, the Pro
     # layer-decomposition tariff is not the single-image generation tariff.
-    heading = "## Image generation models"
-    header = "|Model ID |Input image |Output image |"
-    if md.count(heading) != 1:
+    # The "EU region pricing" section repeats this heading one level down, with
+    # prices of another region. Only the top-level section is the one we use.
+    lines = md.splitlines()
+    if lines.count("## Image generation models") != 1:
         raise RuntimeError("byteplus: image generation price section changed")
-    section = md.split(heading, 1)[1].split("\n## ", 1)[0]
-    if section.count(header) != 1:
+    section = lines[lines.index("## Image generation models") + 1:]
+    end = next((i for i, line in enumerate(section) if re.match(r"#{1,2} ", line)), len(section))
+    section = section[:end]
+    _check_tier_table("image generation", section)
+    table = [[_unwrap(cell) for cell in _cells(line)] for line in section if line.lstrip().startswith("|")]
+    if table[0] != ["Model ID", "Input image", "Output image"]:
         raise RuntimeError("byteplus: image price table changed")
-    rows = [line.strip("|").split("|") for line in section.splitlines() if line.startswith(f"|`{native}` |")]
+    rows = [row for row in table if row[0] == f"`{native}`"]
     if len(rows) != 1 or len(rows[0]) != 3:
         raise RuntimeError("byteplus: missing or ambiguous image price row")
-    price = rows[0][2].strip()
+    price = rows[0][2]
     if native == "dola-seedream-5-0-pro-260628":
-        price = price.replace("\\-", "-").replace("\\>", ">")
-        sections = re.split(r"<br><br>\s*(?:\* )?Layer decomposition:", price)
-        if len(sections) != 2 or price.count("Single-image generation:") != 1:
+        # One line of the cell each, without bullets: the page changes how many
+        # line breaks and spaces it puts between them.
+        parts = [re.sub(r"^\*\s*", "", part.strip()).strip()
+                 for part in price.replace("\\-", "-").replace("\\>", ">").split("<br>")]
+        parts = [part for part in parts if part]
+        titles = [part for part in parts if part.endswith(":")]
+        if titles != ["Single-image generation:", "Layer decomposition:"] or [parts.index(t) for t in titles] != [0, 3]:
             raise RuntimeError("byteplus: missing independent Pro single-image price")
-        match = re.fullmatch(
-            r"(?:\* )?Single-image generation:(?:<br>){2,3}\s*\* P ≤ 2\.61 million \(1\.5K or lower\): \$\d+(?:\.\d+)?"
-            r"<br><br>\s*\* P > 2\.61 million \(higher than 1\.5K\): \$(\d+(?:\.\d+)?)", sections[0],
-        )
+        match = re.fullmatch(r"P > 2\.61 million \(higher than 1\.5K\): \$(\d+(?:\.\d+)?)", parts[2])
+        if not re.fullmatch(r"P ≤ 2\.61 million \(1\.5K or lower\): \$\d+(?:\.\d+)?", parts[1]):
+            match = None
     else:
         match = re.fullmatch(r"\$(\d+(?:\.\d+)?)", price)
     if not match or (amount := _usd(match[1])) <= 0:

@@ -12,6 +12,7 @@ from scripts.pricing import refresh, vertex_prices
 from scripts.pricing.base import ModelPrice
 from scripts.pricing.providers import google_vertex as vertex
 from tests import catalog_vehicles
+from tests.provider_holds import assert_still_served
 from trusted_router import provider_lifecycle
 
 MODEL = "google/gemini-3.8-flash"
@@ -397,9 +398,7 @@ def test_vertex_current_chat_manifest_routes_are_published() -> None:
 def test_vertex_serves_gemini_3_8_flash() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    from trusted_router.catalog import MODEL_ENDPOINTS
-
-    assert f"{MODEL}@google-vertex/prepaid" in MODEL_ENDPOINTS
+    assert_still_served(f"{MODEL}@google-vertex/prepaid")
 
 
 _GEMINI4 = ("gemini-4-argon", "gemini-4-carbon")

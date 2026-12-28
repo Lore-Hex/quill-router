@@ -48,18 +48,23 @@ from trusted_router.services import (
 from trusted_router.services.leased_wire import _instant
 from trusted_router.stage_d import (
     FETCH_SNAPSHOT_REASON,
+    NOT_STREAMING_SNAPSHOT_REASON,
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
+    endpoint_cost_microdollars_from_candidate,
+    endpoint_pricing_document,
 )
 from trusted_router.storage_codec import fits_a_row, json_body
 from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreError
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_request_records import (
+    AuthorizationDataError,
     _authorization_from_payload,
     _authorization_payload_json,
     _payload_timestamp,
     gateway_authorization_settled_statement,
     not_admitted_so,
+    read_gateway_authorization,
 )
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import (
@@ -450,10 +455,10 @@ def test_a_reap_at_an_endpoint_that_its_row_did_not_let_in_writes_nothing(
 def test_a_reap_of_counts_that_no_row_holds_writes_nothing(
     lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Each count fits and the prompt that they make does not, which no read would
-    take the row with. No heartbeat of such is sent to an owner."""
+    """Each count fits and their sum does not. No heartbeat of such is sent to an
+    owner."""
     endpoint = "anthropic/claude-opus-4.8@anthropic/prepaid"
-    snapshot = {"counts": {**USAGE, "input_tokens": 1, "output_tokens": 0, "cache_read_input_tokens": 2**63 - 1},
+    snapshot = {"counts": {**USAGE, "input_tokens": 2**63 - 1, "output_tokens": 0, "cache_read_input_tokens": 1},
                 "endpoint": endpoint, "charge": 77}
     won = {"Status": "won", "Kind": "reap", "Charge": 77, "SnapshotSeq": 3, "Snapshot": snapshot}
     disposed = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 77, "CostKnown": True, "SnapshotSeq": 3,
@@ -472,10 +477,10 @@ def test_a_reap_of_counts_that_no_row_holds_writes_nothing(
         told = [each.getMessage() for each in caplog.records if "no row holds" in each.getMessage()]
         assert told == [f"fastpath leased reap of counts that no row holds authorization_id={marked.id} snapshot_seq=3"]
         assert not marked.row().settled and not marked.database.generation_records
-    # One that fits is the row's end.
-    snapshot["counts"]["cache_read_input_tokens"] -= 1
+    # One that fits is the row's end, its prompt the input with the cached token in it.
+    snapshot["counts"]["input_tokens"] -= 1
     data = marked.settle()
-    assert data["finalization_outcome"] == "reaped_snapshot" and data["input_tokens"] == 2**63 - 1
+    assert data["finalization_outcome"] == "reaped_snapshot" and data["input_tokens"] == 2**63 - 2
     assert marked.row().settled
 
 
@@ -2095,3 +2100,119 @@ def test_the_reaper_records_a_marked_rows_ended_disposition(
     assert row.settled and row.finalization_outcome == want_finalization
     assert row.finalized_cost_microdollars == want_cost
     assert (row.zero_reap_at is not None) is zero_reap
+
+
+def _seed_leased_not_streaming(marked: Marked, *, mark: str | None = "settle") -> None:
+    row = marked.database.gateway_authorizations[marked.id]
+    payload = json.loads(row["payload"])
+    payload["stage_d_reason"] = NOT_STREAMING_SNAPSHOT_REASON
+    if mark is None:
+        payload.pop("lease_mark", None)
+    else:
+        payload["lease_mark"] = mark
+    row["lease_mark"] = mark
+    row["payload"] = json_body(payload)
+    marked.before = marked.held()
+
+
+def test_not_admitted_so_takes_leased_not_streaming_with_settle_mark_only(lease: Lease) -> None:
+    row = replace(Marked().row(), stage_d_reason=NOT_STREAMING_SNAPSHOT_REASON)
+    assert not_admitted_so(row) == []
+    assert not_admitted_so(replace(row, lease_mark=None)) == []
+    assert not_admitted_so(replace(row, pricing_snapshot=None)) == ["pricing_snapshot"]
+    assert not_admitted_so(replace(row, receipt_fee_basis_points=1200)) == ["pricing_snapshot"]
+    assert not_admitted_so(replace(row, lease_mark=fastpath_marks.SETTLES_AND_HEARTBEATS)) == ["lease_mark"]
+
+    marked = Marked()
+    _seed_leased_not_streaming(marked, mark=fastpath_marks.SETTLES_AND_HEARTBEATS)
+    with marked.database.snapshot() as reader, pytest.raises(AuthorizationDataError, match="lease_mark"):
+        read_gateway_authorization(reader, param_types, marked.id)
+
+
+def test_leased_not_streaming_marked_older_wire_settle_and_refund(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marked = Marked()
+    _seed_leased_not_streaming(marked, mark="settle")
+    endpoint_id = marked.authorized["endpoint_id"]
+    # Reprice the endpoint in the live catalog to confirm settle uses frozen
+    # prices: its headline prices, and the tiers that a charge is made of.
+    live = catalog.MODEL_ENDPOINTS[endpoint_id]
+    prompt, completion = "prompt_price_microdollars_per_million_tokens", "completion_price_microdollars_per_million_tokens"
+    expected_frozen = (90 * getattr(live, prompt) + 40 * getattr(live, completion) + 500_000) // 1_000_000
+
+    def dearer(priced: Any) -> Any:
+        return replace(priced, **{name: getattr(priced, name) * 10 for name in (prompt, completion)})
+
+    repriced = replace(dearer(live), price_tiers=tuple(dearer(tier) for tier in live.price_tiers))
+    monkeypatch.setitem(catalog.MODEL_ENDPOINTS, endpoint_id, repriced)
+
+    def charge_of(endpoint: Any) -> int:
+        (candidate,) = endpoint_pricing_document([endpoint])["candidates"]
+        return endpoint_cost_microdollars_from_candidate(candidate, 90, 40)
+
+    assert charge_of(live) == expected_frozen < charge_of(repriced)
+
+    data = marked.settle(streamed=False)
+    (sent,) = lease.settles()
+    assert data["disposition"] == "finalized" and data["finalization_outcome"] == "settled"
+    assert sent["Charge"] == data["cost_microdollars"] == expected_frozen
+    assert not marked.written()
+    record = json.loads(base64.b64decode(sent["Full"]))
+    assert record["v"] == 1
+    assert json.loads(record["authorization"]["payload"])["stage_d_reason"] == NOT_STREAMING_SNAPSHOT_REASON
+    assert json.loads(record["authorization"]["payload"])["lease_mark"] == "settle"
+    assert json.loads(record["generation"]["payload"])["streamed"] is False
+    assert json.loads(record["activity"]["payload"])["streamed"] is False
+    assert json.loads(record["benchmark"]["payload"])["streamed"] is False
+    assert sent["Charge"] == data["cost_microdollars"]
+
+    marked.write_winner(sent)
+    again = marked.settle(streamed=False)
+    assert again["already_settled"] is True and again["cost_microdollars"] == data["cost_microdollars"]
+
+    lease.winner = None
+    refund_marked = Marked()
+    _seed_leased_not_streaming(refund_marked, mark="settle")
+    refund_data = _refund(refund_marked)
+    assert refund_data["disposition"] == "already_finalized" and refund_data["finalization_outcome"] == "refunded"
+    assert refund_marked.row().settled and refund_marked.row().finalized_cost_microdollars == 0
+
+
+@pytest.mark.parametrize(("how", "answer", "zero_reap"), [
+    ("by_owner_release_on_settle", {"Status": "won", "Kind": "release", "Charge": 0}, False),
+    ("by_owner_released_disposition", {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}, False),
+    (
+        "after_owner_gone_zero_reap",
+        {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0},
+        True,
+    ),
+])
+def test_leased_not_streaming_marked_hold_ends_uncharged(
+    lease: Lease, how: str, answer: dict[str, Any], zero_reap: bool,
+) -> None:
+    marked = Marked()
+    _seed_leased_not_streaming(marked, mark="settle")
+    assert marked.row().pricing_snapshot is not None
+    if how == "by_owner_release_on_settle":
+        lease.instead = answer
+        data = marked.settle(streamed=False)
+        assert (data["already_settled"], data["finalization_outcome"], data["cost_microdollars"]) == (
+            True, "refunded", 0,
+        )
+    else:
+        lease.winner = answer
+        outcome = fastpath_settle.reconcile_reaped(
+            gateway._fastpath_client,
+            marked.store,
+            marked.id,
+            now=dt.datetime(2100, 1, 1, tzinfo=dt.UTC),
+            grace_seconds=1,
+        )
+        assert outcome == fastpath_settle.RECONCILED_REFUND
+    row = marked.row()
+    assert row.settled and row.finalization_outcome == "refunded"
+    assert row.finalized_cost_microdollars == 0
+    assert row.finalized_generation_id is None
+    assert (row.zero_reap_at is not None) is zero_reap
+    assert not marked.database.generation_records

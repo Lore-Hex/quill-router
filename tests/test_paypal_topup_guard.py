@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from trusted_router import storage_rate_limits
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.schemas import CheckoutRequest
@@ -69,6 +70,13 @@ def _account(email: str = "owner@example.com") -> tuple[str, str]:
     assert result is not None
     _ready(result.user.id)
     return result.workspace.id, result.user.id
+
+
+@pytest.fixture(autouse=True)
+def _rate_limit_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Midday, so a daily capture limit cannot roll over between the captures.
+    now = dt.datetime.now(dt.UTC).replace(hour=12, minute=5, second=30)
+    monkeypatch.setattr(storage_rate_limits, "utcnow", lambda: now)
 
 
 @pytest.fixture(autouse=True)

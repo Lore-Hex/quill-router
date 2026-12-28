@@ -285,3 +285,13 @@ def test_advisor_is_on_public_surface_not_account_surface():
             if expected == 200:
                 assert challenge.headers["content-type"].startswith("text/plain")
                 assert challenge.text == "qYEFG9OeQ9eQ42p_rin3l4iW92CkpERa_z6blaw39_U"
+
+
+def test_advisor_search_matches_raw_provider_name(client):
+    raw_query = "@cf/meta/llama-3.2-11b-vision-instruct"
+    result = call(client, "search_models", {"query": raw_query})
+    assert not result["isError"]
+    models = result["structuredContent"]["models"]
+    matched = [row for row in models if row["id"] == "meta-llama/llama-3.2-11b-vision-instruct"]
+    assert len(matched) == 1
+    assert matched[0]["name"] == "Llama 3.2 11B Vision Instruct"

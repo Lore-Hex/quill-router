@@ -2029,8 +2029,10 @@ counts, per snapshot and policy digest:
   `rebalance` reads cover shards 0 to n-1 of the count it holds, so a
   cached count behind the rows shows here), another hold (`hold`),
   Python's own read reaching the hold (`python_covers`), no re-read
-  (`limiter`, `unread`), or rows re-read at Python's instant that are
-  marked or reach the hold (`reread_marked`, `reread_covers`).
+  (`limiter`, `unread`), or rows re-read at Python's instant that reach
+  the hold (`reread_covers`). Rows marked at Python's instant and no more
+  at the shadow's read (`reread_marked`) are no race, but a lag when Go's
+  facts had no mark (below).
   `edge_funding_race` alerts, apart from the critical page, when the last
   hour's races pass 5% of the credit refusals whose rows the shadow read
   (at least 5): a defect that passed the race test every time would turn
@@ -2039,9 +2041,10 @@ counts, per snapshot and policy digest:
   by tens of thousands of microdollars a second, paged `funding=covered`
   (a hold of 82,074, the shadow's sum 87,331): this.
 - `funding_lag.402.insufficient_credits`: the same refusal whose rows,
-  read by the shadow after it, carry a debt mark they did not carry when
-  Go read the facts it decided on (`fundingRefusal.marked`): the lag
-  decision 17 allows. The shadow re-reads them
+  read by the shadow after it (`funding=marked`) or re-read at Python's
+  instant (`funding=covered race=reread_marked`), carry a debt mark they did
+  not carry when Go read the facts it decided on (`fundingRefusal.marked`):
+  the lag decision 17 allows. The shadow re-reads them
   (`store.ReadCreditStandingAt`, within the funding limiter and the same
   two seconds) at Spanner's own timestamp of the cache's strong read of
   those facts (`store.CreditState.Snapshot`). They are the rows the gate
@@ -2054,14 +2057,18 @@ counts, per snapshot and policy digest:
   The refusals of a burst that wait together share one re-read, of the
   earliest of their facts, when each was decided within 15 s of them: a
   strong read begun in each one's own 15 s, and one in which a gate that
-  works found no mark. Counted, never paged. Anything else stays the
+  works found no mark. A refusal whose mark had gone shares one only with
+  others whose mark had gone, decided on the very same facts, and never
+  with one whose mark stands. Counted, never paged. Anything else stays the
   would-admit and pages with `lag=<why>`: rows marked then too
   (`reread_marked`), facts that old, read after the decision or at no
   known time (`facts_aged`), or no re-read (`limiter`, `unread`). The
   rate of lags needs no alert: a gate that misses a mark has at most its
   first 15 s called a lag, and the refusals after them page. Before the
   re-read every mark paged, as one 3.8 s old did on 2026-12-07 at
-  01:43Z.
+  01:43Z. A mark that was gone when the shadow read paged until it was held
+  to Go's facts too, as one that stood for about ten seconds did on
+  2026-12-28 at 09:06Z.
 - `stale.<cache>`: Go would pass for `cache.<cache>`.
 - `python_unavailable` (decision 1's 503: Python's own insert outcome) and
   `python_error.<status>` (any other 5xx): not refusals on the facts.

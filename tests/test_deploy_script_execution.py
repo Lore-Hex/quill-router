@@ -53,6 +53,7 @@ import yaml
 from pydantic import ValidationError
 
 import trusted_router.cloud_rollout_completeness as crc
+from tests.patience import HANG
 from trusted_router.config import Settings
 
 from .deploy_script_harness import (
@@ -126,6 +127,10 @@ def test_every_router_deploy_sets_http_liveness_and_gen2(
             "httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=0,"
             "periodSeconds=10,timeoutSeconds=9,failureThreshold=6"
         )
+        # The fast path nodes' internal port is for the tagged services, the public
+        # one not among them (infra/fastpath_door_firewall.tf).
+        tags = [deploy[i + 1] for i, arg in enumerate(deploy) if arg.startswith("--network-tags")]
+        assert tags == ([] if script == "public_surface.sh" else ["tr-fastpath-client"])
         # Preserve Cloud Run's existing TCP startup probe and cold-start budget.
         assert not any(arg.startswith("--startup-probe") for arg in deploy)
 
@@ -481,7 +486,7 @@ if "--baseline-output" in sys.argv:
         "HARNESS_CLOUD_RUN_TRAFFIC": traffic,
         **(overrides or {}),
     }
-    return isolated.run(_RAMP_SECONDARIES, extra_env=env, timeout=30)
+    return isolated.run(_RAMP_SECONDARIES, extra_env=env, timeout=HANG)
 
 
 def _regional_traffic_updates(run: HarnessRun, region: str) -> list[str]:
@@ -908,7 +913,7 @@ def test_control_plane_allocates_cpu_for_background_workers(
         assert ("--no-traffic" in deploy) == (no_traffic == "1")
 
 
-def test_rollout_supplies_full_source_revision_for_shadow_evidence(
+def test_rollout_supplies_the_full_source_revision(
     harness: DeployScriptHarness,
 ) -> None:
     run = harness.run("scripts/deploy/rollout.sh")
@@ -946,20 +951,14 @@ def test_rollout_pins_admission_refresh_without_inheritance(
 
 @pytest.mark.parametrize("region", ["us-central1", "us-east4", "europe-west4", "southamerica-east1"])
 @pytest.mark.parametrize("no_traffic", ["0", "1"])
-def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
+def test_rollout_pins_async_settle_for_every_workspace_and_an_empty_shadow_list(
     harness: DeployScriptHarness, region: str, monkeypatch: pytest.MonkeyPatch,
     no_traffic: str,
 ) -> None:
     from unittest.mock import Mock
 
-    from trusted_router import main, storage
-    from trusted_router.config import in_v2_cohort
-    from trusted_router.services import (
-        async_settle,
-        async_settle_shadow,
-        async_settle_shadow_cohort_runtime,
-        async_settle_shadow_health,
-    )
+    from trusted_router import main
+    from trusted_router.services import async_settle
     from trusted_router.services.edge_policy_publisher import admission_workspaces
 
     # Stale inherited values must never leak into the rendered pins.
@@ -968,33 +967,24 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
         extra_env={"TR_DEPLOY_TARGET_REGIONS": region,
                    "TR_DEPLOY_NO_TRAFFIC": no_traffic,
                    "TR_ASYNC_SETTLE_SHADOW_WORKSPACES": "stale-opt-in",
-                   "TR_ASYNC_SETTLE_SHADOW_POLICY": "shadow-v2",
-                   "TR_ASYNC_SETTLE_SHADOW_REGIONS": "southamerica-east1",
-                   "TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION": "us-central1",
-                   "TR_ASYNC_SETTLE_SHADOW_EXPIRES_AT": "2026-11-04T12:00:00Z"},
+                   "TR_ASYNC_SETTLE_SHADOW_POLICY": "shadow-v2"},
     )
     assert run.returncode == 0, summarise(run)
     deploy = next(call for call in run.calls if call[3:5] == ["run", "deploy"])
     rendered = _cloud_run_job_env(deploy)
     assert rendered["TR_SERVING_REGION"] == region
-    # Canary 4 stop gate: all four opt-in pins empty together; the regions stay.
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_WORKSPACES"] == ""
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_REGIONS"] == "us-central1,us-east4,europe-west4"
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_POLICY"] == ""
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION"] == ""
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_EXPIRES_AT"] == ""
-    assert rendered["TR_ASYNC_SETTLE_SHADOW_ATTACHMENT_BUCKET"] == "tr-async-settle-shadow-attachments-quill-cloud-proxy"
+    # The settlement shadow is gone; its two members of the signed edge policy
+    # are reserved, and always empty.
+    assert {name: value for name, value in rendered.items() if "SETTLE_SHADOW" in name} == {
+        "TR_ASYNC_SETTLE_SHADOW_POLICY": "", "TR_ASYNC_SETTLE_SHADOW_WORKSPACES": ""}
     assert rendered["TR_ASYNC_SETTLE_ENABLED"] == "true"
     assert rendered["TR_ASYNC_SETTLE_PROTECTION"] == "true"
     assert rendered["TR_SETTLE_OUTBOX_FAST_DRAIN_ENABLED"] == "false"
     config = Settings(
         environment="test",
         serving_region=rendered["TR_SERVING_REGION"],
-        async_settle_shadow_regions=rendered["TR_ASYNC_SETTLE_SHADOW_REGIONS"],
         async_settle_shadow_policy=rendered["TR_ASYNC_SETTLE_SHADOW_POLICY"],
         async_settle_shadow_workspaces=rendered["TR_ASYNC_SETTLE_SHADOW_WORKSPACES"],
-        async_settle_shadow_health_region=rendered["TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION"],
-        async_settle_shadow_attachment_bucket=rendered["TR_ASYNC_SETTLE_SHADOW_ATTACHMENT_BUCKET"],
         async_settle_pilot_workspaces=rendered["TR_ASYNC_SETTLE_PILOT_WORKSPACES"],
         async_settle_pilot_cap_micro=rendered["TR_ASYNC_SETTLE_PILOT_CAP_MICRO"],
         # All mode and its lists, which give the empty pilot set its meaning
@@ -1008,30 +998,12 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
         async_settle_enabled=rendered["TR_ASYNC_SETTLE_ENABLED"],
         async_settle_protection=rendered["TR_ASYNC_SETTLE_PROTECTION"],
         settle_outbox_fast_drain_enabled=rendered["TR_SETTLE_OUTBOX_FAST_DRAIN_ENABLED"],
-        async_settle_shadow_expires_at=rendered["TR_ASYNC_SETTLE_SHADOW_EXPIRES_AT"],
     )
 
-    class ForbiddenBackend:
-        def __getattr__(self, name: str) -> Any:
-            pytest.fail(f"shadow installer selection must not access the backend: {name}")
-
-    backend = ForbiddenBackend()
-    # Run create_app and its real v2 hook; replace backend-dependent installers
-    # so this checks selection without constructing observers or starting workers.
-    monkeypatch.setattr(storage, "typed_billing_store", lambda _: backend)
+    # The application starts with these pins, and installs no shadow.
     monkeypatch.setattr(async_settle, "load_runtime", Mock(return_value=None))
-    v1_install = Mock(side_effect=AssertionError("opting out must not install the v1 observer"))
-    health_install = Mock()
-    cohort_install = Mock()
-    monkeypatch.setattr(async_settle_shadow, "install", v1_install)
-    monkeypatch.setattr(async_settle_shadow_health, "install", health_install)
-    monkeypatch.setattr(async_settle_shadow_cohort_runtime, "install", cohort_install)
-
     app = main.create_app(config, configure_store_arg=False, init_observability=False)
-    v1_install.assert_not_called()
-    health_install.assert_not_called()
-    cohort_install.assert_not_called()
-    assert not hasattr(app.state, "async_settle_shadow")
+    assert not [name for name in vars(app.state)["_state"] if "shadow" in name]
     assert config.async_settle_enabled is True
     assert config.async_settle_admission_enabled is True
     # Every workspace since 2026-11-10: an empty pilot set in all mode, and
@@ -1041,7 +1013,7 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
     assert config.async_settle_pilot_workspace_ids == frozenset()
     reserved = config.async_settle_fastpath_reserved_workspace_ids
     assert reserved == frozenset(rendered["TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES"].split(","))
-    assert len(reserved) == 2
+    assert len(reserved) == 3
     assert admission_workspaces(config) == {"admission_excluded_workspaces": sorted(reserved)}
     assert config.async_settle_pilot_cap_micro == 5000000
     assert config.async_settle_protection is True
@@ -1050,85 +1022,6 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
     for workspace in ("162e441a-5d13-414f-92bd-7c6cd805faa3", "45819281-0ce9-4811-a0cd-c660ab3a116d",
                       "stale-opt-in", *sorted(reserved)):
         assert config.async_settle_pilot_allows(workspace) is (workspace not in reserved)
-        assert not in_v2_cohort(config.regional_async_settle_shadow_policy(), workspace,
-                               config.async_settle_enabled, config.async_settle_shadow_workspace_ids)
-
-
-@pytest.mark.parametrize("region", ["us-central1", "us-east4", "europe-west4", "southamerica-east1"])
-def test_rendered_shadow_pins_install_only_in_serving_regions(
-    harness: DeployScriptHarness, monkeypatch: pytest.MonkeyPatch, region: str,
-) -> None:
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    from tests.test_async_settle_shadow_observation import fake_store
-    from tests.test_async_settle_ticket import runtime
-    from trusted_router import main, storage
-    from trusted_router.services import (
-        async_settle,
-        async_settle_shadow,
-        async_settle_shadow_cohort_runtime,
-        async_settle_shadow_health,
-    )
-
-    run = harness.run("scripts/deploy/rollout.sh", extra_env={"TR_DEPLOY_TARGET_REGIONS": region})
-    assert run.returncode == 0, summarise(run)
-    deploy = next(call for call in run.calls if call[3:5] == ["run", "deploy"])
-    # Parse the rendered shadow and serving pins through Settings' env loader.
-    # Other deployment secrets/backends are outside this installation test.
-    for name, value in _cloud_run_job_env(deploy).items():
-        if name.startswith("TR_ASYNC_SETTLE_SHADOW_") or name in {
-            "TR_SERVING_REGION", "TR_SOURCE_REVISION", "TR_ASYNC_SETTLE_ENABLED",
-            "TR_ASYNC_SETTLE_PROTECTION", "TR_SETTLE_OUTBOX_FAST_DRAIN_ENABLED",
-            "TR_ASYNC_SETTLE_PILOT_WORKSPACES", "TR_ASYNC_SETTLE_PILOT_CAP_MICRO",
-        }:
-            monkeypatch.setenv(name, value)
-    config = Settings(environment="test", service_surface="internal")
-    config = config.model_copy(update={"environment": "production"})
-    assert config.serving_region == region
-    # Canary 4 is opted out (2026-10-29 API-failure stop gate): no region installs.
-    active = False
-    assert config.effective_async_settle_shadow_policy() == ""
-    assert config.async_settle_shadow_workspace_ids == set()
-    assert config.async_settle_admission_enabled is True
-    # Every workspace since 2026-11-10: the rendered pilot set is empty.
-    assert config.async_settle_pilot_workspace_ids == frozenset()
-    assert config.async_settle_pilot_allows("ws-synthetic-anyone")
-    assert config.async_settle_pilot_cap_micro == 5000000
-    assert config.async_settle_protection is True
-    assert not config.settle_outbox_fast_drain_enabled
-
-    store, database = fake_store()
-    observation = Mock(return_value=store)
-    evidence = Mock(return_value=SimpleNamespace())
-    monkeypatch.setattr(async_settle_shadow_health, "ObservationStore", observation)
-    monkeypatch.setattr(async_settle_shadow_cohort_runtime, "EvidenceStore", evidence)
-    backend = SimpleNamespace(_database=database, request_record_write_mode="typed")
-    monkeypatch.setattr(storage, "typed_billing_store", lambda _: backend)
-    monkeypatch.setattr(async_settle, "load_runtime", Mock(return_value=runtime()))
-    v1 = Mock(side_effect=AssertionError("region exclusion must not fall back to v1"))
-    monkeypatch.setattr(async_settle_shadow, "install", v1)
-    app = main.create_app(config, configure_store_arg=False, init_observability=False)
-    worker = getattr(app.state, "async_settle_shadow_cohort", None)
-    service = getattr(app.state, "async_settle_shadow_observation", None)
-    try:
-        inventory = sorted(name for name in vars(app.state)["_state"] if name.startswith("async_settle_shadow"))
-        # With the policy empty the startup harness still installs its
-        # unprovisioned latch; only an excluded v2 region skips it.
-        assert inventory == (["async_settle_shadow_cohort", "async_settle_shadow_observation",
-                              "async_settle_shadow_startup", "async_settle_shadow_startup_begin"] if active
-                             else ["async_settle_shadow_startup", "async_settle_shadow_startup_begin"])
-        assert observation.call_count == evidence.call_count == int(active)
-        if active:
-            assert service.publisher_eligible() is (region == "us-central1")
-        v1.assert_not_called()
-    finally:
-        if worker is not None:
-            worker.close()
-            worker.worker.join(2)
-        if service is not None:
-            for executor in (service.session_executor, service.publisher_executor, service.evidence_executor):
-                executor.shutdown(wait=True, cancel_futures=True)
 
 
 @pytest.mark.parametrize("revision", ["abc12345", "not-a-commit", "f" * 40])
@@ -4071,18 +3964,43 @@ def test_combined_synthetic_refresh_preserves_security_boundaries(tmp_path: Path
         assert "--network" not in update
         assert "--subnet" not in update
         assert "--vpc-egress" not in update
+        # Only the media job, whose slow run tries four pictures, needs more time.
+        assert "--memory" not in update
+        assert ("--task-timeout" in update) == ("image-generation" in update[6])
+        if "--task-timeout" in update:
+            assert update[update.index("--task-timeout") + 1] == "900s"
     for update in updates[:2]:
         assert (
             "TR_SYNTHETIC_CONTROL_PLANE_HEALTH_URL=https://trustedrouter.com"
             in " ".join(update)
         )
-    # An image-only refresh owns no schedule for the jobs it refreshes: the
-    # only scheduler it touches is the retired soak cron, and with that cron
-    # absent it only looks for it.
-    scheduler_calls = _gcloud_calls(run, "scheduler")
-    assert scheduler_calls == _soak_calls(run, "scheduler", "jobs", "describe")
-    assert len(scheduler_calls) == 1
+    # It sets the media job's hours, which belong to its code, and no other
+    # schedule; the retired soak cron, absent here, it only looks for.
+    soak = _soak_calls(run, "scheduler", "jobs", "describe")
+    [hours] = [call for call in _gcloud_calls(run, "scheduler") if call not in soak]
+    assert len(soak) == 1
+    assert hours[hours.index("scheduler"):] == [
+        "scheduler", "jobs", "update", "http",
+        "trusted-router-image-generation-us-central1-every-six-hours",
+        "--location", "us-central1", "--schedule", "17 0,4,6,8,12,16,18,20 * * *", "--quiet",
+    ]
     assert not _soak_calls(run, "run", "jobs", "update")
+
+
+def test_synthetic_refresh_fails_when_the_media_hours_are_not_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At the old hours most audio models never have a turn."""
+    script = "scripts/deploy/synthetic_image_refresh.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    failure = "scheduler jobs update http trusted-router-image-generation-\tERROR: UNAVAILABLE: Retry later"
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES, script, replace(fixture, failures=(*fixture.failures, failure))
+    )
+    run = _run_synthetic(DeployScriptHarness(tmp_path / "media-hours"), script)
+
+    assert run.returncode != 0, summarise(run)
+    assert "keeps its old hours" in run.stderr
 
 
 def _write_stateful_refresh_gcloud(harness: DeployScriptHarness) -> Path:
@@ -4130,13 +4048,14 @@ elif args[:4] == ["artifacts", "docker", "images", "describe"]:
 elif args[:3] == ["scheduler", "jobs", "describe"]:
     print(f"ERROR: (gcloud.scheduler.jobs.describe) NOT_FOUND: {args[3]}", file=sys.stderr)
     raise SystemExit(1)
+elif args[:5] == [
+    "scheduler", "jobs", "update", "http", "trusted-router-image-generation-us-central1-every-six-hours",
+]:
+    pass
 elif args[:3] == ["run", "jobs", "describe"]:
     job = args[3]
     if "spend-lease-soak" in job:
         print(f"ERROR: (gcloud.run.jobs.describe) Cannot find job [{job}].", file=sys.stderr)
-        raise SystemExit(1)
-    if "async-settle-shadow-probe" in job:
-        print(f"ERROR: (gcloud.run.jobs.describe) NOT_FOUND: {job}", file=sys.stderr)
         raise SystemExit(1)
     state_file = state_dir / f"{job}.json"
     print(state_file.read_text(encoding="utf-8") if state_file.exists() else before_text)

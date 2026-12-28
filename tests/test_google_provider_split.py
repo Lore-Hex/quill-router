@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
 from scripts.ingest_openrouter_catalog import filter_endpoints
 from scripts.pricing import refresh
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
+from trusted_router import refreshed_data
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
 from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.routes.internal.gateway import _endpoint_for_id_compat
@@ -45,13 +45,10 @@ def test_google_endpoint_ingest_keeps_one_standard_route_per_product() -> None:
     }
 
 
+@pytest.mark.live_catalog
 def test_committed_snapshot_has_at_most_one_route_per_google_product() -> None:
     snapshot_path = (
-        Path(__file__).parents[1]
-        / "src"
-        / "trusted_router"
-        / "data"
-        / "openrouter_snapshot.json"
+        refreshed_data.DIRECTORY / "openrouter_snapshot.json"
     )
     snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
 

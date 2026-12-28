@@ -1,0 +1,67 @@
+/* Homepage hero with the night skyline (NYTE theme only). nyte-theme.css loads after it,
+   so a rule that changes the theme's hero names more than the theme does.
+   The hero keeps the height it has without the skyline. */
+:root[data-brand="nyte"] #top.skyline{position:relative;isolation:isolate;overflow:hidden;background:var(--nyte-ink)}
+:root[data-brand="nyte"] #top.skyline .trh{background:none}
+:root[data-brand="nyte"] #top.skyline::after{background:none} /* the street stands where the Band was */
+:root[data-brand="nyte"] #top.skyline .hero{position:relative;z-index:1;background:none;pointer-events:none}
+#top.skyline .hero :is(h1,.sub,.cta){pointer-events:auto}
+#skyline{position:absolute;inset:0;z-index:0;display:block;width:100%;height:100%}
+#skyline:focus{outline:none}
+#skyline:focus-visible{outline:3px solid var(--nyte-cream);outline-offset:-5px}
+/* Same room as the free tokens line and the model strip, so both heroes put the copy at one height. */
+#top.skyline :is(.cta-note,.labs){visibility:hidden}
+
+/* Privacy filter: quieter than the buttons above it, so no frame and no bright fill. */
+#top.skyline .cta{position:relative}
+.sky-controls{position:absolute;top:calc(100% + 20px);left:50%;display:flex;flex-direction:column;align-items:center;width:max-content;max-width:calc(100vw - 24px);transform:translateX(-50%)}
+.js-off .sky-controls,.js-off #skyline{display:none}
+.sky-filter{display:flex;gap:2px}
+.sky-filter button{min-height:44px;padding:0 12px;border:0;border-radius:0;background:none;color:#b9b2a8;font:400 14px/1 var(--tr-font-family-sans);white-space:nowrap;cursor:pointer;transition:color .2s,background-color .2s}
+.sky-filter button:hover{color:var(--nyte-cream)}
+.sky-filter button[aria-pressed="true"]{background:#34314a;color:var(--nyte-cream)}
+.sky-filter button:focus-visible{outline:3px solid var(--nyte-cream);outline-offset:2px}
+.sky-filter i{display:inline-block;width:12px;height:14px;margin-right:8px;opacity:.85;vertical-align:-2px}
+.sky-zdr{background:linear-gradient(#9B93F5 58%,#C8963A 58%)}
+.sky-confidential{background:repeating-linear-gradient(#BFE3EC 0 3px,#5f93a1 3px 4px)}
+.sky-trusted{background:linear-gradient(90deg,#C9E265 5px,#5f7420 5px 7px,#C9E265 7px)}
+.sky-key{max-width:600px;margin:7px 0 0;color:#b9b2a8;font:400 14px/20px var(--tr-font-family-sans);text-align:center;text-wrap:balance}
+
+.sky-spoken{position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.sky-card{position:absolute;top:0;left:0;z-index:4;width:290px;padding:14px 16px;background:var(--nyte-cream);color:var(--nyte-ink);font:400 14px/1.4 var(--tr-font-family-sans);text-align:left;pointer-events:none;visibility:hidden}
+.sky-card.on{visibility:visible}
+.sky-card b{display:block;margin-bottom:8px;font-size:18px;font-weight:500;line-height:1.25;overflow-wrap:anywhere}
+.sky-card div{display:flex;align-items:center;gap:8px;padding:5px 0;border-top:1px solid #d8d2c8}
+.sky-card div::before{content:"";flex:none;width:10px;height:10px;background:var(--level)}
+.sky-card span{margin-left:auto;font-family:var(--tr-font-family-mono,monospace);font-size:13px}
+.sky-card small{display:block;padding-top:7px;border-top:1px solid #d8d2c8;color:#5a534a;font-size:12px}
+
+#top.skyline .sky-phone{display:none}
+@media(min-width:700px){
+ :root[data-brand="nyte"] #top.skyline .sub{width:730px;max-width:730px;text-wrap:balance}
+}
+/* Buildings rise beside the copy, so the copy lines up with the logo. Same breakpoint as skyline.js. */
+@media(min-width:1000px){
+ :root[data-brand="nyte"] #top.skyline .hero{padding-inline:24px}
+ :root[data-brand="nyte"] #top.skyline .hero>.copy{align-items:flex-start;width:100%;max-width:1280px;margin-inline:auto;text-align:left}
+ :root[data-brand="nyte"] #top.skyline .copy :is(h1,.sub){margin-right:0;margin-left:0;text-align:left}
+ :root[data-brand="nyte"] #top.skyline .sub{width:560px;max-width:560px;text-wrap:pretty}
+ :root[data-brand="nyte"] #top.skyline .cta{justify-content:flex-start;margin-inline:0}
+ #top.skyline .cta-note{margin-top:4px}
+ .sky-controls{left:0;align-items:flex-start;transform:none}
+ .sky-key{max-width:560px;text-align:left;text-wrap:pretty}
+}
+@media(max-width:760px){
+ /* "Secure by design." is 8.2em wide: it stays on one line. */
+ :root[data-brand="nyte"] #top.skyline .hero h1{font-size:min(calc((100vw - 40px)/8.4),52px)}
+}
+@media(max-width:699px){
+ .sky-controls{top:calc(100% + 14px)}
+ .sky-filter button{padding:0 9px}
+ .sky-filter i{width:8px;height:12px;margin-right:5px}
+ .sky-filter .sky-long,#top.skyline .sky-wide{display:none}
+ #top.skyline .sky-phone{display:inline}
+ .sky-key{margin-top:4px;font-size:13px;line-height:17px}
+ .sky-card{width:calc(100vw - 24px)}
+}
+@media(max-width:380px){.sky-filter button{padding:0 7px}}

@@ -7,6 +7,7 @@ import pytest
 
 from tests.conformance.spanner_sql_builders import NOW
 from tests.conformance.test_rpc_c1_native import c1_database  # noqa: F401 - isolated native database
+from tests.patience import HANG
 from trusted_router.services.async_settle import Admission
 from trusted_router.storage_gcp_async_admission import read_admission
 
@@ -110,7 +111,7 @@ def test_native_overlapping_async_transactions(native_emulator_resources, backen
                 if self.first:
                     self.first = False
                     tx._begin_transaction()
-                    ready.wait(timeout=20)
+                    ready.wait(timeout=HANG)
                 self.counts = []
                 owner = self
 
@@ -157,7 +158,7 @@ def test_native_overlapping_async_transactions(native_emulator_resources, backen
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(attempt, 'enqueue')
         second = pool.submit(attempt, competitor)
-        winners = [winner for winner in (first.result(timeout=45), second.result(timeout=45)) if winner]
+        winners = [winner for winner in (first.result(timeout=HANG), second.result(timeout=HANG)) if winner]
     assert len(winners) == 1
     row = SpannerSettleOutbox(database, pt).get(aid, 'settle')
     with database.snapshot() as snapshot:
@@ -244,7 +245,7 @@ def test_native_sibling_refund_first_claimant(native_emulator_resources, backend
             if first:
                 first = False
                 tx._begin_transaction()
-                barrier.wait(timeout=20)
+                barrier.wait(timeout=HANG)
             token = APPLY_PAYLOAD.set((kind+'-hash', kind))
             try:
                 sql, params, types = claim_reservation_statement(param_types, rid,
@@ -258,7 +259,7 @@ def test_native_sibling_refund_first_claimant(native_emulator_resources, backend
         with ThreadPoolExecutor(max_workers=2) as pool:
             settle = pool.submit(attempt, 'settle', 2)
             refund = pool.submit(attempt, 'refund', 0)
-            counts = (settle.result(timeout=45), refund.result(timeout=45))
+            counts = (settle.result(timeout=HANG), refund.result(timeout=HANG))
         assert counts in ((1, 0), (0, 1))
         with database.snapshot() as snapshot:
             values = list(snapshot.read('tr_reservation', ('settled', 'actual_micro'), KeySet(keys=[[rid]])))

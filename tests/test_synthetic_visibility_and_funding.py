@@ -189,7 +189,13 @@ def test_monitor_configuration_errors_stay_out_of_the_component() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_monitor_authorize_applies_monthly_grant_exactly_once() -> None:
+def test_monitor_authorize_applies_monthly_grant_exactly_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    class December(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:  # type: ignore[override]
+            return dt.datetime(2026, 12, 15, tzinfo=dt.UTC).astimezone(tz)
+
+    monkeypatch.setattr(funding, "datetime", December)
     monitor_key = "sk-tr-monitor-funding-test"  # noqa: S105 - test key.
     app = create_app(
         Settings(environment="test", synthetic_monitor_api_key=monitor_key),
@@ -218,7 +224,7 @@ def test_monitor_authorize_applies_monthly_grant_exactly_once() -> None:
     after_first = STORE.credit_money_snapshot(monitor_workspace.id)
     assert after_first is not None
     granted = after_first[0] - before[0]
-    assert granted == 200_000_000  # $200 in microdollars
+    assert granted == 300_000_000  # $300 in microdollars
 
     second = local_client.post("/v1/internal/gateway/authorize", json=body)
     assert second.status_code == 200, second.text
@@ -241,7 +247,7 @@ def test_monitor_authorize_applies_monthly_grant_exactly_once() -> None:
     assert ensure_monitor_funding(STORE, settings, monitor_workspace.id, now=next_month)
     after_next_month = STORE.credit_money_snapshot(monitor_workspace.id)
     assert after_next_month is not None
-    assert after_next_month[0] == after_first[0] + 200_000_000
+    assert after_next_month[0] == after_first[0] + 300_000_000
 
 
 def test_non_monitor_authorize_never_grants(client: TestClient, inference_key: str) -> None:
@@ -259,7 +265,7 @@ def test_non_monitor_authorize_never_grants(client: TestClient, inference_key: s
     snapshot = STORE.credit_money_snapshot(workspace_id)
     assert snapshot is not None
     # Trial credit only — no $200 monitor grant leaked onto a customer key.
-    assert snapshot[0] < 200_000_000
+    assert snapshot[0] < 300_000_000
 
 
 def test_zero_grant_setting_disables_funding() -> None:

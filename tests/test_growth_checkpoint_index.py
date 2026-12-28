@@ -152,6 +152,23 @@ def test_busy_lease_and_rollback_above_inline_limit_are_non_mutating(monkeypatch
     assert not io.writes
 
 
+@pytest.mark.parametrize('room', [0, -1])
+def test_the_inline_format_is_written_only_where_an_older_image_can_read_it(monkeypatch, room):
+    state = snapshot()
+    io = Storage(idx.compact(state))
+    inline = rt.pack_checkpoint(idx.expand(rt.unpack_checkpoint(io.wire)))[0]
+    monkeypatch.setattr(migration, 'MAX_INLINE_COMPRESSED_BYTES', len(inline) + room)
+    if room < 0:
+        for mode in ('verify', 'inline'):
+            with pytest.raises(ValueError, match='older reader'):
+                migration.migrate(io, mode)
+        assert not io.writes
+    else:
+        assert migration.migrate(io, 'inline')['action'] == 'inline'
+    # The compact format is not for that image.
+    assert migration.migrate(Storage(state), 'verify')['after'] == 'compact'
+
+
 def test_missing_and_duplicate_source_keys_fail_before_compaction():
     state = snapshot(4)
     bad = copy.deepcopy(state)

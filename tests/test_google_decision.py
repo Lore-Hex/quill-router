@@ -50,11 +50,12 @@ def test_decision_native_inventory_and_pricing(monkeypatch: pytest.MonkeyPatch, 
     assert (row["context_length"], row["endpoints"], row["input_modalities"]) == (262144, ["decide"], ["text"])
     assert (row["input_token_price_per_m"], row["output_token_price_per_m"]) == (100000, 0)
     assert row["routable"] is False and row["routable_reason"] == "decision-native-probe-required"
+    steady_names = ("gemini-steady-pro", "gemini-steady-flash")  # Invented: a real one can be retired.
     for stale in [
         {**row, "routable_reason": "delisted-upstream"},
         {**row, "routable": True, "model_type": "chat", "routable_reason": None},
     ]:
-        other = [{"id": "google/gemini-2.5-pro"}, {"id": "google/gemini-2.5-flash"}]
+        other = [{"id": "google/" + name} for name in steady_names]
         manifest.write_text(json.dumps({"models": [stale, *other]}))
         gemini.write_provider_manifest(result)
         recovered = next(r for r in json.loads(manifest.read_text())["models"] if r["id"] == gemini.DECISION_ID)
@@ -62,7 +63,7 @@ def test_decision_native_inventory_and_pricing(monkeypatch: pytest.MonkeyPatch, 
 
     future = {**native, "name": "models/future-decision"}
     steady = [{"name": "models/" + name, "supportedGenerationMethods": ["generateContent"]}
-              for name in ("gemini-2.5-pro", "gemini-2.5-flash")]
+              for name in steady_names]
     monkeypatch.setattr(gemini, "fetch_json", lambda *a, **kw: {"models": [*steady, native, future]})
     result = gemini.fetch()
     gemini.write_provider_manifest(result)

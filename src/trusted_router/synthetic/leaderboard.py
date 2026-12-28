@@ -18,15 +18,37 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
+from trusted_router.provider_contracts import PEANUT_ID
 from trusted_router.provider_reliability import (
     FailureOwner,
     classify_provider_failure,
     model_deadlines,
     public_failure_label,
 )
+from trusted_router.public_analytics_snapshots import snapshot_time_utc
 from trusted_router.storage_models import ProviderBenchmarkSample
+
+# Match the minimum output already required to use a timed probe in the picker.
+PUBLIC_THROUGHPUT_MIN_TOKENS = 128
+
+# GCP release 51795894404 finished restoring canonical traffic at this point.
+# The earlier two-RPC path is not comparable to the combined opening.
+PEANUT_CUTOVER = datetime(2026, 12, 25, 16, 33, 38, tzinfo=UTC)
+
+
+def current_leaderboard_samples(samples: Iterable[ProviderBenchmarkSample]) -> list[ProviderBenchmarkSample]:
+    """Scope both public windows to the serving generation, never the outcome."""
+    current = []
+    for sample in samples:
+        if sample.model == PEANUT_ID and sample.provider in {"hixtube", "trustedrouter"}:
+            observed = snapshot_time_utc(sample.created_at)
+            if observed is None or observed < PEANUT_CUTOVER:
+                continue
+        current.append(sample)
+    return current
 
 
 def _public_reasons(reasons: Counter[str]) -> Counter[str]:
@@ -96,6 +118,7 @@ class ProviderModelStats:
     capacity_rejection_count: int = 0
     ttft_sample_count: int = 0
     throughput_sample_count: int = 0
+    short_throughput_sample_count: int = 0
     rank: int | None = None
     rank_eligible: bool = False
     p50_ttft_ms: int | None = None
@@ -191,6 +214,7 @@ class ProviderModelStats:
             "excluded_count": self.excluded_count,
             "ttft_sample_count": self.ttft_sample_count,
             "throughput_sample_count": self.throughput_sample_count,
+            "short_throughput_sample_count": self.short_throughput_sample_count,
             "rank": self.rank,
             "rank_eligible": self.rank_eligible,
             "top_error": self.top_error,
@@ -233,6 +257,7 @@ class ProviderStats:
     capacity_rejection_count: int = 0
     ttft_sample_count: int = 0
     throughput_sample_count: int = 0
+    short_throughput_sample_count: int = 0
     rank: int | None = None
     rank_eligible: bool = False
     p50_ttft_ms: int | None = None
@@ -321,6 +346,7 @@ class ProviderStats:
             "excluded_count": self.excluded_count,
             "ttft_sample_count": self.ttft_sample_count,
             "throughput_sample_count": self.throughput_sample_count,
+            "short_throughput_sample_count": self.short_throughput_sample_count,
             "rank": self.rank,
             "rank_eligible": self.rank_eligible,
             "top_error": self.top_error,
@@ -346,18 +372,33 @@ def _sort_key(p50_ttft_ms: int | None) -> tuple[int, int]:
     return (0 if p50_ttft_ms is not None else 1, p50_ttft_ms or 0)
 
 
+@dataclass(frozen=True)
+class SuccessfulStarts:
+    """Ordinary successes for one route, never sustained probes or failures."""
+
+    provider: str
+    model: str
+    created_at: str
+    ordinary_successes: int
+    ttft: list[int]
+    ttfb: list[int]
+
+
 def aggregate_leaderboard(
-    samples: Iterable[ProviderBenchmarkSample],
+    samples: Iterable[ProviderBenchmarkSample | SuccessfulStarts],
     *,
     min_samples: int = 1,
     model_rank_min_samples: int = 1,
     provider_rank_min_samples: int = 1,
     rank_min_ttft_samples: int = 1,
+    min_throughput_tokens: int = 0,
 ) -> dict[str, Any]:
     """Aggregate samples into ranked per-model and per-provider stats.
 
     Models/providers with fewer than ``min_samples`` are excluded from the
     ranked lists (callers surface a "limited data" note for thin coverage).
+    A positive output floor requires timed completions. Keep shorter replies
+    visible without mixing their startup costs into sustained throughput.
     """
     by_model: dict[tuple[str, str], ProviderModelStats] = {}
     ttft: dict[tuple[str, str], list[int]] = {}
@@ -381,16 +422,38 @@ def aggregate_leaderboard(
             completion_output_tokens[key] = []
             provider_ttft.setdefault(sample.provider, [])
             provider_ttfb.setdefault(sample.provider, [])
+        if stats.last_seen is None or sample.created_at > stats.last_seen:
+            stats.last_seen = sample.created_at
+        if isinstance(sample, SuccessfulStarts):
+            stats.sample_count += sample.ordinary_successes
+            stats.success_count += sample.ordinary_successes
+            stats.effective_attempt_count += sample.ordinary_successes
+            stats.effective_success_count += sample.ordinary_successes
+            stats.provider_sample_count += sample.ordinary_successes
+            stats.provider_success_count += sample.ordinary_successes
+            stats.capacity_attempt_count += sample.ordinary_successes
+            stats.deadline_sample_count += len(sample.ttft)
+            deadline = model_deadlines(sample.model, provider=sample.provider).first_token_seconds * 1000
+            stats.within_deadline_count += sum(t <= deadline for t in sample.ttft)
+            ttft[key].extend(sample.ttft)
+            ttfb[key].extend(sample.ttfb)
+            provider_ttft[sample.provider].extend(sample.ttft)
+            provider_ttfb[sample.provider].extend(sample.ttfb)
+            continue
         if sample.source == "synthetic_throughput":
             effective_tps, elapsed = _effective_throughput(sample)
             if sample.status == "success" and effective_tps is not None:
+                if min_throughput_tokens > 0:
+                    if elapsed is None:
+                        continue
+                    if sample.output_tokens < min_throughput_tokens:
+                        stats.short_throughput_sample_count += 1
+                        continue
                 sustained_tps[key].append(effective_tps)
                 stats.throughput_sample_count += 1
                 if elapsed is not None:
                     completion_ms[key].append(elapsed)
                     completion_output_tokens[key].append(sample.output_tokens)
-            if stats.last_seen is None or sample.created_at > stats.last_seen:
-                stats.last_seen = sample.created_at
             # Long probes are intentionally excluded from availability and
             # TTFT. The short PONG probe already measures both without making a
             # slow 512-token completion look like provider downtime.
@@ -415,8 +478,6 @@ def aggregate_leaderboard(
         if _excluded_from_uptime(sample):
             stats.excluded_count += 1
             stats.excluded_reasons[label] += 1
-            if stats.last_seen is None or sample.created_at > stats.last_seen:
-                stats.last_seen = sample.created_at
             continue
         stats.sample_count += 1
         if sample.status == "success":
@@ -450,9 +511,6 @@ def aggregate_leaderboard(
         if sample.ttfb_milliseconds is not None:
             ttfb[key].append(sample.ttfb_milliseconds)
             provider_ttfb[sample.provider].append(sample.ttfb_milliseconds)
-        if stats.last_seen is None or sample.created_at > stats.last_seen:
-            stats.last_seen = sample.created_at
-
     for key, stats in by_model.items():
         stats.ttft_sample_count = len(ttft[key])
         stats.p50_ttft_ms = _percentile(ttft[key], 50)
@@ -476,7 +534,7 @@ def aggregate_leaderboard(
         stats
         for stats in by_model.values()
         if stats.sample_count >= min_samples
-        or stats.throughput_sample_count >= min_samples
+        or stats.throughput_sample_count + stats.short_throughput_sample_count >= min_samples
         or stats.excluded_count > 0
     ]
     models.sort(
@@ -545,6 +603,7 @@ def _aggregate_providers(
         agg.capacity_rejection_count += model_stat.capacity_rejection_count
         agg.ttft_sample_count += model_stat.ttft_sample_count
         agg.throughput_sample_count += model_stat.throughput_sample_count
+        agg.short_throughput_sample_count += model_stat.short_throughput_sample_count
         agg.errors.update(model_stat.errors)
         agg.excluded_reasons.update(model_stat.excluded_reasons)
         agg.failure_owners.update(model_stat.failure_owners)

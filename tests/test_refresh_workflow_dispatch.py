@@ -18,6 +18,7 @@ import yaml
 from scripts.deploy.price_snapshot_deploy import SNAPSHOT_SUBJECT_PREFIX
 from scripts.pricing import accepted_snapshot_ci
 from scripts.pricing.refresh_inputs import QUARANTINE_INPUTS, checked_inputs, refresh_inputs
+from tests.patience import HANG
 
 ROOT = Path(__file__).resolve().parents[1]
 REFRESH_INPUTS = refresh_inputs()
@@ -27,7 +28,6 @@ DEPLOY_DISPATCH = 'gh workflow run deploy.yml --ref main --repo "${GITHUB_REPOSI
 # test/[ /[[, trap, cleanup_branch, etc.) need no executable. The allowlisted
 # PATH also makes a newly introduced, unlisted command fail rather than escape.
 PARSER = "scripts/pricing/parsers/fixture.py"
-VECTORS = "fastpath/testdata/model_alias_vectors_v1.json"
 PUBLICATION_COMMANDS = {
     "bash": "real", "git": "wrapped", "jq": "real", "cat": "real",
     "date": "wrapped", "seq": "real", "mktemp": "real", "grep": "real", "gh": "fake", "sleep": "fake",
@@ -46,20 +46,6 @@ def test_routing_evidence_refresh_uses_catalog_publication_gates():
     assert "src/trusted_router/data/provider_routing_evidence.json" in publication["run"]
     assert any(step.get("if") == "steps.routing_evidence.outcome == 'failure'"
                and "GITHUB_STEP_SUMMARY" in step.get("run", "") for step in steps)
-
-
-def test_catalog_refresh_regenerates_and_publishes_model_alias_vectors():
-    workflow = yaml.safe_load((ROOT / ".github/workflows/refresh-prices.yml").read_text())
-    steps = workflow["jobs"]["refresh"]["steps"]
-    model_changes = next(step for step in steps if step.get("name") == "Record model route changes and upcoming schedules")
-    publication = next(step for step in steps if step.get("name") == "Commit, verify, and push if changed")
-    vector_steps = [step for step in steps if "uv run python scripts/fastpath/model_alias_vectors.py" in step.get("run", "")]
-    assert len(vector_steps) == 1
-    vectors = vector_steps[0]
-    assert steps.index(model_changes) < steps.index(vectors) < steps.index(publication)
-    assert not vectors.get("continue-on-error")
-    assert "if" not in vectors
-    assert "fastpath/testdata/model_alias_vectors_v1.json" in publication["run"]
 
 
 def publication_prerequisites() -> dict[str, str]:
@@ -138,8 +124,8 @@ def remove_publication_guard(script: str, guard: str) -> str:
         before = 'if [ -n "${ci_rerun_attempt}" ] && [ "${attempt}" -lt "${ci_rerun_attempt}" ]; then'
         after = "if false; then"
     elif guard == "unbounded_rerun":
-        before = 'if [ "${conclusion}" = "failure" ] && [ -z "${ci_rerun_attempt}" ]; then'
-        after = 'if [ "${conclusion}" = "failure" ]; then'
+        before = 'if [ -n "${ci_red}" ] && [ -z "${ci_rerun_attempt}" ]; then'
+        after = 'if [ -n "${ci_red}" ]; then'
     elif guard == "input_check":
         # Carry a snapshot whatever main changed.
         before = 'if ! git diff --quiet "${REFRESH_BASE}" "${target}" -- "${refresh_inputs[@]}"; then'
@@ -160,15 +146,11 @@ def remove_publication_guard(script: str, guard: str) -> str:
         before, after = script[start:end], 'if [ "${push_try}" -ge 4 ]'
     elif guard == "accept_red_main":
         # Build on main whatever its own CI concluded.
-        before = 'if [ "${parent_ci}" != green ]; then'
+        before = 'if [ "${parent_ci}" != green ] && [ "${parent_ci}" != pending ]; then'
         after = "if false; then"
     elif guard == "accept_parser":
         # Accept a snapshot that changes a self-healed parser.
         before, after = 'if [ -z "${snapshot_data_only}" ]; then', "if false; then"
-    elif guard == "accept_vectors":
-        # Accept alias vectors over a change to their fastpath reader.
-        before = 'if [ -n "${snapshot_vectors}" ] && ! git diff --quiet "${TESTED_BASE}" "${target}" -- fastpath/; then'
-        after = "if false; then"
     elif guard == "no_accepted_ci":
         # Leave the accepted SHA without its own exact-SHA CI run.
         before = ('if timeout -k 10 120 gh workflow run ci.yml --ref "${BRANCH}" --repo "${GITHUB_REPOSITORY}" '
@@ -365,7 +347,7 @@ class PublicationRepo:
     def git(self, *args: str, cwd: Path | None = None) -> str:
         result = subprocess.run(  # noqa: S603 -- isolated local repositories; file protocol only
             [str(self.root / "bin/git"), *args], cwd=cwd or self.clone,
-            env=self.env, text=True, capture_output=True, timeout=30,
+            env=self.env, text=True, capture_output=True, timeout=HANG,
         )
         assert result.returncode == 0, f"git {args}: {result.stdout}{result.stderr}"
         return result.stdout.strip()
@@ -424,7 +406,6 @@ class PublicationRepo:
         protection_message: str | None = None,
         protection_moves_main: bool = False,
         parser_change: bool = False,
-        vectors_change: bool = False,
         main_ci: list[dict[str, object]] | None = None,
         failed_jobs: list[str] | None = None,
         base_retry: dict[str, object] | None = None,
@@ -458,11 +439,10 @@ class PublicationRepo:
             # The snapshot commit also renames a published file: the old
             # path is one only the published tree has.
             self.git("mv", "--", *snapshot_renames)
-        # A self-healed parser or new alias vectors in the same snapshot.
-        for flag, path in ((parser_change, PARSER), (vectors_change, VECTORS)):
-            if flag:
-                (self.clone / path).write_text('{"healed": true}\n')
-                self.git("add", path)
+        # A self-healed parser in the same snapshot.
+        if parser_change:
+            (self.clone / PARSER).write_text('{"healed": true}\n')
+            self.git("add", PARSER)
         states = run_states if run_states is not None else [("completed", conclusion)]
         # `polls` is the listing at each poll, verbatim; otherwise one run per poll.
         # A third element is the run attempt; gh reports 1 before any rerun.
@@ -551,6 +531,8 @@ class PublicationRepo:
                 self.moved = self.git("rev-parse", "HEAD", cwd=peer)
             if advance_main is not None:
                 scenario["advance_main"] = {"clone": str(peer), **advance_main}
+                if advance_main["path"]:
+                    (peer / str(advance_main["path"])).parent.mkdir(parents=True, exist_ok=True)
         inputs_path = self.root / "refresh-inputs.txt"
         listing = list(QUARANTINE_INPUTS) if quarantined else REFRESH_INPUTS
         inputs_path.write_text("".join(f"{spec}\n" for spec in listing) if inputs else "")
@@ -628,7 +610,7 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
             # macOS /usr/bin/git is an Xcode launcher; resolve the real binary
             # before stripping the environment to avoid repeated tool discovery.
             git_exec_path = subprocess.run(  # noqa: S603 -- discover installed git locally
-                [executable, "--exec-path"], text=True, capture_output=True, check=True, timeout=30,
+                [executable, "--exec-path"], text=True, capture_output=True, check=True, timeout=HANG,
             ).stdout.strip()
             real_git = Path(git_exec_path) / "git"
             if real_git.is_file():
@@ -685,8 +667,6 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
         "src/trusted_router/data/model_changes.jsonl",
         "src/trusted_router/data/model_changes_state.json",
         "src/trusted_router/static/og/providers/fixture.png",
-        "fastpath/testdata/model_alias_vectors_v1.json",
-        "fastpath/internal/gwauth/vectors_test.go",
         "scripts/pricing/parsers/fixture.py",
         "scripts/pricing/providers/fixture.py",
         "src/trusted_router/money.py",
@@ -954,24 +934,26 @@ def test_missing_remote_dispatch_ref_mutation_is_detected(publication_repo: Publ
     assert all(event[2] == "" for event in publication_repo.events if event[0] == "poll")
 
 
-@pytest.mark.parametrize("conclusion", ["failure", "cancelled"])
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", "startup_failure"])
 def test_publication_rejects_unsuccessful_ci(publication_repo: PublicationRepo, conclusion: str) -> None:
-    # A failure gets one rerun of its failed jobs; a rerun that fails again,
-    # or any other unsuccessful conclusion, withholds the snapshot.
+    # A run that failed or was cut off gets one rerun of its failed jobs; a
+    # rerun that ends the same way, or any other unsuccessful conclusion,
+    # withholds the snapshot.
+    rerun = conclusion != "startup_failure"
     states: list[tuple[str, str | None, int]] = [("completed", conclusion, 1)]
-    if conclusion == "failure":
-        states.append(("completed", "failure", 2))
+    if rerun:
+        states.append(("completed", conclusion, 2))
     result = publication_repo.run(run_states=states)
     assert_snapshot_withheld(publication_repo, result)
     assert f"CI concluded '{conclusion}'" in result.stdout
-    assert len(reruns(publication_repo)) == (1 if conclusion == "failure" else 0)
-    # Only a failure is reproduced offline (the default answer here: a flake).
-    assert len(reproductions(publication_repo)) == (1 if conclusion == "failure" else 0)
-    # A failed run (never a cancelled one) names itself for the quarantine
-    # step, which reads its failure records.
+    assert len(reruns(publication_repo)) == rerun
+    # What failed in it is tried offline first (the default answer here: a flake).
+    assert len(reproductions(publication_repo)) == rerun
+    # The run names itself for the quarantine step, which reads its failure
+    # records.
     output = Path(publication_repo.env["GITHUB_OUTPUT"])
     lines = output.read_text().splitlines() if output.exists() else []
-    expected = ["snapshot_ci_failed=1234"] if conclusion == "failure" else []
+    expected = ["snapshot_ci_failed=1234"] if rerun else []
     assert [line for line in lines if line.startswith("snapshot_ci_failed=")] == expected
 
 
@@ -1018,6 +1000,21 @@ def test_a_single_flaky_ci_failure_is_rerun_once_then_published(publication_repo
                     if event[:2] == ["gh", "api"] or (event[0] == "git" and "HEAD:refs/heads/main" in event)]
     assert published_at and all(rerun_at < i for i in published_at)
     assert "rerunning its failed jobs once" in result.stdout
+
+
+@pytest.mark.parametrize("conclusion", ["cancelled", "timed_out"])
+def test_a_ci_run_cut_off_at_a_time_limit_is_rerun_once_then_published(
+    publication_repo: PublicationRepo, conclusion: str,
+) -> None:
+    # Run 51754799742, 2026-12-25: one shard spent its whole time limit on a
+    # stalled download. GitHub concludes such a run "cancelled", and the
+    # refresh ended there, with nothing wrong in its snapshot.
+    states = [("completed", conclusion, 1), ("completed", conclusion, 1),
+              ("in_progress", None, 2), ("completed", "success", 2)]
+    result = publication_repo.run(run_states=states)
+    assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
+    assert_ci_completed_before_publication(publication_repo, states)
+    assert len(reruns(publication_repo)) == 1
 
 
 def failed_parent(repo: PublicationRepo) -> dict[str, object]:
@@ -2079,7 +2076,7 @@ def bash(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     assert executable is not None
     return subprocess.run(  # noqa: S603 -- the workflow's own shell code, local files only
         [executable, "--noprofile", "--norc", "-c", script], env={"PATH": os.environ.get("PATH", ""), **env},
-        capture_output=True, text=True, timeout=30, check=False)
+        capture_output=True, text=True, timeout=HANG, check=False)
 
 
 def test_the_job_measures_its_time_limits_on_the_uptime_clock_alone() -> None:
@@ -2387,6 +2384,21 @@ def covered_by_refresh_inputs(path: str) -> bool:
     return any(path == spec or (spec.endswith("/") and path.startswith(spec)) for spec in REFRESH_INPUTS)
 
 
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_new_test_of_todays_catalog_stops_the_carry(publication_repo: PublicationRepo, marked: bool) -> None:
+    # The list of inputs was written before main had the test, so it cannot
+    # name it, and the snapshot's CI run did not run it.
+    path = "tests/test_added_meanwhile.py"
+    assert not covered_by_refresh_inputs(path)
+    result = publication_repo.run(advance_main={
+        "dispatches": 1, "path": path, "text": "@pytest.mark.live_catalog  #" if marked else "# a test"})
+    if marked:
+        assert_snapshot_withheld(publication_repo, result, rounds=1)
+        assert "main gained a test of today's catalog" in result.stdout
+    else:
+        assert_snapshot_accepted(publication_repo, result)
+
+
 def test_snapshot_is_recomputed_without_the_refresh_input_list(publication_repo: PublicationRepo) -> None:
     # No list, no proof that the snapshot is current: recompute as before.
     result = publication_repo.run(premove="docs/unrelated.md", inputs=False)
@@ -2688,7 +2700,7 @@ def test_price_refresh_checks_exact_branch_sha_before_advancing_main() -> None:
         < rounds.index(exact_guard) < rounds.index('publish_snapshot "Exact snapshot CI passed"') \
         < rounds.index('if ! accept_check "${main_sha}"; then') \
         < rounds.index('parent_ci=$(main_ci_state "${main_sha}")') \
-        < rounds.index('if [ "${parent_ci}" != green ]; then') \
+        < rounds.index('if [ "${parent_ci}" != green ] && [ "${parent_ci}" != pending ]; then') \
         < rounds.index("publish_snapshot \"Snapshot CI passed on")
     assert deploy_dispatch in workflow
     assert workflow.index(main_push) < workflow.index(deploy_dispatch)
@@ -2747,9 +2759,13 @@ def test_refresh_still_requires_billing_proofs_in_exact_snapshot_ci() -> None:
     assert job["needs"] == "scope"
     assert "continue-on-error" not in job
     matrix = job["strategy"]["matrix"]
-    assert matrix == {"clock": ["default"], "shard": [1, 2, 3, 4, 5, 6, 7, 8]}
+    assert set(matrix) == {"clock", "shard"} and matrix["clock"] == ["default"]
     proof_steps = [step for step in job["steps"] if "-m proof_oracle" in step.get("run", "")]
     assert len(proof_steps) == 1
+    # Every shard of the split runs, once.
+    plan = next(step["run"] for step in job["steps"] if "shard_files.py" in step.get("run", ""))
+    count = int(re.search(r"--shard \$\{\{ matrix\.shard \}\}/(\d+) ", plan)[1])
+    assert matrix["shard"] == list(range(1, count + 1))
     assert "if" not in proof_steps[0]
     assert "continue-on-error" not in proof_steps[0]
 
@@ -2759,7 +2775,7 @@ def test_requeued_snapshot_cannot_reconcile_published_coverage(tmp_path: Path) -
     result = subprocess.run(  # noqa: S603 - run the actual workflow step without gh or credentials
         ["/bin/bash", "-c", step], cwd=tmp_path, text=True, capture_output=True,
         env={"JOB_STATUS": "success", "COVERAGE_OUTCOME": "success", "VALIDATED": "", "PATH": str(tmp_path)},
-        timeout=10,
+        timeout=HANG,
     )
     assert result.returncode == 0, result.stderr
     assert "Catalog publication deferred" in result.stdout
@@ -2985,7 +3001,7 @@ def accepted_dispatch_index(repo: PublicationRepo) -> int:
 
 def assert_snapshot_accepted(
     repo: PublicationRepo, result: subprocess.CompletedProcess[str], *, tested: int = 1,
-    main_pushes: int = 1, posts: int = 5, reruns: tuple[str, ...] = (),
+    main_pushes: int = 1, posts: int = 5, reruns: tuple[str, ...] = (), parent_ci: str = "green",
 ) -> str:
     """The snapshot CI run passed on an earlier main; its carried copy is main, with its own CI run dispatched."""
     assert result.returncode == 0, result.stdout + result.stderr
@@ -3013,12 +3029,12 @@ def assert_snapshot_accepted(
     passed = [i for i, answer in answers if answer["headSha"] == tested_sha
               and answer["status"] == "completed" and answer["conclusion"] == "success"]
     assert passed
-    # The latest check of the actual parent must be green, not merely present.
+    # The latest check of the actual parent must have this answer, not merely be present.
     checks = [i for i, event in enumerate(events) if event[0] == "main-ci" and event[1] == parent]
     pushes = [i for i, event in enumerate(events) if event[0] == "git" and "HEAD:refs/heads/main" in event]
     assert len(pushes) == main_pushes
     assert checks and passed[0] < checks[-1] < pushes[-1]
-    assert events[checks[-1]][2] == "green"
+    assert events[checks[-1]][2] == parent_ci
     # Statuses name the accepted SHA and the run that checked its data.
     status_posts = [(i, event) for i, event in enumerate(events) if event[:2] == ["gh", "api"] and "POST" in event]
     assert len(status_posts) == posts
@@ -3085,20 +3101,23 @@ def test_snapshot_ci_failure_after_a_kept_run_still_withholds(publication_repo: 
     assert not any(call[0] == "api" for call in publication_repo.calls)
 
 
-def test_pending_main_can_finish_without_another_snapshot_round(publication_repo: PublicationRepo) -> None:
-    main_ci = [{"status": "completed", "conclusion": "success", "event": "workflow_dispatch"},
+@pytest.mark.parametrize("status", ["queued", "pending", "in_progress"])
+def test_a_main_still_in_ci_needs_no_other_snapshot_round(publication_repo: PublicationRepo, status: str) -> None:
+    # Only the newest run counts, and one that has not failed is enough: the
+    # accepted SHA's own run tests all of the code again before anything
+    # deploys (test_ci_scope_step.py: a snapshot already on main).
+    main_ci = [{"status": status, "conclusion": None, "event": "push"},
                {"status": "completed", "conclusion": "failure", "event": "push"}]
-    result = publication_repo.run(advance_main={"dispatches": 1, "path": None}, main_ci=main_ci,
-                                  main_ci_fault="pending_once")
-    assert_snapshot_accepted(publication_repo, result)
-    assert [e[2] for e in publication_repo.events if e[0] == "main-ci"] == ["pending", "green"]
+    result = publication_repo.run(advance_main={"dispatches": 1, "path": None}, main_ci=main_ci)
+    assert_snapshot_accepted(publication_repo, result, parent_ci="pending")
+    assert [e[2] for e in publication_repo.events if e[0] == "main-ci"] == ["pending"]
+    assert "(CI pending)" in result.stdout
 
 
 @pytest.mark.parametrize("main_ci, fault", [
     ([], None),
     ([{"status": "completed", "conclusion": "success", "event": "pull_request"}], None),
-    ([{"status": "in_progress", "conclusion": None, "event": "push"}], None),
-    ([{"status": "completed", "conclusion": "failure", "event": "push"}], "pending_once"),
+    ([{"status": "in_progress", "conclusion": None, "event": "pull_request"}], None),
     ([{"status": "completed", "conclusion": "failure", "event": "workflow_dispatch"},
       {"status": "completed", "conclusion": "success", "event": "push"}], None),
     ([{"status": "completed", "conclusion": "failure", "event": "push"}], None),
@@ -3115,8 +3134,6 @@ def test_a_red_or_unknown_main_takes_the_exact_sha_path(
     assert_snapshot_published(publication_repo, result, rounds=2)
     assert_carried_onto(publication_repo, (publication_repo.root / "main-moved").read_text().strip())
     assert "not accepting ci run 1234" in result.stdout
-    if main_ci and main_ci[0]["status"] == "in_progress":
-        assert result.stdout.count("waiting for main ") == 4
 
 
 def test_accepting_a_red_main_is_detected(publication_repo: PublicationRepo) -> None:
@@ -3138,30 +3155,6 @@ def test_accepting_a_parser_change_is_detected(publication_repo: PublicationRepo
     assert_snapshot_accepted(publication_repo, result)
     with pytest.raises(AssertionError):
         assert_snapshot_published(publication_repo, result, rounds=2)
-
-
-@pytest.mark.parametrize("path, accepted", [
-    ("fastpath/internal/gwauth/vectors_test.go", False),  # the vectors' reader changed
-    ("docs/unrelated.md", True),
-])
-def test_alias_vectors_are_accepted_only_over_an_unchanged_fastpath(
-    publication_repo: PublicationRepo, path: str, accepted: bool,
-) -> None:
-    assert not covered_by_refresh_inputs(path)
-    result = publication_repo.run(advance_main={"dispatches": 1, "path": path}, vectors_change=True)
-    moved = (publication_repo.root / "main-moved").read_text().strip()
-    if accepted:
-        assert_snapshot_accepted(publication_repo, result)
-    else:
-        assert_snapshot_published(publication_repo, result, rounds=2)
-        assert "the snapshot changes alias vectors and main gained fastpath changes" in result.stdout
-    assert_carried_onto(publication_repo, moved, VECTORS)
-
-
-def test_accepting_vectors_over_a_fastpath_change_is_detected(publication_repo: PublicationRepo) -> None:
-    result = publication_repo.run(advance_main={"dispatches": 1, "path": "fastpath/internal/gwauth/vectors_test.go"},
-                                  vectors_change=True, mutation="accept_vectors")
-    assert_snapshot_accepted(publication_repo, result)
 
 
 def test_an_accepted_snapshot_without_its_own_ci_run_is_detected(publication_repo: PublicationRepo) -> None:
@@ -3361,7 +3354,7 @@ def test_start_from_mains_head(publication_repo: PublicationRepo, case: str, mov
     script.write_text(job_scripts()["Start from main's head"])
     result = subprocess.run(  # noqa: S603 -- the workflow's own step, local git only
         [str(repo.root / "bin/bash"), "--noprofile", "--norc", str(script)],
-        cwd=repo.clone, env=env, capture_output=True, text=True, timeout=30)
+        cwd=repo.clone, env=env, capture_output=True, text=True, timeout=HANG)
     assert result.returncode == 0, result.stdout + result.stderr
     assert repo.git("rev-parse", "HEAD") == (head if moves else created)
     assert repo.git("status", "--porcelain") == ""

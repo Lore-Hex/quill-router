@@ -9,6 +9,7 @@ import pytest
 from scripts.pricing import refresh
 from scripts.pricing.providers import venice
 from tests.lifecycle_clock import catalog_predates
+from tests.provider_holds import assert_still_served
 from trusted_router import catalog, provider_lifecycle
 
 _CUTOFF = datetime(2026, 9, 15, tzinfo=UTC)
@@ -127,4 +128,4 @@ def test_venice_committed_catalog_records_migration() -> None:
 def test_venice_serves_the_v4_1_flash_replacement() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert f"{_NEW}@venice/prepaid" in catalog.MODEL_ENDPOINTS
+    assert_still_served(f"{_NEW}@venice/prepaid")

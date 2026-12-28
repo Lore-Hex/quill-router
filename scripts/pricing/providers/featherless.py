@@ -7,7 +7,6 @@ import os
 import re
 from collections.abc import Iterator
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -31,14 +30,13 @@ from scripts.pricing.providers._direct_openai import (
     DirectOpenAIProvider,
     DirectOpenAIProviderSpec,
 )
+from trusted_router import refreshed_data
 
 SLUG = "featherless"
 BASE_URL = "https://api.featherless.ai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://featherless.ai/docs/request-pricing-and-credits"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/featherless.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "featherless.json"
 MANIFEST_STALE_FALLBACK = True
 
 CURATED_NATIVE_MODELS = (

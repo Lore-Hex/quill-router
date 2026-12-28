@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -112,36 +112,24 @@ def test_bge_probe_rejects_bad_dimensions_and_usage(monkeypatch):
     assert not hetzner._probe_embedding("fixture")
 
 
-def _table():
-    out = []
-    for name, tiers in [
-        ("DeepSeek V4.1 Flash", ["Base", "Fast", "Ultra"]),
-        ("GLM-5.3", ["Base"]),
-        ("GLM-5.3-Flash", ["Base", "Ultra"]),
-        ("Kimi K3.1 Pro", ["Ultra"]),
-    ]:
-        out.append(f'<div role="tabpanel"><h2>{name} pricing per 1M tokens</h2>')
-        for tier in tiers:
-            out.append(f"<b>{tier}</b><s>$9.00 / 1M output</s>$0.60 / 1M output "
-                       "$0.15 / 1M input $0.003 / 1M cached")
-        out.append("</div>")
-    return "".join(out)
-
-
-def test_lithos_discounts_tiers_and_console_expiry():
-    now = datetime(2026, 12, 16, tzinfo=UTC)
-    html = _table()
-    prices, console = lithosai.parse_prices(html, now)
-    assert len(console) == 3
+def test_lithos_console_rates_stop_at_their_review_date():
+    before = lithosai._CONSOLE_REVIEW_BY - timedelta(seconds=1)
+    prices = lithosai.console_prices(before)
     assert set(prices) == set(lithosai.MODELS.values())
     assert prices[lithosai.DEEPSEEK_FLASH_1214] == ModelPrice(150_000, 600_000, prompt_cached_micro_per_m=3000)
     assert prices["z-ai/glm-5.3-ultra-chat"] == ModelPrice(3_150_000, 9_900_000, prompt_cached_micro_per_m=585_000)
-    refreshed, console = lithosai.parse_prices(html, lithosai._CONSOLE_REVIEW_BY)
-    assert not console
-    assert set(prices) - set(refreshed) == {m for m in prices if m.endswith("-ultra-chat")}
-    for invalid in (html + html, html.replace("1M cached", "1K cached"), html.replace("Fast", "Fastest")):
-        with pytest.raises(ValueError):
-            lithosai.parse_prices(invalid, now)
+    with pytest.raises(RuntimeError, match="console.lithosai.cloud/models again"):
+        lithosai.console_prices(lithosai._CONSOLE_REVIEW_BY)
+
+
+def test_lithos_rows_sell_at_the_console_rates_until_the_review_date():
+    rows = {row["id"]: row for row in json.loads(lithosai.MANIFEST_PATH.read_text())["models"]}
+    for model, price in lithosai.console_prices(lithosai._CONSOLE_REVIEW_BY - timedelta(days=1)).items():
+        row, (tier,) = rows[model], price.tiers
+        assert (row["input_token_price_per_m"], row["output_token_price_per_m"], row["cached_input_token_price_per_m"]) == (
+            tier.prompt_micro_per_m, tier.completion_micro_per_m, tier.prompt_cached_micro_per_m)
+        assert row["pricing_source"] == lithosai.PRICING_URL
+        assert row["pricing_valid_until"] == lithosai._CONSOLE_REVIEW_BY.isoformat()
 
 
 def test_lithos_refresh_discovers_unknown_but_does_not_assume_rate(monkeypatch, tmp_path):
@@ -149,12 +137,16 @@ def test_lithos_refresh_discovers_unknown_but_does_not_assume_rate(monkeypatch, 
     rows = [{"id": lithosai.GLM}, {"id": "New-Org/New-Model"}]
     monkeypatch.setenv("LITHOS_API_KEY", "fixture")
     monkeypatch.setattr(_direct_openai, "fetch_json", lambda url, **kw: {"data": rows})
-    monkeypatch.setattr(lithosai, "fetch_html", lambda url: _table())
+    monkeypatch.setattr(lithosai, "_CONSOLE_REVIEW_BY", datetime.max.replace(tzinfo=UTC))
     probe = Mock(return_value=True)
     monkeypatch.setattr(_direct_openai, "probe_openai_chat", probe)
     result = cat.fetch()
     assert set(result.prices) == {"z-ai/glm-5.3"}
     assert probe.call_count == 1 and probe.call_args.kwargs["model"] == lithosai.GLM
+    priced = cat.discovered_rows["z-ai/glm-5.3"]
+    assert priced["pricing_valid_until"] == lithosai._CONSOLE_REVIEW_BY.isoformat()
+    assert priced["pricing_source"] == lithosai.PRICING_URL
+    assert "pricing_valid_until" not in cat.discovered_rows["new-org/new-model"]
     pending = cat.discovered_rows["new-org/new-model"]
     assert pending["upstream_id"] == "New-Org/New-Model" and pending["routable"] is False
     rows[0]["pricing"] = {}

@@ -67,6 +67,10 @@ below it. The level is the request's floor: it is set per request with
   above, Trusted first. The label on the control is "ZDR"; the help line spells it
   out. One line of help text under the control describes the selected option.
 - Trusted can be selected but is never the default.
+- Exception: the homepage's skyline hero (Phil, 2026-12-27, split test). Its filter
+  reads All, ZDR, Confidential, Trusted, weakest first, because "All" is the state
+  the page opens in. There Trusted is lime and Confidential pale blue, the colours
+  of the window blinds.
 - Use the one shared component (RuleChips) wherever the control appears: Pricing,
   Get bids, Run a pilot, Help me choose, the agent listings and the Trust pages.
 
@@ -202,7 +206,7 @@ sign-off from a person.
 
 Leave existing pages as they are on these points until a decision is recorded here.
 
-- **Quality tiers** (AAA · Frontier, A · Advanced, B · Professional,
+- **Quality tiers** (AAA · SOTA, A · Advanced, B · Professional,
   C · Efficient). They may be dropped. Do not build new UI on them.
 - **Performance tables.** Which speed figures stay in the row on phones, and what
   the expanded row holds. The other table rules apply now.

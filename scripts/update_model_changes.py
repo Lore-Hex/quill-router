@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from trusted_router import refreshed_data
 from trusted_router.model_changes import (
     GRADE_POOL_IDS,
     HISTORY_PATH,
@@ -154,4 +155,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    refreshed_data.require_checkout_of(__file__)
     raise SystemExit(main())

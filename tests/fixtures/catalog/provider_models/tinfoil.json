@@ -1,0 +1,614 @@
+{
+  "_about": "Provider-native supplement for Tinfoil models whose live API is ahead of the snapshot. Tinfoil launched Kimi K3 and DeepSeek V4 Flash on 2026-08-20, then GLM 5.3 and multimodal GLM 5.3 Flash on 2026-09-03. Tinfoil supports confidential prompt caching where published by its live feed. Deprecated Tinfoil routes are filtered in catalog.py.",
+  "provider": "tinfoil",
+  "source": "https://inference.tinfoil.sh/v1/models",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "model_count": 24,
+  "models": [
+    {
+      "id": "deepseek/deepseek-v4-flash",
+      "upstream_id": "deepseek-v4-flash",
+      "display_name": "DeepSeek V4 Flash",
+      "title": "deepseek/deepseek-v4-flash",
+      "context_length": 1048576,
+      "input_token_price_per_m": 300000,
+      "cached_input_token_price_per_m": 60000,
+      "output_token_price_per_m": 700000,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "missing_since": "2026-09-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "moonshotai/kimi-k3",
+      "upstream_id": "kimi-k3",
+      "retirement_at": "2026-11-12T00:00:00Z",
+      "replacement_model_id": "moonshotai/kimi-k3.1-pro",
+      "display_name": "Kimi K3",
+      "title": "moonshotai/kimi-k3",
+      "context_length": 262144,
+      "input_token_price_per_m": 4000000,
+      "cached_input_token_price_per_m": 600000,
+      "output_token_price_per_m": 20000000,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "multimodal"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "missing_since": "2026-11-12",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "z-ai/glm-5.2",
+      "upstream_id": "glm-5-2",
+      "display_name": "GLM-5.2",
+      "title": "z-ai/glm-5.2",
+      "context_length": 393216,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 1500000,
+      "cached_input_token_price_per_m": 375000,
+      "output_token_price_per_m": 5250000,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "missing_since": "2026-09-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "id": "google/gemma-4-31b-it",
+      "upstream_id": "gemma4-31b",
+      "display_name": "Gemma 4 31B",
+      "title": "google/gemma-4-31b-it",
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1000000,
+      "model_type": "chat",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "multimodal"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1
+    },
+    {
+      "display_name": "GLM-5.3",
+      "title": "z-ai/glm-5.3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3",
+      "upstream_id": "glm-5-3",
+      "features": [
+        "reasoning",
+        "function-calling"
+      ],
+      "context_length": 1048576,
+      "input_token_price_per_m": 1800000,
+      "output_token_price_per_m": 5750000,
+      "cached_input_token_price_per_m": 450000
+    },
+    {
+      "display_name": "GLM-5.3 Flash",
+      "title": "z-ai/glm-5.3-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3-flash",
+      "upstream_id": "glm-5-3-flash",
+      "retirement_at": "2026-11-06T19:00:00Z",
+      "replacement_model_id": "z-ai/glm-5.3",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "multimodal"
+      ],
+      "context_length": 1048576,
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1250000,
+      "cached_input_token_price_per_m": 100000,
+      "missing_since": "2026-10-10",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash",
+      "title": "deepseek/deepseek-v4.1-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash",
+      "upstream_id": "deepseek-v4-1-flash",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "multimodal"
+      ],
+      "context_length": 1048576,
+      "input_token_price_per_m": 600000,
+      "output_token_price_per_m": 1450000,
+      "cached_input_token_price_per_m": 10000
+    },
+    {
+      "display_name": "Llama 3.3 70B",
+      "title": "meta-llama/llama-3.3-70b-instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "meta-llama/llama-3.3-70b-instruct",
+      "upstream_id": "llama3-3-70b",
+      "features": [
+        "function-calling"
+      ],
+      "context_length": 131072,
+      "input_token_price_per_m": 1750000,
+      "output_token_price_per_m": 2750000
+    },
+    {
+      "display_name": "Voxtral TTS",
+      "title": "voxtral-tts",
+      "model_type": "tts",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "speech"
+      ],
+      "endpoints": [
+        "audio/speech"
+      ],
+      "status": 1,
+      "id": "mistralai/voxtral-4b-tts-2603",
+      "upstream_id": "voxtral-tts",
+      "routable": true,
+      "billing_unit": "request",
+      "fixed_request_price_microdollars": 2000
+    },
+    {
+      "display_name": "Voxtral Mini 4B Realtime",
+      "title": "voxtral-mini-4b-realtime",
+      "model_type": "audio",
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "realtime"
+      ],
+      "status": 1,
+      "id": "mistralai/voxtral-mini-4b-realtime-2602",
+      "upstream_id": "voxtral-mini-4b-realtime",
+      "routable": false,
+      "routable_reason": "unsupported-endpoint-or-billing"
+    },
+    {
+      "display_name": "Voxtral Small 24B",
+      "title": "voxtral-small-24b",
+      "model_type": "audio",
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "transcription"
+      ],
+      "endpoints": [
+        "audio/transcriptions"
+      ],
+      "status": 1,
+      "id": "mistralai/voxtral-small-24b",
+      "upstream_id": "voxtral-small-24b",
+      "routable": false,
+      "billing_unit": "tokens",
+      "routable_reason": "tinfoil-unsupported-transcription-tariff"
+    },
+    {
+      "display_name": "Nomic Embed Text",
+      "title": "nomic-ai/nomic-embed-text",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "nomic-ai/nomic-embed-text",
+      "upstream_id": "nomic-embed-text",
+      "retirement_at": "2026-12-15T00:00:00Z",
+      "features": [],
+      "context_length": 8192,
+      "input_token_price_per_m": 16000,
+      "output_token_price_per_m": 0,
+      "routable": false,
+      "missing_since": "2026-12-15",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "GPT-OSS 120B",
+      "title": "openai/gpt-oss-120b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "openai/gpt-oss-120b",
+      "upstream_id": "gpt-oss-120b",
+      "features": [
+        "reasoning",
+        "function-calling"
+      ],
+      "context_length": 131072,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000
+    },
+    {
+      "display_name": "GPT-OSS Safeguard 120B",
+      "title": "openai/gpt-oss-safeguard-120b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "openai/gpt-oss-safeguard-120b",
+      "upstream_id": "gpt-oss-safeguard-120b",
+      "features": [
+        "reasoning",
+        "function-calling"
+      ],
+      "context_length": 131072,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000
+    },
+    {
+      "display_name": "Whisper Large V3 Turbo",
+      "title": "whisper-large-v3-turbo",
+      "model_type": "audio",
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "transcription"
+      ],
+      "endpoints": [
+        "audio/transcriptions"
+      ],
+      "status": 1,
+      "id": "openai/whisper-large-v3-turbo",
+      "upstream_id": "whisper-large-v3-turbo",
+      "routable": true,
+      "billing_unit": "request",
+      "fixed_request_price_microdollars": 10000
+    },
+    {
+      "display_name": "Qwen3-TTS 1.7B",
+      "title": "qwen3-tts",
+      "model_type": "tts",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "speech"
+      ],
+      "endpoints": [
+        "audio/speech"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-tts",
+      "upstream_id": "qwen3-tts",
+      "routable": true,
+      "billing_unit": "request",
+      "fixed_request_price_microdollars": 10000
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1017",
+      "title": "deepseek/deepseek-v4.1-flash-1017",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1017",
+      "upstream_id": "deepseek-v4-1-flash",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "multimodal"
+      ],
+      "context_length": 1048576,
+      "input_token_price_per_m": 600000,
+      "output_token_price_per_m": 1450000,
+      "cached_input_token_price_per_m": 10000
+    },
+    {
+      "display_name": "Kimi K3.1 Pro",
+      "title": "moonshotai/kimi-k3.1-pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro",
+      "upstream_id": "kimi-k3-1-pro",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "multimodal"
+      ],
+      "context_length": 1048576,
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 400000
+    },
+    {
+      "display_name": "Inkling 2 Small",
+      "title": "thinkingmachines/inkling-2-small",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "thinkingmachines/inkling-2-small",
+      "upstream_id": "inkling-2-small",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "multimodal"
+      ],
+      "context_length": 524288,
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1000000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "Qwen3 Embedding 0.6B (Tinfoil)",
+      "title": "qwen/qwen3-embedding-0.6b-tinfoil",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-embedding-0.6b-tinfoil",
+      "upstream_id": "qwen-embed-text",
+      "features": [],
+      "context_length": 4096,
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "title": "deepseek/deepseek-v4.1-flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-v4-1-flash-1214",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "multimodal"
+      ],
+      "context_length": 1048576,
+      "input_token_price_per_m": 600000,
+      "output_token_price_per_m": 1450000,
+      "cached_input_token_price_per_m": 10000
+    },
+    {
+      "display_name": "Decision Large",
+      "title": "decision-large",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "tinfoil/decision-large",
+      "upstream_id": "decision-large",
+      "hugging_face_id": "vllm-sr/d3",
+      "context_length": 32768,
+      "features": [],
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Decision Medium",
+      "title": "decision-medium",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "tinfoil/decision-medium",
+      "upstream_id": "decision-medium",
+      "hugging_face_id": "vllm-sr/d3-flash",
+      "context_length": 32768,
+      "features": [],
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Decision Small",
+      "title": "decision-small",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "tinfoil/decision-small",
+      "upstream_id": "decision-small",
+      "hugging_face_id": "vllm-sr/d3-mini",
+      "context_length": 32768,
+      "features": [],
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 0
+    }
+  ],
+  "price_scale": "microdollars_per_million"
+}

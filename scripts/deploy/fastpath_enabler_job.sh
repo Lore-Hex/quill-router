@@ -129,7 +129,7 @@ env_vars=(
   "TR_FASTPATH_ENABLER_DISABLE_BALANCE_MICRO=2000000"
   "TR_FASTPATH_ENABLER_INCLUDE=${TR_FASTPATH_ENABLER_INCLUDE}"
   "TR_FASTPATH_PILOT_EXCLUDE=${TR_FASTPATH_PILOT_EXCLUDE}"
-  # The async shadow's workspaces, the same literal as rollout.sh's (a test
+  # The reserved settlement shadow list, the same literal as rollout.sh's (a test
   # holds the two equal): the enabler leaves them out (section 4(c)).
   "TR_ASYNC_SETTLE_SHADOW_WORKSPACES="
 )
@@ -138,10 +138,8 @@ set_env_vars="$(IFS='|'; echo "^|^${env_vars[*]}")"
 # The synthetic monitor's and the Stage D probe's keys, from the control
 # plane's own secrets, each where it exists: the job keeps only their lookup
 # hashes, to leave their workspaces out (section 4(c)). Named outside the
-# TR_ prefix, since the control surface's settings may not hold them. The
-# async settle shadow's probe key stays confined to its own job; its
-# workspace is left out by TR_FASTPATH_PILOT_EXCLUDE, which names it
-# since WS2. The inventory lists names only, never a value; a failure to
+# TR_ prefix, since the control surface's settings may not hold them.
+# The inventory lists names only, never a value; a failure to
 # list stops the deploy.
 if ! secret_names="$(gc secrets list --format='value(name)')"; then
   log "refusing fast path enabler deploy: cannot list the secret inventory"

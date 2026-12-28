@@ -73,19 +73,19 @@
   },
   "atlas-cloud": {
     "card_version": 2,
-    "model_count": 32,
+    "model_count": 31,
     "name": "Atlas Cloud",
     "privacy": "Policy documented",
-    "route_count": 32,
+    "route_count": 31,
     "route_mode": "Prepaid",
     "slug": "atlas-cloud"
   },
   "azure": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 15,
     "name": "Microsoft Azure AI Foundry",
     "privacy": "TR-funded ZDR",
-    "route_count": 22,
+    "route_count": 26,
     "route_mode": "Prepaid + BYOK",
     "slug": "azure"
   },
@@ -145,19 +145,19 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 15,
+    "model_count": 22,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 30,
+    "route_count": 44,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
   "cloudflare-workers-ai": {
     "card_version": 2,
-    "model_count": 22,
+    "model_count": 23,
     "name": "Cloudflare Workers AI",
     "privacy": "Zero retention",
-    "route_count": 22,
+    "route_count": 23,
     "route_mode": "Prepaid",
     "slug": "cloudflare-workers-ai"
   },
@@ -172,11 +172,11 @@
   },
   "confidential-ai": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 0,
     "name": "Confidential AI",
     "privacy": "Zero retention",
-    "route_count": 1,
-    "route_mode": "Prepaid",
+    "route_count": 0,
+    "route_mode": "Catalog profile",
     "slug": "confidential-ai"
   },
   "coralbricks": {
@@ -190,10 +190,10 @@
   },
   "crusoe": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 10,
     "name": "Crusoe",
     "privacy": "Policy documented",
-    "route_count": 22,
+    "route_count": 20,
     "route_mode": "Prepaid + BYOK",
     "slug": "crusoe"
   },
@@ -226,19 +226,19 @@
   },
   "decisionmodelsio": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Decision Models (Global)",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "decisionmodelsio"
   },
   "decisionmodelsio-eu": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 7,
     "name": "Decision Models (EU)",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "decisionmodelsio-eu"
   },
@@ -271,10 +271,10 @@
   },
   "doubleword": {
     "card_version": 2,
-    "model_count": 22,
+    "model_count": 17,
     "name": "Doubleword",
     "privacy": "TR-funded ZDR",
-    "route_count": 22,
+    "route_count": 17,
     "route_mode": "Prepaid",
     "slug": "doubleword"
   },
@@ -316,10 +316,10 @@
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 56,
+    "model_count": 57,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 109,
+    "route_count": 111,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
@@ -343,10 +343,10 @@
   },
   "friendli": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "FriendliAI",
     "privacy": "Zero retention",
-    "route_count": 10,
+    "route_count": 8,
     "route_mode": "Prepaid + BYOK",
     "slug": "friendli"
   },
@@ -361,10 +361,10 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 45,
+    "model_count": 44,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 53,
+    "route_count": 52,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
@@ -397,10 +397,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 9,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 6,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
@@ -487,10 +487,10 @@
   },
   "kimi": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 7,
     "name": "Kimi",
     "privacy": "Policy documented",
-    "route_count": 12,
+    "route_count": 14,
     "route_mode": "Prepaid + BYOK",
     "slug": "kimi"
   },
@@ -550,10 +550,10 @@
   },
   "lyber": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Lyber",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "lyber"
   },
@@ -568,19 +568,19 @@
   },
   "makora": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "Makora",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 7,
     "route_mode": "Prepaid + BYOK",
     "slug": "makora"
   },
   "mancer": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 8,
     "name": "Mancer",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "mancer"
   },
@@ -703,10 +703,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 50,
+    "model_count": 51,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 100,
+    "route_count": 102,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
@@ -721,19 +721,19 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 2,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
   "openai": {
     "card_version": 2,
-    "model_count": 49,
+    "model_count": 47,
     "name": "OpenAI",
     "privacy": "TR-funded ZDR",
-    "route_count": 86,
+    "route_count": 84,
     "route_mode": "Prepaid + BYOK",
     "slug": "openai"
   },
@@ -757,19 +757,19 @@
   },
   "particle": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 5,
     "name": "Particle",
     "privacy": "Policy documented",
-    "route_count": 1,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "particle"
   },
   "pearl": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 9,
     "name": "Pearl Research Labs",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "pearl"
   },
@@ -802,10 +802,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 3,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 7,
+    "route_count": 5,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
@@ -820,10 +820,10 @@
   },
   "primalabs": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 9,
     "name": "PrimaLabs",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "primalabs"
   },
@@ -871,6 +871,15 @@
     "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "relace"
+  },
+  "river": {
+    "card_version": 2,
+    "model_count": 11,
+    "name": "River AI",
+    "privacy": "Policy documented",
+    "route_count": 11,
+    "route_mode": "Prepaid",
+    "slug": "river"
   },
   "riverflow": {
     "card_version": 2,
@@ -971,6 +980,15 @@
     "route_mode": "Prepaid",
     "slug": "streamlake"
   },
+  "subquadratic": {
+    "card_version": 2,
+    "model_count": 3,
+    "name": "Subquadratic",
+    "privacy": "Policy documented",
+    "route_count": 3,
+    "route_mode": "Prepaid",
+    "slug": "subquadratic"
+  },
   "telluvian": {
     "card_version": 2,
     "model_count": 0,
@@ -991,28 +1009,28 @@
   },
   "tencent": {
     "card_version": 2,
-    "model_count": 15,
+    "model_count": 61,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 29,
+    "route_count": 91,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },
   "thinkingmachines": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 4,
     "name": "Thinking Machines Lab",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 8,
     "route_mode": "Prepaid + BYOK",
     "slug": "thinkingmachines"
   },
   "tinfoil": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 17,
     "name": "Tinfoil",
     "privacy": "Verified",
-    "route_count": 24,
+    "route_count": 27,
     "route_mode": "Prepaid + BYOK",
     "slug": "tinfoil"
   },
@@ -1027,10 +1045,10 @@
   },
   "trustedrouter": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 2,
     "name": "TrustedRouter",
     "privacy": "Verified",
-    "route_count": 1,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "trustedrouter"
   },
@@ -1081,10 +1099,10 @@
   },
   "wafer": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 13,
     "name": "Wafer",
     "privacy": "Policy documented",
-    "route_count": 22,
+    "route_count": 26,
     "route_mode": "Prepaid + BYOK",
     "slug": "wafer"
   },

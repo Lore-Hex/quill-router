@@ -94,8 +94,9 @@ SETTING_TTL_SECONDS = 30.0
 # lease's auditor book most within the first wait; a refill a few seconds
 # later is as good as one at once.
 UNBOOKED_POLL_SECONDS = (5.0, 10.0, 30.0, 60.0)
-# A settle with no evidence after this stops waiting (the settle drain
-# parks an undecided leased intent for at most three hours).
+# A settle with no evidence after this stops waiting. An undecided leased
+# intent in the settle drain stays pending past three hours without spending
+# attempts, so this in-memory follow-up gives up if booking takes longer.
 UNBOOKED_GIVE_UP_SECONDS = 4 * 3600.0
 # How long a workspace waits before checking again after its charge answered
 # retryable, one wait per retry: about 68 minutes in all.

@@ -69,6 +69,10 @@ def rotation_candidates(
             continue
         if not model.supports_chat or not provider.supports_chat:
             continue
+        if "image" in model.output_modalities:
+            # These probes ask for a word. An image model refuses that, or bills
+            # a picture; the six-hourly image check covers it.
+            continue
         models = pool.setdefault(endpoint.provider, [])
         if endpoint.model_id not in models:
             models.append(endpoint.model_id)

@@ -26,7 +26,8 @@ import (
 )
 
 // wonLease grants a lease with a lease ID an authorization can name, and
-// commits the given winners, each charging 4, in one pack.
+// commits the given winners, or a zero-charge refund if none are given, in
+// one pack.
 func wonLease(t *testing.T, s *Store, winners ...Winner) LeaseRef {
 	t.Helper()
 	req := grantOf(seedWorkspace(t, 100), 30)
@@ -38,6 +39,13 @@ func wonLease(t *testing.T, s *Store, winners ...Winner) LeaseRef {
 	var money []MoneyOp
 	for _, w := range winners {
 		money = append(money, Book(w.Charge, 0))
+	}
+	if len(winners) == 0 {
+		a, err := NewAuthorizationID(ref.LeaseID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		winners = []Winner{{AuthorizationID: a, Kind: "refund", RecordID: "o1"}}
 	}
 	commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1, Money: money, Winners: winners})
 	return ref
@@ -354,7 +362,8 @@ func TestPendingPacksPageInKeyOrder(t *testing.T) {
 			t.Fatalf("the grant: %+v %v", got, err)
 		}
 		ref := LeaseRef{ws, req.LeaseID}
-		commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1})
+		commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1,
+			Winners: []Winner{{AuthorizationID: "a-" + req.LeaseID, Kind: "refund", RecordID: "o1"}}})
 		refs = append(refs, ref)
 	}
 	slices.SortFunc(refs, func(a, b LeaseRef) int { return strings.Compare(a.LeaseID, b.LeaseID) })

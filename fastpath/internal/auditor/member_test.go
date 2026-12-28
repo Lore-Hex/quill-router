@@ -1947,7 +1947,7 @@ func TestBaselineAuditorByteIdentical(t *testing.T) {
 		cs := &captureReapStore{}
 		recs := &fakeRecords{}
 		rt, err := New(Config{
-			Store: cs, Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 1,
+			Store: cs, Region: "us-central1", Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 1,
 			Retry: time.Millisecond, Grace: time.Minute, MaxLife: 5 * time.Minute,
 			Records: recs, Wait: time.Second,
 		})
@@ -2993,7 +2993,7 @@ func TestR1ReadsSerializedR2AndPreUpgradeFixtures(t *testing.T) {
 
 	cs := &captureReapStore{}
 	recs := &fakeRecords{}
-	rt, err := New(Config{Store: cs, Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 1,
+	rt, err := New(Config{Store: cs, Region: "us-central1", Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 1,
 		Retry: time.Millisecond, Grace: time.Minute, MaxLife: 5 * time.Minute, Records: recs, Wait: time.Second})
 	if err != nil {
 		t.Fatal(err)

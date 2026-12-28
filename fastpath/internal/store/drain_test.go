@@ -13,9 +13,11 @@ import (
 	"cloud.google.com/go/spanner"
 	"cloud.google.com/go/spanner/apiv1/spannerpb"
 	"google.golang.org/api/option"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func terminal(ref LeaseRef, a, record string, charge, estimate int64) DrainTerminal {
@@ -372,7 +374,13 @@ func abortedOnce(t *testing.T, other func(context.Context)) (s *Store, commits *
 				t.Errorf("the rollback: %v", err)
 			}
 			other(ctx)
-			return status.Error(codes.Aborted, "another transaction committed first")
+			// As Spanner says it, with the wait: none, so the client does not sleep.
+			aborted, err := status.New(codes.Aborted, "another transaction committed first").
+				WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(0)})
+			if err != nil {
+				t.Errorf("the retry's wait: %v", err)
+			}
+			return aborted.Err()
 		})))
 	if err != nil {
 		t.Fatal(err)

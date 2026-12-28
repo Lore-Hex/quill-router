@@ -43,10 +43,11 @@ job in SKIPPED_FOR_DATA_ONLY reads none of those files (Go store tests, TLA+
 model checks, the frozen-main settle oracle with its fixture catalog, the BYOK
 write-format diff, the frontend build, the Spanner conformance suites, the
 fault tests beside them, which freeze their own fixture route and prices, and
-the coverage floor over the Python suite). The jobs that do read them run on every
-commit: lint's catalog history check, the production import, the default-clock
-suite and the browser smoke, and the post-cutover suite, whose flag every
-catalog data path sets. tests/test_ci_workflow.py holds the workflow text to
+the coverage floor over the Python suite, and the Python and browser suites,
+which read the frozen catalog in tests/fixtures/catalog). The jobs that do read
+them run on every commit: lint's catalog history check, the production import
+and live-catalog, the tests that must hold for whatever the providers publish.
+tests/test_ci_workflow.py holds the workflow text to
 these lists, and holds DATA_ONLY_PATHS to the files refresh-prices.yml stages.
 
 Path-scoped jobs. Each flag names the files its jobs read; the jobs run on
@@ -74,7 +75,8 @@ later push until a run passes it again, and its red holds every deploy.
   proofs/tla2tools.jar; schema/ reads every scripts/deploy/*.sh and runs
   migrate_fastpath.sh; internal/store reads migrate_typed_counters.sh;
   internal/routingsnapshot reads tests/fixtures/usage_cost_vectors.json;
-  internal/billingv1 reads tests/fixtures/async_settlement/*.json.
+  internal/billingv1 reads tests/fixtures/async_settlement/*.json;
+  internal/archive reads infra/fastpath.tf.
   scripts/fastpath/*.py only write fastpath/testdata, which the Go tests read
   as fastpath/**; a Python test in the default suite holds the two together.
   tests/test_commit_scope.py scans the Go sources for paths that leave the
@@ -144,16 +146,12 @@ later push until a run passes it again, and its red holds every deploy.
   red on the next change that runs it, or at the cutover.
 
   run_heavy (test-heavy). The test files in HEAVY_TESTS (scripts/ci/
-  heavy_tests.txt: the slowest of the async settle family, 28% of the default
-  suite's recorded weight) left the
-  eight `test` shards, which pass each as --ignore (`heavy-tests --ignore`);
+  heavy_tests.txt: the async settle proof oracle) left the `test` shards,
+  which leave them out (shard_files.py --without-heavy);
   test-heavy runs them, with coverage, in HEAVY_SHARDS shards, whenever a
   change can reach them:
     - all of src/ (HEAVY_INPUTS), catalog data included: their imports alone
-      reach most of the application (the evidence file starts
-      trusted_router.main in a subprocess), one of them parses every .py
-      file under src/, and others start `python -c` and `python -m pytest`
-      and read src/ files from git history;
+      reach most of the application;
     - heavy_closure(): from HEAVY_TESTS and tests/conftest.py (every test
       runs under it, and its fixtures run inside theirs), every module
       imported anywhere in a file, named as a string or imported by code in
@@ -182,21 +180,20 @@ import argparse
 import ast
 import bisect
 import fnmatch
+import functools
 import json
 import os
 import posixpath
 import re
 import sys
 import tomllib
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-# Every file the refresh commits except parser code, Go alias vectors, and
-# model_routing_evidence.json. Model/workload ordering refreshes deliberately
-# require the complete matrix, including Python/Go equivalence tests. The
-# social-card directory admits only what scripts/generate_provider_og.py
+# Every file the refresh commits except parser code. The social-card
+# directory admits only what scripts/generate_provider_og.py
 # writes: one PNG per provider and its manifest.
 DATA_ONLY_PATHS: tuple[str, ...] = (
     "src/trusted_router/data/openrouter_snapshot.json",
@@ -204,6 +201,8 @@ DATA_ONLY_PATHS: tuple[str, ...] = (
     "src/trusted_router/data/speech_pricing.json",
     "src/trusted_router/data/transcription_pricing.json",
     "src/trusted_router/data/provider_routing_evidence.json",
+    "src/trusted_router/data/model_routing_evidence.json",
+    "src/trusted_router/data/featherless_directory.json",
     "src/trusted_router/data/provider_models/*.json",
     "src/trusted_router/data/model_changes.jsonl",
     "src/trusted_router/data/model_changes_state.json",
@@ -215,6 +214,13 @@ DATA_ONLY_PATHS: tuple[str, ...] = (
 # workflow; test_ci_workflow derives the list from the workflow text and
 # compares.
 SKIPPED_FOR_DATA_ONLY: frozenset[str] = frozenset({
+    # These read a frozen catalog (tests/frozen_catalog.py); live-catalog runs
+    # what must hold for the published one.
+    "test",
+    "test-heavy",
+    "test-post-cutover",
+    "browser",
+    "browser-post-cutover",
     "frontend",
     "spanner-emulator",
     "coverage",
@@ -262,11 +268,13 @@ def path_condition(flag: str) -> str:
 # a .gitattributes anywhere: it decides what `git diff` shows the rules.
 FULL_MATRIX_PATHS: tuple[str, ...] = (".github/workflows/ci.yml", "scripts/ci/**")
 FULL_MATRIX_NAMES: tuple[str, ...] = (".gitattributes",)
-# What every Python job runs with. A root conftest.py loads into every pytest
+# What every Python job runs with: ci.yml's jobs take setup-uv from their own
+# checkout. A root conftest.py loads into every pytest
 # session, and pytest.ini, tox.ini or setup.cfg take precedence over
 # pyproject.toml's pytest configuration.
 PYTHON_TOOLCHAIN_PATHS: tuple[str, ...] = (
     "pyproject.toml", "uv.lock", ".python-version", "conftest.py", "pytest.ini", "tox.ini", "setup.cfg",
+    ".github/actions/setup-uv/**",
 )
 
 PROOFS_INPUTS: tuple[str, ...] = ("proofs/**",)
@@ -274,6 +282,7 @@ PROOFS_MANIFEST = "proofs/manifest.toml"
 
 FASTPATH_INPUTS: tuple[str, ...] = (
     "fastpath/**",
+    "infra/fastpath.tf",
     "proofs/**",
     "scripts/deploy/*.sh",
     "tests/fixtures/async_settlement/*.json",
@@ -285,7 +294,6 @@ FASTPATH_INPUTS: tuple[str, ...] = (
 # loads for every test.
 ORACLE_TESTS: tuple[str, ...] = (
     "tests/test_async_settle_proof_oracle.py",
-    "tests/test_async_settle_shadow_v2_gate_window.py",
 )
 TEST_HARNESS: tuple[str, ...] = ("tests/conftest.py",)
 ORACLE_INPUTS: tuple[str, ...] = ("src/**", ".test_durations", ".test_durations-oracle")
@@ -438,14 +446,15 @@ def header_path(header: str) -> str:
 REPO_MODULE = re.compile(r"(?:tests|scripts)(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
 
 
-def imported_modules(path: str, source: str) -> set[str]:
+@functools.lru_cache(maxsize=4096)  # several closures read the same files, and a function of the text is all it is
+def imported_modules(path: str, source: str) -> frozenset[str]:
     """Modules a file imports, and repository module names it writes as strings
     (for importlib calls and lists of modules to load)."""
     tree = ast.parse(source, filename=path)
     names = statement_imports(path, tree)
     names.update(node.value for node in ast.walk(tree)
                  if isinstance(node, ast.Constant) and isinstance(node.value, str) and REPO_MODULE.fullmatch(node.value))
-    return names
+    return frozenset(names)
 
 
 def statement_imports(path: str, tree: ast.AST) -> set[str]:
@@ -695,9 +704,9 @@ def oracle_reason(changes: list[Change], root: Path) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# The heavy lane (test-heavy): test files moved out of the eight `test`
-# shards, which pass each as --ignore; test-heavy runs them with coverage
-# when run_heavy is set.
+# The heavy lane (test-heavy): test files moved out of the `test` shards,
+# which leave them out (shard_files.py --without-heavy); test-heavy runs them
+# with coverage when run_heavy is set.
 
 # The lane's test files, listed in scripts/ci/heavy_tests.txt (a list, not
 # code: application boundary guards scan scripts/*.py for module names).
@@ -707,7 +716,10 @@ HEAVY_TESTS: tuple[str, ...] = tuple(
     if line.strip() and not line.lstrip().startswith("#"))
 # The heavy lane's shards (ci.yml's test-heavy matrix; test_ci_workflow
 # holds the two together).
-HEAVY_SHARDS = 3
+HEAVY_SHARDS = 1
+# The post-cutover suite's shards when it runs whole; a selection of its files
+# runs in as many as its weight needs (shard_files.shards_for).
+POST_CUTOVER_SHARDS = 44
 # All of src/, catalog data included (the docstring says why), and the
 # lane's split weights.
 HEAVY_INPUTS: tuple[str, ...] = ("src/**", ".test_durations")
@@ -1347,6 +1359,19 @@ def scope_jobs(
     return flags, notes, selected
 
 
+def post_cutover_shards(selected: Sequence[str]) -> int:
+    """How many shards the post-cutover suite runs in; no selection is the whole suite."""
+    if not selected:
+        return POST_CUTOVER_SHARDS
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)  # run as a script, this file's directory is there instead
+    from scripts.ci.merge_shard_durations import read_durations
+    from scripts.ci.shard_files import shards_for
+
+    return shards_for(selected, read_durations(Path(root, ".test_durations-post-cutover")), POST_CUTOVER_SHARDS)
+
+
 def summarize(needs: dict[str, dict[str, object]], data_only: str, event_name: str = "") -> list[str]:
     """Return the reasons the run must fail; an empty list means success."""
     failures: list[str] = []
@@ -1391,16 +1416,11 @@ def main(argv: list[str] | None = None) -> int:
     choice.add_argument("--none", action="store_true", help="every flag false (a draft); stdin is not read")
     sub.add_parser("summarize", help="env NEEDS (JSON), DATA_ONLY, EVENT_NAME; exit 1 on any failure")
     heavy = sub.add_parser("heavy-tests", help="the heavy lane's test files, as one line of pytest arguments")
-    mode = heavy.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--ignore", action="store_true", help="--ignore=<file> for each (the test job)")
-    mode.add_argument("--files", action="store_true", help="each file that exists (the test-heavy job)")
+    heavy.add_argument("--files", action="store_true", required=True, help="each file that exists")
     args = parser.parse_args(argv)
     if args.command == "heavy-tests":
         # The line is word-split into arguments, so every path must be safe.
         assert all(SAFE_PATH.fullmatch(path) for path in HEAVY_TESTS), HEAVY_TESTS
-        if args.ignore:
-            print(" ".join(f"--ignore={path}" for path in HEAVY_TESTS))
-            return 0
         present = [path for path in HEAVY_TESTS if Path(path).is_file()]
         if not present:
             # pytest with no file arguments would run the whole suite.
@@ -1434,6 +1454,7 @@ def main(argv: list[str] | None = None) -> int:
         for flag in PATH_FLAGS:
             print(f"{flag}={'true' if flags[flag] else 'false'}")
         print(f"post_cutover_tests={' '.join(selected)}")
+        print(f"post_cutover_shards={json.dumps(list(range(1, post_cutover_shards(selected) + 1)))}")
         return 0
     needs = json.loads(os.environ["NEEDS"])
     data_only = os.environ.get("DATA_ONLY", "")

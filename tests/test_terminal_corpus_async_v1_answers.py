@@ -21,6 +21,7 @@ from typing import Any, Literal
 import pytest
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from tests.patience import HANG
 from tests.settle_budget_clock import HandoffBudgetClock
 from tests.terminal_corpus import async_v1, async_v1_answers, async_v1_refused
 from tests.terminal_corpus._async_v1_test_helpers import (
@@ -998,15 +999,15 @@ def test_deferred_storage_faults_hit_intended_reasons(
             assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 70
             assert rec["generation"]["cached_input_tokens"] == 10 and rec["generation"]["reasoning_tokens"] == 5
         if fault.fault_id == "finish_ordinary_reaper_snapshot_fallback_model_cache_convention":
-            assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 75
+            assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 70
             assert rec["authorization"]["model_id"] == "a-lab/billing-v1"
             assert rec["authorization"]["finalized_model_id"] == "anthropic/billing-v1"
-            assert rec["authorization"]["finalized_input_tokens"] == 110
+            assert rec["authorization"]["finalized_input_tokens"] == 100
             assert rec["generation"]["model"] == "anthropic/billing-v1"
-            assert rec["generation"]["tokens_prompt"] == 110
+            assert rec["generation"]["tokens_prompt"] == 100
             assert rec["generation"]["cached_input_tokens"] == 10
             assert rec["activity_events"][0]["payload"]["model"] == "anthropic/billing-v1"
-            assert rec["activity_events"][0]["payload"]["tokens_prompt"] == 110
+            assert rec["activity_events"][0]["payload"]["tokens_prompt"] == 100
         if fault.fault_id == "finish_paid_settle_preserves_later_midnight_key_window":
             assert rec["status"] == 200 and rec["handoff"] == "sync" and rec["booked_by"] == "request"
             assert rec["settlement_status"] == "settled" and rec["charge"] == 75
@@ -1094,9 +1095,9 @@ def test_deferred_storage_faults_hit_intended_reasons(
         if fault.fault_id == "finish_leased_undecided_past_3h_errors":
             assert rec["status"] == 503 and rec["handoff"] is None and rec["booked_by"] == "none"
             ob = rec["outbox_row"]
-            assert ob["status"] == "pending" and ob["attempts"] == 1
-            assert ob["last_error"] == "apply_frozen_settle error"
-            assert ob["next_attempt_at"] == "2026-10-06T03:00:03Z"
+            assert ob["status"] == "pending" and ob["attempts"] == 0
+            assert ob["last_error"] == "fast path undecided for over three hours"
+            assert ob["next_attempt_at"] == "2026-10-06T03:05:02Z"
         if fault.fault_id == "finish_leased_frontdoor_failed_parks_pending_row":
             assert rec["status"] == 503 and rec["handoff"] is None and rec["booked_by"] == "none"
             assert rec["authorization"]["settled"] is False
@@ -1140,8 +1141,9 @@ def test_deferred_storage_faults_hit_intended_reasons(
         if fault.fault_id == "finish_leased_frontdoor_recorded_past_3h_errors":
             assert rec["status"] == 503 and rec["handoff"] is None and rec["booked_by"] == "none"
             ob = rec["outbox_row"]
-            assert ob["status"] == "pending" and ob["attempts"] == 1
-            assert ob["last_error"] == "apply_frozen_settle error"
+            assert ob["status"] == "pending" and ob["attempts"] == 0
+            assert ob["last_error"] == "fast path undecided for over three hours"
+            assert ob["next_attempt_at"] == "2026-10-06T03:05:02Z"
             (fd_dec,) = rec["front_door_decisions"]
             assert fd_dec["frontdoor_recorded"] is True
         if fault.fault_id == "finish_leased_frontdoor_recorded_no_outbox_row":
@@ -1658,22 +1660,20 @@ def test_answers_replay_restores_previous_store_and_pins_budget_clock(
         assert clock.monotonic() == 123.75
 
     outbox_case = next(c for c in corpus if c.tag == "boundary:memory_cap:over:outbox")
-    delayed = [False]
+    delayed = [0.0]
+    real_monotonic = time.monotonic
 
     def _delayed_enqueue(outbox: Any, row: Any, deadline: float) -> None:
-        if not delayed[0]:
-            delayed[0] = True
-            time.sleep(0.55)
+        delayed[0] = 0.55
         real_enqueue(outbox, row, deadline)
 
     with monkeypatch.context() as mp:
         for mod in (handler, storage_gcp_async_settle, storage_gcp_io):
             mp.setattr(mod, "time", time)
         mp.setattr(handler, "enqueue", _delayed_enqueue)
-        t0 = time.perf_counter()
+        mp.setattr(time, "monotonic", lambda: real_monotonic() + delayed[0])
         recs = _collect([outbox_case])
-        elapsed = time.perf_counter() - t0
-    assert delayed[0] and elapsed >= 0.50
+    assert delayed[0]
     assert len(recs) == 1 and recs[0]["status"] == 202 and recs[0]["handoff"] == "outbox"
 
 
@@ -3412,7 +3412,7 @@ def test_copied_context_abuse_demotion_before_first_money_commit_stays_unowned(
                 ctx = contextvars.copy_context() if use_copied_context else contextvars.Context()
                 t = threading.Thread(target=ctx.run, args=(_demote,))
                 t.start()
-                t.join(timeout=10)
+                t.join(timeout=HANG)
                 assert not t.is_alive() and not errors, errors
             return orig_try_commit(txn)
 
@@ -4160,7 +4160,7 @@ def test_unrecognized_callbacks_fail_loudly_while_declared_independent_pass(
         copied_ctx = contextvars.copy_context()
         t = threading.Thread(target=copied_ctx.run, args=(lambda: other_thread_copied.append(async_v1_answers._is_independent_transaction()),))
         t.start()
-        t.join(timeout=10)
+        t.join(timeout=HANG)
         assert not t.is_alive()
     assert same_thread_empty == [False] and other_thread_copied == [False]
     assert async_v1_answers._is_independent_transaction() is False
@@ -6062,7 +6062,7 @@ def test_nits_legacy_retry_return_contract_and_wrapper_attribution(monkeypatch: 
         ctx_copy = contextvars.copy_context()
         t = threading.Thread(target=lambda: child_seen.append(ctx_copy.run(async_v1_answers._REQUEST_HANDLER.get)))
         t.start()
-        t.join(timeout=5)
+        t.join(timeout=HANG)
         assert child_seen == [False]
 
 
@@ -6118,7 +6118,7 @@ def test_separate_request_accounting_transaction_rejected(monkeypatch: pytest.Mo
 
                 t = threading.Thread(target=_runner)
                 t.start()
-                t.join(timeout=5)
+                t.join(timeout=HANG)
                 assert not err, err[0]
             elif mode == "worker_actor":
                 with async_v1_answers._booking_actor("worker"):
@@ -9291,6 +9291,7 @@ from unittest.mock import patch
 from google.api_core.exceptions import Aborted
 from tests import test_settle_outbox_apply as apply_tests
 from tests.fakes.spanner import FakeSpannerDatabase, make_fake_store
+from tests.settle_budget_clock import pinned_settle_handler_budgets
 from tests.terminal_corpus import async_v1, async_v1_answers
 from tests.terminal_corpus._async_v1_test_helpers import seed_open_reservation_for_case
 from trusted_router import storage_gcp_io
@@ -9301,6 +9302,10 @@ from trusted_router.services import async_settle_handler as handler, settle_outb
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_gcp_io import run_in_transaction_with_retry
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+# As conftest does for the tests: no handoff budget is spent by a busy machine.
+budgets = pinned_settle_handler_budgets()
+budgets.__enter__()
 
 typed_fid = "finish_sync_settle_legacy_entity_authorization_typed_zero_fallback"
 leased_fid = "finish_leased_paid_settle_finalizes"

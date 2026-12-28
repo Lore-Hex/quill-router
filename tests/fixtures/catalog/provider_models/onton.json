@@ -1,0 +1,100 @@
+{
+  "provider": "onton",
+  "models": [
+    {
+      "id": "onton/ontology",
+      "upstream_id": "onton/ontology",
+      "display_name": "Ontology 2",
+      "supported_features": [
+        "chat",
+        "completion"
+      ],
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0,
+      "routable": false,
+      "routable_reason": "provider-route-unavailable",
+      "lifecycle_status": "active",
+      "deprecation_at": null,
+      "retirement_at": null,
+      "replacement_model_id": null,
+      "reliability": {
+        "first_token_timeout_seconds": 16.0,
+        "completion_timeout_seconds": 300.0,
+        "stream_idle_timeout_seconds": 300.0,
+        "capacity_scope": "global"
+      },
+      "provider_reliability": {
+        "provider_id": "onton",
+        "status_url": "https://status.ontology.onton.com",
+        "regions": [
+          "us-west-2"
+        ],
+        "request_id_header": "x-request-id",
+        "account_quota_error_codes": [
+          "organization_usage_limit_exceeded"
+        ]
+      }
+    },
+    {
+      "id": "onton/ontology-neural",
+      "upstream_id": "onton/ontology-neural",
+      "display_name": "Ontology 2 Neural",
+      "supported_features": [
+        "chat",
+        "completion"
+      ],
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "context_length": 262144,
+      "max_output_tokens": 262144,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0,
+      "lifecycle_status": "active",
+      "routable": true,
+      "deprecation_at": null,
+      "retirement_at": null,
+      "replacement_model_id": null,
+      "reliability": {
+        "first_token_timeout_seconds": 15.0,
+        "completion_timeout_seconds": 300.0,
+        "stream_idle_timeout_seconds": 300.0,
+        "capacity_scope": "global"
+      },
+      "provider_reliability": {
+        "provider_id": "onton",
+        "status_url": "https://status.ontology.onton.com",
+        "regions": [
+          "us-west-2"
+        ],
+        "request_id_header": "x-request-id",
+        "account_quota_error_codes": [
+          "organization_usage_limit_exceeded"
+        ]
+      }
+    }
+  ],
+  "source": "https://2csff3s6ypgymlqa.ontology.onton.com/v1/models",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 2
+}

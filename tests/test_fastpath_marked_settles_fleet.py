@@ -44,7 +44,7 @@ RUNBOOK = ROOT / "docs" / "runbooks" / "fastpath-deploy.md"
 # Nodes made while the repository's unit passes -write-settles, by name. A
 # change that adds a node while the unit passes the flag adds its name here; a
 # node made without the flag (including during rollback) is never listed here.
-WRITING_NODES = frozenset({"tr-fastpath-19", "tr-fastpath-20"})
+WRITING_NODES = frozenset({"tr-fastpath-21", "tr-fastpath-22", "tr-fastpath-23", "tr-fastpath-24"})
 _NODE_ENTRY = re.compile(r'^(?:"(tr-fastpath-\d+)"|(tr-fastpath-\d+))\s*=\s*\{[^{}]*\}(?:\s*(?:#|//).*)?$')
 _LIVE_CMDLINE_PREFIX = "sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline"
 # The flags that the unit passes before -write-settles, in its order. Each
@@ -61,9 +61,9 @@ WRITING_UNIT = (
     "  -database ${database} \\\n"
     "  -project ${project} \\\n"
     "  -key-secret ${key_secret} \\\n"
-    "  -topics settle-log,records \\\n"
+    "  -topics ${topics} \\\n"
     "  -write-settles \\\n"
-    "  -subscriptions auditor,stager "
+    "  -subscriptions ${subscriptions} "
 )
 
 
@@ -186,14 +186,20 @@ def _nodes(tf: str) -> list[str]:
 
 
 def _assert_unit_writes_marked_settles(script: str) -> None:
-    """The script writes one unit, whose command is the reviewed one from its
-    first line to -write-settles, and names the flag nowhere else: no line
-    before it takes it for a value, and no variable after it turns it off."""
-    assert script.count("ExecStart=") == 1, "the script has not one ExecStart"
+    """The script writes one fastpath.service unit, whose command is the
+    reviewed one from its first line to -write-settles, and names the flag
+    nowhere else: no line before it takes it for a value, and no variable
+    after it turns it off. The only other ExecStart allowed is the cell
+    check unit's loadgen command, outside fastpath.service."""
     assert script.count(WRITING_UNIT) == 1, (
         "the unit's command is not the reviewed one from its first line to -write-settles"
     )
     assert script.count("write-settles") == 1, "the script names write-settles elsewhere than on the unit's one line"
+    # The second region's check runs another program from a unit of its own
+    # (tests/test_fastpath_cell_check.py).
+    starts = re.findall(r"^\s*ExecStart=(\S+)", script, re.M)
+    assert starts.count("/opt/fastpath/fastpath") == 1, "the script has not one ExecStart of the service"
+    assert set(starts) <= {"/opt/fastpath/fastpath", "/opt/fastpath/loadgen"}, starts
 
 
 def _assert_command_takes_the_units_flags(source: str) -> None:
@@ -202,12 +208,18 @@ def _assert_command_takes_the_units_flags(source: str) -> None:
     is passed."""
     # A declaration in a comment declares nothing, and a flag that is declared twice stops the
     # command as it starts. So the source has no block comment, each flag's name is in it once, and
-    # that once is a statement of its own: nothing but the line's tab is before it.
+    # that once is a statement of its own: nothing but the line's tab is before it. A release
+    # with logFlags declares the settle log's names there, and run gives it the command's own line.
     assert "/*" not in source and "*/" not in source, "a block comment in the command's source"
+    apart = "logFlags(" in source
+    assert not apart or len(re.findall(r"^\tproject, name := logFlags\(flag\.CommandLine\)$", source, re.MULTILINE)) == 1, (
+        "the command's line does not have the settle log's names once"
+    )
     for name in VALUE_FLAGS:
         assert source.count(f'"{name}"') == 1, f'"{name}" is not in the command\'s source once'
         declared = re.findall(
-            rf'^\t(?:\w+ := )?flag\.String(?:Var)?\((?:&[\w.]+, )?"{re.escape(name)}",', source, re.MULTILINE)
+            rf'^\t(?:\w+ := )?{"fs" if apart and name in ("project", "topics") else "flag"}\.String(?:Var)?\((?:&[\w.]+, )?"{re.escape(name)}",',
+            source, re.MULTILINE)
         assert len(declared) == 1, f"-{name} is not declared once as a flag that takes a value"
     assert source.count('"write-settles"') == 1, '"write-settles" is not in the command\'s source once'
     assert len(re.findall(r'^\tflag\.BoolVar\(&cfg\.WriteSettles, "write-settles", false,$', source, re.MULTILINE)) == 1, (
@@ -299,7 +311,7 @@ def test_the_unit_is_held_by_its_reviewed_lines() -> None:
         # A flag that takes a value takes the next argument, also one that begins with a dash.
         _script(WRITING_UNIT.replace(
             "  -roles admission,auditor \\\n", "  -roles -write-settles -roles admission,auditor \\\n").replace(flag, "")),
-        _script(WRITING_UNIT.replace("  -topics settle-log,records \\\n", "  -topics \\\n")),
+        _script(WRITING_UNIT.replace("  -topics ${topics} \\\n", "  -topics \\\n")),
         _script(WRITING_UNIT.replace("  -address $address \\\n", "")),
         # Off, or said in another way than the reviewed one.
         _script(WRITING_UNIT.replace(flag, "  -write-settles=false \\\n")),
@@ -314,11 +326,13 @@ def test_the_unit_is_held_by_its_reviewed_lines() -> None:
         # A second unit, or a second command.
         _script() + "ExecStart=/opt/fastpath/fastpath -roles admission\n",
         _script() + _script(),
+        _script() + "ExecStart=/bin/sh -c /opt/fastpath/fastpath\n",
         "",
     ):
         assert wrong != _script()
         with pytest.raises(AssertionError):
             _assert_unit_writes_marked_settles(wrong)
+    _assert_unit_writes_marked_settles(_script() + "ExecStart=/opt/fastpath/loadgen -check\n")
 
 
 def test_the_commands_flags_are_read_as_main_declares_them() -> None:
@@ -332,7 +346,9 @@ def test_the_commands_flags_are_read_as_main_declares_them() -> None:
         main.replace('flag.StringVar(&cfg.Region, "region",', 'flag.BoolVar(&cfg.Region, "region",', 1),
         main.replace('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 'flag.BoolVar(&cfg.WriteSettles, "write-settles", true,', 1),
         main.replace('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 'flag.StringVar(&cfg.WriteSettles, "write-settles", "",', 1),
-        main.replace('topics := flag.String("topics",', 'topics := flag.String("topic",', 1),
+        main.replace('topics := fs.String("topics",', 'topics := fs.String("topic",', 1),
+        main.replace("\tproject, name := logFlags(flag.CommandLine)\n",
+                     '\tproject, name := logFlags(flag.NewFlagSet("", flag.ExitOnError))\n', 1),
         # The reviewed declaration in a comment, and the flag given to nothing that the service reads.
         main.replace('\tflag.BoolVar(&cfg.WriteSettles, "write-settles", false,',
                      '\t// flag.BoolVar(&cfg.WriteSettles, "write-settles", false,\n'

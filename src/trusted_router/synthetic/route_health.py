@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import logging
 import re
 import threading
@@ -11,7 +12,10 @@ from dataclasses import dataclass, replace
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.probed_routes import rotation_candidates as rotation_candidates
 from trusted_router.provider_error_detail import parse_error_message
-from trusted_router.provider_manifest_policy import ROW_ONLY_PRICE_DEADLINES
+from trusted_router.provider_manifest_policy import (
+    ROW_ONLY_PRICE_DEADLINES,
+    SELF_RENEWING_SALE_ENDS,
+)
 from trusted_router.provider_reliability import PROVIDER_FUNDING_ERROR_TYPE
 from trusted_router.storage_models import (
     ProviderBenchmarkSample,
@@ -1446,12 +1450,92 @@ CATALOG_FRESHNESS_WARNING_HOURS = 48
 # flag it permanently. Fewer than six hours left means no refresh has renewed
 # it for at least six hours past a boundary, which is worth a page.
 ROLLING_ROW_DEADLINE_WARNING_HOURS = 6
+# A list that no refresh has renewed for this long is stuck. A healthy one is
+# hours old at most: refreshed every hour, then up to four hours until its
+# rollout starts and about three until every region runs it.
+PRICE_LIST_STUCK_HOURS = 24
+# A listed Google retirement is reported this long before its date, and this long after.
+LISTED_RETIREMENT_WARNING_DAYS = 60
+LISTED_RETIREMENT_PAST_DAYS = 14
+LISTED_RETIREMENT_PAGE_STALE_DAYS = 3
+# When a sale ends (SELF_RENEWING_SALE_ENDS), the refresh and its rollout bring
+# the next price within about seven hours. Later than this, they did not.
+SALE_END_GRACE_HOURS = 12
+
+
+def _sale_ends_by_itself(provider: str, deadline: dt.datetime, now: dt.datetime) -> bool:
+    """Whether nobody has to do anything about this deadline: a sale's end that
+    a working refresh replaces with the next price."""
+    from trusted_router.catalog_ingest import provider_manifest_refreshed_at
+
+    if deadline != SELF_RENEWING_SALE_ENDS.get(provider) or deadline <= now - dt.timedelta(hours=SALE_END_GRACE_HOURS):
+        return False
+    renewed = provider_manifest_refreshed_at(provider)
+    return renewed is not None and dt.timedelta(0) <= now - renewed <= dt.timedelta(hours=PRICE_LIST_STUCK_HOURS)
+
+
+def _price_lists_on_sale() -> dict[str, dt.datetime]:
+    """When a refresh last renewed each price list that has a route on sale."""
+    from trusted_router import refreshed_data
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.catalog_ingest import price_list_time, provider_manifest_refreshed_at
+
+    lists = {}
+    for provider in {endpoint.provider for endpoint in MODEL_ENDPOINTS.values()}:
+        if (renewed := provider_manifest_refreshed_at(provider)) is not None:
+            lists[provider] = renewed
+    for kind in ("speech", "transcription"):
+        try:
+            raw = json.loads((refreshed_data.DIRECTORY / f"{kind}_pricing.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        checked = raw.get("source_checked_at") if isinstance(raw, dict) else None
+        for source, value in checked.items() if isinstance(checked, dict) else ():
+            if (renewed := price_list_time(value)) is not None:
+                lists[f"{source} {kind}"] = renewed
+    return lists
+
+
+def report_stuck_price_lists(
+    *, lists: Mapping[str, dt.datetime] | None = None, now: dt.datetime | None = None,
+) -> list[str]:
+    """Name, once a day, every price list on sale that no refresh renews.
+
+    A refresh that cannot read one provider's prices keeps the old ones and
+    still succeeds. Without this, the first word of it was the expiry warning
+    twelve days later, and none came for a provider without an expiry.
+    """
+    now = now or dt.datetime.now(dt.UTC)
+    if now.astimezone(dt.UTC).hour != DEGRADATION_DIGEST_HOUR_UTC:
+        return []
+    from trusted_router.synthetic.alerts import ops_alert
+
+    ages = {name: now - renewed for name, renewed in (_price_lists_on_sale() if lists is None else lists).items()}
+    stuck = sorted(
+        (name for name, age in ages.items() if age > dt.timedelta(hours=PRICE_LIST_STUCK_HOURS)),
+        key=lambda name: (-ages[name], name),
+    )
+    if stuck:
+        day = now.astimezone(dt.UTC).date().isoformat()
+        named = ", ".join(f"{name} ({ages[name] / dt.timedelta(days=1):.1f} days)" for name in stuck)
+        ops_alert(
+            f"price-lists-stuck {day}: {len(stuck)} of {len(ages)} price lists on sale still have old prices, "
+            f"because no refresh has renewed them for over {PRICE_LIST_STUCK_HOURS} hours: {named}. The GitHub "
+            "issue '[bot] Provider prices held for review' says why for most of them; for the others, the log "
+            "of the hourly price refresh does. If most lists are named, it is the running release that is old.",
+            fingerprint=["price-lists-stuck", day],
+            tags={"stuck_price_lists": str(len(stuck))},
+        )
+    return stuck
 
 
 def report_catalog_freshness(
     *, endpoints: Iterable[ModelEndpoint] | None = None, now: dt.datetime | None = None,
 ) -> list[str]:
     """Alert before runtime expiry hides a provider, without reading request data.
+
+    The end of a sale that the refresh handles by itself is reported only when
+    the routes are still off sale hours later (_sale_ends_by_itself).
 
     The provider-wide message is reserved for the case where every one of the
     provider's routes expires. Routes without a deadline never expire, so they
@@ -1474,6 +1558,7 @@ def report_catalog_freshness(
             (deadline, route) for deadline, route in routes
             if deadline is not None
             and deadline <= (rolling_soon if getattr(route, "model_id", None) in rolling else soon)
+            and not _sale_ends_by_itself(provider, deadline, now)
         ]
         if not expiring:
             continue
@@ -1483,7 +1568,7 @@ def report_catalog_freshness(
             state = "expired" if expired else "expires within 48 hours"
             message = (
                 f"catalog-freshness: {provider} {state}; deadline={deadline.isoformat()}. "
-                "Repair discovery before fail-closed routing removes its models."
+                "Repair discovery: fail-closed routing takes its models off sale at the deadline."
             )
         else:
             # A row-level price deadline (one model's promotion) ends only
@@ -1502,6 +1587,66 @@ def report_catalog_freshness(
             )
         ops_alert(message, fingerprint=["catalog-freshness", provider], tags={"route_provider": provider})
         flagged.append(provider)
+    return flagged
+
+
+def report_listed_retirements(now: dt.datetime | None = None) -> list[str]:
+    """Once a day, name each Google model on sale whose listed retirement date
+    is near while provider_lifecycle has no cutover for it, or whose cutover
+    there is not the listed date (Google extended it, or took it back).
+
+    A date that passed long ago is not repeated: the model's page says so, and
+    the route tests take the model off sale when Google does turn it off.
+    """
+    now = now or dt.datetime.now(dt.UTC)
+    if now.astimezone(dt.UTC).hour != DEGRADATION_DIGEST_HOUR_UTC:
+        return []
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.listed_retirements import PROVIDER, listed_retirements, page_read_at
+    from trusted_router.provider_lifecycle import provider_model_retired, provider_retirements
+    from trusted_router.synthetic.alerts import ops_alert
+
+    today = now.astimezone(dt.UTC).date()
+    on_sale = {
+        (endpoint.model_id, endpoint.upstream_id) for endpoint in MODEL_ENDPOINTS.values()
+        if endpoint.provider == PROVIDER
+        and not provider_model_retired(endpoint.provider, endpoint.model_id, endpoint.upstream_id, at=now)
+    }
+    entered: dict[str, set[dt.date]] = {}
+    for retirement in provider_retirements():
+        if retirement.provider == PROVIDER:
+            for model_id in retirement.model_ids:
+                entered.setdefault(model_id, set()).add(retirement.effective_at.astimezone(dt.UTC).date())
+    listed, read_at = listed_retirements(), page_read_at()
+    flagged = []
+    for model_id, native in sorted(on_sale, key=str):
+        if native not in listed:
+            continue  # Google's page leaves out previews and partner models.
+        date = listed[native].on
+        ours = entered.get(model_id, set())
+        if date in ours or (date is None and not ours):
+            continue
+        if not ours and date is not None and not (
+            -LISTED_RETIREMENT_PAST_DAYS <= (date - today).days <= LISTED_RETIREMENT_WARNING_DAYS
+        ):
+            continue
+        cutovers = ", ".join(str(day) for day in sorted(ours)) or "no cutover"
+        ops_alert(
+            f"listed-retirement: Google lists {date or 'no firm date'} for the retirement of {model_id} on Vertex; "
+            f"provider_lifecycle has {cutovers}. Check Google's model versions page and correct our date.",
+            fingerprint=["listed-retirement", PROVIDER, model_id, str(date)],
+            tags={"route_provider": PROVIDER},
+        )
+        flagged.append(model_id)
+    if read_at is None or now - read_at > dt.timedelta(days=LISTED_RETIREMENT_PAGE_STALE_DAYS):
+        ops_alert(
+            "listed-retirement: Google's model versions page was "
+            f"{f'last read on {read_at.date()}' if read_at else 'never read'}, so new retirement dates go "
+            "unseen. Repair scripts/pricing/vertex_retirements.py.",
+            fingerprint=["listed-retirement", PROVIDER, "page-unread"],
+            tags={"route_provider": PROVIDER},
+        )
+        flagged.append(PROVIDER)
     return flagged
 
 
@@ -1541,6 +1686,31 @@ def report_image_generation_failures(samples: list[SyntheticProbeSample]) -> Non
             scope.set_tag("route_model", model)
             scope.set_tag("probe_error_type", error_type)
             sentry_sdk.capture_message(message, level="error")
+
+
+def report_media_route_failures(samples: list[SyntheticProbeSample]) -> None:
+    """Alert on each media route that failed every try: two, or one for music."""
+    from trusted_router.synthetic.alerts import ops_alert
+    from trusted_router.synthetic.components import MEDIA_ROUTE_PROBE_TYPES
+
+    by_route: dict[tuple[str, str, str], list[SyntheticProbeSample]] = {}
+    for sample in samples:
+        if sample.probe_type in MEDIA_ROUTE_PROBE_TYPES:
+            key = (sample.provider or "unknown", sample.probe_type, sample.model or "unknown")
+            by_route.setdefault(key, []).append(sample)
+    for (provider, probe_type, model), tries in by_route.items():
+        if any(sample.status == "up" for sample in tries):
+            continue
+        # One failed try alone: the second worked and feeds the public row.
+        # Music is not tried twice, because each try pays for a whole piece.
+        if len(tries) < 2 and probe_type != "music_route":
+            continue
+        ops_alert(
+            f"media-route-check: {provider} {probe_type} failed{' twice' if len(tries) > 1 else ''}: {model} "
+            f"({tries[-1].error_type or 'unknown'}, HTTP {tries[-1].http_status or 'none'})",
+            fingerprint=["media-route-check", provider, probe_type, model],
+            tags={"route_provider": provider},
+        )
 
 
 def report_video_generation_failures(samples: list[SyntheticProbeSample]) -> None:

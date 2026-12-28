@@ -2799,6 +2799,7 @@ class SpannerStore(OperationalAnalyticsReads):
         spawn_cloud: str | None = None,
         client_app_id: str = "",
         scopes: list[str] | None = None,
+        raw_code: str | None = None,
     ) -> tuple[str, OAuthAuthorizationCode]:
         return self.oauth_code_store.create(
             workspace_id=workspace_id,
@@ -2816,6 +2817,7 @@ class SpannerStore(OperationalAnalyticsReads):
             spawn_cloud=spawn_cloud,
             client_app_id=client_app_id,
             scopes=scopes,
+            raw_code=raw_code,
         )
 
     def consume_oauth_authorization_code(self, raw_code: str) -> OAuthAuthorizationCode | None:
@@ -7088,6 +7090,7 @@ class SpannerStore(OperationalAnalyticsReads):
         stage_d_prompt_tokens: int | None = None,
         stage_d_max_output_tokens: int | None = None,
         stage_d_boot_kid: str | None = None,
+        peanut_open_ms: int | None = None,
         invocation_nonce: str | None = None,
         gateway_request_id: str | None = None,
         created_at: dt.datetime | None = None,
@@ -7170,7 +7173,7 @@ class SpannerStore(OperationalAnalyticsReads):
                     # removed. Do not let the fresh reservation reach the hold
                     # DML with an authorization object tied to the old hold.
                     # The typed signal below rebuilds once, then the atomic
-                    # transaction's first read returns the stored winner.
+                    # transaction's idempotency guard returns the winner.
                     raise _AuthorizationReplay(authorization_id)
                 return existing
             built = GatewayAuthorization(
@@ -7220,6 +7223,11 @@ class SpannerStore(OperationalAnalyticsReads):
                 invocation_nonce=invocation_nonce,
                 gateway_request_id=gateway_request_id,
             )
+            if (peanut_open_ms is not None and fastpath_envelope is None
+                    and self.request_record_write_mode == "typed"):
+                from trusted_router.peanut_open import prepare_opening
+
+                prepare_opening(built, peanut_open_ms)
             built_authorizations[authorization_id] = built
             return built
 
@@ -7395,8 +7403,8 @@ class SpannerStore(OperationalAnalyticsReads):
             except _AuthorizationReplay as replay:
                 # authorize_atomic builds its response object before opening
                 # the transaction. Drop that stale object and enter once more:
-                # the transaction's first operation is the scoped idempotency
-                # read, so a winner replays before any new key/credit hold DML.
+                # the scoped read or a unique-index collision returns the
+                # winner without committing any new key or credit hold.
                 built_authorizations.pop(replay.authorization_id, None)
                 return invoke()
 

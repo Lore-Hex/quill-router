@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import ModelPrice, fetch_html
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 
 SLUG = "perceptron-inc"
 BASE_URL = "https://api.perceptron.inc/v1"
@@ -16,7 +16,7 @@ URL = f"{BASE_URL}/models"
 PRICING_URL = "https://docs.perceptron.inc/perceptron-mk1.5/models/perceptron-mk1.5.md"
 NATIVE = "perceptron-mk1.5"
 MODEL = f"perceptron/{NATIVE}"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / f"src/trusted_router/data/provider_models/{SLUG}.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / f"{SLUG}.json"
 MANIFEST_STALE_FALLBACK = True
 
 

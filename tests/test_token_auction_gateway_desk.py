@@ -20,6 +20,7 @@ import pytest
 from psycopg import sql
 
 import trusted_router.token_auction.service as service_mod
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.storage import InMemoryStore
 from trusted_router.token_auction import pricing
@@ -1939,7 +1940,7 @@ def test_pg_register_order_created_flag_sequential_concurrent_and_direct_book(
             def get_order(self, order_id: str) -> Order | None:
                 found = self._inner.get_order(order_id)
                 if order_id == race_order_id and found is None:
-                    barrier.wait(timeout=10.0)
+                    barrier.wait(timeout=HANG)
                 return found
 
         raced_desk = GatewayDesk(
@@ -1977,8 +1978,8 @@ def test_pg_register_order_created_flag_sequential_concurrent_and_direct_book(
         t2 = threading.Thread(target=_worker)
         t1.start()
         t2.start()
-        t1.join(timeout=15.0)
-        t2.join(timeout=15.0)
+        t1.join(timeout=HANG)
+        t2.join(timeout=HANG)
         assert not t1.is_alive() and not t2.is_alive()
         assert errors == []
         assert len(results) == 2
@@ -2414,7 +2415,7 @@ def test_pg_claim_grants_concurrent_same_gateway_respects_limit_and_different_ga
 
             def claim_grants(self, *args: Any, admit: Any = None, **kwargs: Any) -> Any:
                 def _synced_admit(conn: psycopg.Connection[Any]) -> int:
-                    self._barrier.wait(timeout=10.0)
+                    self._barrier.wait(timeout=HANG)
                     assert admit is not None
                     return int(admit(conn))
 
@@ -2450,8 +2451,8 @@ def test_pg_claim_grants_concurrent_same_gateway_respects_limit_and_different_ga
         t2 = threading.Thread(target=_claim_same)
         t1.start()
         t2.start()
-        t1.join(timeout=15.0)
-        t2.join(timeout=15.0)
+        t1.join(timeout=HANG)
+        t2.join(timeout=HANG)
         assert not t1.is_alive() and not t2.is_alive()
         assert same_errors == []
         assert len(same_results) == 2
@@ -2507,8 +2508,8 @@ def test_pg_claim_grants_concurrent_same_gateway_respects_limit_and_different_ga
         t4 = threading.Thread(target=_claim_diff, args=("pool:gw-b",))
         t3.start()
         t4.start()
-        t3.join(timeout=15.0)
-        t4.join(timeout=15.0)
+        t3.join(timeout=HANG)
+        t4.join(timeout=HANG)
         assert not t3.is_alive() and not t4.is_alive()
         assert len(diff_wins) == 1
         assert len(diff_refusals) == 1

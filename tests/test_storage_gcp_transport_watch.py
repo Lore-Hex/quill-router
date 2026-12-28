@@ -21,6 +21,7 @@ import pytest
 from google.auth import _helpers, compute_engine
 from google.auth import credentials as ga_credentials
 
+from tests.patience import HANG, HOLD
 from trusted_router import storage_gcp_transport_watch as watch
 
 LOGGER = "trusted_router.storage_gcp_transport_watch"
@@ -57,7 +58,7 @@ class _Credentials(ga_credentials.Scoped, ga_credentials.Credentials):
     def refresh(self, request: Any) -> None:
         control = self._control
         control.entered.set()
-        if not control.release.wait(10):
+        if not control.release.wait(HOLD):
             raise AssertionError("the test never released the refresh")
         if control.error is not None:
             raise control.error
@@ -98,7 +99,7 @@ def _messages(caplog: Any) -> list[str]:
 
 
 def _wait_for_message(caplog: Any, prefix: str) -> str:
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + HANG
     while time.monotonic() < deadline:
         for message in _messages(caplog):
             if message.startswith(prefix):
@@ -137,10 +138,10 @@ def test_default_refresh_holds_the_request_behind_it() -> None:
 
     threading.Thread(target=call, daemon=True).start()
 
-    assert control.entered.wait(5)
+    assert control.entered.wait(HANG)
     assert not done.wait(0.2)
     control.release.set()
-    assert done.wait(5)
+    assert done.wait(HANG)
     assert seen == ["Bearer token-1"]
 
 
@@ -154,7 +155,7 @@ def test_watched_request_does_not_wait_for_the_refresh(caplog: Any) -> None:
 
         # Returns with the token it has while the refresh is still held.
         assert _authorization(credentials) == "Bearer token-old"
-        assert control.entered.wait(5)
+        assert control.entered.wait(HANG)
         assert control.count == 0
 
         control.release.set()
@@ -192,7 +193,7 @@ def test_failed_background_refresh_falls_back_to_inline(caplog: Any) -> None:
 
         assert _authorization(credentials) == "Bearer token-old"
         failed = _wait_for_message(caplog, "spanner credential refresh failed")
-        credentials._refresh_worker._worker.join(5)
+        credentials._refresh_worker._worker.join(HANG)
         with pytest.raises(RuntimeError):
             _authorization(credentials)
 
@@ -449,7 +450,7 @@ def test_watch_reaches_the_credentials_the_sdk_channel_signs_with(
         _into_refresh_window(signing)
         control.release.clear()
         assert _authorization(signing) == "Bearer token-old"
-        assert control.entered.wait(5)
+        assert control.entered.wait(HANG)
         control.release.set()
         _wait_for_message(caplog, "spanner credential refresh ok")
         # A real channel reports where it is as soon as it is observed, and

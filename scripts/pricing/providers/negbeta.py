@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, validate
@@ -15,11 +14,12 @@ from scripts.pricing.manifest import (
 )
 from scripts.pricing.openai_catalog import probe_openai_chat
 from scripts.pricing.provider_contract_catalog import discover_provider_contract_catalog
+from trusted_router import refreshed_data
 
 SLUG = "negbeta"
 BASE_URL = "https://inference.negbeta.com/v1"
 URL = f"{BASE_URL}/models"
-MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/negbeta.json"
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "negbeta.json"
 MANIFEST_STALE_FALLBACK = True
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_ROWS: dict[str, dict[str, Any]] = {}

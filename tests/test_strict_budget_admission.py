@@ -3,6 +3,7 @@ from threading import BoundedSemaphore
 
 import pytest
 
+from tests.patience import HANG
 from trusted_router.schemas import CreateKeyRequest, PatchKeyRequest
 from trusted_router.services.keyed_admission import KeyedConcurrencyAdmission
 from trusted_router.storage_gcp_counters import key_usage_shard_count
@@ -248,7 +249,7 @@ def test_strict_waiting_thread_leaves_other_keys_available(monkeypatch):
 
         def sleep(self, seconds):
             waiting.set()
-            assert proceed.wait(timeout=2)
+            assert proceed.wait(timeout=HANG)
 
     monkeypatch.setattr(strict_budget, "time", Clock())
     # The events control scheduling, not a real-time deadline in a loaded CI host.
@@ -262,12 +263,12 @@ def test_strict_waiting_thread_leaves_other_keys_available(monkeypatch):
         try:
             with strict_budget_slot("hot"):
                 future = executor.submit(contender)
-                assert waiting.wait(timeout=2)
+                assert waiting.wait(timeout=HANG)
                 with strict_budget_slot("other"):
                     assert limiter.count("other") == 1
                 assert not future.done()
         finally:
             proceed.set()
-        future.result(timeout=2)
+        future.result(timeout=HANG)
     assert limiter.count("hot") == limiter.count("other") == 0
     assert_waiter_capacity_released(strict_budget)

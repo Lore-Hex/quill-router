@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -21,6 +20,7 @@ from scripts.pricing.base import (
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import remember_upstream_id
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import NEAR_SAGE2, NEAR_SAGE2_REGIONS
 from trusted_router.provider_lifecycle import provider_model_retired
 
@@ -30,14 +30,7 @@ ENDPOINTS_URL = "https://completions.near.ai/endpoints"
 GATEWAY_MODEL = "z-ai/glm-5.3-flash"
 GATEWAY_DETAIL_URL = "https://cloud-api.near.ai/v1/model/z-ai%2Fglm-5.3-flash"
 SAGE_DETAIL_URL = "https://cloud-api.near.ai/v1/model/levanto%2Fsage2"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "near-ai.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "near-ai.json"
 MANIFEST_STALE_FALLBACK = True
 INCLUDE_IN_PRICE_INDEX = True
 

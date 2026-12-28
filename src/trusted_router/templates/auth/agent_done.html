@@ -1,0 +1,16 @@
+{% extends "auth/_base.html" %}
+{% block body %}
+{% if cancelled %}
+<h1>Cancelled. You can close this page.</h1>
+<p>You didn't approve a key this time. If you approved this link before, your agent can still pick up that key for an hour after that; you can then revoke it in your console.</p>
+<div class="actions">
+  <a class="btn secondary" href="/console/api-keys">Manage keys in console</a>
+</div>
+{% else %}
+<h1>Done. Go back to your agent.</h1>
+<p>Your agent can now pick up its API key. After that, the key is in your console, where you can change its limit or revoke it.</p>
+<div class="actions">
+  <a class="btn secondary" href="/console/api-keys">Manage keys in console</a>
+</div>
+{% endif %}
+{% endblock %}

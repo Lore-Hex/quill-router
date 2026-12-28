@@ -1,7 +1,7 @@
 # Every guard of every action, and what breaks when it alone is removed.
 # Written by proofs/guard_sweep.py. Each `why` is written by hand and kept.
 
-inputs_sha256 = "0e1bdbe31681ec0794eb5d49fdb8c2d22059f96e14c08d6e9343145db2d04f0c"
+inputs_sha256 = "79d4f6d36a53d39e67cf8d11cd3d23acd463b704caecd1384fae5c05bea44e2d"
 
 # The distinct states each configuration reaches with every guard in place.
 [states]
@@ -9,6 +9,7 @@ inputs_sha256 = "0e1bdbe31681ec0794eb5d49fdb8c2d22059f96e14c08d6e9343145db2d04f0
 "AuditorCommit.again.cfg" = 538371
 "AuditorCommit.ahead.cfg" = 822229
 "AuditorCommit.lying.cfg" = 176287
+"AuditorCommit.refill.cfg" = 163364
 "AuditorCommit.two.cfg" = 111596
 
 [[guard]]
@@ -324,9 +325,9 @@ breaks = "GapIsReal"
 action = "ApplyRecord"
 text = '''/\ ~gap'''
 breaks = "nothing"
-reaches = "no new state"
+reaches = "new states"
 why = '''
-A gap is declared only where the log stored a record ahead of one issued before it (GapIsReal), and a member that meets it is held there: records are applied in sequence order, so in the log's order nothing past the gap is applied, skipped or reached. Without this check a member applies the next record in sequence, which it could do before the flag, and the flag changes nothing else. No new state is reached.
+After a partial refill advances prog while the gap still stands, a member that reloads can apply the next record in memory without this check, reaching new states; Commit still checks ~gap, so nothing is committed while the gap stands.
 '''
 
 [[guard]]
@@ -378,9 +379,9 @@ A member that has not loaded has progress 0 and no S, and every owner record's s
 action = "SkipRecord"
 text = '''/\ ~gap'''
 breaks = "nothing"
-reaches = "no new state"
+reaches = "new states"
 why = '''
-A gap is declared only where the log stored a record ahead of one issued before it (GapIsReal), and a member that meets it is held there: records are applied in sequence order, so in the log's order nothing past the gap is applied, skipped or reached. Without this check a member skips a duplicate, which it could do before the flag, and the flag changes nothing else. No new state is reached.
+After a partial refill advances prog while the gap still stands, a member that reloads can skip records at or below the new progress without this check, reaching new states; Commit still checks ~gap, so nothing is committed while the gap stands.
 '''
 
 [[guard]]
@@ -802,3 +803,177 @@ reaches = "no new state"
 why = '''
 Close asks that the member has nothing to commit. Its version is stale only if another member that read the same version committed since, and what that member committed it had applied after reading: records, the tick and rows, which this member also applies, from the same start, before it reaches the log's and the drain log's end, as Close asks. They change this member's memory as they changed the other's, so it has something to commit, and no member closes with a stale version. No new state is reached.
 '''
+
+[[guard]]
+action = "RefillRead"
+text = '''/\ ~ref[r].active'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Re-reading while active replaces the refiller state with a fresh load of the row and archive, which only reaches states already reachable from an idle refiller. No new state is reached.
+'''
+
+[[guard]]
+action = "RefillRead"
+text = '''/\ gap'''
+breaks = "nothing"
+reaches = "new states"
+why = '''
+Without this check a refiller may read before a gap is declared, but RefillPartial and RefillFinish still require the gap to stand and the version to match, so no commit occurs without a real gap.
+'''
+
+[[guard]]
+action = "RefillRead"
+text = '''/\ st = "draining"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+The archive holds the fence tick only once FenceTick has run on a draining lease, and gap holds only before Close, so gap and Tick \in A already imply st = "draining". No new state is reached.
+'''
+
+[[guard]]
+action = "RefillRead"
+text = '''/\ S = NoS'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Gap requires mem[m].S = NoS at the current version and RefillFinish clears gap when it stores S, so gap already implies S = NoS. No new state is reached.
+'''
+
+[[guard]]
+action = "RefillRead"
+text = '''/\ Tick \in A'''
+breaks = "BoundaryIsS"
+cfg = "refill"
+
+[[guard]]
+action = "RefillRead"
+text = '''/\ ArchiveSeqs(A) # {}'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Gap is set only after the log stored a record past prog + 1, so under A2 the archive already contains that record and ArchiveSeqs(A) is never empty. No new state is reached.
+'''
+
+[[guard]]
+action = "RefillRead"
+text = '''/\ top >= gapSeq'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Under A2 the archive holds everything the log stored, which already contains the record at gapSeq, so the highest sequence number in the archive is at least gapSeq. No new state is reached.
+'''
+
+[[guard]]
+action = "RefillRead"
+text = '''/\ \A s \in (prog + 1)..top : s \in ArchiveSeqs(A)'''
+breaks = "NoChargeLost"
+cfg = "refill"
+
+[[guard]]
+action = "RefillPartial"
+text = '''/\ ref[r].active'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+An idle refiller has prog = 0 and top = 0, so k > ref[r].prog and k <= ref[r].top already refuse. No new state is reached.
+'''
+
+[[guard]]
+action = "RefillPartial"
+text = '''/\ gap'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+RefillRead requires gap, and RefillFinish advances ver when it clears gap, so ref[r].active and ver = ref[r].ver already imply gap. No new state is reached.
+'''
+
+[[guard]]
+action = "RefillPartial"
+text = '''/\ st = "draining"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+RefillRead requires st = "draining", and Close requires ~gap, so ref[r].active and gap already imply st = "draining". No new state is reached.
+'''
+
+[[guard]]
+action = "RefillPartial"
+text = '''/\ S = NoS'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Gap holds only while S is unset, so gap already implies S = NoS. No new state is reached.
+'''
+
+[[guard]]
+action = "RefillPartial"
+text = '''/\ ver = ref[r].ver'''
+breaks = "BookedIsWinners"
+cfg = "refill"
+
+[[guard]]
+action = "RefillPartial"
+text = '''/\ k > ref[r].prog'''
+breaks = "DrainingLeaseCloses"
+cfg = "refill"
+
+[[guard]]
+action = "RefillPartial"
+text = '''/\ k <= ref[r].top'''
+breaks = "DrainingLeaseCloses"
+cfg = "refill"
+
+[[guard]]
+action = "RefillFinish"
+text = '''/\ ref[r].active'''
+breaks = "BoundaryIsS"
+cfg = "refill"
+
+[[guard]]
+action = "RefillFinish"
+text = '''/\ gap'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+RefillRead requires gap, and RefillFinish advances ver when it clears gap, so ref[r].active and ver = ref[r].ver already imply gap. No new state is reached.
+'''
+
+[[guard]]
+action = "RefillFinish"
+text = '''/\ st = "draining"'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+RefillRead requires st = "draining", and Close requires ~gap, so ref[r].active and gap already imply st = "draining". No new state is reached.
+'''
+
+[[guard]]
+action = "RefillFinish"
+text = '''/\ S = NoS'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Gap holds only while S is unset, so gap already implies S = NoS. No new state is reached.
+'''
+
+[[guard]]
+action = "RefillFinish"
+text = '''/\ ver = ref[r].ver'''
+breaks = "BookedIsWinners"
+cfg = "refill"
+
+[[guard]]
+action = "RefillReread"
+text = '''/\ ref[r].active'''
+breaks = "nothing"
+reaches = "no new state"
+why = '''
+Dropping an idle refiller leaves it as NoRefill, a stuttering step that changes no variable. No new state is reached.
+'''
+
+[[guard]]
+action = "RefillReread"
+text = '''/\ ver # ref[r].ver'''
+breaks = "DrainingLeaseCloses"
+cfg = "refill"

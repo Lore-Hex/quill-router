@@ -14,13 +14,12 @@ import json
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 from fastapi.testclient import TestClient
 
 from trusted_router import pool_portal
-from trusted_router.catalog_data import Provider
+from trusted_router.catalog_data import Model, Provider
 from trusted_router.catalog_registry import MODELS, PROVIDERS
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -76,7 +75,9 @@ def render() -> dict[str, Any]:
         for grade, model_id, _display_name in SYNTHETIC_MODELS
     )
     for _grade, model_id, display_name in SYNTHETIC_MODELS:
-        MODELS[model_id] = SimpleNamespace(name=display_name)  # type: ignore[assignment]
+        MODELS[model_id] = Model(
+            id=model_id, name=display_name, provider=PROVIDER_SLUG, context_length=8_192
+        )
 
     offerable.offerable_pairs = lambda: synthetic_pairs  # type: ignore[assignment]
     pool_portal.pool_exchange = lambda _settings: fake.as_exchange()  # type: ignore[assignment]

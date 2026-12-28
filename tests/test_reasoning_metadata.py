@@ -343,6 +343,7 @@ def test_capture_keeps_the_existing_file_on_malformed_rows(
     assert target.read_text(encoding="utf-8") == "existing"
 
 
+@pytest.mark.live_catalog
 def test_catalog_rows_publish_the_reasoning_object() -> None:
     from trusted_router.catalog import MODELS, model_to_openrouter_shape
 

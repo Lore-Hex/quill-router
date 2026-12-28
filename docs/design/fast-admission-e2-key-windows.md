@@ -103,9 +103,9 @@ and writes `key_reserved_micro = 0` (`storage_gcp_authorize.py:681-683`,
 `:709`). Window enforcement writes nothing at authorize.
 
 Strict keys (`budget_strict`) are different: one conditional UPDATE that
-counts outstanding holds in each window, then a locked point read, inside
-the transaction (`storage_gcp_strict_budget.py:22-78`). They stay out of
-this design (§9).
+counts outstanding holds in each window and returns the row it wrote, inside
+the transaction (`storage_gcp_strict_budget.reserve_strict_key`). They stay
+out of this design (§9).
 
 ### 2.4 Settle, refund, reap
 

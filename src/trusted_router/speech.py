@@ -6,8 +6,8 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 
+from trusted_router import refreshed_data, tencent_media
 from trusted_router.money import format_money_precise
 from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.provider_contracts import (
@@ -41,8 +41,12 @@ class SpeechModel:
     cost_microdollars_per_million_bytes: int = 0
 
     @property
+    def music(self) -> bool:
+        return self.id == tencent_media.MUREKA
+
+    @property
     def default_response_format(self) -> str | None:
-        if self.provider == "minimax":
+        if self.provider == "minimax" or self.music:
             return "mp3"
         default = "wav" if self.provider in {"tinfoil", "deepinfra", "fish-audio"} else "pcm"
         return default if default in self.formats else None
@@ -101,7 +105,7 @@ class SpeechModel:
 
 
 def _load_prices() -> dict[str, int]:
-    snapshot = json.loads((Path(__file__).parent / "data/speech_pricing.json").read_text())
+    snapshot = json.loads((refreshed_data.DIRECTORY / "speech_pricing.json").read_text())
     if snapshot.get("unit") != "microdollars_per_million_input_characters":
         raise ValueError("Speech pricing snapshot has the wrong unit")
     prices = snapshot["prices"]
@@ -113,7 +117,7 @@ def _load_prices() -> dict[str, int]:
 
 
 _PRICES = _load_prices()
-_SNAPSHOT = json.loads((Path(__file__).parent / "data/speech_pricing.json").read_text())
+_SNAPSHOT = json.loads((refreshed_data.DIRECTORY / "speech_pricing.json").read_text())
 _BYTE_PRICES = _SNAPSHOT["byte_prices"]
 if (_SNAPSHOT.get("byte_price_unit") != "microdollars_per_million_input_bytes"
         or set(_BYTE_PRICES) != set(FISH_SPEECH)
@@ -124,7 +128,7 @@ if _SNAPSHOT.get("request_price_unit") != "microdollars_per_request":
 _REQUEST_PRICES = _SNAPSHOT["request_prices"]
 if any(type(v) is not int or v <= 0 for v in _REQUEST_PRICES.values()):
     raise ValueError("Speech request pricing must be positive integer microdollars per request")
-_TOKEN_PRICES = json.loads((Path(__file__).parent / "data/speech_pricing.json").read_text())[
+_TOKEN_PRICES = json.loads((refreshed_data.DIRECTORY / "speech_pricing.json").read_text())[
     "token_prices"
 ]
 GEMINI_INPUT_LIMIT = 8192
@@ -184,6 +188,12 @@ SPEECH_MODELS = {
         ),
     )
 }
+SPEECH_MODELS[tencent_media.MUREKA] = SpeechModel(
+    tencent_media.MUREKA, "Mureka Music 9.5", "tencent", "mureka-music-v9.5", 0,
+    ("instrumental",), ("mp3",), 256, 1, 1,
+    "https://www.tencentcloud.com/document/product/1300/85441",
+    request_cost_microdollars=tencent_media.INSTRUMENTAL_MICROS,
+)
 for _id in sorted(MINIMAX_SPEECH_28):
     _native = _id.removeprefix("minimax/")
     SPEECH_MODELS[_id] = SpeechModel(
@@ -285,7 +295,7 @@ for _id, _name, _native, _voices in (
 def speech_metadata(model_id: str) -> dict[str, object]:
     spec = SPEECH_MODELS[model_id]
     return {
-        "endpoint": "/v1/audio/speech",
+        "endpoint": "/v1/audio/music" if spec.music else "/v1/audio/speech",
         "billing_unit": spec.billing_unit,
         **(
             {

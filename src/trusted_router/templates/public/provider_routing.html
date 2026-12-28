@@ -1,5 +1,6 @@
 {% extends "public/_base.html" %}
 {% block body %}
+<p class="microcopy">Want to know which model answered? Follow the <a href="/verify-ai-model">model identity verification checklist</a>.</p>
 <div class="content-reader" data-content-toc>
 <div class="content-document">
 
@@ -40,9 +41,10 @@
 <section class="content-section" id="recommended-models">
   <div class="content-prose"><div>
     <h2 data-toc-label="Automatic routes">Recommended automatic routes</h2>
-    <p><code>trustedrouter/auto</code> starts with <a href="/models/deepseek/deepseek-v4.1-flash-1017">DeepSeek V4.1 Flash 1017</a>, then <a href="/models/z-ai/glm-5.3-flash">GLM 5.3 Flash</a> and <a href="/models/z-ai/glm-5.3">GLM 5.3</a>, followed by independent fallbacks. Your provider, privacy, and capability requirements still determine which routes qualify.</p>
+    <p><code>trustedrouter/auto</code> starts with <a href="/models/deepseek/deepseek-v4.1-flash-1214">DeepSeek V4.1 Flash 1214</a>, then <a href="/models/z-ai/glm-5.3-flash">GLM 5.3 Flash</a>, followed by independent fallbacks. Your provider, privacy, and capability requirements still determine which routes qualify.</p>
     <p>For the same Claude or OpenAI model, eligible ZDR routes on Amazon Bedrock and Google Vertex receive preference over direct lab routes at comparable performance and health. Explicit provider order and price or speed sorting take precedence. ZDR eligibility is checked per route; it is separate from confidential-compute verification.</p>
-    <p><code>trustedrouter/cheap</code> includes both GLM models alongside lower-cost alternatives. It orders the pool by published input plus output token prices, so GLM 5.3 remains a higher-cost fallback. Set <code>provider.max_price</code> to enforce your per-token price ceiling.</p>
+    <p><code>trustedrouter/cheap</code> takes each lab's lowest-priced paid model with a 128K context window that the <a href="/index">Token Index</a> grades, and orders up to eight of them by published input plus output token prices. A model with any route above $2 per million output tokens, at standard prompt lengths, is left out. Prices refresh hourly and grades daily. Set <code>provider.max_price</code> to cap the standard price per token; a host may charge more for a prompt above 100,000 tokens.</p>
+    <p><code>trustedrouter/fast</code> starts with <a href="/models/qwen/qwen3.8-27b">Qwen 3.8 27B on Cerebras</a>, then <a href="/models/cerebras/gpt-oss-120b">GPT-OSS 120B on Cerebras</a> and <a href="/models/deepseek/deepseek-v4.1-flash-1214-fast">DeepSeek V4.1 Flash 1214 Fast</a>. The order follows measured output speed.</p>
   </div></div>
 </section>
 
@@ -66,7 +68,7 @@
   "partition": "model|none"
 }</code></td></tr>
         <tr data-purpose="Require parameter support"><td><code>require_parameters</code></td><td><code>true</code> removes endpoints that do not publish support for every model parameter present in the request. Without it, only <code>tools</code>, <code>tool_choice</code> and <code>response_format</code> filter routes, by what the catalog declares for the route and its model.</td><td><code>true</code> / <code>false</code> (default)</td></tr>
-        <tr data-purpose="Set a price ceiling"><td><code>max_price</code></td><td>Hard maximum USD price per million prompt or completion tokens. Compared as integer microdollars.</td><td><code class="content-value-code">{
+        <tr data-purpose="Set a price ceiling"><td><code>max_price</code></td><td>Hard maximum for the standard USD price per million prompt or completion tokens; a higher rate that a host charges above 100,000 prompt tokens is not compared. Compared as integer microdollars.</td><td><code class="content-value-code">{
   "prompt": "0.15",
   "completion": "0.40"
 }</code></td></tr>
@@ -108,7 +110,7 @@ trustedrouter.<wbr>endpoints[].<wbr>precision</code></pre>
 
   <div class="content-group">
     <h3>Read the precision metadata</h3>
-    <p>The precision object links the published serving code and pinned model configuration, with a review date and model revision.</p>
+    <p>The precision object links its sources and gives a review date. A <code>published_serving_config</code> record links the provider's serving code and pinned model revision; a <code>provider_declaration</code> has only the provider's own claim.</p>
     <dl class="content-details">
       <dt><code>quantization</code></dt>
       <dd>Names the primary format.</dd>
@@ -122,7 +124,7 @@ trustedrouter.<wbr>endpoints[].<wbr>precision</code></pre>
   <details class="content-note content-disclosure">
     <summary><svg class="content-note-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v7m0-11v1"/></svg><span>Reviewed configuration, not per-request proof</span></summary>
     <div class="content-disclosure-body">
-    <p>This is a reviewed configuration snapshot, not per-request proof of the loaded weights.</p>
+    <p>This is a dated record, not per-request proof of the loaded weights.</p>
     <pre class="content-code-wrap"><code>evidence_type: published_serving_config
 runtime_verified: false</code></pre>
     <p>Provider changes require a new review; workload attestation alone does not establish serving precision.</p>

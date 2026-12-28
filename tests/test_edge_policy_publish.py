@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from tests.patience import HOLD
 from trusted_router.config import Settings
 from trusted_router.detached_jws import JWSError, TrustedKey, b64encode
 from trusted_router.edge_policy import (
@@ -156,9 +157,11 @@ def _settings(key: tuple[Path, str, str], **overrides: Any) -> Settings:
         "fastpath_marked_heartbeats": False,
         "fastpath_heartbeat_mark_workspaces": "",
         "fastpath_heartbeat_mark_percent": 0,
+        "fastpath_not_streaming_percent": 0,
         "fastpath_edge_settles": False,
         "fastpath_edge_settle_workspaces": "",
         "fastpath_edge_settle_percent": 0,
+        "fastpath_edge_settle_not_streaming": False,
         "fastpath_edge_heartbeats": False,
         "fastpath_edge_heartbeat_workspaces": "",
         "fastpath_edge_heartbeat_percent": 0,
@@ -380,6 +383,21 @@ def test_the_response_verifies_for_the_planes_edge(key) -> None:
         verify_edge_policy_manifest(
             response.json()["manifest"], [_trusted(key[1])], body, now=now,
             expected_plane=plane_of(settings), expected_aud="tr-other")
+
+
+@pytest.mark.parametrize("cells", ["", "us-central1=10.128.0.0/20"])
+def test_a_region_on_trial_stays_in_the_edges_policy(key, cells: str) -> None:
+    """Its own edge admits from the first day, while no control plane asks its
+    cell (docs/design/fast-admission-regions.md, section 5 rule 7)."""
+    # Two regions with the pilot on need the list of cells.
+    on = bool(cells)
+    settings = _settings(
+        key, fastpath_pilot_regions="us-east4,us-central1", fastpath_cells=cells, serving_region="us-east4",
+        fastpath_pilot_enabled=on, fastpath_pilot_workspaces="ws-1")
+    assert settings.fastpath_admission_region_ids == ({"us-central1"} if cells else {"us-central1", "us-east4"})
+    body = json.loads(_publisher(settings, Clock(T0), store=DurableStore()).current().body)
+    assert (body["fastpath_pilot_enabled"], body["fastpath_pilot_workspaces"]) == (on, ["ws-1"])
+    assert body["fastpath_pilot_regions"] == ["us-central1", "us-east4"]
 
 
 def test_the_body_carries_every_live_fact(key) -> None:
@@ -676,6 +694,11 @@ def test_the_deployed_pins_admit_every_workspace_but_the_reserved_list() -> None
     assert all(named.async_settle_pilot_allows(ws) for ws in overlap)
     assert not any(named.async_settle_pilot_allows(ws) for ws in (*sorted(reserved), *sorted(exclude),
                                                                   "ws-synthetic-anyone"))
+    # Each of the reserved list's is refused there, the former probe's among them.
+    for ws in sorted(reserved):
+        with pytest.raises(ValueError, match="1 TR_ASYNC_SETTLE_PILOT_WORKSPACES on neither"):
+            VECTORS.fixture_settings(async_settle_enabled=True, async_settle_protection=True,
+                                     async_settle_pilot_workspaces=",".join((*sorted(overlap), ws)), **common)
 
 
 def test_the_deployed_pins_publish_edge_tickets_for_every_admitted_workspace() -> None:
@@ -1483,10 +1506,9 @@ def test_a_hanging_refresh_never_delays_a_poll_and_runs_once(key, monkeypatch) -
 
     # Release happens only after every poll has returned, so returning proves
     # no poll waited on the worker.
-    HANG = 120.0
     entered, release = threading.Event(), threading.Event()
     resolver = Resolver(frozenset({DIGEST_A}))
-    resolver.on_refresh = lambda: (entered.set(), release.wait(HANG))
+    resolver.on_refresh = lambda: (entered.set(), release.wait(HOLD))
     settings = _settings(key)
     clock = Clock(T0)
     publisher = _publisher(settings, clock, resolver, background=True)
@@ -2710,7 +2732,7 @@ def test_every_stream_ceiling_member_vector_is_what_python_reads() -> None:
     published = [c for c in cases if c["setting"] is not None]
     assert [c["setting"] for c in published] == [False, True]
     assert [c["stream_ceiling"] for c in published] == [False, True]
-    assert len(cases) - len(published) == len(VECTORS.STREAM_CEILING_REFUSED)
+    assert len(cases) - len(published) == len(VECTORS.FLAG_REFUSED)
     # Off, the body is the golden body from before the member: byte for byte.
     assert published[0]["body"].encode("ascii") == VECTORS.OUTPUT_BODY.read_bytes()
     for case in cases:
@@ -2721,6 +2743,38 @@ def test_every_stream_ceiling_member_vector_is_what_python_reads() -> None:
         parsed = parse_edge_policy(case["body"])
         assert (parsed.fastpath_stream_ceiling is True) is case["stream_ceiling"], case["name"]
         assert ("fastpath_stream_ceiling" in case["body"]) is case["stream_ceiling"], case["name"]
+        assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+
+
+# ----------------------------------------- the fastpath_strict_streams member --
+
+
+def test_the_strict_streams_member_vectors_are_what_the_python_publisher_writes_now() -> None:
+    # fastpath/testdata/edge_policy_strict_streams_v1.json is the member's
+    # shared vector (docs/design/fast-admission-e2-strict-keys.md section 10);
+    # the Go reader holds every case too (routingsnapshot's
+    # TestTheStrictStreamsMemberVectors).
+    assert VECTORS.OUTPUT_STRICT_STREAMS.read_text() == VECTORS.render_strict_streams(), (
+        "fastpath/testdata/edge_policy_strict_streams_v1.json is stale: run "
+        "`uv run python scripts/fastpath/edge_policy_vectors.py` and check the Go reader"
+    )
+
+
+def test_every_strict_streams_member_vector_is_what_python_reads() -> None:
+    cases = json.loads(VECTORS.OUTPUT_STRICT_STREAMS.read_text())["cases"]
+    published = [c for c in cases if c["setting"] is not None]
+    assert [(c["setting"], c["strict_streams"]) for c in published] == [(False, False), (True, True)]
+    assert len(cases) - len(published) == len(VECTORS.FLAG_REFUSED) > 0
+    # Off, the body is the golden body from before the member: byte for byte.
+    assert published[0]["body"].encode("ascii") == VECTORS.OUTPUT_BODY.read_bytes()
+    for case in cases:
+        if not case["accept"]:
+            with pytest.raises(ValidationError):
+                parse_edge_policy(case["body"])
+            continue
+        parsed = parse_edge_policy(case["body"])
+        assert (parsed.fastpath_strict_streams is True) is case["strict_streams"], case["name"]
+        assert ("fastpath_strict_streams" in case["body"]) is case["strict_streams"], case["name"]
         assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
 
 
@@ -2988,6 +3042,19 @@ def test_hosted_decide_policy_dormancy_and_current_vectors():
     for decide in (False, True):
         cfg = VECTORS.fixture_settings(fastpath_edge_hosted_decide="off", async_settle_decide_route=decide)
         assert canonical_edge_policy_bytes(VECTORS.policy(cfg)) == VECTORS.OUTPUT_BODY.read_bytes()
+
+
+def test_the_image_input_member_is_what_the_setting_says_and_true_only():
+    text = VECTORS.OUTPUT_IMAGE_INPUT.read_text()
+    assert text == VECTORS.render_image_input()
+    for case in json.loads(text)["cases"]:
+        if case["accept"]:
+            read = parse_edge_policy(case["body"].encode())
+            assert (read.async_settle.image_input is True) is case["image_input"], case["name"]
+            assert canonical_edge_policy_bytes(read).decode() == case["body"]
+        else:
+            with pytest.raises(ValueError, match="image_input"):
+                parse_edge_policy(case["body"].encode())
 
 
 def test_hosted_decide_setting_default_and_environment(monkeypatch):
@@ -3320,7 +3387,7 @@ def test_edge_heartbeats_published_with_and_without_answer_controls(key) -> None
     answering_settings = _settings(
         key, **base, fastpath_edge_heartbeats=True,
         fastpath_edge_heartbeat_workspaces="ws-2,ws-1", fastpath_edge_heartbeat_percent=10,
-        read_only=False, rate_limit_enabled=False,
+        read_only=False,
     )
     answering_body = _publisher(answering_settings, Clock(T0)).current().body
     assert json.loads(answering_body)["fastpath_edge_heartbeats"] == {
@@ -3334,7 +3401,6 @@ def test_edge_heartbeats_workspaces_are_published_in_order() -> None:
     settings = Settings(
         _env_file=None, environment="test",
         read_only=False,
-        rate_limit_enabled=False,
         max_request_body_bytes=publisher_module.EDGE_HEARTBEAT_MAX_BODY_BYTES,
         request_body_read_timeout_seconds=publisher_module.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS,
         fastpath_heartbeat_fields=True, fastpath_heartbeat_rules=True,
@@ -3416,9 +3482,9 @@ def test_edge_heartbeats_omits_answer_members_in_read_only_mode(
 def test_edge_heartbeats_omits_answer_members_when_body_limits_differ(
     key, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Withhold heartbeat answer controls whenever rate limiting is enabled or
-    the router's body limit or upload deadline differs from the edge's defaults
-    (stricter or looser)."""
+    """Withhold heartbeat answer controls whenever the router's body limit or
+    upload deadline differs from the edge's defaults (stricter or looser), and
+    not for its rate limit, which every region has on."""
     default_bytes = Settings.model_fields["max_request_body_bytes"].default
     default_timeout = Settings.model_fields["request_body_read_timeout_seconds"].default
     base = {
@@ -3432,22 +3498,21 @@ def test_edge_heartbeats_omits_answer_members_when_body_limits_differ(
     }
     want_answers = {"answer_percent": 25, "answer_workspaces": ["ws-1", "ws-2"]}
 
-    # At the exact edge defaults with rate limiting off, answer controls are published.
-    cfg = _settings(
-        key,
-        **base,
-        read_only=False,
-        rate_limit_enabled=False,
-        max_request_body_bytes=default_bytes,
-        request_body_read_timeout_seconds=default_timeout,
-    )
-    published = json.loads(_publisher(cfg, Clock(T0)).current().body)
-    assert published["fastpath_edge_heartbeats"] == want_answers
+    # At the exact edge defaults, answer controls are published.
+    for limited in (False, True):
+        cfg = _settings(
+            key,
+            **base,
+            read_only=False,
+            rate_limit_enabled=limited,
+            max_request_body_bytes=default_bytes,
+            request_body_read_timeout_seconds=default_timeout,
+        )
+        published = json.loads(_publisher(cfg, Clock(T0)).current().body)
+        assert published["fastpath_edge_heartbeats"] == want_answers, limited
 
-    # Rate limiting or any stricter or looser body limit or upload deadline
-    # withholds answer controls.
+    # Any stricter or looser body limit or upload deadline withholds them.
     for overrides in (
-        {"rate_limit_enabled": True},
         {"max_request_body_bytes": default_bytes - 1},
         {"max_request_body_bytes": default_bytes + 1},
         {"max_request_body_bytes": 1_048_576},
@@ -3459,7 +3524,7 @@ def test_edge_heartbeats_omits_answer_members_when_body_limits_differ(
         {"max_request_body_bytes": 1_048_576, "request_body_read_timeout_seconds": 10.0},
         {"max_request_body_bytes": default_bytes + 1, "request_body_read_timeout_seconds": 60.0},
     ):
-        cfg = _settings(key, **base, **{"read_only": False, "rate_limit_enabled": False, **overrides})
+        cfg = _settings(key, **base, **{"read_only": False, **overrides})
         raw = _publisher(cfg, Clock(T0)).current().body
         assert json.loads(raw)["fastpath_edge_heartbeats"] == {}, overrides
         parsed = parse_edge_policy(raw)
@@ -3472,13 +3537,10 @@ def test_edge_heartbeats_omits_answer_members_when_body_limits_differ(
     # omits the member.
     env_guards: dict[str, Any] = {
         "read_only": False,
-        "rate_limit_enabled": False,
         "max_request_body_bytes": default_bytes,
         "request_body_read_timeout_seconds": default_timeout,
     }
     for env_name, env_val, field_name, expected_val in (
-        ("TR_RATE_LIMIT_ENABLED", "true", "rate_limit_enabled", True),
-        ("TR_RATE_LIMIT_ENABLED", "1", "rate_limit_enabled", True),
         ("TR_MAX_REQUEST_BODY_BYTES", "1048576", "max_request_body_bytes", 1_048_576),
         ("TR_MAX_REQUEST_BODY_BYTES", str(default_bytes + 1), "max_request_body_bytes", default_bytes + 1),
         ("TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "10", "request_body_read_timeout_seconds", 10.0),
@@ -3494,19 +3556,6 @@ def test_edge_heartbeats_omits_answer_members_when_body_limits_differ(
         )
         monkeypatch.delenv(env_name)
 
-    monkeypatch.setenv("TR_RATE_LIMIT_ENABLED", "false")
-    env_disabled = Settings(
-        _env_file=None,
-        environment="test",
-        **base,
-        read_only=False,
-        max_request_body_bytes=default_bytes,
-        request_body_read_timeout_seconds=default_timeout,
-    )
-    assert env_disabled.rate_limit_enabled is False
-    assert publisher_module.edge_heartbeats(env_disabled) == {"fastpath_edge_heartbeats": want_answers}
-    monkeypatch.delenv("TR_RATE_LIMIT_ENABLED")
-
     off_diff = _settings(
         key,
         **{
@@ -3514,7 +3563,6 @@ def test_edge_heartbeats_omits_answer_members_when_body_limits_differ(
             "fastpath_edge_heartbeats": False,
             "fastpath_edge_heartbeat_workspaces": "",
             "fastpath_edge_heartbeat_percent": 0,
-            "rate_limit_enabled": True,
             "max_request_body_bytes": 1_048_576,
             "request_body_read_timeout_seconds": 60.0,
         },
@@ -3529,7 +3577,6 @@ def test_edge_policy_fixtures_pin_body_limits_against_env(
     vector generator."""
     monkeypatch.setenv("TR_MAX_REQUEST_BODY_BYTES", "1048576")
     monkeypatch.setenv("TR_REQUEST_BODY_READ_TIMEOUT_SECONDS", "60")
-    monkeypatch.setenv("TR_RATE_LIMIT_ENABLED", "true")
 
     base = {
         "fastpath_heartbeat_fields": True, "fastpath_heartbeat_rules": True,
@@ -3543,7 +3590,6 @@ def test_edge_policy_fixtures_pin_body_limits_against_env(
     writable = _settings(key, **base, read_only=False)
     assert writable.max_request_body_bytes == publisher_module.EDGE_HEARTBEAT_MAX_BODY_BYTES
     assert writable.request_body_read_timeout_seconds == publisher_module.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS
-    assert writable.rate_limit_enabled is False
     assert json.loads(_publisher(writable, Clock(T0)).current().body)["fastpath_edge_heartbeats"] == {
         "answer_percent": 25,
         "answer_workspaces": ["ws-1", "ws-2"],
@@ -3552,7 +3598,6 @@ def test_edge_policy_fixtures_pin_body_limits_against_env(
     vec_cfg = VECTORS.fixture_settings()
     assert vec_cfg.max_request_body_bytes == publisher_module.EDGE_HEARTBEAT_MAX_BODY_BYTES
     assert vec_cfg.request_body_read_timeout_seconds == publisher_module.EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS
-    assert vec_cfg.rate_limit_enabled is False
     assert VECTORS.OUTPUT_HEARTBEATS.read_text() == VECTORS.render_heartbeats()
 
 
@@ -3561,6 +3606,57 @@ def test_edge_policy_docstring_optional_field_count_matches_schema() -> None:
     from trusted_router.edge_policy import EdgePolicyV1
 
     optional_count = sum(1 for field in EdgePolicyV1.model_fields.values() if not field.is_required())
-    assert optional_count == 14
+    assert optional_count == 17
     doc = edge_policy_module.__doc__ or ""
-    assert "Fourteen top-level fields are optional:" in doc
+    assert "Seventeen top-level fields are optional:" in doc
+
+
+def test_the_not_streaming_member_vectors(key: tuple[Path, str, str]) -> None:
+    """Both readers accept or refuse every vector in edge_policy_not_streaming_v1.json,
+    and publisher output respects read_only and ticket authority."""
+    from trusted_router.services.fastpath_shares import freezes_not_streaming_of
+
+    assert VECTORS.OUTPUT_NOT_STREAMING.read_text() == VECTORS.render_not_streaming()
+    vectors = json.loads(VECTORS.OUTPUT_NOT_STREAMING.read_text())
+    asked = vectors["asked"]
+    accepted = refused = 0
+    for case in vectors["cases"]:
+        if case["accept"]:
+            parsed = parse_edge_policy(case["body"])
+            assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+            percent = parsed.fastpath_not_streaming_percent or 0
+            assert [w for w in asked if freezes_not_streaming_of(w, percent=percent)] == case["freezes"], case["name"]
+            assert bool(parsed.fastpath_edge_settle_not_streaming) is case["answers_not_streaming"], case["name"]
+            accepted += 1
+        else:
+            with pytest.raises(ValidationError):
+                parse_edge_policy(case["body"])
+            refused += 1
+    assert accepted == 11 and refused == 21
+    # Publisher omits fastpath_edge_settle_not_streaming under read_only and missing runtime.
+    s1, _ = VECTORS.ticket_key_pair(1, "ticket-key-a")
+    rt1 = VECTORS.ticket_runtime(signer=s1)
+    base_cfg = _settings(
+        key,
+        async_settle_enabled=True,
+        async_settle_protection=True,
+        fastpath_full_record=True,
+        fastpath_marked_settles=True,
+        fastpath_settle_followups=True,
+        fastpath_settle_mark_percent=100,
+        fastpath_not_streaming_percent=25,
+        fastpath_edge_settles=True,
+        fastpath_edge_settle_percent=100,
+        fastpath_edge_settle_not_streaming=True,
+    )
+    pub_on = json.loads(_publisher(base_cfg, Clock(T0), runtime=lambda: rt1).current().body)
+    assert pub_on["fastpath_not_streaming_percent"] == 25
+    assert pub_on["fastpath_edge_settle_not_streaming"] is True
+    pub_ro = json.loads(_publisher(base_cfg.model_copy(update={"read_only": True}), Clock(T0), runtime=lambda: rt1).current().body)
+    assert pub_ro["fastpath_not_streaming_percent"] == 25
+    assert "fastpath_edge_settle_not_streaming" not in pub_ro
+    assert "answer_percent" not in pub_ro["fastpath_edge_settles"]
+    pub_no_rt = json.loads(_publisher(base_cfg, Clock(T0), runtime=lambda: None).current().body)
+    assert pub_no_rt["fastpath_not_streaming_percent"] == 25
+    assert "fastpath_edge_settle_not_streaming" not in pub_no_rt
+    assert "fastpath_edge_settles" not in pub_no_rt

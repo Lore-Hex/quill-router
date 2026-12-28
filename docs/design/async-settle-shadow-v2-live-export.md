@@ -1,5 +1,9 @@
 # Shadow v2 live export — round 1 source map
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 Scope: offline round 1 at e5bf9c22. No activation, production reads, writer changes,
 or evaluator changes. Read alongside §7–9 of async-settle-shadow-v2.md and the
 171-field P5 provenance audit. **A schema is not a producer.** This inventory

@@ -4,6 +4,7 @@ import datetime as dt
 import gzip
 import json
 import re
+import sys
 from functools import partial
 from pathlib import Path
 
@@ -46,9 +47,10 @@ class FakeIO:
         self.sent = []
         self.windows = []
 
-    def save(self, name, value, generation):
+    def save(self, name, value, generation, *, now=None, replanned=False):
         assert name == 'state.json.gz' and generation == 'test-generation'
         self.committed_through = value['watermark']
+        self.replanned = replanned
 
     def events(self, start, end):
         self.windows.append((start, end))
@@ -194,7 +196,7 @@ def test_failed_ingest_does_not_mutate_checkpoint_or_emit_success():
 
 def test_failed_checkpoint_never_publishes_success_and_replay_converges():
     class Conflict(FakeIO):
-        def save(self, name, value, generation):
+        def save(self, name, value, generation, *, now=None, replanned=False):
             raise RuntimeError('generation conflict')
 
     original = state()
@@ -239,6 +241,97 @@ def test_checkpoint_codec_roundtrip_and_both_size_limits(monkeypatch):
     monkeypatch.setattr(runtime, 'MAX_COMPRESSED_BYTES', len(packed) - 1)
     with pytest.raises(ValueError, match='Compressed state'):
         runtime.pack_checkpoint(value)
+
+
+def test_the_gzip_limit_has_room_for_the_json_limit_at_the_measured_ratio():
+    """On 2026-12-24 135.5 MB of JSON was 40 MB of gzip, and the limit on the gzip
+    stopped the export with a quarter of the JSON's room unused."""
+    assert runtime.MAX_STATE_BYTES * 40 / 135.5 < runtime.MAX_COMPRESSED_BYTES
+
+
+def test_the_index_has_room_for_the_row_limits_with_every_visitor_another_one():
+    """Each event and usage row has a hash, and so has each visitor's journey."""
+    from scripts.axiom_growth import checkpoint_index
+
+    assert 2 * runtime.MAX_EVENTS + runtime.MAX_DAILY <= checkpoint_index.MAX_HASHES
+
+
+def test_the_capacity_limits_match_the_reviewed_contract():
+    """Pin the actual numbers so reverting to an earlier limit set cannot pass."""
+    from scripts.axiom_growth import (
+        checkpoint_index,
+        gateway_attempts,
+        partition_backfill,
+        partition_shadow,
+    )
+
+    assert runtime.MAX_EVENTS == 500_000
+    assert runtime.MAX_DAILY == 150_000
+    assert runtime.MAX_STATE_BYTES == 300_000_000
+    assert runtime.MAX_COMPRESSED_BYTES == 130_000_000
+    assert checkpoint_index.MAX_HASHES == 1_200_000
+    assert gateway_attempts.MAX_AUDITS == 20_000
+    assert gateway_attempts.MAX_MILESTONES == 50_000
+    assert runtime.MAX_BILLING_OWNERS == 50_000
+    assert runtime.MAX_BILLING_DIRECTORY_AGE == dt.timedelta(hours=1)
+    assert runtime.MAX_BILLING_DIRECTORY_FUTURE == dt.timedelta(minutes=14)
+    assert partition_backfill.MAX_HASHES == checkpoint_index.MAX_HASHES == 1_200_000
+    assert partition_shadow.MAX_COMPONENT == runtime.MAX_EVENTS + runtime.MAX_DAILY == 650_000
+
+
+def test_the_bench_runs_the_workers_own_cycle_and_limits(monkeypatch, tmp_path):
+    from scripts.axiom_growth import checkpoint_bench as bench
+    from scripts.axiom_growth import gateway_attempts
+
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
+    monkeypatch.setattr(gateway_attempts, 'collect', bench.no_audits)
+    path = tmp_path / 'state.json.gz'
+    bench.make(path, 400, 60, 4)
+    before = path.read_bytes()
+    receipt = bench.run(path)
+    # 100 visitors with a journey each; then 180 new ones, each with an event and a journey.
+    assert (receipt['event_rows'], receipt['usage_rows'], receipt['projections']) == (580, 60, 920)
+    assert (receipt['changed_rows'], receipt['sent_rows']) == (360, 361)
+    assert receipt['compressed_bytes'] == path.stat().st_size and path.read_bytes() != before
+    path.write_bytes(before)
+    monkeypatch.setattr(runtime, 'MAX_EVENTS', 579)
+    with pytest.raises(ValueError, match='State bound reached'):
+        bench.run(path)
+    assert path.read_bytes() == before
+
+
+def test_a_checkpoint_of_exactly_the_gzip_limit_is_written_and_read(monkeypatch):
+    value = {'events': [{'event_id': content_hash({'n': n})} for n in range(2000)], 'daily': [], 'hashes': {}}
+    packed, _ = runtime.pack_checkpoint(value)
+    monkeypatch.setattr(runtime, 'MAX_COMPRESSED_BYTES', len(packed))
+    assert runtime.pack_checkpoint(value)[0] == packed
+    assert runtime.unpack_checkpoint(packed) == value
+    monkeypatch.setattr(runtime, 'MAX_COMPRESSED_BYTES', len(packed) - 1)
+    with pytest.raises(ValueError, match='Compressed state'):
+        runtime.pack_checkpoint(value)
+    with pytest.raises(ValueError, match='limit exceeded'):
+        runtime.unpack_checkpoint(packed)
+
+
+def test_a_failed_sync_exits_1_and_prints_only_where_it_failed(monkeypatch, capsys):
+    import runpy
+    import sys
+
+    import google.auth
+
+    def default(**_):
+        raise ValueError('row data')
+
+    monkeypatch.setattr(google.auth, 'default', default)
+    monkeypatch.delitem(sys.modules, runtime.__name__)
+    with pytest.raises(SystemExit) as ended:
+        runpy.run_module(runtime.__name__, run_name='__main__')
+    assert ended.value.code == 1 and ended.value.__suppress_context__
+    out, err = capsys.readouterr()
+    assert 'row data' not in out + err
+    logged = json.loads(out)
+    assert (logged['severity'], logged['event'], logged['error_type']) == ('ERROR', 'growth.sync_failed', 'ValueError')
+    assert [at.rsplit(' ', 1)[1] for at in logged['failed_at']] == ['<module>', 'main', '__init__']
 
 
 @pytest.mark.parametrize('value', [
@@ -429,6 +522,30 @@ def test_backlog_and_retention_fail_closed():
         cycle(original, io, NOW)
 
 
+def test_console_landings_are_named_as_landings_and_nowhere_else():
+    row = event(landing_path='/console/api-keys', first_landing_path='/console/api-keys',
+                signup_path='/console/api-keys')
+    assert row['landing_path'] == row['first_landing_path'] == '/console/api-keys'
+    assert row['signup_path'] == '(account flow)'
+    [journey] = m.build_journeys([row], [], NOW)
+    assert {journey[f] for f in ('landing_path', 'first_landing_path', 'last_tagged_landing')} == {'/console/api-keys'}
+    for malformed in (['/console'], {'path': '/console'}, 7, None):
+        assert event(landing_path=malformed)['landing_path'] == '(unknown)'
+    for private in ('/console/credits', '/console/api-keys/management', '/console/api-keys?email=x@y.com'):
+        assert event(landing_path=private)['landing_path'] == '(account flow)'
+
+
+def test_a_stored_console_first_landing_is_not_replaced_by_a_later_keys_page_visit():
+    # The visitor's first browser event is missing; only the later visit was seen.
+    later = project({'_time': '2026-09-16T21:50:00Z', 'event': 'acquisition.landing_viewed',
+                     'anonymous_fingerprint': 'a' * 64, 'landing_path': '/console/api-keys'}, 'cloud_logging')
+    signup = event(landing_path='/console/api-keys', first_landing_path='/console',
+                   first_utm_source='direct', first_touch_basis='stored_cookie')
+    assert signup['first_landing_path'] == '/console'
+    [journey] = m.build_journeys([later, signup], [], NOW)
+    assert journey['first_landing_path'] == '/console'
+
+
 def test_raw_content_and_identifiers_never_survive_projection():
     row = event(prompt='private', output='private', body={'text': 'private'},
                 email='x@example.com', workspace_id='real-id',
@@ -611,6 +728,184 @@ def test_billing_owner_query_respects_locked_readonly_profile(monkeypatch):
         sources.http = client
         assert sources.billing_owners() == [
             {**owner, 'billing_owner_observed_at': '2026-09-22T16:38:10Z'}]
+
+
+@pytest.mark.parametrize(
+    ('age', 'expected_status', 'refreshes_read_at'),
+    [
+        (dt.timedelta(minutes=30), 'current', True),
+        (dt.timedelta(hours=1), 'current', True),
+        (dt.timedelta(hours=1, seconds=1), 'stale', False),
+        (dt.timedelta(days=10), 'stale', False),
+        # A refresh 5m30s after run start (within 540s task timeout + 5m clock skew) is current.
+        (-dt.timedelta(minutes=5, seconds=30), 'current', True),
+        (-dt.timedelta(minutes=14), 'current', True),
+        (-dt.timedelta(minutes=14, seconds=1), 'stale', False),
+    ],
+)
+def test_billing_directory_is_current_only_when_young_enough(monkeypatch, age, expected_status, refreshes_read_at):
+    from scripts.axiom_growth.writer_witness import Reference
+
+    monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
+    observed = (NOW - age).isoformat()
+    owner_rows = [{'workspace_fingerprint': 'b' * 64, 'billing_account_fingerprint': 'a' * 64,
+                   'billing_owner_observed_at': observed}]
+
+    class IO(FakeIO):
+        def billing_owners(self):
+            return copy.deepcopy(owner_rows)
+
+        def gateway_audits(self, start, end):
+            return []
+
+        def save(self, name, value, generation, *, now=None, replanned=False):
+            self.committed_through = value['watermark']
+            return '2'
+
+    prior_read = (NOW - dt.timedelta(hours=2)).isoformat()
+    checkpoint = {**state(), 'gateway_watermark': state()['watermark'], 'billing_directory_read_at': prior_read}
+    ref = Reference(IO([event()]))
+    updated, _ = runtime.cycle(checkpoint, ref, NOW, generation='1')
+    assert updated['billing_owner_status'] == expected_status
+    assert ref.ack['billing_owner_status'] == expected_status
+    if refreshes_read_at:
+        assert updated['billing_directory_read_at'] == NOW.isoformat()
+        assert ref.receipt('1', updated)['billing_read_at'] == NOW.isoformat()
+    else:
+        assert updated['billing_directory_read_at'] == prior_read
+        with pytest.raises(ValueError, match='incomplete committed writer evidence'):
+            ref.receipt('1', updated)
+
+
+def test_usage_has_its_billing_owner_however_old_the_directory_is(monkeypatch):
+    """The same directory, read while it counts as current, or as stale, or not
+    read, so that the kept one stands in: the same rows go out, and are kept."""
+    monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'false')
+    observed = (NOW - dt.timedelta(minutes=40)).isoformat()
+    owners = [{'workspace_fingerprint': 'b' * 64, 'billing_account_fingerprint': 'c' * 64,
+               'billing_owner_observed_at': observed}]
+    signup = event(workspace_fingerprint='b' * 64, account_fingerprint='c' * 64)
+    unowned = usage(event_id='unowned', workspace_fingerprint='e' * 64)
+    came = {}
+    for status, of_what in (('current', 'read'), ('stale', 'read'), ('stale', 'kept')):
+        class IO(FakeIO):
+            def billing_owners(self, of_what=of_what):
+                if of_what == 'kept':
+                    raise RuntimeError('test directory outage')
+                return copy.deepcopy(owners)
+
+        monkeypatch.setattr(runtime, 'MAX_BILLING_DIRECTORY_AGE', dt.timedelta(minutes=60 if status == 'current' else 30))
+        io = IO([signup], [usage(event_id='owned'), unowned])
+        checkpoint = {**state(), **({'billing_owners': copy.deepcopy(owners)} if of_what == 'kept' else {})}
+        kept, _ = cycle(checkpoint, io, NOW)
+        assert kept['billing_owner_status'] == status
+        came[status, of_what] = ([row for row in io.sent if row.get('event') != 'growth.sync_completed'], kept['hashes'], kept['daily'])
+    fresh = came['current', 'read']
+    assert came['stale', 'read'] == came['stale', 'kept'] == fresh
+    named = {row['event_id']: [row[name] for name in (
+        'billing_account_fingerprint', 'billing_identity_basis', 'billing_owner_observed_at', 'billing_source')]
+        for row in fresh[0] if row.get('event_id') in ('owned', 'unowned')}
+    assert named == {'owned': ['c' * 64, 'current_workspace_owner', observed, 'google'],
+                     'unowned': ['', 'unresolved', None, '(unattributed)']}
+    assert fresh[1].keys() >= named.keys()
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_billing_directory_observed_at_uses_newest_row_not_oldest(monkeypatch, reverse):
+    """The newest row counts: tr.workspace_directory FINAL can retain older rows
+    for workspaces no longer refreshed alongside freshly refreshed active ones."""
+    from scripts.axiom_growth.writer_witness import Reference
+
+    monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
+    monkeypatch.setenv('GROWTH_GATEWAY_ATTEMPTS_ENABLED', 'true')
+    old = NOW - dt.timedelta(hours=5)
+    fresh = NOW - dt.timedelta(minutes=15)
+    rows = [
+        {'workspace_fingerprint': '1' * 64, 'billing_account_fingerprint': 'a' * 64,
+         'billing_owner_observed_at': old.isoformat()},
+        {'workspace_fingerprint': '2' * 64, 'billing_account_fingerprint': 'c' * 64,
+         'billing_owner_observed_at': ''},
+        {'workspace_fingerprint': 'b' * 64, 'billing_account_fingerprint': 'a' * 64,
+         'billing_owner_observed_at': fresh.isoformat()},
+    ]
+    if reverse:
+        rows.reverse()
+
+    assert runtime._billing_directory_observed_at(rows) == fresh
+
+    class IO(FakeIO):
+        def billing_owners(self):
+            return copy.deepcopy(rows)
+
+        def gateway_audits(self, start, end):
+            return []
+
+        def save(self, name, value, generation, *, now=None, replanned=False):
+            self.committed_through = value['watermark']
+            return '2'
+
+    prior_read = (NOW - dt.timedelta(hours=2)).isoformat()
+    checkpoint = {**state(), 'gateway_watermark': state()['watermark'], 'billing_directory_read_at': prior_read}
+    ref = Reference(IO([event()]))
+    updated, _ = runtime.cycle(checkpoint, ref, NOW, generation='1')
+    # Choosing the oldest timestamp (min) would classify this healthy directory as stale.
+    assert updated['billing_owner_status'] == 'current'
+    assert updated['billing_directory_read_at'] == NOW.isoformat()
+    assert ref.ack['billing_owners_observed_through'] == fresh.isoformat()
+    assert ref.receipt('1', updated)['billing_read_at'] == NOW.isoformat()
+
+    # When all rows are stale, the newest one still determines staleness age.
+    stale_new = NOW - dt.timedelta(hours=2)
+    stale_rows = [
+        {'workspace_fingerprint': '1' * 64, 'billing_account_fingerprint': 'a' * 64,
+         'billing_owner_observed_at': old.isoformat()},
+        {'workspace_fingerprint': 'b' * 64, 'billing_account_fingerprint': 'a' * 64,
+         'billing_owner_observed_at': stale_new.isoformat()},
+    ]
+    if reverse:
+        stale_rows.reverse()
+    assert runtime._billing_directory_observed_at(stale_rows) == stale_new
+    logged = runtime._billing_directory_log(
+        {'billing_owner_status': 'current', 'billing_owners': stale_rows}, NOW,
+    )
+    assert logged == {'billing_owner_status': 'stale', 'billing_directory_stale_seconds': 3600}
+
+
+def test_billing_owners_over_cap_marks_directory_stale_without_advancing_read_at(monkeypatch):
+    monkeypatch.setenv('GROWTH_BILLING_OWNERS_ENABLED', 'true')
+    monkeypatch.setenv('GROWTH_CH_PASSWORD', 'test-only')
+    monkeypatch.setattr(runtime, 'MAX_BILLING_OWNERS', 2)
+    rows = [
+        {'workspace_fingerprint': f'{i:064x}', 'billing_account_fingerprint': 'a' * 64,
+         'billing_owner_observed_at': '2026-09-16 21:55:00'}
+        for i in range(3)
+    ]
+
+    def respond(request):
+        assert 'LIMIT 3 FORMAT JSONEachRow' in request.content.decode()
+        return httpx.Response(200, text='\n'.join(json.dumps(r) for r in rows) + '\n')
+
+    sources = object.__new__(Sources)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        sources.http = client
+        with pytest.raises(ValueError, match='row cap exceeded'):
+            sources.billing_owners()
+
+        class IO(FakeIO):
+            def billing_owners(self):
+                return sources.billing_owners()
+
+        prior_read = (NOW - dt.timedelta(hours=2)).isoformat()
+        cached = [{'workspace_fingerprint': 'b' * 64, 'billing_account_fingerprint': 'a' * 64,
+                   'billing_owner_observed_at': prior_read}]
+        checkpoint = {**state(), 'billing_owners': cached, 'billing_directory_read_at': prior_read}
+        io = IO([event()])
+        updated, _ = cycle(checkpoint, io, NOW)
+        assert updated['billing_owner_status'] == 'stale'
+        assert updated['billing_directory_read_at'] == prior_read
+        assert updated['billing_owners'] == cached
 
 
 def test_logging_sink_uses_exact_event_allowlist_without_regex_escaping():
@@ -875,6 +1170,27 @@ def test_evidence_repair_is_idempotent_and_never_invents_conversions():
     assert recover(ambiguous, history + [{**history[0], 'account_fingerprint': 'd'*64}]) == 0
 
 
+def test_evidence_repair_saves_the_facts_that_the_worker_saves(monkeypatch):
+    from scripts.axiom_growth import repair_evidence as repair
+
+    row = event(workspace_fingerprint='b'*64)
+    history = [{'event_id': 'h', 'anonymous_fingerprint': row['anonymous_fingerprint'], 'account_fingerprint': 'c'*64}]
+    stored = {**state(), 'events': [row], 'daily': [usage()]}
+    assert stored == runtime.checkpoint_facts(stored)
+    saved = {}
+    monkeypatch.setattr(sys, 'argv', ['repair_evidence', '--apply'])
+    monkeypatch.setattr(repair, 'api', lambda *_: [])
+    monkeypatch.setattr(repair, 'query', lambda *_: None)
+    monkeypatch.setattr(m, 'rows', lambda _: history)
+    monkeypatch.setattr(repair, 'load', lambda name: (
+        {'until': '2025-01-01T00:00:00Z'} if name == 'lock.json.gz' else copy.deepcopy(stored), '1', 3))
+    monkeypatch.setattr(repair, 'save', lambda name, body, *_, **__: saved.update({name: copy.deepcopy(body)}))
+    repair.main()
+    after = saved['state.json.gz']
+    assert after['events'][0]['account_fingerprint'] == 'c'*64
+    assert after['daily'] == stored['daily'] == saved['backups/evidence-repair-1.json.gz']['daily']
+
+
 def test_auto_refill_does_not_fabricate_checkout_started():
     purchase = event('credit_purchase_completed', amount_microdollars=10_000_000,
                      payment_method='stripe_auto_refill')
@@ -897,6 +1213,76 @@ def test_shared_browser_with_two_accounts_cannot_assign_usage_or_verified_domain
     assert journey['linked_usage_calls'] == 0
     assert not journey['customer_domain_verified']
     assert journey['customer_domain'] == ''
+
+
+def _journey_with_a_kept_visit(visit=None, **stored):
+    """A sign-up whose earliest kept page view may not be its first visit."""
+    kept = project({'_time': '2026-09-16T21:50:00Z', 'event': 'acquisition.landing_viewed',
+                    'anonymous_fingerprint': 'a'*64, 'landing_path': '/pricing', 'utm_source': 'chatgpt.com',
+                    'utm_medium': 'referral', 'utm_campaign': 'later-campaign', 'creative_id': 'later-ad',
+                    'referer_host': 'chatgpt.com', **(visit or {})}, 'cloud_logging')
+    [journey] = m.build_journeys([kept, event(utm_source='chatgpt.com', referer_host='chatgpt.com', **stored)], [], NOW)
+    return {k: journey[k] for k in ('first_source', 'first_medium', 'first_utm_campaign', 'first_creative_id',
+                                    'first_landing_path', 'first_referrer_domain')}
+
+
+@pytest.mark.parametrize('landing, reported', [('/', '/'), ('/console/credits', '(account flow)')])
+def test_a_stored_direct_first_visit_borrows_nothing_from_a_later_referral(landing, reported):
+    assert _journey_with_a_kept_visit(
+        first_utm_source='direct', first_utm_medium='none', first_landing_path=landing,
+        first_touch_basis='stored_cookie',
+    ) == {'first_source': 'direct', 'first_medium': 'none', 'first_utm_campaign': '', 'first_creative_id': '',
+          'first_landing_path': reported, 'first_referrer_domain': ''}
+
+
+def test_a_stored_campaign_first_visit_does_not_gain_a_later_referrer_or_ad():
+    journey = _journey_with_a_kept_visit(
+        first_utm_source='newsletter', first_utm_medium='email', first_utm_campaign='launch',
+        first_landing_path='/', first_touch_basis='stored_cookie')
+    assert (journey['first_source'], journey['first_utm_campaign']) == ('newsletter', 'launch')
+    assert (journey['first_referrer_domain'], journey['first_creative_id']) == ('', '')
+
+
+def test_an_older_sign_up_does_not_borrow_from_a_different_visit():
+    # No first_touch_basis: the source and campaign were stored, the referrer and ad were not.
+    journey = _journey_with_a_kept_visit(first_utm_source='direct', first_utm_medium='none', first_landing_path='/')
+    assert (journey['first_source'], journey['first_utm_campaign']) == ('direct', '')
+    assert (journey['first_referrer_domain'], journey['first_creative_id']) == ('', '')
+
+
+@pytest.mark.parametrize('stored, kept', [
+    ({'first_utm_campaign': 'launch'}, {'utm_campaign': 'spring'}),
+    ({'first_utm_campaign': 'launch'}, {}),
+    ({}, {'utm_campaign': 'launch'}),
+    # An ordinary Google visit, then a Google ad.
+    ({}, {'utm_source': 'google', 'utm_medium': 'paid_search'}),
+    # Two campaigns that are both hidden are not known to be the same one.
+    ({'first_utm_campaign': 'launch|a'}, {'utm_campaign': 'launch|b'}),
+])
+def test_an_older_sign_up_needs_the_same_source_medium_and_campaign(stored, kept):
+    visit = {'utm_source': 'www.google.com', 'utm_medium': 'referral', 'utm_campaign': '',
+             'referer_host': 'www.google.com', **kept}
+    journey = _journey_with_a_kept_visit(visit, **{
+        'first_utm_source': 'www.google.com', 'first_utm_medium': 'referral', **stored})
+    assert (journey['first_source'], journey['first_medium']) == ('google', 'referral')
+    assert (journey['first_creative_id'], journey['first_landing_path'], journey['first_referrer_domain']) == (
+        '', '(unknown)', '')
+
+
+def test_an_older_sign_up_is_completed_from_its_own_first_visit():
+    google = {'utm_source': 'www.google.com', 'referer_host': 'www.google.com', 'utm_campaign': 'launch',
+              'creative_id': 'message-a', 'landing_path': '/vibe-coders'}
+    journey = _journey_with_a_kept_visit(
+        google, first_utm_source='www.google.com', first_utm_medium='referral', first_utm_campaign='launch')
+    assert journey == {'first_source': 'google', 'first_medium': 'referral', 'first_utm_campaign': 'launch',
+                       'first_creative_id': 'message-a', 'first_landing_path': '/vibe-coders',
+                       'first_referrer_domain': 'www.google.com'}
+
+
+def test_a_sign_up_with_no_stored_first_visit_uses_the_earliest_kept_one():
+    assert _journey_with_a_kept_visit() == {
+        'first_source': 'chatgpt', 'first_medium': 'referral', 'first_utm_campaign': 'later-campaign',
+        'first_creative_id': 'later-ad', 'first_landing_path': '/pricing', 'first_referrer_domain': 'chatgpt.com'}
 
 
 def test_missing_pre_auth_cookie_is_unknown_not_an_invented_direct_visit():

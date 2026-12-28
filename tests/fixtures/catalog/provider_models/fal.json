@@ -1,0 +1,641 @@
+{
+  "provider": "fal",
+  "models": [
+    {
+      "display_name": "FLUX.1 Schnell on FAL",
+      "title": "fal-ai/flux/schnell",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "fal/flux-1-schnell",
+      "upstream_id": "fal-ai/flux/schnell",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 3146
+      },
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "MiniMax H3 Max on fal",
+      "title": "minimax/h3-max/text-to-video",
+      "model_type": "video",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "video"
+      ],
+      "endpoints": [
+        "videos"
+      ],
+      "status": 1,
+      "id": "minimax/h3-max",
+      "upstream_id": "minimax/h3-max/text-to-video",
+      "supported_features": [
+        "video-generation",
+        "image-to-video",
+        "native-audio"
+      ],
+      "fixed_output_price_per_second_microdollars": 80000,
+      "fixed_output_price_per_second_microdollars_by_resolution": {
+        "480p": 50000,
+        "768p": 80000
+      },
+      "pricing_source": "https://fal.ai/models/minimax/h3-max/text-to-video",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Sand AI MAGI-2 on fal",
+      "title": "sand-ai/magi-2/text-to-video",
+      "model_type": "video",
+      "input_modalities": [
+        "text",
+        "audio",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "video"
+      ],
+      "endpoints": [
+        "videos"
+      ],
+      "status": 1,
+      "id": "sand-ai/magi-2",
+      "upstream_id": "sand-ai/magi-2/text-to-video",
+      "supported_features": [
+        "video-generation",
+        "image-to-video",
+        "native-audio"
+      ],
+      "fixed_output_price_per_second_microdollars": 100000,
+      "fixed_output_price_per_second_microdollars_by_resolution": {
+        "1080p": 100000
+      },
+      "pricing_source": "https://fal.ai/models/sand-ai/magi-2/text-to-video",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.1 Dev on fal",
+      "title": "fal-ai/flux/dev",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-1-dev",
+      "upstream_id": "fal-ai/flux/dev",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 25000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux/dev",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.1 Krea Dev on fal",
+      "title": "fal-ai/flux/krea",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-1-krea-dev",
+      "upstream_id": "fal-ai/flux/krea",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 25000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux/krea",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.2 Dev on fal",
+      "title": "fal-ai/flux-2",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-2-dev",
+      "upstream_id": "fal-ai/flux-2",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 12000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-2",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Krea 3 on fal",
+      "title": "krea/v3/text-to-image",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "krea/krea-3",
+      "upstream_id": "krea/v3/text-to-image",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 30000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=krea/v3/text-to-image",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Qwen Image on fal",
+      "title": "fal-ai/qwen-image",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "qwen/qwen-image",
+      "upstream_id": "fal-ai/qwen-image",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 20000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/qwen-image",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Qwen Image 2512 on fal",
+      "title": "fal-ai/qwen-image-2512",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "qwen/qwen-image-2512",
+      "upstream_id": "fal-ai/qwen-image-2512",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 20000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/qwen-image-2512",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Z-Image Turbo on fal",
+      "title": "fal-ai/z-image/turbo",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "tongyi-mai/z-image-turbo",
+      "upstream_id": "fal-ai/z-image/turbo",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 5000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/z-image/turbo",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.2 Klein 4B Base on fal",
+      "title": "fal-ai/flux-2/klein/4b/base",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-2-klein-4b-base",
+      "upstream_id": "fal-ai/flux-2/klein/4b/base",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 9000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-2/klein/4b/base",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.2 Klein 9B Base on fal",
+      "title": "fal-ai/flux-2/klein/9b/base",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-2-klein-9b-base",
+      "upstream_id": "fal-ai/flux-2/klein/9b/base",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 11000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-2/klein/9b/base",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.1 SRPO Dev on fal",
+      "title": "fal-ai/flux-1/srpo",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "fal/flux-1-srpo",
+      "upstream_id": "fal-ai/flux-1/srpo",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 25000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-1/srpo",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.2 Flash on fal",
+      "title": "fal-ai/flux-2/flash",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "fal/flux-2-flash",
+      "upstream_id": "fal-ai/flux-2/flash",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 5000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-2/flash",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.2 Turbo on fal",
+      "title": "fal-ai/flux-2/turbo",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "fal/flux-2-turbo",
+      "upstream_id": "fal-ai/flux-2/turbo",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 8000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-2/turbo",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Krea 2 Turbo on fal",
+      "title": "fal-ai/krea-2/turbo",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "krea/krea-2-turbo",
+      "upstream_id": "fal-ai/krea-2/turbo",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 8000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/krea-2/turbo",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Ideogram V4 on fal",
+      "title": "ideogram/v4",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "ideogram/ideogram-v4",
+      "upstream_id": "ideogram/v4",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 15000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=ideogram/v4",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Ideogram V4 Fast on fal",
+      "title": "ideogram/v4/fast",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "ideogram/ideogram-v4-fast",
+      "upstream_id": "ideogram/v4/fast",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 10500
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=ideogram/v4/fast",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Ideogram V4 Instant on fal",
+      "title": "ideogram/v4/instant",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "ideogram/ideogram-v4-instant",
+      "upstream_id": "ideogram/v4/instant",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 7500
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=ideogram/v4/instant",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Z-Image Turbo Tiling on fal",
+      "title": "fal-ai/z-image/turbo/tiling",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "tongyi-mai/z-image-turbo-tiling",
+      "upstream_id": "fal-ai/z-image/turbo/tiling",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 20000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/z-image/turbo/tiling",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.1 Kontext Max on fal",
+      "title": "fal-ai/flux-pro/kontext/max/text-to-image",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-1-kontext-max",
+      "upstream_id": "fal-ai/flux-pro/kontext/max/text-to-image",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 80000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-pro/kontext/max/text-to-image",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.1 Kontext Pro on fal",
+      "title": "fal-ai/flux-pro/kontext/text-to-image",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-1-kontext-pro",
+      "upstream_id": "fal-ai/flux-pro/kontext/text-to-image",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 40000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-pro/kontext/text-to-image",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX 1.1 Pro on fal",
+      "title": "fal-ai/flux-pro/v1.1",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-1.1-pro",
+      "upstream_id": "fal-ai/flux-pro/v1.1",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 40000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-pro/v1.1",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    }
+  ],
+  "source": "https://api.fal.ai/v1/models",
+  "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai%2Fflux%2Fschnell",
+  "generated_at": "2026-12-25T04:37:08Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 23
+}

@@ -39,6 +39,7 @@ import pytest
 from psycopg.types.numeric import Int8
 
 from tests.fakes.credit_hold import reserve_for_transfer
+from tests.patience import HANG
 from tests.prepaid_records import (
     SPEEDS,
     assert_same_record,
@@ -515,7 +516,7 @@ def test_guarded_debit_remembered_refusal_concurrent_outcomes_are_consistent(
         result_lock = threading.Lock()
 
         def worker() -> None:
-            ready.wait(timeout=30)
+            ready.wait(timeout=HANG)
             try:
                 outcome = store.debit_workspace_guarded(
                     workspace_id,
@@ -749,7 +750,7 @@ def _race(calls: list[Callable[[], object]]) -> list[object]:
     result_lock = threading.Lock()
 
     def worker(index: int, call: Callable[[], object]) -> None:
-        ready.wait(timeout=30)
+        ready.wait(timeout=HANG)
         try:
             result = call()
         except BaseException as exc:  # noqa: BLE001 - reported and re-asserted below
@@ -2207,7 +2208,7 @@ def test_concurrent_reserves_cannot_oversubscribe(
         thread.start()
     ready.wait()
     for thread in threads:
-        thread.join(timeout=10)
+        thread.join(timeout=HANG)
 
     assert all(not thread.is_alive() for thread in threads), "reserve threads hung"
     assert len(reservations) == 1
@@ -3947,7 +3948,7 @@ def test_concurrent_transfers_cannot_overdraw(store: Store, workspace_id: str, u
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(timeout=30)
+        thread.join(timeout=HANG)
 
     # Same contract as the concurrent-reserve race: a loser gets the domain's
     # refusal, never an infrastructure error. A backend that resolves the race

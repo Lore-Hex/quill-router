@@ -68,15 +68,18 @@ the drain writes the records. The drain marks a row done without asking
 the front door once the authorization is settled, and parks a row,
 spending no attempt, when the store is away or the fast path has not
 decided the terminal: the lease's order decides it by the time the lease
-closes, up to the hold's longest life and the grace after an owner crash,
-so an intent younger than three hours is asked again after as long as it
-has already waited (one second at the soonest, five minutes at the
-longest), and an older one spends its attempts as today, toward `dead` and
-its alert. While such a row is parked, its age is the fast path's time and
-not drain lag, so the drain's health (whose p95 age closes async admission
-for every workspace past five seconds) leaves it out of its percentiles
-until the park falls due and counts it from then. That holds while at most
-100 unresolved rows of any kind are between five seconds and about three
+closes, up to the hold's longest life and the grace after an owner
+crash, so an intent younger than three hours is asked again after as
+long as it has already waited (one second at the soonest, five minutes
+at the longest). An older one is asked every five minutes. It spends no
+attempt either, but its note is another, its age counts from its
+creation, and the overdue alert reports it. One with no creation time,
+which that alert cannot report, spends its attempts instead. While a row
+younger than three hours is parked, its age is the fast path's time and not drain lag, so
+the drain's health (whose p95 age closes async admission for every
+workspace past five seconds) leaves it out of its percentiles until the
+park falls due and counts it from then. That holds while at most 100
+unresolved rows of any kind are between five seconds and about three
 hours old; with more, every row's age counts and admission closes. The row
 stays in the backlog count, the frozen amount and the oldest age, and its
 workspace's own admission still counts its amount. A BYOK terminal (the
@@ -158,7 +161,13 @@ refused for a fast path that is not there.
 The front doors are the fleet's serving members, `tr_fastpath_member`, read
 from Spanner and cached thirty seconds, so a node a deploy replaces is found
 by its new address; each has a breaker (five failures, thirty seconds).
-One call tries at most two of them within one budget, the whole call's.
+One call tries at most two of them within one budget, the whole call's; one
+whose breaker is open is passed over and is no try. With several cells
+(`TR_FASTPATH_CELLS`, `fast-admission-regions.md` section 5) it asks its own
+region's front doors first, and another cell's only once none of those is left.
+A settle that its front door answers `failed` with `Unpublished`, since the full
+record was not acknowledged, counts as that front door's failure and goes to the
+next.
 
 ## The switches
 
@@ -179,7 +188,8 @@ widening's WS2, 2026-11-09) replaces the
 set with every workspace but `TR_FASTPATH_PILOT_EXCLUDE`
 (`scripts/deploy/fastpath_lists.sh`, at most 64), the set then empty
 (`docs/design/fast-admission-widening.md` §§1, 9 and 11, PR 5). In that
-mode each control plane in a pilot region keeps a copy of the switch's
+mode each control plane in a pilot region (one with a cell in
+`TR_FASTPATH_CELLS`, if that names any) keeps a copy of the switch's
 enabled rows, read every 5 s, and asks the front door only for a
 workspace a copy younger than 15 s enables; any other request is
 `workspace` and takes today's path with no call. It needs the typed
@@ -192,8 +202,12 @@ empty since, its three workspaces stay on the switch and on the enabler's
 include list (`TR_FASTPATH_ENABLER_INCLUDE`), and the exclude list names
 the probes' workspaces.
 
-`TR_FASTPATH_PILOT_REGIONS` is `us-central1` and stays so until the fast
-path has nodes elsewhere. `TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS` is the
+`TR_FASTPATH_PILOT_REGIONS` names the regions whose own edge may admit,
+`us-central1` and `us-east4`, the second since before it has nodes
+(`fast-admission-regions.md`, section 5 rule 7). With more than one region, and
+the pilot on, it needs `TR_FASTPATH_CELLS`, or no router starts. That list names
+the first region's nodes alone until the second's have been tried, and a router
+admits only in a region that both name. `TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS` is the
 whole budget of one call, 1.5 s, spent inline on a customer request; past
 it the request takes today's path. The front door answers every call within
 1.2 s however slow its owner and peer are (`frontdoor.Config.AnswerWithin`,

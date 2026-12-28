@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import os
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -27,23 +26,18 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import (
+    refresh_refused,
     set_manifest_canary_state,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import positive_int
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "crusoe"
 URL = "https://api.inference.crusoecloud.com/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "crusoe.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "crusoe.json"
 
 EXPECTED_MODELS = [
     "z-ai/glm-5.2",
@@ -197,5 +191,6 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=URL,
     )
-    set_manifest_canary_state(MANIFEST_PATH, healthy=True)
+    if not refresh_refused(notes):
+        set_manifest_canary_state(MANIFEST_PATH, healthy=True)
     return notes

@@ -1,5 +1,6 @@
 import pytest
 
+from scripts.axiom_growth import checkpoint_index
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth import partition_backfill as backfill
 from scripts.axiom_growth import partition_store as ps
@@ -94,8 +95,56 @@ def test_freeze_refuses_missing_or_unbounded_source_and_nonempty_target(db, monk
         mp.setattr(backfill, 'MAX_PREFIX_ROWS', 1)
         with pytest.raises(ValueError, match='budget'):
             backfill.step(db, source)
+    # Any index that the export may save can be restored.
+    hashes = len(source()[1]['hashes'])
+    assert backfill.MAX_HASHES == checkpoint_index.MAX_HASHES
+    with monkeypatch.context() as mp:
+        mp.setattr(backfill, 'MAX_HASHES', hashes - 1)
+        with pytest.raises(ValueError, match='projection count'):
+            backfill.step(db, source)
     assert db.head()[1] is None
     tx = ps.Transaction(db)
     tx.commit({'gateway': '2026-11-28T12:00:00Z'})
     with pytest.raises(ValueError, match='empty namespace'):
         backfill.step(db, forbidden)
+
+
+def test_freeze_accepts_full_export_hash_limit_and_refuses_beyond_it(db):
+    class SizedHashes(dict):
+        def __init__(self, entries, declared_len):
+            super().__init__(entries)
+            self._declared_len = declared_len
+
+        def __len__(self):
+            return self._declared_len
+
+    assert backfill.MAX_HASHES == checkpoint_index.MAX_HASHES == 1_200_000
+    k1, k2 = '00' + m.digest('a')[2:], '01' + m.digest('b')[2:]
+    entries = {k1: m.digest('v1'), k2: m.digest('v2')}
+
+    def make(declared_len):
+        return (
+            '123456',
+            {
+                'watermark': '2026-11-28T12:00:00+00:00',
+                'hashes': SizedHashes(entries, declared_len),
+                'events': [{'event_id': k1}],
+                'daily': [{'event_id': k2}],
+            },
+            30,
+        )
+
+    # A separate 750,000-row ceiling must fail here.
+    for allowed in (750_001, 1_200_000):
+        tx = ps.Transaction(db)
+        try:
+            progress = backfill.freeze(tx, lambda n=allowed: make(n))
+            assert progress['total'] == allowed
+        finally:
+            tx.close()
+    tx = ps.Transaction(db)
+    try:
+        with pytest.raises(ValueError, match='projection count'):
+            backfill.freeze(tx, lambda: make(1_200_001))
+    finally:
+        tx.close()

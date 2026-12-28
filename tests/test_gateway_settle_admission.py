@@ -8,6 +8,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from tests.patience import HANG, HOLD
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewaySettleRequest
@@ -39,7 +40,7 @@ def test_settle_sheds_above_per_key_limit_and_completion_restores_capacity(
             started += 1
             if started == limit:
                 all_started.set()
-        assert release.wait(timeout=5)
+        assert release.wait(timeout=HOLD)
         return {"data": {"settled": True}}
 
     monkeypatch.setattr(
@@ -56,7 +57,7 @@ def test_settle_sheds_above_per_key_limit_and_completion_restores_capacity(
             asyncio.create_task(gateway.settle_gateway(_request(), body, settings))
             for _ in range(limit)
         ]
-        assert await asyncio.to_thread(all_started.wait, 5)
+        assert await asyncio.to_thread(all_started.wait, HANG)
 
         try:
             with pytest.raises(HTTPException) as raised:

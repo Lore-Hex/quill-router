@@ -20,6 +20,7 @@ PHALA_QWEN4 = "phala/qwen4-35b-a3b-uncensored"
 PHALA_MANAGED = {f"{m}@phala/prepaid" for m in ("moonshotai/kimi-k3", PHALA_QWEN4, PHALA_QWEN_EMBED)}
 
 
+@pytest.mark.live_catalog
 def test_atlas_listed_but_rejected_qwen_does_not_enter_rotation() -> None:
     assert f"{QWEN_122B}@atlas-cloud/prepaid" not in MODEL_ENDPOINTS
     assert provider_route_reviewed_hold("atlas-cloud", QWEN_122B)
@@ -28,6 +29,7 @@ def test_atlas_listed_but_rejected_qwen_does_not_enter_rotation() -> None:
     assert not provider_route_reviewed_hold("siliconflow", QWEN_122B)
 
 
+@pytest.mark.live_catalog
 def test_atlas_listed_but_rejected_glm_5v_turbo_stays_out_of_the_catalog() -> None:
     assert f"{GLM_5V_TURBO}@atlas-cloud/prepaid" not in MODEL_ENDPOINTS
     assert provider_route_reviewed_hold("atlas-cloud", GLM_5V_TURBO)
@@ -37,6 +39,7 @@ def test_atlas_listed_but_rejected_glm_5v_turbo_stays_out_of_the_catalog() -> No
     assert not provider_route_reviewed_hold("zai", GLM_5V_TURBO)
 
 
+@pytest.mark.live_catalog
 @pytest.mark.parametrize("model", [
     "qwen/qwen3-235b-a22b-thinking-2507", "microsoft/phi-3.5-mini-instruct",
 ])
@@ -48,12 +51,47 @@ def test_featherless_models_it_does_not_run_stay_out_of_the_catalog(model: str) 
     assert not provider_route_reviewed_hold("featherless", "microsoft/phi-4")
 
 
+@pytest.mark.live_catalog
+def test_fireworks_listed_but_missing_glm_53_spot_stays_out_of_the_catalog() -> None:
+    model = "z-ai/glm-5.3-spot"
+    assert not [key for key in MODEL_ENDPOINTS if key.startswith(f"{model}@fireworks/")]
+    assert provider_route_reviewed_hold("fireworks", model)
+    assert model not in rotation_candidates().get("fireworks", [])
+    # Only the half-price tier: Fireworks's ordinary GLM 5.3 stays on sale.
+    assert not provider_route_reviewed_hold("fireworks", "z-ai/glm-5.3")
+    ordinary = "z-ai/glm-5.3@fireworks/prepaid"
+    assert ordinary in MODEL_ENDPOINTS or committed_route_taken_down(ordinary)
+
+
+@pytest.mark.catalog_as_built
+@pytest.mark.live_catalog
+@pytest.mark.parametrize("model", [
+    "z-ai/glm-5.3-flash",
+    "qwen/qwen4-35b-a3b",
+    "thinkingmachines/inkling-2-mini",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+])
+def test_nvidia_placeholder_price_does_not_set_the_hold_of_a_priced_model(model: str) -> None:
+    assert not [key for key in MODEL_ENDPOINTS if key.startswith(f"{model}@nvidia-nim/")]
+    assert provider_route_reviewed_hold("nvidia-nim", model)
+    assert model not in rotation_candidates().get("nvidia-nim", [])
+
+
+def test_nvidia_keeps_the_models_that_no_other_host_sells() -> None:
+    for model in ("poolside/laguna-xs-2.1", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"):
+        assert not provider_route_reviewed_hold("nvidia-nim", model)
+
+
+@pytest.mark.live_catalog
 def test_nebius_listed_but_missing_minimax_stays_out_of_the_catalog() -> None:
     for usage in ("prepaid", "byok"):
         assert f"{MINIMAX_M31_FLASH}@nebius/{usage}" not in MODEL_ENDPOINTS
     assert provider_route_reviewed_hold("nebius", MINIMAX_M31_FLASH)
     assert MINIMAX_M31_FLASH not in rotation_candidates().get("nebius", [])
-    # Only this model at this host: the model keeps its other hosts.
+
+
+def test_the_nebius_hold_is_only_this_model_at_this_host() -> None:
     assert not provider_route_reviewed_hold("nebius", "minimax/minimax-m3")
     assert not provider_route_reviewed_hold("minimax", MINIMAX_M31_FLASH)
     assert any(key.startswith(f"{MINIMAX_M31_FLASH}@") for key in MODEL_ENDPOINTS)

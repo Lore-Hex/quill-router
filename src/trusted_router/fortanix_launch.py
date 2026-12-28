@@ -160,6 +160,7 @@ def launch_offer_facts() -> LaunchOfferFacts | None:
     if not fortanix_launch_offer():
         return None
     from trusted_router.catalog import MODELS, PROVIDERS, endpoints_for_model, is_publicly_listed
+    from trusted_router.catalog_aliases import model_display_name
 
     model = MODELS[MODEL_ID]
     route = endpoints_for_model(MODEL_ID)[0]
@@ -176,7 +177,7 @@ def launch_offer_facts() -> LaunchOfferFacts | None:
     ]
     return LaunchOfferFacts(
         model_id=MODEL_ID,
-        model_name=model.name.removesuffix(f" ({provider_name})"),
+        model_name=model_display_name(model).removesuffix(f" ({provider_name})"),
         provider_name=provider_name,
         input_microdollars=route.prompt_price_microdollars_per_million_tokens,
         output_microdollars=route.completion_price_microdollars_per_million_tokens,

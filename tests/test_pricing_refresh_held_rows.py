@@ -229,12 +229,16 @@ def test_merge_snapshot_drops_held_rows_for_listed_and_synthesized_endpoints() -
     assert _routes(unheld[HELD]) == {"tinker", "other", "maple"}
 
 
-def test_real_tinker_inkling_2_small_hold_is_excluded_from_snapshot_routes() -> None:
-    # The committed Tinker manifest holds Inkling 2 Small for account access.
+def test_real_account_access_hold_is_excluded_from_snapshot_routes() -> None:
+    # A committed provider-access-unavailable hold is excluded from snapshot
+    # routes, while routable siblings and lifted holds (Tinker Inkling 2,
+    # released 2026-12-24) are not.
     held = refresh._manifest_held_routes()
-    assert "thinkingmachines/inkling-2-small" in held["thinkingmachines"]
-    # Its routable siblings are not held.
-    assert "thinkingmachines/inkling-small" not in held["thinkingmachines"]
+    assert "moonshotai/kimi-k3" in held["databricks"]
+    assert "openai/gpt-oss-120b" not in held["databricks"]
+    assert "thinkingmachines/inkling-2-small" not in held.get("thinkingmachines", frozenset())
+    assert "thinkingmachines/inkling-2-mini" not in held.get("thinkingmachines", frozenset())
+    assert "thinkingmachines/inkling-small" not in held.get("thinkingmachines", frozenset())
     # Pending enclave qualification is not an account hold (Maple routes
     # are prepaid-only and the runtime filter already drops them).
     assert "thinkingmachines/inkling-2-small" not in held.get("maple", frozenset())

@@ -14,13 +14,11 @@ from tests.pinned_manifests import (
     serve_committed_route,
     serve_manifest_rows,
 )
-from tests.provider_holds import row_taken_down_by_refresh
+from tests.provider_holds import assert_still_served, row_taken_down_by_refresh
 from trusted_router import provider_lifecycle
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, PROVIDERS
 
 SERVERLESS = [
-    {"tinker_id": "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4",
-     "input": "$0.30", "cached_input": "$0.06", "output": "$1.20"},
     {"tinker_id": "thinkingmachines/Inkling:peft:262144:sampling-nvfp4",
      "input": "$1.00", "cached_input": "$0.17", "output": "$4.05"},
 ]
@@ -44,6 +42,8 @@ SAMPLER = [
      "cached_prefill": "$0.03", "sample": "$1.00", "train": "$3.00"},
     {"tinker_id": "thinkingmachines/Inkling-2-Mini:peft:262144", "prefill": "$0.15",
      "cached_prefill": "$0.015", "sample": "$0.50", "train": "$1.50"},
+    {"tinker_id": "thinkingmachines/Inkling-Small:peft:262144", "prefill": "$0.58",
+     "cached_prefill": "$0.116", "sample": "$1.44", "train": "$3.47"},
 ]
 
 
@@ -57,6 +57,7 @@ def test_fetch_uses_named_json_prices_not_html_column_positions(monkeypatch):
     assert result.prices["thinkingmachines/inkling"] == ModelPrice(1_000_000, 4_050_000, prompt_cached_micro_per_m=170_000)
     assert result.prices["thinkingmachines/inkling-2-small"] == ModelPrice(300_000, 1_000_000, prompt_cached_micro_per_m=30_000)
     assert result.prices["thinkingmachines/inkling-2-mini"] == ModelPrice(150_000, 500_000, prompt_cached_micro_per_m=15_000)
+    assert result.prices["thinkingmachines/inkling-small"] == ModelPrice(580_000, 1_440_000, prompt_cached_micro_per_m=116_000)
     assert set(result.prices) == set(thinkingmachines.EXPECTED_MODELS)
 
 
@@ -67,7 +68,7 @@ def test_json_rejects_missing_or_invalid_prices(bad):
         thinkingmachines._json_prices([row], {row["tinker_id"]: "z-ai/glm-5.3"}, ("prefill", "cached_prefill", "sample"))
 
 
-def test_json_rejects_conflicts_missing_models_and_excessive_cache():
+def test_json_rejects_conflicts_an_empty_feed_and_excessive_cache():
     ids = {SAMPLER[0]["tinker_id"]: "z-ai/glm-5.3"}
     for rows in [[], {}, [SAMPLER[0], {**SAMPLER[0], "sample": "$99"}], [{**SAMPLER[0], "cached_prefill": "$5"}]]:
         with pytest.raises(RuntimeError, match="thinkingmachines"):
@@ -75,20 +76,26 @@ def test_json_rejects_conflicts_missing_models_and_excessive_cache():
 
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "pricing"
+INKLING_SMALL_ID = "thinkingmachines/Inkling-Small:peft:262144"
 
 
 def _live_feeds() -> dict[str, object]:
     # Captured 2026-11-25 from the official machine-readable feeds:
     # serverless.json in full (Inkling and Inkling-Small only), models.json
     # trimmed to the Inkling 2 Mini and Inkling 2 Small rows and the GLM-5.3
-    # sampler row TR prices.
+    # sampler row TR prices. Inkling Small's sampler row is December 26's: the
+    # November file was trimmed when serverless.json still priced that model.
+    small = next(
+        row for row in _feeds_of_december_26()[thinkingmachines.SAMPLER_URL]
+        if row["tinker_id"] == INKLING_SMALL_ID
+    )
     return {
         thinkingmachines.SERVERLESS_URL: json.loads(
             (FIXTURE_DIR / "thinkingmachines_serverless_2026-11-25.json").read_text(encoding="utf-8")
         ),
         thinkingmachines.SAMPLER_URL: json.loads(
             (FIXTURE_DIR / "thinkingmachines_models_2026-11-25.json").read_text(encoding="utf-8")
-        ),
+        ) + [small],
     }
 
 
@@ -104,7 +111,7 @@ def test_fetch_prices_inkling_2_models_from_their_exact_sampler_tinker_ids(monke
     assert result.prices == {
         "thinkingmachines/inkling-2-mini": ModelPrice(150_000, 500_000, prompt_cached_micro_per_m=15_000),
         "thinkingmachines/inkling-2-small": ModelPrice(300_000, 1_000_000, prompt_cached_micro_per_m=30_000),
-        "thinkingmachines/inkling-small": ModelPrice(300_000, 1_200_000, prompt_cached_micro_per_m=60_000),
+        "thinkingmachines/inkling-small": ModelPrice(580_000, 1_440_000, prompt_cached_micro_per_m=116_000),
         "thinkingmachines/inkling": ModelPrice(1_000_000, 4_050_000, prompt_cached_micro_per_m=170_000),
         "z-ai/glm-5.3": ModelPrice(3_780_000, 12_150_000, prompt_cached_micro_per_m=756_000),
     }
@@ -114,7 +121,18 @@ def test_fetch_prices_inkling_2_models_from_their_exact_sampler_tinker_ids(monke
 INKLING_2_MINI_FREE_ID = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 
 
-def test_free_inkling_2_mini_tier_is_never_priced_or_routed(monkeypatch):
+def _sells_at(monkeypatch, tmp_path: Path, prices: dict[str, tuple[int, int, int]]) -> None:  # noqa: ANN001
+    """The committed list has these models, at (prompt, cached, completion)."""
+    manifest = tmp_path / "thinkingmachines.json"
+    manifest.write_text(json.dumps({"models": [
+        {"id": model_id, "input_token_price_per_m": prompt, "cached_input_token_price_per_m": cached,
+         "output_token_price_per_m": completion}
+        for model_id, (prompt, cached, completion) in prices.items()
+    ]}), encoding="utf-8")
+    monkeypatch.setattr(thinkingmachines, "MANIFEST_PATH", manifest)
+
+
+def test_free_inkling_2_mini_tier_is_never_priced_or_routed(monkeypatch, tmp_path):
     # Tinker's free row ($0.00, 64K, rate-limited, needs a positive balance)
     # is not a route TR can sell: it maps to no catalog model, so it can
     # neither price Inkling 2 Mini nor stand in for the missing paid row.
@@ -130,18 +148,20 @@ def test_free_inkling_2_mini_tier_is_never_priced_or_routed(monkeypatch):
         if row["tinker_id"] != "thinkingmachines/Inkling-2-Mini:peft:262144"
     ]
     monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
-    with pytest.raises(RuntimeError, match=r"missing exact model prices: \['thinkingmachines/inkling-2-mini'\]"):
-        thinkingmachines.fetch()
+    _sells_at(monkeypatch, tmp_path, {"thinkingmachines/inkling-2-mini": (150_000, 15_000, 500_000)})
+    result = thinkingmachines.fetch()
+    assert result.prices["thinkingmachines/inkling-2-mini"] == ModelPrice(150_000, 500_000, prompt_cached_micro_per_m=15_000)
+    assert set(result.price_holds) == {"thinkingmachines/inkling-2-mini"}
 
 
 @pytest.mark.parametrize("tinker_id", [
     "thinkingmachines/Inkling-2-Small:peft:262144",
     "thinkingmachines/Inkling-2-Mini:peft:262144",
 ])
-def test_inkling_2_routes_price_only_from_their_exact_ids(monkeypatch, tinker_id):
+def test_inkling_2_routes_price_only_from_their_exact_ids(monkeypatch, tmp_path, tinker_id):
     # The gate stays exact: a feed that only carries a retired
-    # ":sampling-nvfp4" spelling of the ID, or only the 64K base row, leaves
-    # the route unpriced and fails the provider closed.
+    # ":sampling-nvfp4" spelling of the ID, or only the 64K base row, gives
+    # the route no price. It keeps the one it has, and the review names it.
     model_id = _SAMPLER_IDS[tinker_id]
     for replacement in (f"{tinker_id}:sampling-nvfp4", tinker_id.removesuffix(":peft:262144")):
         feeds = _live_feeds()
@@ -152,8 +172,96 @@ def test_inkling_2_routes_price_only_from_their_exact_ids(monkeypatch, tinker_id
         ]
         monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
 
+        _sells_at(monkeypatch, tmp_path, {model_id: (7_000_000, 700_000, 9_000_000)})
+        result = thinkingmachines.fetch()
+        assert result.prices[model_id] == ModelPrice(7_000_000, 9_000_000, prompt_cached_micro_per_m=700_000)
+        assert result.price_holds == {
+            model_id: f"kept the price of {model_id}: the price feeds no longer list {tinker_id}"
+        }
+
+        # With no price to keep, the provider is held whole.
+        _sells_at(monkeypatch, tmp_path, {"z-ai/glm-5.3": (1, 1, 1)})
         with pytest.raises(RuntimeError, match=rf"missing exact model prices: \['{model_id}'\]"):
             thinkingmachines.fetch()
+
+
+def _feeds_of_december_26() -> dict[str, list[dict]]:
+    # serverless.json whole, models.json's Inkling and GLM-5.3 rows.
+    return {
+        url: json.loads((FIXTURE_DIR / f"thinkingmachines_{name}_2026-12-26.json").read_text(encoding="utf-8"))
+        for url, name in ((thinkingmachines.SERVERLESS_URL, "serverless"), (thinkingmachines.SAMPLER_URL, "models"))
+    }
+
+
+def _without(feeds: dict[str, list[dict]], *tinker_ids: str) -> dict[str, list[dict]]:
+    left = {url: [row for row in rows if row["tinker_id"] not in tinker_ids] for url, rows in feeds.items()}
+    assert sum(map(len, feeds.values())) - sum(map(len, left.values())) == len(tinker_ids)
+    return left
+
+
+def test_inkling_small_is_priced_from_its_256k_sampler_id(monkeypatch):
+    # The gateway sends this ID. The 64K row and any ":sampling-nvfp4" row give
+    # no price, whatever they cost.
+    feeds = _feeds_of_december_26()
+    monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
+    result = thinkingmachines.fetch()
+    assert result.prices == {
+        "thinkingmachines/inkling-2-mini": ModelPrice(150_000, 500_000, prompt_cached_micro_per_m=15_000),
+        "thinkingmachines/inkling-2-small": ModelPrice(300_000, 1_000_000, prompt_cached_micro_per_m=30_000),
+        "thinkingmachines/inkling-small": ModelPrice(580_000, 1_440_000, prompt_cached_micro_per_m=116_000),
+        "z-ai/glm-5.3": ModelPrice(3_780_000, 12_150_000, prompt_cached_micro_per_m=756_000),
+    }
+    assert result.price_holds == {}
+
+    other = {"cached_prefill": "$0.01", "prefill": "$0.02", "sample": "$0.03"}
+    [small] = [row for row in feeds[thinkingmachines.SAMPLER_URL] if row["tinker_id"] == INKLING_SMALL_ID]
+    _with_extra_fields(feeds, thinkingmachines.SAMPLER_URL, INKLING_SMALL_ID.removesuffix(":peft:262144"), other)
+    feeds[thinkingmachines.SAMPLER_URL].append(
+        {**small, **other, "tinker_id": f"{INKLING_SMALL_ID}:sampling-nvfp4"}
+    )
+    feeds[thinkingmachines.SERVERLESS_URL].append({
+        "name": "Inkling-Small", "url": "", "context": "256K", "input": "$0.30", "cached_input": "$0.06",
+        "output": "$1.20", "tinker_id": f"{INKLING_SMALL_ID}:sampling-nvfp4",
+    })
+    assert thinkingmachines.fetch().prices == result.prices
+
+
+def test_a_model_that_left_the_feeds_does_not_hold_the_others(monkeypatch, tmp_path):
+    # From 2026-12-10 serverless.json no longer listed the ID that Inkling Small
+    # had then, and every Tinker price stood still for 17 days.
+    feeds = _without(_feeds_of_december_26(), INKLING_SMALL_ID)
+    glm = next(row for row in feeds[thinkingmachines.SAMPLER_URL] if row["tinker_id"] == GLM_SAMPLER_ID)
+    glm["sample"] = "$12.16"  # a new price must arrive
+    monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
+    manifest = tmp_path / "thinkingmachines.json"
+    manifest.write_text(thinkingmachines.MANIFEST_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(thinkingmachines, "MANIFEST_PATH", manifest)
+    for name in thinkingmachines.API_KEY_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    before = {row["id"]: row for row in raw["models"]}
+
+    result = thinkingmachines.fetch()
+    small = "thinkingmachines/inkling-small"
+    assert result.price_holds == {
+        small: f"kept the price of {small}: the price feeds no longer list {INKLING_SMALL_ID}"
+    }
+    assert result.price_holds[small] in result.notes
+    thinkingmachines.write_provider_manifest(result)
+    written = json.loads(manifest.read_text(encoding="utf-8"))
+    after = {row["id"]: row for row in written["models"]}
+    assert after["z-ai/glm-5.3"]["output_token_price_per_m"] == 12_160_000
+    assert after[small] == before[small]
+    assert written["generated_at"] != raw["generated_at"]
+
+
+def test_feeds_without_half_of_the_models_hold_the_provider(monkeypatch):
+    feeds = _without(
+        _feeds_of_december_26(), INKLING_SMALL_ID, "thinkingmachines/Inkling-2-Mini:peft:262144"
+    )
+    monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
+    with pytest.raises(RuntimeError, match="missing exact model prices: .*inkling-2-mini.*inkling-small"):
+        thinkingmachines.fetch()
 
 
 def _with_extra_fields(feeds: dict[str, object], url: str, tinker_id: str, extra: dict) -> dict[str, object]:
@@ -161,7 +269,9 @@ def _with_extra_fields(feeds: dict[str, object], url: str, tinker_id: str, extra
     return feeds
 
 
-INKLING_SMALL_SERVERLESS_ID = "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4"
+# Only the retired Inkling is left in the serverless table, so the tests of its
+# rows read the feeds from before that retirement.
+INKLING_SERVERLESS_ID = "thinkingmachines/Inkling:peft:262144:sampling-nvfp4"
 TIER = {"min_prompt_tokens": 128_000, "input": "$0.60", "cached_input": "$0.06", "output": "$2.00"}
 
 
@@ -176,10 +286,9 @@ TIER = {"min_prompt_tokens": 128_000, "input": "$0.60", "cached_input": "$0.06",
     {"max_prompt_tokens": 128_000},
 ])
 def test_serverless_row_with_a_stated_unit_tier_or_condition_is_refused(monkeypatch, extra):
-    feeds = _with_extra_fields(
-        _live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SMALL_SERVERLESS_ID, extra
-    )
+    feeds = _with_extra_fields(_live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SERVERLESS_ID, extra)
     monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
+    _before_inkling_retirement(monkeypatch)
 
     with pytest.raises(RuntimeError, match=r"unreviewed pricing field\(s\) \['"):
         thinkingmachines.fetch()
@@ -236,8 +345,9 @@ GLM_SAMPLER_ID = "zai-org/GLM-5.3:peft:262144"
     {"cached_input": ["$0.03"]},
 ])
 def test_serverless_row_with_a_malformed_documented_field_is_refused(monkeypatch, bad):
-    feeds = _with_extra_fields(_live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SMALL_SERVERLESS_ID, bad)
+    feeds = _with_extra_fields(_live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SERVERLESS_ID, bad)
     monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
+    _before_inkling_retirement(monkeypatch)
 
     with pytest.raises(RuntimeError, match=r"thinkingmachines: malformed pricing field\(s\) \['"):
         thinkingmachines.fetch()
@@ -245,10 +355,11 @@ def test_serverless_row_with_a_malformed_documented_field_is_refused(monkeypatch
 
 def test_documented_empty_url_is_still_accepted(monkeypatch):
     # "The url field is an empty string when no model-card link is provided."
-    feeds = _with_extra_fields(_live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SMALL_SERVERLESS_ID, {"url": ""})
+    feeds = _with_extra_fields(_live_feeds(), thinkingmachines.SERVERLESS_URL, INKLING_SERVERLESS_ID, {"url": ""})
     monkeypatch.setattr(thinkingmachines, "fetch_json", feeds.__getitem__)
-    assert thinkingmachines.fetch().prices["thinkingmachines/inkling-small"] == ModelPrice(
-        300_000, 1_200_000, prompt_cached_micro_per_m=60_000
+    _before_inkling_retirement(monkeypatch)
+    assert thinkingmachines.fetch().prices["thinkingmachines/inkling"] == ModelPrice(
+        1_000_000, 4_050_000, prompt_cached_micro_per_m=170_000
     )
 
 
@@ -343,6 +454,7 @@ def test_discount_note_without_all_original_prices_is_refused(monkeypatch, origi
         thinkingmachines.fetch()
 
 
+@pytest.mark.live_catalog
 def test_committed_manifest_upstream_ids_are_the_exact_priced_ids() -> None:
     # A refresh writes prices onto manifest rows by catalog id. Each priced
     # row's upstream_id must be the exact Tinker ID the price was read for,
@@ -386,15 +498,16 @@ def _serverless_pricing_html() -> str:
         <td class="price">$12.15</td>
         <td class="price">$14.58</td>
       </tr>
+      <tr>
+        <td>Inkling-Small (256K)</td>
+        <td class="tinker-id">thinkingmachines/Inkling-Small:peft:262144</td>
+        <td>256K</td><td>Large</td><td>MoE</td><td>Reasoning</td>
+        <td class="price">$0.58<span class="price-cached">$0.116 (cached)</span></td>
+        <td class="price">$1.44</td>
+        <td class="price">$3.47</td>
+      </tr>
     </tbody></table>
     <table><tbody id="serverless-tbody">
-      <tr>
-        <td>Inkling-Small</td>
-        <td class="tinker-id">thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4</td>
-        <td>256K</td>
-        <td class="price">$0.30<span class="price-cached">$0.06 (cached)</span></td>
-        <td class="price">$1.20</td>
-      </tr>
       <tr>
         <td>Inkling</td>
         <td class="tinker-id">thinkingmachines/Inkling:peft:262144:sampling-nvfp4</td>
@@ -409,9 +522,9 @@ def _serverless_pricing_html() -> str:
 def test_parser_merges_serverless_and_selected_sampler_models() -> None:
     assert parse(_serverless_pricing_html()) == {
         "thinkingmachines/inkling-small": {
-            "prompt_micro_per_m": 300_000,
-            "completion_micro_per_m": 1_200_000,
-            "prompt_cached_micro_per_m": 60_000,
+            "prompt_micro_per_m": 580_000,
+            "completion_micro_per_m": 1_440_000,
+            "prompt_cached_micro_per_m": 116_000,
         },
         "thinkingmachines/inkling": {
             "prompt_micro_per_m": 1_000_000,
@@ -558,11 +671,46 @@ def test_manifest_writer_updates_integer_rates(tmp_path, monkeypatch) -> None:  
     assert rows["z-ai/glm-5.3"]["cached_input_token_price_per_m"] == 972_000
 
 
+def test_committed_live_rows_carry_chat_model_type_and_writer_keeps_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Live rows declare chat so a later unserved-route hold archives them for
+    # settlement, and the price writer keeps that field intact.
+    expected_chat = {
+        "thinkingmachines/inkling-small",
+        "thinkingmachines/inkling-2-mini",
+        "thinkingmachines/inkling-2-small",
+        "z-ai/glm-5.3",
+    }
+    committed = thinkingmachines.MANIFEST_PATH.read_text(encoding="utf-8")
+    rows = {row["id"]: row for row in json.loads(committed)["models"]}
+    for model_id in expected_chat:
+        assert rows[model_id].get("model_type") == "chat"
+    assert "model_type" not in rows["thinkingmachines/inkling"]
+
+    manifest = tmp_path / "thinkingmachines.json"
+    manifest.write_text(committed, encoding="utf-8")
+    monkeypatch.setattr(thinkingmachines, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(thinkingmachines, "fetch_json", _live_feeds().__getitem__)
+    for name in thinkingmachines.API_KEY_ENVS:
+        monkeypatch.delenv(name, raising=False)
+
+    thinkingmachines.write_provider_manifest(thinkingmachines.fetch())
+
+    written = {
+        row["id"]: row
+        for row in json.loads(manifest.read_text(encoding="utf-8"))["models"]
+    }
+    for model_id in expected_chat:
+        assert written[model_id].get("model_type") == "chat"
+    assert "model_type" not in written["thinkingmachines/inkling"]
+
+
 @pytest.mark.provider_health
 def test_tinker_still_serves_glm_5_3() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert "z-ai/glm-5.3@thinkingmachines/prepaid" in MODEL_ENDPOINTS
+    assert_still_served("z-ai/glm-5.3@thinkingmachines/prepaid")
 
 
 def test_tinker_glm_5_3_sampler_route_is_published_with_verified_contract(
@@ -623,11 +771,12 @@ def test_inkling_2_small_would_publish_with_an_open_weights_badge(
     } == {("thinkingmachines/Inkling-2-Small:peft:262144", 262_144)}
 
 
-def test_tinker_inkling_2_routes_are_held_out_of_routing_and_probes() -> None:
-    # QUILL-ROUTER-FD: Tinker rejects TR's key for Inkling 2 Small, so
-    # customer requests failed. Inkling 2 Mini starts under the same hold
-    # because TR's key has never been shown to serve it. Both stay out of
-    # routing until the access canary passes; the siblings keep serving.
+def test_tinker_inkling_2_routes_are_published_and_in_probe_rotation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # 2026-12-24: both Inkling 2 rows returned HTTP 200 on the new Tinker key,
+    # so their access holds are lifted. First-gen Inkling retired on 2026-12-14
+    # and remains neither probed nor routed.
     from trusted_router.catalog import endpoints_for_model
     from trusted_router.synthetic.probes import rotation_candidates
 
@@ -635,41 +784,91 @@ def test_tinker_inkling_2_routes_are_held_out_of_routing_and_probes() -> None:
         row["id"]: row
         for row in json.loads(thinkingmachines.MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
     }
-    for model_id, reason in thinkingmachines.OPERATOR_HOLDS.items():
-        assert rows[model_id]["routable"] is False
-        assert rows[model_id]["routable_reason"] == reason == "provider-access-unavailable"
-        # The hold is on TR's Tinker access, not on the model: other
-        # providers' routes for it are admitted on their own merits.
-        assert not any(e.provider == "thinkingmachines" for e in endpoints_for_model(model_id))
-    assert thinkingmachines.OPERATOR_HOLDS.keys() == {
-        "thinkingmachines/inkling-2-mini",
-        "thinkingmachines/inkling-2-small",
-    }
+    assert thinkingmachines.OPERATOR_HOLDS == {}
 
-    probed = rotation_candidates().get("thinkingmachines", [])
-    assert "thinkingmachines/inkling-2-small" not in probed
-    assert "thinkingmachines/inkling-2-mini" not in probed
-    for sibling in ("thinkingmachines/inkling", "thinkingmachines/inkling-small"):
-        # No operator hold on a sibling. The refresh's own unserved-route hold
-        # is a different, self-lifting decision.
-        held_unserved = row_taken_down_by_refresh(rows[sibling])
-        assert "routable" not in rows[sibling] or held_unserved
-        if provider_lifecycle.provider_model_retired("thinkingmachines", sibling):
-            # First-gen Inkling retires on 2026-12-14; it is neither probed nor routed.
-            assert sibling not in probed
-            assert not any(e.provider == "thinkingmachines" for e in endpoints_for_model(sibling))
-            continue
-        if held_unserved:
-            # While that hold lasts the sibling is not probed and has no route
-            # on TrustedRouter's Tinker access.
-            assert sibling not in probed
+    expected_live = {
+        "thinkingmachines/inkling-2-mini": "thinkingmachines/Inkling-2-Mini:peft:262144",
+        "thinkingmachines/inkling-2-small": "thinkingmachines/Inkling-2-Small:peft:262144",
+        "thinkingmachines/inkling-small": "thinkingmachines/Inkling-Small:peft:262144",
+    }
+    initial_probed = rotation_candidates().get("thinkingmachines", [])
+    for model_id, upstream_id in expected_live.items():
+        row = rows[model_id]
+        held_by_refresh = row_taken_down_by_refresh(row)
+        # An automatic hold lift writes an explicit routable: true.
+        assert row.get("routable", True) is True or held_by_refresh
+        assert row.get("routable_reason") != thinkingmachines.ACCESS_HOLD_REASON
+        if held_by_refresh:
+            assert model_id not in initial_probed
             assert not any(
                 e.provider == "thinkingmachines" and e.usage_type == "Credits"
-                for e in endpoints_for_model(sibling)
+                for e in endpoints_for_model(model_id)
             )
-            continue
-        assert sibling in probed
-        assert any(e.provider == "thinkingmachines" for e in endpoints_for_model(sibling))
+            serve_committed_route(
+                monkeypatch,
+                tmp_path / model_id.replace("/", "_"),
+                f"{model_id}@thinkingmachines/prepaid",
+            )
+        tinker = [e for e in endpoints_for_model(model_id) if e.provider == "thinkingmachines"]
+        assert {e.upstream_id for e in tinker} == {upstream_id}
+        assert {e.usage_type for e in tinker} == {"Credits", "BYOK"}
+        assert model_id in rotation_candidates().get("thinkingmachines", [])
+
+    retired = "thinkingmachines/inkling"
+    assert provider_lifecycle.provider_model_retired("thinkingmachines", retired)
+    assert retired not in rotation_candidates().get("thinkingmachines", [])
+    assert not any(e.provider == "thinkingmachines" for e in endpoints_for_model(retired))
+
+
+@pytest.mark.parametrize("model_id", [
+    "thinkingmachines/inkling-2-small",
+    "thinkingmachines/inkling-2-mini",
+    "thinkingmachines/inkling-small",
+    "z-ai/glm-5.3",
+])
+def test_thinkingmachines_prepaid_routes_are_gcp_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model_id: str,
+) -> None:
+    # 2026-12-24: Thinking Machines' replacement key is in GCP Secret Manager
+    # only; the sealed AWS and Azure gateway bundles still hold the rejected key.
+    from trusted_router.authorize_candidates import available_from_gateway
+    from trusted_router.catalog_deployment import apply_gateway_admission_holds
+    from trusted_router.provider_contracts import credential_available_from_gateway_region
+    from trusted_router.routing_snapshot import _gateway_regions
+
+    gcp_regions = ("europe-west4", "us-central1", "us-east4", "us-west1")
+    other_regions = ("aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast")
+
+    prepaid_id = f"{model_id}@thinkingmachines/prepaid"
+    byok_id = f"{model_id}@thinkingmachines/byok"
+    serve_committed_route(monkeypatch, tmp_path / model_id.replace("/", "_"), prepaid_id)
+    prepaid = MODEL_ENDPOINTS[prepaid_id]
+    byok = MODEL_ENDPOINTS[byok_id]
+
+    assert _gateway_regions(prepaid).only == gcp_regions
+    assert _gateway_regions(prepaid).requires_explicit_origin
+    assert _gateway_regions(byok).only is None
+    assert not _gateway_regions(byok).requires_explicit_origin
+
+    for region in gcp_regions:
+        assert credential_available_from_gateway_region("thinkingmachines", "Credits", region)
+        assert available_from_gateway(prepaid, body_region=region, region="us-central1")
+        assert available_from_gateway(byok, body_region=region, region="us-central1")
+
+    for region in (*other_regions, "", None):
+        assert not credential_available_from_gateway_region("thinkingmachines", "Credits", region)
+        assert not available_from_gateway(prepaid, body_region=region, region="us-central1")
+        assert credential_available_from_gateway_region("thinkingmachines", "BYOK", region)
+        assert available_from_gateway(byok, body_region=region, region="us-central1")
+
+    monkeypatch.setenv("TR_ENVIRONMENT", "production")
+    monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
+    for region in (*gcp_regions, *other_regions):
+        monkeypatch.setenv("TR_SERVING_REGION", region)
+        endpoints = {prepaid.id: prepaid, byok.id: byok}
+        apply_gateway_admission_holds({}, endpoints)
+        assert (prepaid.id in endpoints) == (region in gcp_regions), region
+        assert byok.id in endpoints, region
 
 
 NEBIUS_INKLING_2_SMALL_ROW = {
@@ -721,15 +920,14 @@ DEEPINFRA_INKLING_2_SMALL_ROW = {
 }
 
 
-def test_third_party_inkling_2_small_routes_serve_while_tinker_is_held_and_join_liberty_4_1(
+def test_third_party_inkling_2_small_routes_serve_alongside_tinker_and_join_liberty_4_1(
     monkeypatch: pytest.MonkeyPatch, tmp_path,
 ) -> None:
     # Thinking Machines published Inkling 2 Small's weights on Hugging Face on
     # 2026-11-12 (Apache-2.0, ungated), and Nebius and Cloudflare Workers AI
-    # began serving it at 1M context. Their routes publish like any provider
-    # route: the Tinker access hold belongs to TR's Tinker key, not to the
-    # model. The same day Joseph gave it the open-weights badge and put it on
-    # a new Liberty 4.1 panel; every other Liberty id keeps its members.
+    # began serving it at 1M context. Their routes publish alongside Tinker's
+    # 256K route. The same day Joseph gave it the open-weights badge and put it
+    # on a new Liberty 4.1 panel; every other Liberty id keeps its members.
     from trusted_router.catalog import (
         endpoints_for_model,
         meta_candidate_models,
@@ -738,11 +936,14 @@ def test_third_party_inkling_2_small_routes_serve_while_tinker_is_held_and_join_
 
     model = MODELS["thinkingmachines/inkling-2-small"]
     # Judge the pinned third-party routes, not whichever providers the live
-    # manifests list today: drop the live third-party routes for the model.
-    # The Tinker route stays, so its hold is still checked on live data.
+    # manifests list today: drop the live third-party routes for the model,
+    # keeping Tinker's committed route (reviving it only if taken down by refresh).
     for endpoint_id, endpoint in list(MODEL_ENDPOINTS.items()):
         if endpoint.model_id == model.id and endpoint.provider != "thinkingmachines":
             monkeypatch.delitem(MODEL_ENDPOINTS, endpoint_id)
+    serve_committed_route(
+        monkeypatch, tmp_path / "tinker", "thinkingmachines/inkling-2-small@thinkingmachines/prepaid"
+    )
     serve_manifest_rows(monkeypatch, tmp_path, "nebius", [NEBIUS_INKLING_2_SMALL_ROW])
     serve_manifest_rows(monkeypatch, tmp_path, "cloudflare-workers-ai", [CLOUDFLARE_INKLING_2_SMALL_ROW])
 
@@ -756,7 +957,7 @@ def test_third_party_inkling_2_small_routes_serve_while_tinker_is_held_and_join_
 
     assert ("nebius", "thinkingmachines/Inkling-2-Small", 1_048_576) in routes
     assert ("cloudflare-workers-ai", "@cf/thinkingmachines/inkling-2-small", 1_048_576) in routes
-    assert not any(provider == "thinkingmachines" for provider, _, _ in routes)
+    assert ("thinkingmachines", "thinkingmachines/Inkling-2-Small:peft:262144", 262_144) in routes
     assert model_open_weights(model)
     liberty = [model_id for model_id in MODELS if "liberty" in model_id.lower()]
     assert "trustedrouter/liberty-4.1" in liberty
@@ -782,7 +983,7 @@ def test_third_party_inkling_2_small_routes_serve_while_tinker_is_held_and_join_
     routes = current_routes()
     assert ("deepinfra", "thinkingmachines/Inkling-2-Small", 1_048_576) in routes
     assert PROVIDERS["deepinfra"].provider_headquarters_country == "US"
-    assert not any(provider == "thinkingmachines" for provider, _, _ in routes)
+    assert ("thinkingmachines", "thinkingmachines/Inkling-2-Small:peft:262144", 262_144) in routes
 
 
 # Tinker's paid 256K sampler row for Inkling 2 Mini (models.json, 2026-11-25):
@@ -861,18 +1062,27 @@ def test_inkling_2_mini_would_publish_from_tinker_with_an_open_weights_badge(
     assert ":free" not in prepaid.upstream_id
 
 
-def test_third_party_inkling_2_mini_routes_serve_while_tinker_is_held_and_join_no_combo(
+def test_third_party_inkling_2_mini_routes_serve_alongside_tinker_and_join_no_combo(
     monkeypatch: pytest.MonkeyPatch, tmp_path,
 ) -> None:
     # DeepInfra and io.net list Inkling 2 Mini publicly with prices; their
-    # routes publish on their own merits while Tinker's stays held. Nothing
-    # puts it in a combo: no TrustedRouter meta model has it as a candidate.
-    from trusted_router.catalog import META_MODEL_IDS, endpoints_for_model, meta_candidate_models
+    # routes publish alongside Tinker's 256K route. Nothing puts it in a combo:
+    # only the pools that follow prices may have it as a candidate.
+    from trusted_router.catalog import (
+        CHEAP_MODEL_ID,
+        META_MODEL_IDS,
+        MONITOR_MODEL_ID,
+        endpoints_for_model,
+        meta_candidate_models,
+    )
 
     model_id = "thinkingmachines/inkling-2-mini"
     for endpoint_id, endpoint in list(MODEL_ENDPOINTS.items()):
         if endpoint.model_id == model_id and endpoint.provider != "thinkingmachines":
             monkeypatch.delitem(MODEL_ENDPOINTS, endpoint_id)
+    serve_committed_route(
+        monkeypatch, tmp_path / "tinker", "thinkingmachines/inkling-2-mini@thinkingmachines/prepaid"
+    )
     serve_manifest_rows(monkeypatch, tmp_path, "deepinfra", [DEEPINFRA_INKLING_2_MINI_ROW])
     serve_manifest_rows(monkeypatch, tmp_path, "io-net", [IO_NET_INKLING_2_MINI_ROW])
     model = MODELS[model_id]
@@ -883,9 +1093,10 @@ def test_third_party_inkling_2_mini_routes_serve_while_tinker_is_held_and_join_n
     }
     assert ("deepinfra", "thinkingmachines/Inkling-2-Mini", 1_048_576) in routes
     assert ("io-net", "thinkingmachines/inkling-2-mini", 262_144) in routes
-    assert not any(provider == "thinkingmachines" for provider, _, _ in routes)
-    assert META_MODEL_IDS
-    for meta_id in META_MODEL_IDS:
+    assert ("thinkingmachines", "thinkingmachines/Inkling-2-Mini:peft:262144", 262_144) in routes
+    combos = META_MODEL_IDS - {CHEAP_MODEL_ID, MONITOR_MODEL_ID}
+    assert combos
+    for meta_id in combos:
         assert model_id not in {candidate.id for candidate in meta_candidate_models(meta_id)}
 
 

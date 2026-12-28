@@ -18,6 +18,7 @@ from typing import Any, Literal
 from google.api_core.exceptions import Aborted, GoogleAPICallError
 from google.rpc.status_pb2 import Status
 
+from tests.patience import HANG
 from trusted_router.storage_gcp_settle_outbox import (
     _GUARD_STATUS_SQL,
     AUTO_REFILL_COLUMNS,
@@ -860,7 +861,7 @@ class FakeSpannerDatabase:
                     raise
                 if attempt == 0 and self._ready_barrier is not None:
                     try:
-                        self._ready_barrier.wait(timeout=10)
+                        self._ready_barrier.wait(timeout=HANG)
                     except threading.BrokenBarrierError:
                         pass
                 if self._try_commit(txn):
@@ -1182,6 +1183,19 @@ class _FakeTransaction:
             shard = params["shard"] if "shard" in params else 0
             rec = self._typed_current("tr_credit_balance", (params["ws"], shard))
             return [[_credit_room(rec), _credit_marked(rec)]]
+        if sql.startswith("UPDATE tr_key_limit SET reserved = reserved + @est"):
+            # The strict reserve returns the row as it wrote it.
+            if not sql.endswith(_STRICT_KEY_RETURNING):
+                raise ValueError("DML rows require the registered THEN RETURN columns")
+            self._in_returning = True
+            try:
+                count = self.execute_update(sql, params=params, param_types=param_types)
+            finally:
+                self._in_returning = False
+            if not count:
+                return []
+            rec = self._typed_current("tr_key_limit", (params["kh"], 0))
+            return [[rec.get(column.strip()) for column in _STRICT_KEY_RETURNING.split("RETURN", 1)[1].split(",")]]
         if sql.startswith("UPDATE tr_settle_outbox SET status=@status"):
             if not sql.endswith(" THEN RETURN reservation_id"):
                 raise ValueError("DML rows require THEN RETURN")
@@ -2534,7 +2548,7 @@ class _FakeTransaction:
         if sql.startswith("UPDATE tr_gateway_authorization SET heartbeat_seq=@seq"):
             _require_pred(
                 sql,
-                "started_at=IF(@seq=1 AND started_at IS NULL,@started_at,started_at)",
+                "started_at=IF((@seq=1 OR @confirm_open) AND started_at IS NULL,@started_at,started_at)",
                 "stage-d-heartbeat-write-once-start",
             )
             _require_pred(
@@ -2567,9 +2581,9 @@ class _FakeTransaction:
                 heartbeat_hash=p["heartbeat_hash"],
                 delivered_usage=p["delivered_usage"],
             )
+            if (int(p["seq"]) == 1 or p["confirm_open"]) and new.get("started_at") is None:
+                new["started_at"] = p["started_at"]
             if int(p["seq"]) == 1:
-                if new.get("started_at") is None:
-                    new["started_at"] = p["started_at"]
                 if new.get("selected_endpoint_id") is None:
                     new["selected_endpoint_id"] = p["selected_endpoint_id"]
             self.pending_writes.append(
@@ -3289,14 +3303,10 @@ class _FakeSnapshot:
         **rpc_options: Any,
     ) -> list[list[str]]:
         if rpc_options:
-            # Runtime stop is a distinct complete-key control read with the
-            # reviewed one-second budget. Money reads retain their 500 ms cap.
-            runtime_stop = (sql == "SELECT body FROM tr_entities WHERE kind=@kind AND id=@id"
-                            and params == {"kind": "async_settle_shadow_control_v2", "id": "stop-v2"})
-            # The health publisher's backlog read crosses the unresolved
+            # Money reads are capped at 500 ms. The health publisher's backlog read crosses the unresolved
             # index's retained deletes and has its own reviewed 1.5 s budget.
             backlog = rpc_options["request_options"].get("request_tag") == "tr_async_drain_backlog"
-            assert 0 < rpc_options["timeout"] <= (1.0 if runtime_stop else 1.5 if backlog else 0.5)
+            assert 0 < rpc_options["timeout"] <= (1.5 if backlog else 0.5)
             assert rpc_options["retry"] is None
             options = dict(rpc_options["request_options"])
             tag = options.pop("request_tag", None)
@@ -3458,6 +3468,10 @@ class _FakeBatch:
 
 
 _CREDIT_NOT_MARKED = "AND NOT COALESCE(in_debt, FALSE)"
+_STRICT_KEY_RETURNING = (
+    " THEN RETURN include_byok, reserved, day_limit_micro, day_usage, day_start, "
+    "week_limit_micro, week_usage, week_start, month_limit_micro, month_usage, month_start"
+)
 _CREDIT_ROOM_RETURNING = " THEN RETURN total_credits - total_usage - reserved, COALESCE(in_debt, FALSE)"
 
 

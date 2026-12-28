@@ -3,17 +3,18 @@ from the logs and answers taken from the store and the monitor
 (docs/design/fast-admission-terminals.md, section 8, step 7 and section 8.1;
 docs/runbooks/fastpath-deploy.md, "Closing off a day, or a size").
 
-    close_off.py age --end E [--project P] FILE
+    close_off.py age --end E [--project P] [--region R] FILE
     close_off.py waiting FIRST LAST
     close_off.py windows --from S --through R (--day-end E | --of N | --size-end E) [--too-large N] FILE
-    close_off.py held-back --from S --to E [--short N] [--need N] FILE
+    close_off.py held-back [--not-streaming] --from S --to E [--short N] [--need N] FILE
     close_off.py heartbeat-apart --start S --end E --comparison FILE --apart FILE [--auths FILE ...] [--winners FILE ...]
 
-`age` reads Cloud Monitoring's answer for the `auditor` subscription's
-`oldest_unacked_message_age` in the given project (production by default), and
-passes when a sample taken at some time T after E is less than the time from E
-to T, to the fraction: the auditor has by then taken everything that the settle
-log had at E.
+`age` reads Cloud Monitoring's answer for the `oldest_unacked_message_age` of
+the auditor's subscription in the given project (production by default) and
+region (us-central1 by default), and passes when a sample taken at some time T
+after E is less than the time from E to T, to the fraction: the auditor has by
+then taken everything that the settle log had at E. Each region with nodes has a
+settle log of its own, and is read by itself.
 
 `waiting` reads two answers of the close-off's read of the store, as gcloud
 printed them with `--format=json`: the first one that was whole with no
@@ -46,7 +47,10 @@ request was admitted. Of each process the last line before E is taken, and of
 that the hours that began ten minutes or more after S: the lease let such a
 settle win after it admitted the request, so it is in a window of the size's,
 though a router's clock be minutes off. With every line there the sum is no
-more than were held back in the size. A record that Python sent short was not
+more than were held back in the size. Each process that reports in the window
+must report at least once every ten minutes (comparison_day.SILENT) until it
+ends cleanly with last=1 or the window ends, and the window itself may have no
+ten-minute span with no process reporting. A record that Python sent short was not
 compared, and no line says whose it was, a held-back settle's or another's:
 `--short` is how many Python sent short (the `python_short` that `windows`
 prints), each is taken off, and what is left is the least that were held back
@@ -54,6 +58,9 @@ and compared, and no count of them. Left at 0, it takes none off. A read
 that lost
 a line can have lost the one that shows a process's total to have fallen,
 which refuses the read: the runbook runs this only after a read that is whole.
+Each name says its step: the hundredth of step 8 is of streams, and with
+`--not-streaming` step 17's is taken, of the requests that do not stream
+(docs/design/fast-admission-not-streaming.md). The two are never summed.
 
 An input that is not whole, or says what cannot be, refuses the read (exit 2):
 nothing is summed around it. Exit 1 is a read that was made and does not pass;
@@ -88,25 +95,31 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 if TYPE_CHECKING:
     from comparison_day import (
         BOUNDARY_PRECISION_ERROR,
+        SILENT,
         parse_boundary_utc,
         parse_rfc3339,
     )
+    from comparison_day import gap_faults as _report_gap_faults
 else:
     try:
         from scripts.fastpath.comparison_day import (
             BOUNDARY_PRECISION_ERROR,
+            SILENT,
             parse_boundary_utc,
             parse_rfc3339,
         )
+        from scripts.fastpath.comparison_day import gap_faults as _report_gap_faults
     except ImportError:  # pragma: no cover - direct script or spec_from_file_location
         _sibling_dir = str(Path(__file__).resolve().parent)
         if _sibling_dir not in sys.path:
             sys.path.insert(0, _sibling_dir)
         from comparison_day import (
             BOUNDARY_PRECISION_ERROR,
+            SILENT,
             parse_boundary_utc,
             parse_rfc3339,
         )
+        from comparison_day import gap_faults as _report_gap_faults
 
 WINDOW_SECONDS = 600
 # fastpath/internal/service/service.go, Compare: the comparer reads a window
@@ -150,7 +163,10 @@ _P99_BUCKET_SET = frozenset(P99_BUCKET_UPPERS)
 #   and tr_lease_record (compare_record.go, readFullRecord; compare.go, count).
 #   Pending.Do writes tr_lease_record before MarkPackDone sets work_done_at
 #   (pending.go), the body is pinned to the pack's SHA-256 digest, and
-#   tr_lease_record has no deletion policy (fastpath.sql).
+#   tr_lease_record keeps a row for 30 days (fastpath.sql). That is longer than
+#   its pack, unless something kept the lease from being retired for weeks: a
+#   record that a pack waits for, for which pending_work_overdue is raised each
+#   hour, or an authorization that stays open.
 # Fields that may differ between complete readings of one window:
 # - compared, equal, harmless, harmless_names, differing, diff_fields,
 #   row_missing come from Python's mutable tables (tr_gateway_authorization,
@@ -191,10 +207,14 @@ HELD_BACK_LINE = re.compile(
     r"INFO trusted_router\.services\.shape_counts metric=settle_held_back process=(?P<process>[0-9a-f]{16}) "
     r"last=(?P<last>[01]) at_ms=(?P<at_ms>0|[1-9][0-9]{0,14}) totals=(?P<totals>\{.*\})"
 )
-# src/trusted_router/services/leased_wire.py, settled: the hour of admission.
-HELD_BACK_NAME = re.compile(r"step=8 admitted=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})")
-# src/trusted_router/services/shape_counts.py, HELD_BACK (keep=HELD_BACK_HOURS).
+# src/trusted_router/services/leased_wire.py, settled: the step and the hour of admission.
+HELD_BACK_NAME = re.compile(r"(step=(?:8|17)) admitted=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})")
+HELD_BACK_STEP = "step=8"
+HELD_BACK_NOT_STREAMING_STEP = "step=17"
+# src/trusted_router/services/shape_counts.py, HELD_BACK_NAMES: how many names a
+# process keeps, and HELD_BACK_NAMES_OF_TWO, while step 17 has a share too.
 HELD_BACK_KEEP = 48
+HELD_BACK_KEEP_OF_TWO = 72
 # How far a router's clock may be from the store's, and more.
 CLOCK_SECONDS = 600
 # Section 8.1: what a gate's day compared, and what a size's hundredth did.
@@ -212,6 +232,9 @@ AGE_METRIC = "pubsub.googleapis.com/subscription/oldest_unacked_message_age"
 AGE_UNIT = "s"
 # docs/runbooks/fastpath-deploy.md: production project in the monitoring URL.
 AGE_PROJECT = "quill-cloud-proxy"
+# The first region, whose auditor's subscription has no region in its name
+# (fastpath/internal/settlelog/settlelog.go, Names).
+AGE_REGION = "us-central1"
 # The close-off's read of the store: its columns, their Spanner type codes, and
 # what a row says (docs/runbooks/fastpath-deploy.md, step 2).
 READ_COLUMNS = (
@@ -704,16 +727,22 @@ def close_windows(
     return out
 
 
-def _held_back_hour(name: str, where: str = "") -> dt.datetime:
-    hour = HELD_BACK_NAME.fullmatch(name)
-    if not hour:
+def _held_back_hour(name: str, where: str = "") -> tuple[str, dt.datetime]:
+    """A name's step and its hour of admission."""
+    found = HELD_BACK_NAME.fullmatch(name)
+    if not found:
         prefix = f"{where}: " if where else ""
         raise Refused(f"{prefix}a name that is not a step's hour of admission: {name!r}")
-    return instant(hour[1] + ":00:00Z")
+    return found[1], instant(found[2] + ":00:00Z")
 
 
-def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, int]]]]:
-    """Each process's lines, as (its time, its totals by the hour of admission), by time."""
+def _held_back_order(name: str) -> tuple[str, str]:
+    """The order in which RunningTotals drops names: by the hour, whichever step's."""
+    return name.partition(" admitted=")[2], name
+
+
+def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, bool, dict[str, int]]]]:
+    """Each process's lines, as (its time, last, its totals by the hour of admission), by time."""
     processes: dict[str, set[tuple[int, bool, str]]] = {}
     for number, raw in enumerate(lines, 1):
         line = raw.rstrip("\n")
@@ -724,31 +753,42 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, 
             raise Refused(f"line {number}: not one whole line of the totals")
         totals = _json(found["totals"], f"line {number}: its totals")
         # src/trusted_router/services/shape_counts.py, RunningTotals.add: every
-        # entry starts at 1 and entries past keep=HELD_BACK_KEEP are evicted.
+        # entry starts at 1 and entries past its keep are evicted.
         if not isinstance(totals, dict) or not all(
             type(count) is int and count > 0 for count in totals.values()
         ):
             raise Refused(f"line {number}: totals that are not positive counts by name")
-        if len(totals) > HELD_BACK_KEEP:
-            raise Refused(f"line {number}: more than {HELD_BACK_KEEP} hours in totals")
+        if len(totals) > HELD_BACK_KEEP_OF_TWO:
+            raise Refused(f"line {number}: more than {HELD_BACK_KEEP_OF_TWO} hours in totals")
         for name in totals:
             _held_back_hour(name, f"line {number}")
         # As text, so that the same line read twice is one.
         processes.setdefault(found["process"], set()).add(
             (int(found["at_ms"]), found["last"] == "1", json.dumps(totals, sort_keys=True))
         )
-    out: dict[str, list[tuple[int, dict[str, int]]]] = {}
+    out: dict[str, list[tuple[int, bool, dict[str, int]]]] = {}
     for process, seen in processes.items():
-        # RunningTotals(keep=HELD_BACK_KEEP) only grows each kept count and
-        # evicts strictly older names once full at HELD_BACK_KEEP. last_lines
+        # RunningTotals only grows each kept count and evicts strictly older
+        # names once it is full. It has one keep for its life, which is the
+        # larger if any line has more names than the smaller, or a name of step
+        # 17's, whose hundredth a process has only while its percent is above 0
+        # (fastpath_marks.not_streaming_held_back_of, start_held_back). last_lines
         # sets last=True only once after the server drains and never resets it
         # (shape_counts.py, last_lines; serve.py, _drain_completed). For any
         # valid transition between distinct snapshots, (last, len, sorted keys,
         # sum) strictly increases, so sorting by it places same-millisecond
         # lines in their unique valid order when one exists.
+        keep = HELD_BACK_KEEP
+        if any(
+            len(totals) > keep or any(name.startswith(f"{HELD_BACK_NOT_STREAMING_STEP} ") for name in totals)
+            for totals in (json.loads(text) for _, _, text in seen)
+        ):
+            keep = HELD_BACK_KEEP_OF_TWO
         ordered = sorted(
             ((at, is_last, json.loads(text)) for at, is_last, text in seen),
-            key=lambda line: (line[0], line[1], len(line[2]), sorted(line[2]), sum(line[2].values())),
+            key=lambda line: (
+                line[0], line[1], len(line[2]), sorted(map(_held_back_order, line[2])), sum(line[2].values())
+            ),
         )
         for (_, before_last, before), (_, after_last, after) in zip(ordered, ordered[1:], strict=False):
             if before_last:
@@ -756,29 +796,30 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, 
                     raise Refused(f"process {process}: a line with last=0 after last=1")
                 if after != before:
                     raise Refused(f"process {process}: totals change after last=1")
-            # A process keeps HELD_BACK_KEEP latest hours (shape_counts.HELD_BACK):
-            # an hour may leave only when after has all HELD_BACK_KEEP hours and
-            # every one of them is later than it; once gone it cannot return.
-            first = min(after, default="")
+            # A process keeps the names of its latest hours (shape_counts.HELD_BACK):
+            # one may leave only when after has as many as it keeps and every one
+            # of them comes after it; once gone it cannot return.
+            first = min(map(_held_back_order, after), default=("", ""))
             for name, count in before.items():
                 if name in after:
                     if after[name] < count:
                         raise Refused(f"process {process}: totals that fall")
-                elif len(after) != HELD_BACK_KEEP or not name < first:
+                elif len(after) != keep or not _held_back_order(name) < first:
                     raise Refused(
-                        f"process {process}: totals that fall or drop an hour before {HELD_BACK_KEEP} later ones"
+                        f"process {process}: totals that fall or drop an hour before {keep} later ones"
                     )
-        out[process] = [(at, totals) for at, _, totals in ordered]
+        out[process] = ordered
     return out
 
 
 def close_held_back(
-    processes: dict[str, list[tuple[int, dict[str, int]]]],
+    processes: dict[str, list[tuple[int, bool, dict[str, int]]]],
     *,
     start: dt.datetime,
     end: dt.datetime,
     short: int = 0,
     need: int = HELD_BACK_NEED,
+    not_streaming: bool = False,
 ) -> dict[str, Any]:
     if window_of(start) != start:
         raise Refused("--from is not the start of a window: a tenth minute, and no seconds")
@@ -789,26 +830,50 @@ def close_held_back(
     # The first hour that began a clock's error or more after the size did.
     guarded = int((start + dt.timedelta(seconds=CLOCK_SECONDS)).timestamp())
     first = dt.datetime.fromtimestamp(guarded + -guarded % 3600, tz=dt.UTC)
+    start_ms = (start - _EPOCH) // dt.timedelta(milliseconds=1)
     last_ms = (end - _EPOCH) // dt.timedelta(milliseconds=1)
+    step = HELD_BACK_NOT_STREAMING_STEP if not_streaming else HELD_BACK_STEP
     held = counted = 0
-    for lines in processes.values():
+    gap_faults: list[str] = []
+    in_window_times: list[int] = []
+    for process, lines in sorted(processes.items()):
+        # Nobody is admitted in an hour that has not begun when the line is
+        # written, but for what one machine's clock is ahead of another's.
+        for at, _, totals in lines:
+            for name in totals:
+                if (_held_back_hour(name)[1] - _EPOCH) // dt.timedelta(milliseconds=1) > at + CLOCK_SECONDS * 1000:
+                    raise Refused(f"process {process}: a line of {at} has the later hour of {name!r}")
         # A line's time is cut to the millisecond, so one of the end's own
         # millisecond may be of after it.
-        before = [totals for at, totals in lines if at < last_ms]
+        before = [totals for at, _, totals in lines if at < last_ms]
         if before:
             counted += 1
             # Compare parsed admission hours as instants: no request was
             # admitted in an hour that began at the end or after it.
-            held += sum(
-                count for name, count in before[-1].items()
-                if first <= _held_back_hour(name) < end
-            )
+            for name, count in before[-1].items():
+                its_step, hour = _held_back_hour(name)
+                if its_step == step and first <= hour < end:
+                    held += count
+        if not lines:
+            continue
+        times = [at for at, _, _ in lines]
+        in_window_times.extend(at for at in times if start_ms <= at < last_ms)
+        # Unless the process ended cleanly with last=1, silence until window end counts too.
+        checked_times = times if lines[-1][1] else [*times, last_ms]
+        gap_faults.extend(_report_gap_faults(process, checked_times, start_ms, last_ms))
+    in_window_times.sort()
+    for one, after in zip([start_ms, *in_window_times], [*in_window_times, last_ms], strict=True):
+        if after - one > SILENT:
+            gap_faults.append(f"no process reports from {one} to {after}")
     compared = held - short
-    faults = [] if compared >= need else [f"{compared} held back and compared at least, of {need} needed"]
+    faults = [*gap_faults]
+    if compared < need:
+        faults.append(f"{compared} held back and compared at least, of {need} needed")
     return {
         "from": _stamp(start),
         "to": _stamp(end),
         "hours_from": _stamp(first),
+        **({"of": step} if not_streaming else {}),
         "processes": len(processes),
         "counted_processes": counted,
         "held_back_at_least": held,
@@ -855,11 +920,14 @@ def _read_result_set(
     rows = data.get("rows", [])
     if not isinstance(rows, list):
         raise Refused(f"{what}: rows that are not a list")
+    # gcloud leaves out the NULLs that a row ends with, so a row with fewer
+    # values than the read has columns is one whose last columns are NULL. The
+    # reader of each row refuses a NULL where the read has none.
     width = len(columns)
     for row in rows:
-        if not isinstance(row, list) or len(row) != width:
+        if not isinstance(row, list) or not 0 < len(row) <= width:
             raise Refused(f"{what}: a row that is not one of the read's")
-    return rows
+    return [[*row, *[None] * (width - len(row))] for row in rows]
 
 
 def _canonical_int64(raw: Any) -> int | None:
@@ -1974,11 +2042,46 @@ def _winner_reap_snap_seq(winner: Mapping[str, Any]) -> int | None:
 
 
 def _expected_pack_count(snapshot: Mapping[str, Any]) -> int:
+    """How many commits the lease has had: each stored one pack at most."""
     lease_ver = snapshot["lease_commit_version"]
     assert type(lease_ver) is int
     if snapshot["state"] == "closed" and snapshot["close_kind"] == "auditor":
         return lease_ver - 1
     return lease_ver
+
+
+def _empty_commits(
+    occupied: Iterable[int],
+    snapshot: Mapping[str, Any] | None,
+    *,
+    max_owner: int | None,
+    min_drain: int | None,
+) -> tuple[dict[int, int], int]:
+    """The commits without a winner, in the gaps that the versions with one leave:
+    how many numbers of the owner's each gap took, by the version after it (the
+    last gap's by the lease's version plus one), and how many commits after the
+    owner's last winner may have taken none. Counted, never listed: the export
+    names the lease's version, which may be any."""
+    taken: dict[int, int] = {}
+    trailing = 0
+    if snapshot is None:
+        return taken, trailing
+    last = _expected_pack_count(snapshot)
+    versions = sorted(set(occupied))
+    if versions and not 1 <= versions[0] <= versions[-1] <= last:
+        raise Refused("a pack with commit_version outside its lease_commit_version bound")
+    previous = 0
+    for version in [*versions, last + 1]:
+        first, end = previous + 1, version - 1
+        previous = version
+        if end < first:
+            continue
+        if min_drain is not None and end > min_drain:
+            raise Refused("empty pack cannot appear after a drain-winner pack")
+        numbered = end if snapshot["state"] == "open" else min(end, (max_owner or 0) - 1)
+        taken[version] = max(0, numbered - first + 1)
+        trailing += end - first + 1 - taken[version]
+    return taken, trailing
 
 
 def _check_lease_owner_sequences(
@@ -2101,16 +2204,10 @@ def _check_lease_owner_sequences(
                     if snap_seq > max_pre_gap:
                         raise Refused("heartbeat snapshot sequence reaches gap_seq")
 
-    if pack_orders is not None:
-        leases_to_check: set[tuple[str, str]] = set(pack_orders)
-    else:
-        leases_to_check = set(owner_items_by_pack) | set(drain_versions)
-        if lease_snapshots is not None:
-            leases_to_check |= set(lease_snapshots)
+    leases_to_check = set(owner_items_by_pack) | set(drain_versions) | set(pack_orders or {}) | set(lease_snapshots or {})
 
     for lease_key in leases_to_check:
         lease_snap = lease_snapshots.get(lease_key) if lease_snapshots is not None else None
-        state = lease_snap["state"] if lease_snap is not None else None
         blocked_seqs = blocked.get(lease_key, set())
         seq_limit = owner_seq_limits.get(lease_key)
         boundary_limit = boundary_seqs.get(lease_key)
@@ -2118,24 +2215,25 @@ def _check_lease_owner_sequences(
         lease_max_owner = max_owner_ver.get(lease_key)
         lease_min_drain = min_drain_ver.get(lease_key)
         min_seq = 0
-        trailing_empty = 0
+        # A commit with no winner stores no pack (commit.go; the releases before
+        # stored an empty one), and took a number of the owner's all the same.
+        occupied: set[int]
+        if pack_orders is not None:
+            ordered_by_version = {v: entries for v, entries in pack_orders.get(lease_key, {}).items() if entries}
+            occupied = set(ordered_by_version)
+        else:
+            items_by_version = owner_items_by_pack.get(lease_key, {})
+            lease_drains = drain_versions.get(lease_key, set())
+            occupied = set(items_by_version) | lease_drains
+        taken_before, trailing_empty = _empty_commits(
+            occupied, lease_snap, max_owner=lease_max_owner, min_drain=lease_min_drain,
+        )
 
         if pack_orders is not None:
-            ordered_by_version = pack_orders[lease_key]
             for version in sorted(ordered_by_version):
-                entries = ordered_by_version[version]
-                if not entries:
-                    if lease_min_drain is not None and version > lease_min_drain:
-                        raise Refused("empty pack cannot appear after a drain-winner pack")
-                    if state == "open" or (lease_max_owner is not None and version < lease_max_owner):
-                        min_seq += 1
-                        if min_seq >= (1 << 63):
-                            raise Refused("owner terminal sequences exceed INT64 range")
-                    else:
-                        trailing_empty += 1
-                    continue
+                min_seq += taken_before.get(version, 0)
                 pack_start_seq = min_seq
-                for ordered_auth, ordered_winner in entries:
+                for ordered_auth, ordered_winner in ordered_by_version[version]:
                     id_kind, owner_seq = _classify_winner_record_id(ordered_winner, ordered_auth)
                     if id_kind == "drain":
                         continue
@@ -2165,25 +2263,9 @@ def _check_lease_owner_sequences(
                             raise Refused("adopted owner sequence reaches gap_seq")
                         min_seq = cand
         else:
-            items_by_version = owner_items_by_pack.get(lease_key, {})
-            lease_drains = drain_versions.get(lease_key, set())
-            version_set = set(items_by_version) | lease_drains
-            if lease_snap is not None:
-                expected_packs = _expected_pack_count(lease_snap)
-                if expected_packs > 0:
-                    version_set |= set(range(1, expected_packs + 1))
-            for version in sorted(version_set):
+            for version in sorted(occupied):
+                min_seq += taken_before.get(version, 0)
                 if version in lease_drains:
-                    continue
-                if version not in items_by_version:
-                    if lease_min_drain is not None and version > lease_min_drain:
-                        raise Refused("empty pack cannot appear after a drain-winner pack")
-                    if state == "open" or (lease_max_owner is not None and version < lease_max_owner):
-                        min_seq += 1
-                        if min_seq >= (1 << 63):
-                            raise Refused("owner terminal sequences exceed INT64 range")
-                    else:
-                        trailing_empty += 1
                     continue
                 items = items_by_version[version]
                 explicit = [x for x in items if x is not None]
@@ -2213,6 +2295,10 @@ def _check_lease_owner_sequences(
                     last_placed = cand
                     used.add(cand)
                 min_seq = max(max(explicit, default=0), last_placed)
+
+        min_seq += sum(took for version, took in taken_before.items() if version not in occupied)
+        if min_seq >= (1 << 63):
+            raise Refused("owner terminal sequences exceed INT64 range")
 
         if lease_key in listed_seqs:
             # Without remaining holds at listing, a final checkpoint at
@@ -2698,18 +2784,11 @@ def read_apart_winners(
             if prior_snapshot is not None and prior_snapshot != snapshot:
                 raise Refused(f"{what}: conflicting lease snapshot values for one lease")
             lease_snapshots[lease_key] = snapshot
-            lease_ver = lease_info["lease_commit_version"]
-            # Every successful commit inserts one pack (commit.go), and auditor
+            # A commit inserts one pack at most (commit.go), and auditor
             # closure advances commit_version by one without inserting a pack.
-            expected_packs = (
-                lease_ver - 1
-                if lease_info["state"] == "closed" and lease_info["close_kind"] == "auditor"
-                else lease_ver
-            )
+            expected_packs = _expected_pack_count(snapshot)
             if pack_count > expected_packs:
                 raise Refused(f"{what}: pack_count exceeds lease_commit_version bound")
-            if pack_count != expected_packs:
-                raise Refused(f"{what}: pack_count does not match complete pack range for lease_commit_version")
             if pack_count == 0:
                 if any(v is not None for v in (commit_version, winner_count_raw, pack_b64, work_done_at)):
                     raise Refused(f"{what}: pack fields present for a zero-pack lease")
@@ -2802,17 +2881,7 @@ def read_apart_winners(
         if lease_key not in lease_snapshots:
             raise Refused("drain_auth row names a lease missing from pack rows")
     for lease_key, snapshot in lease_snapshots.items():
-        lease_ver = snapshot["lease_commit_version"]
-        expected_packs = (
-            lease_ver - 1
-            if snapshot["state"] == "closed" and snapshot["close_kind"] == "auditor"
-            else lease_ver
-        )
-        seen_versions = packs_by_lease.get(lease_key, set())
-        if len(seen_versions) != expected_packs or (
-            expected_packs > 0
-            and (min(seen_versions) != 1 or max(seen_versions) != expected_packs)
-        ):
+        if len(packs_by_lease.get(lease_key, set())) != snapshot["pack_count"]:
             raise Refused("winners input does not include every pack of a queried lease")
         lease_holds = holds_by_lease.get(lease_key, set())
         if len(lease_holds) != snapshot["hold_count"]:
@@ -3211,10 +3280,20 @@ def close_heartbeat_apart(
     return {**counts, "faults": faults}
 
 
-def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dict[str, Any]:
+def auditor_of(region: str) -> str:
+    """The name of a region's auditor's subscription."""
+    if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", region):
+        raise Refused(f"not a region: {region!r}")
+    return "auditor" if region == AGE_REGION else f"auditor-{region}"
+
+
+def close_age(
+    data: Any, *, end: dt.datetime, project: str = AGE_PROJECT, region: str = AGE_REGION,
+) -> dict[str, Any]:
     """The first sample after the end that is less than the time since it."""
     if not project:
         raise Refused("the project name is empty")
+    subscription = auditor_of(region)
     if not isinstance(data, dict):
         raise Refused("the answer is not a JSON object")
     for name, empty in zip(NOT_WHOLE, NOT_WHOLE_EMPTY, strict=True):
@@ -3239,9 +3318,9 @@ def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dic
         not isinstance(resource, dict)
         or not isinstance(labels, dict)
         or resource.get("type") != "pubsub_subscription"
-        or labels.get("subscription_id") != "auditor"
+        or labels.get("subscription_id") != subscription
     ):
-        raise Refused("the time series is not of the auditor's subscription")
+        raise Refused(f"the time series is not of the auditor's subscription, {subscription!r}")
     if labels.get("project_id") != project:
         raise Refused(f"the time series is not of project {project!r}")
     # The query names one subscription and sums nothing, so its series has
@@ -3324,6 +3403,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     age = commands.add_parser("age")
     age.add_argument("--end", required=True)
     age.add_argument("--project", default=AGE_PROJECT)
+    age.add_argument("--region", default=AGE_REGION)
     age.add_argument("file")
     waiting = commands.add_parser("waiting")
     waiting.add_argument("first")
@@ -3341,6 +3421,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     held.add_argument("--to", required=True)
     held.add_argument("--short", type=_count, default=0)
     held.add_argument("--need", type=_count, default=HELD_BACK_NEED)
+    held.add_argument("--not-streaming", action="store_true")
     held.add_argument("file")
     hb_apart = commands.add_parser("heartbeat-apart")
     hb_apart.add_argument("--start", required=True)
@@ -3361,6 +3442,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _json(text(args.file), "the answer"),
                 end=_boundary_datetime(args.end, error=f"not a time: {args.end!r}"),
                 project=args.project,
+                region=args.region,
             )
         elif args.command == "waiting":
             result = close_waiting(
@@ -3387,6 +3469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 end=_boundary_datetime(args.to, error=f"not a time: {args.to!r}"),
                 short=args.short,
                 need=args.need,
+                not_streaming=args.not_streaming,
             )
         else:
             want_start = _boundary_moment(args.start, error="invalid --start timestamp")

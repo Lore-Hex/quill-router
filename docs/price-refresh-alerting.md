@@ -27,6 +27,22 @@ the requested model ID, visible text, and consistent metered token counts.
   schedules recomputation because main moved does not count. A no-change run
   counts because it validated the current catalog. This measures publication,
   not deployment health, which remains covered by the release checks.
+* **One provider's prices stuck:** a refresh that cannot read one provider's
+  prices, or that holds a price rise for review, keeps that provider's old
+  prices and still succeeds, so none of the signals here see it. Once a day, at
+  14:00 UTC, the route-health sweep of the running service names every price
+  list with a route on sale that no refresh has renewed for 24 hours
+  (`price-lists-stuck`, `report_stuck_price_lists`). The issue "[bot] Provider
+  prices held for review" says why a list is held. A list that is named and not
+  in that issue has its reason in the refresh's log (one kept by the mass-prune
+  guard, for example). A provider that is off sale on purpose has no route, so
+  it is not named.
+* **A price that is about to end:** `catalog-freshness` warns 48 hours before a
+  provider's routes go off sale. It stays quiet for a sale whose end and next
+  price the reader has already, with the price change approved
+  (`SELF_RENEWING_SALE_ENDS`, which names that one end), as long as a refresh
+  has renewed the provider's list in the last 24 hours. It speaks up if the
+  routes are still off sale twelve hours after the end.
 * **Dropped schedule, self-healed:** GitHub drops scheduled runs (the hourly
   `:37` cron started only twice on 2026-11-18, and the last validated refresh
   that day was 15:52Z until a manual dispatch). When no `refresh-prices.yml`
@@ -187,9 +203,9 @@ rules keep the race winnable without ever pushing an untested tree:
   when the snapshot changes only data (no self-healed parser). The run
   finishes, and the snapshot commit is carried onto main's head and pushed at
   once. Its statuses name the run that checked its data. That happens only
-  when the run concluded success, main gained no refresh input, alias vectors
-  move only over an unchanged `fastpath/`, and main's head has no ci.yml run
-  that concluded without success. After the push, the carried SHA gets its
+  when the run concluded success, main gained no refresh input (nor a test of
+  today's catalog), and the newest push or dispatch run of ci.yml on main's
+  head, if it has concluded, was a success. After the push, the carried SHA gets its
   own exact-SHA ci.yml run. deploy.yml's `gate-on-ci` deploys nothing without
   a green run of that exact SHA. The job's "Wait for the accepted snapshot's
   own CI run" step (`scripts/pricing/accepted_snapshot_ci.py`) waits for it.

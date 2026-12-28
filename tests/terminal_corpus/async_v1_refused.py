@@ -2394,7 +2394,7 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "finish_ordinary_reaper_snapshot_fallback_model_cache_convention",
         "settle_outbox_drain.drain_settle_outbox",
-        "Two-candidate non-leased streamed Stage D authorization (primary a-lab/billing-v1 includes_cache, fallback anthropic/billing-v1@amazon-bedrock/prepaid excludes_cache) with both prices frozen and an eligible ticket from snapshot_projection: first heartbeat selects the fallback with 100 input, 40 output, and 10 cache_read_input_tokens, so reaper snapshot booking at NOW + 61 records model anthropic/billing-v1 and prompt count 110 on generation, authorization, and activity at charge 75.",
+        "Two-candidate non-leased streamed Stage D authorization (primary a-lab/billing-v1 includes_cache, fallback anthropic/billing-v1@amazon-bedrock/prepaid excludes_cache) with both prices frozen and an eligible ticket from snapshot_projection: first heartbeat selects the fallback with 100 input, 40 output, and 10 cache_read_input_tokens, so reaper snapshot booking at NOW + 61 records model anthropic/billing-v1 and prompt count 100 on generation, authorization, and activity at charge 70: a heartbeat's input holds its cached tokens whatever the endpoint's convention.",
     ),
     ReplayStorageFault(
         "finish_ordinary_reaper_heartbeated_leased_skips_reap",
@@ -2644,7 +2644,7 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "finish_leased_undecided_past_3h_errors",
         "settle_outbox_apply._apply_leased",
-        "Overlap-authorized leased async-v1 75-microdollar intent accepted into outbox and retried synchronously with no front door client 1 second past 10800s (10801s) marks attempts=1 with last_error='apply_frozen_settle error', +1s next_attempt_at, and 503 finish_unconfirmed.",
+        "Overlap-authorized leased async-v1 75-microdollar intent accepted into outbox and retried synchronously with no front door client 1 second past 10800s (10801s) stays pending at attempts=0 with last_error='fast path undecided for over three hours', +300s next_attempt_at, and 503 finish_unconfirmed.",
     ),
     ReplayStorageFault(
         "finish_leased_settle_after_zero_settled_marks_done",
@@ -2704,7 +2704,7 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "finish_leased_frontdoor_recorded_past_3h_errors",
         "settle_outbox_apply._apply_leased",
-        "Overlap-authorized leased async-v1 75-microdollar pending settle intent aged 10801 seconds (past the 3-hour leased-undecided limit) when the front door answers recorded returns ApplyOutcome.ERROR instead of LeaseRecordedOutcome, increments attempts to 1, and answers 503 finish_unconfirmed.",
+        "Overlap-authorized leased async-v1 75-microdollar pending settle intent aged 10801 seconds (past the 3-hour leased-undecided limit) when the front door answers recorded returns ApplyOutcome.ERROR instead of LeaseRecordedOutcome, stays pending at attempts=0 with last_error='fast path undecided for over three hours', +300s next_attempt_at, and answers 503 finish_unconfirmed.",
     ),
     ReplayStorageFault(
         "finish_leased_frontdoor_recorded_no_outbox_row",

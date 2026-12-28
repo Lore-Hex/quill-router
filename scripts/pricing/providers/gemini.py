@@ -21,7 +21,6 @@ import os
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
@@ -42,6 +41,7 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.gemini_prices import current_price_source, pricing_document
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import GEMINI_1K_IMAGES, GEMINI_PREVIEW_SPEECH
 from trusted_router.speech import SPEECH_MODELS
 from trusted_router.transcription import TRANSCRIPTION_MODELS
@@ -54,14 +54,7 @@ NANO_ID = "google/gemini-nano-banana-3"
 PREVIEW_SPEECH_IDS = {f"google/{native}": mid for mid, native in GEMINI_PREVIEW_SPEECH.items()}
 NANO_PRICE_URL = "https://aistudio.google.com/docs/models/gemini-nano-banana-3.md"
 DECISION_PRICE_URL = "https://aistudio.google.com/docs/models/gemini-decision-1.md"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "google-ai-studio.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "google-ai-studio.json"
 
 EXPECTED_MODELS = [
     "google/gemini-2.5-pro",
@@ -475,7 +468,7 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         raise RuntimeError("gemini manifest has no models list")
 
     if not _DISCOVERED_MANIFEST_ROWS:
-        guarded = guard_manifest_prune(rows, [], provider_slug=SLUG)
+        guarded = guard_manifest_prune(rows, [], provider_slug=MANIFEST_PATH.stem)
         if guarded is rows:
             return ["gemini: kept old manifest (mass-prune guard)"]
         raise RuntimeError("gemini discovery returned no supported model rows")
@@ -541,7 +534,7 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         },
         source=result.source,
     )
-    guarded = guard_manifest_prune(rows, rebuilt, provider_slug=SLUG)
+    guarded = guard_manifest_prune(rows, rebuilt, provider_slug=MANIFEST_PATH.stem)
     if guarded is rows:
         return ["gemini: kept old manifest (mass-prune guard)"]
 

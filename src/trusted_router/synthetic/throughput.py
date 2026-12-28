@@ -9,10 +9,11 @@ from collections import defaultdict
 from collections.abc import Callable
 from functools import lru_cache
 from itertools import zip_longest
-from pathlib import Path
 from typing import Any
 
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MODEL_ID
+from trusted_router.synthetic import fast_routes, peanut
 from trusted_router.synthetic.probes import rotation_candidates
 
 _RECENT_MODEL_COUNT = 24
@@ -60,6 +61,8 @@ THROUGHPUT_ANCHOR_ROUTES = (
     ("fireworks", DEEPSEEK_FLASH_1214 + "-ultrafast"),
     ("fireworks", "moonshotai/kimi-k3.1-pro-ultrafast"),
     ("fireworks", "z-ai/glm-5.3-flash-ultrafast"),
+    # One fixed slot per local route, not an additional long-output probe.
+    *sorted(peanut.ROUTES),
 )
 # All callable hosts matter for comparisons of the same weights.
 THROUGHPUT_ALL_HOSTS_MODELS = (
@@ -157,6 +160,12 @@ def throughput_candidates(*, limit: int | None = THROUGHPUT_SWEEP_LIMIT) -> list
     ordered = sorted(routes, key=route_key)
     used = _used_routes()
     selected.extend(route for route in ordered if route in used)
+    # Promote current fast deployments within the same sweep. Keep the
+    # provider, used-route, comparison and rotating-tail guarantees intact.
+    nominations = fast_routes.nominees(fast_routes.eligible(routes), fast_routes.prepaid_leaders())
+    protected = set(selected) | {r for r in routes if r[1] in THROUGHPUT_COMPARISON_MODELS}
+    room = max(0, _fixed_slots(THROUGHPUT_SWEEP_LIMIT) - len(protected))
+    selected.extend([r for r in nominations if r not in protected][:room])
     # Reserve space in the regular sweep for every callable comparison host.
     # Defer only the excess first-host picks, not provider anchors or used routes.
     comparisons: dict[str, list[tuple[str, str]]] = {m: [] for m in THROUGHPUT_COMPARISON_MODELS}
@@ -423,12 +432,13 @@ def _model_importance(routes: list[tuple[str, str]]) -> dict[str, int]:
 
 def credits_endpoint_prices(provider: str, model: str) -> tuple[int, int] | None:
     from trusted_router.catalog import MODEL_ENDPOINTS, effective_endpoint
+    from trusted_router.gateway_confidential_routes import local_gateway_endpoint
 
     endpoints = [
         effective_endpoint(endpoint)
         for endpoint in MODEL_ENDPOINTS.values()
         if endpoint.catalog_is_current()
-        and endpoint.provider == provider
+        and (local_gateway_endpoint(endpoint) if (provider, model) in peanut.ROUTES else endpoint.provider == provider)
         and endpoint.model_id == model
         and endpoint.usage_type == "Credits"
     ]
@@ -451,10 +461,9 @@ def credits_endpoint_prices(provider: str, model: str) -> tuple[int, int] | None
 @lru_cache(maxsize=1)
 def _model_release_epochs() -> dict[str, int]:
     """Read optional release timestamps from catalog snapshot/manifests."""
-    data_root = Path(__file__).resolve().parents[1] / "data"
     paths = [
-        data_root / "openrouter_snapshot.json",
-        *sorted((data_root / "provider_models").glob("*.json")),
+        refreshed_data.DIRECTORY / "openrouter_snapshot.json",
+        *sorted(refreshed_data.PROVIDER_MODELS.glob("*.json")),
     ]
     releases: dict[str, int] = {}
     for path in paths:

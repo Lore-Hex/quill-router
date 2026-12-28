@@ -104,6 +104,35 @@ def test_default_particle_tier_only():
         normalize("particle", [row])
 
 
+def test_particle_reads_the_us_list_and_tests_on_the_address_we_sell_from(monkeypatch, tmp_path):
+    native = "deepseek-ai/deepseek-v41-flash-1017"
+    # What each address answers while a model has capacity in the US only.
+    lists = {
+        "https://api.particle.ai/v1/models": [dict(_particle("z-ai/glm-5.3-flash"), is_ready=False)],
+        "https://us.api.particle.ai/v1/models": [_particle(native)],
+    }
+    monkeypatch.setenv("PARTICLE_API_KEY", "fixture")
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda url, **_kw: {"data": lists[url]})
+    tested = []
+
+    def post(url, **kwargs):
+        body = kwargs["json"]
+        tested.append((url, body["model"], body.get("stream", False)))
+        if body.get("stream"):
+            return httpx.Response(200, text="\n".join(_events(native)))
+        return httpx.Response(200, json={"model": native, "choices": [{"message": {"content": "PONG"}}],
+                                         "usage": {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4}})
+
+    monkeypatch.setattr(httpx, "post", post)
+    adapter = _direct_openai.DirectOpenAIProvider(particle.CATALOG.spec, manifest_path=tmp_path / "models.json")
+    result = adapter.fetch()
+    chat = "https://api.particle.ai/v1/chat/completions"
+    assert tested == [(chat, native, False), (chat, native, True)]
+    adapter.write_provider_manifest(result)
+    row, = json.loads(adapter.manifest_path.read_text())["models"]
+    assert (row["id"], row["routable"]) == ("deepseek/deepseek-v4.1-flash-1017", True)
+
+
 def test_stream_requires_exact_id_stop_usage_and_done():
     stream = _events("test")
     assert verified_stream(stream, "test")
@@ -128,6 +157,7 @@ def test_do_not_merge_distinct_native_tariffs():
     assert len({public_id("inference-net", row["id"]) for row in rows}) == 2
 
 
+@pytest.mark.live_catalog
 def test_standard_credits_only():
     from trusted_router.catalog import MODEL_ENDPOINTS
     from trusted_router.catalog_data import PROVIDERS

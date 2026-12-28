@@ -8,6 +8,10 @@ from starlette.concurrency import run_in_threadpool
 
 from trusted_router.auth import SettingsDep
 from trusted_router.catalog import MODELS, PROVIDERS, endpoint_for_id
+from trusted_router.catalog_registry import (
+    CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS,
+    HELD_PREPAID_SETTLEMENT_ENDPOINTS,
+)
 from trusted_router.errors import api_error
 from trusted_router.routes.internal._shared import require_internal_gateway
 from trusted_router.schemas import (
@@ -273,7 +277,13 @@ def register(router: APIRouter) -> None:
         endpoint_id = body.endpoint_id or existing.endpoint_id
         provider_model = body.provider_model or existing.provider_model
         quoted_microdollars = existing.quoted_microdollars if body.quoted_microdollars is None else body.quoted_microdollars
-        endpoint = endpoint_for_id(endpoint_id)
+        # The provider has the job already. A release may have taken the route
+        # off sale since /prepare; the job must still be polled and settled.
+        endpoint = (
+            endpoint_for_id(endpoint_id)
+            or HELD_PREPAID_SETTLEMENT_ENDPOINTS.get(endpoint_id)
+            or CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS.get(endpoint_id)
+        )
         if (
             endpoint_id not in allowed_endpoint_ids
             or endpoint is None

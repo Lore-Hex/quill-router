@@ -36,6 +36,9 @@
   {% else %}
   <p class="md-lead">{{ page.sentence }}</p>
   {% endif %}
+  {% if passed_retirement %}
+  <p class="md-note" data-passed-retirement><strong>Google's retirement date has passed.</strong> Google listed {{ passed_retirement.date }} as the retirement date for {{ name }} on Vertex AI. You can still use it here, but Google can turn it off without further notice.{% if passed_retirement.replacements %} Google suggests {% for other in passed_retirement.replacements %}{% if not loop.first %} or {% endif %}<a href="{{ other.href }}">{{ other.name }}</a>{% endfor %} instead.{% endif %}</p>
+  {% endif %}
   {% if model.fetch %}
   <p class="md-note"><strong>Looking for the DeepSeek API for chat?</strong> Use <a href="/models/deepseek/deepseek-v4.1-flash">V4.1 Flash for chat completions</a> to answer a question or summarize text. Fetch takes a public URL and returns the page title and Markdown. You pay per successful fetch. <a href="/docs#web-fetch">See the Fetch request format</a>.</p>
   {% elif model.id == 'deepseek/deepseek-v4.1-flash' %}
@@ -59,10 +62,13 @@
   {% if model.id == 'deepseek/deepseek-v4-1-flash-1017-uncensored' %}
   <p class="md-note">Match the publisher prefix as well as the date. The <a href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored">1214 Maple release</a> uses a separate ID. For the undated ID, see <a href="/models/deepseek/deepseek-v4-1-flash-uncensored">DeepSeek V4.1 Flash Uncensored</a>.</p>
   {% elif model.id == 'deepseek/deepseek-v4-1-flash-uncensored' %}
-  <p class="md-note">Matching a request that specifies 1017? Use the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored">dated DeepSeek V4.1 Flash 1017 Uncensored listing</a>.</p>
+  <p class="md-note">This undated API ID is <code>{{ model.id }}</code>. <a href="#first-request">Try a first request</a> or compare <a href="/abliterated-deepseek">1214, 1017 and undated DeepSeek releases</a>. Matching a request that specifies 1017? Use the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored">dated DeepSeek V4.1 Flash 1017 Uncensored listing</a>.</p>
   {% endif %}
   {% if model.id == 'trustedrouter/trusted' %}
   <p class="md-note"><strong>Trusted.</strong> Confidential inference only through operators selected by TrustedRouter for operator physical security and reliability history. Every fallback remains in this tier. Also available as <code>nyte/trusted</code>. <a href="/docs#trusted-tier">API and qualification details</a></p>
+  {% endif %}
+  {% if model.id in ("deepseek/deepseek-v4-1-flash-uncensored", "moonshotai/kimi-k3-2-flash", "benthecarman/deepseek-v4.1-flash-1214-uncensored") %}
+  <p class="md-note">Compare <a href="/ultra-low-latency-llm-api">first-token delays</a> and <a href="/leaderboard/ultrafast">Ultrafast generation speeds</a> across measured routes.</p>
   {% endif %}
   <div class="md-stats">
     {% if page.lowest_input %}
@@ -226,6 +232,9 @@ print(response.choices[0].message.content)
     In five short production streams in US West on December 23, 2026, median time to first text was <strong>378 ms</strong>.
     Median throughput was <strong>83 output tokens/s</strong> over the full request, including setup and settlement.
     These measurements used a 64-token output limit. Timing varies with prompt length, network and load.
+    {% elif model.id == 'hixtube/walnut' and page.rows %}
+    <a href="/providers/hixtube">Hixtube</a> Walnut runs TinyBrainBot 53M in pure 4-bit Q4_0 inside the attested GCP gateway.
+    This small text model is intended for testing chat and streaming clients, not factual answers.
     {% else %}
     {{ name }} is {{ 'an' if page.lead_kind[0] in 'aeiou' else 'a' }} {{ page.lead_kind }}{% if model.provider %} published by {% if model.publisher_slug %}<a href="/providers/{{ provider_page_slug(model.publisher_slug) }}">{{ model.provider }}</a>{% else %}{{ model.provider }}{% endif %}{% endif %}{% if page.context %}, with a {{ model.context_length }}-token context window{% endif %}.
     {% if model.is_meta and model.candidate_models and not model.configuration_hidden %}It routes across {{ model.candidate_models|length }} model{{ '' if model.candidate_models|length == 1 else 's' }} inside the attested prompt path.{% endif %}
@@ -583,6 +592,23 @@ print(response.choices[0].message.content)
     {% if page.funded %}<p class="md-no-card">{{ no_card_line }}</p>{% endif %}
   </div>
 </section>
+
+{# The model, its price and one "Start building" button, for visitors reading
+   below the hero. model-detail.js shows it only while no other "Start
+   building" button is on screen; without script it stays hidden. #}
+<div class="md-bar" role="region" aria-label="Start building with {{ name }}" data-md-bar hidden>
+  <div class="md-bar-inner">
+    <p class="md-bar-text">
+      <strong>{{ name }}</strong>
+      {# One provider's own prices: the hero's lowest input and lowest output can
+         come from two providers. #}
+      {% set best = page.launch_offer or page.rows|selectattr("cheapest")|first or page.rows|first %}
+      {% if best and page.token_priced %}<span><span class="md-bar-wide">From </span>{{ best.input }} in{% if not model.supports_rerank %} · {{ best.output }} out{% endif %}<span class="md-bar-wide"> per 1M tokens</span><span class="md-bar-narrow"> / 1M</span></span>
+      {% elif page.price_label %}<span>{{ page.price_label }}</span>{% endif %}
+    </p>
+    {{ signup_button("model_bar", "md-cta-small") }}
+  </div>
+</div>
 {% endblock %}
 
 {% block body_scripts %}<script defer src="/static/quickstart.js?v={{ static_version|default('local') }}"></script><script defer src="/static/model-detail.js?v={{ static_version|default('local') }}"></script>{% endblock %}

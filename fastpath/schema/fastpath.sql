@@ -4,9 +4,9 @@
 -- holds the two equal), and copies of the production tables and indexes it
 -- shares (tr_credit_balance, tr_key_limit, tr_reservation and its indexes
 -- by expiry, by idempotency scope and by authorization, tr_entities,
--- tr_gateway_authorization, tr_generation, tr_settle_outbox and the two
--- analytics outboxes), which the migration leaves alone. The emulator's
--- databases in CI are made from it whole.
+-- tr_gateway_authorization, tr_generation and its index by end,
+-- tr_settle_outbox and the two analytics outboxes), which the migration
+-- leaves alone. The emulator's databases in CI are made from it whole.
 --
 -- GoogleSQL, statements separated by semicolons. Section numbers are the
 -- design's (docs/design/fast-admission-and-batched-settlement.md). The
@@ -191,8 +191,9 @@ CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_mark
 -- columns, types and nullability. Production's 30-day row deletion policy on
 -- terminal_at is left out, as it is from tr_reservation and
 -- tr_gateway_authorization here. The auditor inserts a marked settle's
--- (-write-settles), and the service reads it by primary key; a test holds the two
--- equal, and the migration leaves it alone.
+-- (-write-settles), and the service reads it by primary key.
+-- tests/test_migrate_generation_records.py holds the two equal, and the migration
+-- leaves it alone.
 CREATE TABLE tr_generation (
   generation_id STRING(128) NOT NULL,
   workspace_id STRING(64) NOT NULL,
@@ -200,7 +201,14 @@ CREATE TABLE tr_generation (
   created_at TIMESTAMP NOT NULL,
   terminal_at TIMESTAMP NOT NULL,
   payload STRING(MAX) NOT NULL,
+  end_shard INT64 AS (MOD(MOD(FARM_FINGERPRINT(generation_id), 16) + 16, 16)),
 ) PRIMARY KEY (generation_id);
+
+-- Production's sharded delivery-check index on tr_generation
+-- (docs/design/fast-admission-time-ordered-indexes.md, index 1), as
+-- scripts/deploy/migrate_generation_records.sh makes it, word for word; the same
+-- test holds the two equal, and the migration leaves it alone.
+CREATE INDEX tr_generation_by_end ON tr_generation(end_shard, terminal_at DESC);
 
 -- Production's settle intents, as scripts/deploy/migrate_typed_counters.sh
 -- makes the table, word for word; the columns other scripts have added since
@@ -380,6 +388,13 @@ CREATE INDEX tr_lease_by_retirement ON tr_lease (state, retire_at);
 -- table after it was first applied.
 ALTER TABLE tr_lease ADD COLUMN admit_floor TIMESTAMP;
 
+-- When the lease was granted, Spanner's time (§4.8, Retention): a refill
+-- refuses a lease older than 31 days less a margin, or one without it. Added
+-- in two statements so leases that already exist keep NULL, while later grants
+-- take the default without naming the column.
+ALTER TABLE tr_lease ADD COLUMN granted_at TIMESTAMP;
+ALTER TABLE tr_lease ALTER COLUMN granted_at SET DEFAULT (CURRENT_TIMESTAMP());
+
 -- The allocation per donor shard (§4.2). The spike's choice of form: a row
 -- per donor, so each of the three writers' arithmetic is one conditional
 -- statement. Donors are in ascending shard order, the first the lowest:
@@ -442,8 +457,8 @@ CREATE TABLE tr_lease_handoff (
 ) PRIMARY KEY (workspace_id, lease_id, chunk_seq),
   INTERLEAVE IN PARENT tr_lease ON DELETE CASCADE;
 
--- The winners (§4.8), one pack per lease per commit, each winner with its
--- pending work, refunds and zero charges included. A pack goes only with its
+-- The winners (§4.8), one pack per lease per commit that has any, each winner
+-- with its pending work, refunds and zero charges included. A pack goes only with its
 -- lease's row, which is kept seven days after the lease has closed with no
 -- pack's work pending: so while the row is kept, every pack is, and an
 -- authorization none of them names had no winner (§4.9).
@@ -501,9 +516,11 @@ CREATE INDEX tr_lease_drain_by_commit ON tr_lease_drain (workspace_id, lease_id,
   STORING (kind, charge, estimate, door_raise, record_digest, money, snapshot_owner_seq, cause),
   INTERLEAVE IN tr_lease;
 
--- The records the pending work writes (§4.9), standing for the generation
--- and activity records and the disposition records. Keyed by authorization,
--- so writing one twice leaves one row; they outlive the lease.
+-- The records the pending work writes (§4.9): a settle's or a reap's
+-- generation record, and any other end's disposition record. An activity
+-- record is one of a release that wrote a settle's twice. Keyed by
+-- authorization, so writing one twice leaves one row. A row stays for 30
+-- days, as a rule longer than its lease.
 CREATE TABLE tr_lease_record (
   authorization_id STRING(64) NOT NULL,
   kind STRING(16) NOT NULL,
@@ -518,6 +535,12 @@ CREATE TABLE tr_lease_record (
   CONSTRAINT tr_lease_record_kind CHECK (kind IN ('generation', 'activity', 'disposition')),
   CONSTRAINT tr_lease_record_outcome CHECK (outcome IN ('settled', 'refunded', 'reaped_snapshot', 'released')),
 ) PRIMARY KEY (authorization_id, kind);
+
+-- When a row was written, of any release, and for a row from before this
+-- column, when it was added; 30 days later the row goes, as the authorization
+-- that it is of does (docs/design/fast-admission-records.md, section 3).
+ALTER TABLE tr_lease_record ADD COLUMN written_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP());
+ALTER TABLE tr_lease_record ADD ROW DELETION POLICY (OLDER_THAN(written_at, INTERVAL 30 DAY));
 
 -- Full records, staged until their pack's work is done (design §4.9), keyed
 -- by authorization and digest: the pending work joins on both, never on the

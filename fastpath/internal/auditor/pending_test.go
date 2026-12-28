@@ -26,6 +26,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
@@ -110,8 +111,7 @@ func leaseRecords(t *testing.T, db *spanner.Client, auth string) map[string]stor
 // TestAPacksWorkIsDoneOnceItsFullRecordIsStaged: a commit's pack, a settle
 // and a refund, has its outcomes published by the first sweep, which then
 // waits for the settle's staged record; once it is staged, the next sweep
-// writes the settle's generation and activity records and the refund's
-// disposition record, marks the pack done, and drops the staged record. A
+// writes the settle's generation record and the refund's disposition record, marks the pack done, and drops the staged record. A
 // record staged again stays while its lease is open, and goes at the first
 // drop of retired leases' records once the lease has retired.
 func TestAPacksWorkIsDoneOnceItsFullRecordIsStaged(t *testing.T) {
@@ -189,12 +189,10 @@ func TestAPacksWorkIsDoneOnceItsFullRecordIsStaged(t *testing.T) {
 		t.Fatalf("the refund's outcome %+v, want %+v", refunded, want)
 	}
 	cost := spanner.NullInt64{Int64: 40, Valid: true}
-	for _, kind := range []string{"generation", "activity"} {
-		want := store.LeaseRecord{AuthorizationID: a, Kind: kind, Ref: f.ref, Outcome: "settled", Cost: cost,
-			WinnerDigest: sum(string(body)), BootBinding: boot, Body: body}
-		if got := leaseRecords(t, db, a)[kind]; !reflect.DeepEqual(got, want) {
-			t.Fatalf("the settle's %s record %+v, want %+v", kind, got, want)
-		}
+	written := store.LeaseRecord{AuthorizationID: a, Kind: "generation", Ref: f.ref, Outcome: "settled", Cost: cost,
+		WinnerDigest: sum(string(body)), BootBinding: boot, Body: body}
+	if got := leaseRecords(t, db, a); len(got) != 1 || !reflect.DeepEqual(got["generation"], written) {
+		t.Fatalf("the settle's records %+v, want %+v alone", got, written)
 	}
 	disposition, err := json.Marshal(DispositionRecord{V: 1, Auth: b, Outcome: "refunded", Boot: boot})
 	if err != nil {
@@ -442,12 +440,10 @@ func TestADrainLogRefundsWorkIsDoneFromItsHoldsBootBinding(t *testing.T) {
 		t.Fatalf("the settle's outcome %+v, want %+v", settled, want)
 	}
 	cost := spanner.NullInt64{Int64: 5, Valid: true}
-	for _, kind := range []string{"generation", "activity"} {
-		want := store.LeaseRecord{AuthorizationID: b, Kind: kind, Ref: f.ref, Outcome: "settled", Cost: cost,
-			WinnerDigest: sum(string(body)), BootBinding: []byte("boot-2"), Body: body}
-		if got := leaseRecords(t, db, b)[kind]; !reflect.DeepEqual(got, want) {
-			t.Fatalf("the settle's %s record %+v, want %+v", kind, got, want)
-		}
+	written := store.LeaseRecord{AuthorizationID: b, Kind: "generation", Ref: f.ref, Outcome: "settled", Cost: cost,
+		WinnerDigest: sum(string(body)), BootBinding: []byte("boot-2"), Body: body}
+	if got := leaseRecords(t, db, b); len(got) != 1 || !reflect.DeepEqual(got["generation"], written) {
+		t.Fatalf("the settle's records %+v, want %+v alone", got, written)
 	}
 }
 
@@ -656,7 +652,7 @@ func TestAPacksWorkIsDoneInItsOrder(t *testing.T) {
 		sizes = append(sizes, len(batch))
 		n += len(batch)
 	}
-	if !done || n != 5 || len(s.written) < 2 {
+	if !done || n != 3 || len(s.written) < 2 {
 		t.Fatalf("the batches: %v, done %v", sizes, done)
 	}
 	// Small records the byte bound would take all at once go a row bound's
@@ -668,7 +664,7 @@ func TestAPacksWorkIsDoneInItsOrder(t *testing.T) {
 	for _, batch := range s.written {
 		sizes = append(sizes, len(batch))
 	}
-	if !done || !slices.Equal(sizes, []int{2, 2, 1}) || !slices.Equal(events[len(events)-2:], []string{"drop a", "drop b"}) {
+	if !done || !slices.Equal(sizes, []int{2, 1}) || !slices.Equal(events[len(events)-2:], []string{"drop a", "drop b"}) {
 		t.Fatalf("batches of two rows: %v, done %v, then %v", sizes, done, events)
 	}
 
@@ -1310,8 +1306,8 @@ func TestAPacksStagedRecordsAreReadInFewCalls(t *testing.T) {
 			}
 		}
 	}
-	if records != 2*n+2 {
-		t.Fatalf("%d records written, want %d", records, 2*n+2)
+	if records != n+2 {
+		t.Fatalf("%d records written, want %d", records, n+2)
 	}
 
 	saved := readBatch
@@ -2011,20 +2007,19 @@ func TestPendingWorkIsolationOffline(t *testing.T) {
 				auth string
 				body []byte
 			}{{aBad, bodyBad}, {aGood, bodyGood}, {aLater, bodyLater}} {
-				for _, kind := range []string{"generation", "activity"} {
-					if got := written[pair.auth+"/"+kind]; !bytes.Equal(got, pair.body) {
-						t.Errorf("written %s/%s mismatch", pair.auth, kind)
-					}
+				if got := written[pair.auth+"/generation"]; !bytes.Equal(got, pair.body) {
+					t.Errorf("written %s mismatch", pair.auth)
 				}
+			}
+			if len(written) != 3 {
+				t.Errorf("%d rows written, want 3", len(written))
 			}
 		} else {
 			if !slices.Equal(alerts, []string{aBad + ":" + AlertUnreadableWork}) {
 				t.Fatalf("alerts = %v, want [%s:%s]", alerts, aBad, AlertUnreadableWork)
 			}
-			for _, kind := range []string{"generation", "activity"} {
-				if got := written[aLater+"/"+kind]; !bytes.Equal(got, bodyLater) {
-					t.Errorf("written %s/%s mismatch", aLater, kind)
-				}
+			if got := written[aLater+"/generation"]; !bytes.Equal(got, bodyLater) || len(written) != 1 {
+				t.Errorf("written %s mismatch, or not alone: %d rows", aLater, len(written))
 			}
 		}
 
@@ -2156,8 +2151,8 @@ func TestPendingWorkIsolationEmulator(t *testing.T) {
 				body []byte
 			}{{aBad, bodyBad}, {aGood, bodyGood}, {aLater, bodyLater}} {
 				recs := leaseRecords(t, db, pair.auth)
-				if !bytes.Equal(recs["generation"].Body, pair.body) || !bytes.Equal(recs["activity"].Body, pair.body) {
-					t.Errorf("records for %s not written verbatim", pair.auth)
+				if !bytes.Equal(recs["generation"].Body, pair.body) || len(recs) != 1 {
+					t.Errorf("the record of %s not written verbatim, or not alone: %d rows", pair.auth, len(recs))
 				}
 			}
 			// Malformed optional snapshot in v1 does not block CloseLease either.
@@ -2293,4 +2288,184 @@ func TestPendingWorkIsolationEmulator(t *testing.T) {
 			}
 		}
 	})
+}
+
+// sharedPacks is a PendingStore that several auditors sweep. Each pack has one
+// refund, which needs no staged record. A pack that is marked done goes on
+// being listed unless hide is set, as it does for a sweep that read its page
+// before the mark.
+type sharedPacks struct {
+	PendingStore
+	rows  []store.PendingPack
+	hide  bool
+	paged func()
+	marks map[store.PendingPack][]string
+}
+
+// packsOf has the packs first..last of each of a number of leases.
+func packsOf(leases, last int) *sharedPacks {
+	s := &sharedPacks{marks: map[store.PendingPack][]string{}}
+	for l := range leases {
+		for v := 1; v <= last; v++ {
+			s.rows = append(s.rows, store.PendingPack{
+				Ref: store.LeaseRef{Workspace: "ws", LeaseID: fmt.Sprintf("lease-%02d", l)}, CommitVersion: int64(v)})
+		}
+	}
+	return s
+}
+
+// member is s as one auditor has it; its marks carry its name.
+type member struct {
+	*sharedPacks
+	name string
+}
+
+func (m member) PendingPacks(_ context.Context, after store.PendingPack, limit int) ([]store.PendingPack, error) {
+	var page []store.PendingPack
+	for _, r := range m.rows {
+		if keyAfter(r, after) && len(page) < limit && !(m.hide && len(m.marks[r]) > 0) {
+			page = append(page, r)
+		}
+	}
+	if m.paged != nil {
+		m.paged()
+	}
+	return page, nil
+}
+
+func (m member) LoadWinners(_ context.Context, ref store.LeaseRef) ([]store.Pack, time.Time, error) {
+	var packs []store.Pack
+	for _, r := range m.rows {
+		if r.Ref == ref {
+			packs = append(packs, store.Pack{CommitVersion: r.CommitVersion, Winners: []store.Winner{{
+				AuthorizationID: fmt.Sprintf("%s/%d", ref.LeaseID, r.CommitVersion), Kind: "refund",
+				Work: encoded(Work{V: 1, Boot: boot})}}})
+		}
+	}
+	return packs, time.Time{}, nil
+}
+
+func (m member) WriteRecords(context.Context, []store.LeaseRecord) error { return nil }
+func (m member) DropStaged(context.Context, ...store.StagedKey) error    { return nil }
+
+func (m member) MarkPackDone(_ context.Context, ref store.LeaseRef, v int64) (bool, error) {
+	pp := store.PendingPack{Ref: ref, CommitVersion: v}
+	m.marks[pp] = append(m.marks[pp], m.name)
+	return len(m.marks[pp]) == 1, nil
+}
+
+// sweeper is one auditor over s, one lease at a time.
+func sweeper(t *testing.T, s *sharedPacks, name string, limit int, clock func() time.Time, rank func(string) int,
+	alert func(string, string)) *Pending {
+	t.Helper()
+	p, err := NewPending(PendingConfig{Store: member{s, name}, Records: &fakeTopic{}, Every: time.Hour, Limit: limit,
+		Wait: time.Second, Workers: 1, Overdue: 10 * time.Minute, Clock: clock, Alert: alert, Rank: rank})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestAuditorsDivideThePendingWork: two auditors that read the same packs work
+// each lease once between them, by its order in the ring.
+func TestAuditorsDivideThePendingWork(t *testing.T) {
+	var view ring.View
+	for _, address := range []string{"a:1", "b:1"} {
+		view.Members = append(view.Members, store.Member{Address: address, Roles: []string{ring.AuditorRole},
+			State: store.Serving, Live: true})
+	}
+	s := packsOf(20, 2)
+	for _, m := range view.Members {
+		sweeper(t, s, m.Address, 5, func() time.Time { return start },
+			func(leaseID string) int { return view.Rank(ring.AuditorRole, m.Address, leaseID) },
+			func(key, what string) { t.Errorf("told %s: %s", key, what) }).sweepPacks(context.Background())
+	}
+	share := map[string]int{}
+	for _, r := range s.rows {
+		by := s.marks[r]
+		if len(by) != 1 || view.Rank(ring.AuditorRole, by[0], r.Ref.LeaseID) != 0 {
+			t.Fatalf("pack %v was worked by %v, want the lease's first auditor alone", r, by)
+		}
+		share[by[0]]++
+	}
+	if len(share) != 2 {
+		t.Fatalf("the work was not divided: %v", share)
+	}
+}
+
+// TestALeaseLeftToAnotherIsTakenOver: the second auditor of a lease works it once
+// a pack has waited two minutes, and the third once it has waited four. All of
+// the lease's packs are worked then, the newer ones too.
+func TestALeaseLeftToAnotherIsTakenOver(t *testing.T) {
+	for _, rank := range []int{1, 2} {
+		s, now := packsOf(1, 1), start
+		p := sweeper(t, s, "late", 1, func() time.Time { return now }, func(string) int { return rank },
+			func(key, what string) { t.Errorf("told %s: %s", key, what) })
+		p.sweepPacks(context.Background())
+		s.rows = append(s.rows, store.PendingPack{Ref: s.rows[0].Ref, CommitVersion: 2})
+		now = start.Add(time.Duration(rank)*2*time.Minute - time.Nanosecond)
+		p.sweepPacks(context.Background())
+		if len(s.marks) != 0 {
+			t.Fatalf("place %d worked before its time: %v", rank, s.marks)
+		}
+		now = now.Add(time.Nanosecond)
+		p.sweepPacks(context.Background())
+		if len(s.marks) != 2 {
+			t.Fatalf("place %d worked %v, want both packs", rank, s.marks)
+		}
+	}
+}
+
+// TestATakeOverCountsTheTimeOfTheSweepItself: the last lease of a page is judged
+// after the next page is read, by the time it is then.
+func TestATakeOverCountsTheTimeOfTheSweepItself(t *testing.T) {
+	s, now := packsOf(2, 1), start
+	p := sweeper(t, s, "second", 1, func() time.Time { return now }, func(leaseID string) int {
+		if leaseID == s.rows[0].Ref.LeaseID {
+			return 1
+		}
+		return 100
+	}, func(key, what string) { t.Errorf("told %s: %s", key, what) })
+	p.sweepPacks(context.Background())
+	now = start.Add(takeOver - 10*time.Second)
+	pages := 0
+	s.paged = func() {
+		if pages++; pages == 2 {
+			now = now.Add(15 * time.Second)
+		}
+	}
+	p.sweepPacks(context.Background())
+	if len(s.marks) != 1 || len(s.marks[s.rows[0]]) != 1 {
+		t.Fatalf("worked %v, want the first lease alone", s.marks)
+	}
+}
+
+// TestAPackLeftToAnotherIsStillToldOf: a pack that another auditor should work and
+// does not is told of as overdue by each that sees it, from when it first saw it,
+// and forgotten once it is done.
+func TestAPackLeftToAnotherIsStillToldOf(t *testing.T) {
+	s, now := packsOf(1, 1), start
+	s.hide = true
+	var told []string
+	p := sweeper(t, s, "watcher", 5, func() time.Time { return now }, func(string) int { return 100 },
+		func(_, what string) { told = append(told, what) })
+	for _, step := range []struct {
+		at   time.Duration
+		told int
+	}{{0, 0}, {5 * time.Minute, 0}, {10 * time.Minute, 0}, {10*time.Minute + time.Second, 1},
+		{70*time.Minute + time.Second, 2}} {
+		now = start.Add(step.at)
+		p.sweepPacks(context.Background())
+		if len(told) != step.told {
+			t.Fatalf("at %v told %v, want %d", step.at, told, step.told)
+		}
+	}
+	if len(s.marks) != 0 || told[0] != AlertPendingWorkOverdue {
+		t.Fatalf("worked %v, told %v", s.marks, told)
+	}
+	s.marks[s.rows[0]] = []string{"first"}
+	p.sweepPacks(context.Background())
+	if len(p.firstSaw) != 0 || len(p.told) != 0 {
+		t.Fatalf("a pack that is done is remembered: %v, %v", p.firstSaw, p.told)
+	}
 }

@@ -335,6 +335,7 @@ def test_reviewed_missing_price_does_not_block_other_provider_refreshes(monkeypa
     assert not any(warning.startswith("confidential-ai:") for warning in warnings)
 
 
+@pytest.mark.live_catalog
 def test_live_manifest_preserves_cache_billing_and_scopes_attestation() -> None:
     # Each routable row of the committed manifest, and nothing else, becomes
     # one Credits route; a row the refresh tombstoned is simply not expected.

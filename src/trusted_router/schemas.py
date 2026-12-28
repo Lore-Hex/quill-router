@@ -423,6 +423,9 @@ class RequestBillingResponse(BaseModel):
 
 
 class GatewayAuthorizeRequest(_Lenient):
+    # Per-invocation offer in the boot-signed body, not request identity.
+    peanut_open_ms: int | None = Field(default=None, strict=True, ge=1, le=2**63-1, exclude=True)
+    peanut_delivery_v1: bool = Field(default=False, strict=True, exclude=True)
     speech_input_characters: int | None = Field(default=None, ge=1, le=60_000)
     speech_input_bytes: int | None = Field(default=None, strict=True, ge=1, le=1024)
     transcription_duration_ms: int | None = Field(default=None, ge=1, le=600_000, strict=True)
@@ -476,6 +479,10 @@ class GatewayAuthorizeRequest(_Lenient):
     # The control plane freezes the resulting total fee on the authorization.
     inference_receipt: bool = False
     rampart_applied: bool = Field(default=False, strict=True, exclude_if=lambda applied: not applied)
+    # Set only by the attested gateway for its /v1/standard path, which was
+    # named /v1/aligned at first; the field keeps that name. It is part of
+    # the idempotency fingerprint, so a key cannot be replayed across the two.
+    aligned_only: bool = Field(default=False, strict=True, exclude_if=lambda only: not only)
     # Attested hosted tools may reserve a bounded non-token cost on the same
     # atomic hold as their planner model call. This is internal-only and is
     # accepted only for enclave-owned hosted tools and asynchronous media.

@@ -582,11 +582,7 @@ def entries() -> list[dict[str, Any]]:
                     (
                         variant_name,
                         _capture_gateway(
-                            lambda a=auth: gateway._settled_replay_response(
-                                a,
-                                body=req,
-                                settings=settle_settings,
-                            ),
+                            lambda a=auth: gateway._settled_replay_response(a),
                             render_exc,
                         ),
                     )

@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from scripts.fastpath import settle_weight_gate as gate
+from tests.test_logging_sampling import matches
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNBOOK = ROOT / "docs" / "runbooks" / "fastpath-deploy.md"
@@ -35,7 +36,8 @@ END_MS = gate.parse_utc_ms(END_ISO)
 HOUR2_END_MS = gate.parse_utc_ms(HOUR2_END_ISO)
 MINUTE = 60_000
 HOUR = 60 * MINUTE
-NODES = ("tr-fastpath-19", "tr-fastpath-20")
+# The pair the runbook's commands name when NODES is not set.
+NODES = ("tr-fastpath-21", "tr-fastpath-22")
 SETTLE_URL = "https://trustedrouter.com/internal/gateway/settle"
 EXPECTED_GATES = frozenset({"hard", "comparison", "added", "count"})
 DEFAULT_NOW_NS = gate.parse_utc_ns("2099-01-01T00:00:00Z")
@@ -47,8 +49,10 @@ _ID_SEQ = itertools.count(1)
 
 @pytest.fixture(autouse=True)
 def _fixed_gate_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fix the script's clock later than every fixture fetched time."""
+    """Fix the script's clock later than every fixture fetched time, and its nodes."""
     monkeypatch.setattr(gate, "utc_now_ns", lambda: DEFAULT_NOW_NS)
+    # The runbook's commands take the nodes from it when the shell has one.
+    monkeypatch.delenv("NODES", raising=False)
 
 
 def _next_id(prefix: str = "id") -> str:
@@ -3830,8 +3834,8 @@ RUNBOOK_GCLOUD = (
     "assert sys.argv[1:3] == ['logging', 'read'], sys.argv\n"
     "query = sys.argv[3]\n"
     "assert '--limit=100000' in sys.argv and '--format=json' in sys.argv, sys.argv\n"
-    "start = re.search(r'timestamp>=?\"([^\"]+)\"', query).group(1)\n"
-    "end = re.search(r'timestamp<=?\"([^\"]+)\"', query).group(1)\n"
+    "start = re.search(r'timestamp *>=? *\"([^\"]+)\"', query).group(1)\n"
+    "end = re.search(r'timestamp *<=? *\"([^\"]+)\"', query).group(1)\n"
     "if 'fastpath_journal' in query:\n"
     "    if 'fastpath edge settle pass total: ' in query:\n"
     "        assert 'labels.\"unit\"=\"fastpath.service\"' in query, query\n"
@@ -3927,7 +3931,7 @@ def test_runbook_gcloud_blocks_run_end_to_end_into_script(tmp_path: Path) -> Non
         'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
         'OR jsonPayload.MESSAGE=~\\"^fastpath[.]settle_differs \\"'
         ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
-    ) in journal_block
+    ) in " ".join(journal_block.split())
     assert 'jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"' in restart_block
     assert "--project=quill-cloud-proxy" in restart_block
     assert "--limit=100000" in restart_block
@@ -9257,7 +9261,7 @@ def test_start_pool_requires_restart_journal_and_validates_window_and_runbook(
     full_rj = tmp_path / "full_rj.json"
     one_valid = (
         '{"insertId":"rj-%d","timestamp":"2026-12-22T09:50:00Z",'
-        '"labels":{"compute.googleapis.com/resource_name":"tr-fastpath-19"},'
+        '"labels":{"compute.googleapis.com/resource_name":"tr-fastpath-21"},'
         '"jsonPayload":{"MESSAGE":"Started fastpath.service"}}'
     )
     full_rj.write_text("[" + ",".join(one_valid % i for i in range(100_000)) + "]", encoding="utf-8")
@@ -9682,7 +9686,7 @@ def test_closing_read_stops_on_journal_settle_differs_and_runbook_selects_it(
         'OR jsonPayload.MESSAGE:\\"fastpath edge settles total: metric=edge_settles \\" '
         'OR jsonPayload.MESSAGE=~\\"^fastpath[.]settle_differs \\"'
         ')) OR (jsonPayload.UNIT=\\"fastpath.service\\" AND jsonPayload.MESSAGE:\\"Started fastpath.service\\"))'
-    ) in journal_block
+    ) in " ".join(journal_block.split())
 
     work = tmp_path / "rb_close_differs"
     work.mkdir()
@@ -10117,7 +10121,7 @@ def test_systemd_start_line_exact_unit_and_syslog_identifier(
 
     for msg in (
         exact_release_msg,
-        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-19 release abc123).",
+        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-21 release abc123).",
         "Started fastpath.service.",
     ):
         real_j = _systemd_start_entry(NODES[0], t_mid, message=msg, process="b")
@@ -10135,7 +10139,7 @@ def test_systemd_start_line_exact_unit_and_syslog_identifier(
         assert rc_j == 0 and out_j is not None, (msg, err_j)
 
     for non_matching_msg in (
-        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-19 release abc123).",
+        "Started fastpath.service - TrustedRouter fast admission node (tr-fastpath-21 release abc123).",
         "Started fastpath.service.",
         f"Started fastpath.service - TrustedRouter fast admission node ({OLD_RELEASE}).",
     ):
@@ -16981,12 +16985,15 @@ def test_the_heartbeat_routes_steps_are_the_settle_routes_with_its_own_names(tmp
     (day,) = [b for b in blocks if "comparison_day.py" in b]
     assert "--of edge_heartbeat " in day and "--apart" not in day and "heartbeats.log" in day
     assert "heartbeat_apart" not in steps and "apart.txt" not in steps
+    assert "each settle that was counted apart or that differs" in settles and "each heartbeat that differs" in steps
     def written(text: str) -> set[str]:
         return set(re.findall(r" > ([a-z_]+[.](?:txt|log))\b", text))
-    assert written(settles) == {"settles.log", "nodes.txt", "served_raw.txt", "served.txt"}
+    assert written(settles) == {"settles.log", "passes.log", "nodes.txt", "served_raw.txt", "served.txt"}
     assert written(steps) == {
-        "heartbeats.log", "heartbeat_nodes.txt", "heartbeat_served_raw.txt", "heartbeat_served.txt",
+        "heartbeats.log", "heartbeat_passes.log", "heartbeat_nodes.txt", "heartbeat_served_raw.txt", "heartbeat_served.txt",
     }
+    assert "--passes heartbeat_passes.log " in day
+    assert 'jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: "' in steps and "settle pass total" not in steps
     # Both ends of the copy are there, and what holds for settles alone is not.
     assert steps.startswith("### 5. Steps of the weight\n") and "### 6. The way back" in steps
     assert "Hold weight `0` for an hour" in steps and steps.rstrip().endswith("on the release it has.")
@@ -16994,6 +17001,51 @@ def test_the_heartbeat_routes_steps_are_the_settle_routes_with_its_own_names(tmp
         "Materiality:", "Go on to step", "The route keeps its 24 s", "Each settle that was counted apart must have its line",
     ):
         assert left_out in settles and left_out not in steps
+
+
+def _journal_filter_takes(query: str, zone: str) -> list[str]:
+    """Which of a node's lines a read of the journal takes, had they come from one in `zone`."""
+    at = re.findall(r'timestamp\s*>=\s*"([^"]+)"', query)[0]
+    lines = [{"labels": {"unit": "fastpath.service"}, "jsonPayload": {"MESSAGE": message}} for message in (
+        "fastpath edge settle pass total: metric=x", "fastpath edge heartbeat pass total: metric=x",
+        "fastpath edge settles total: metric=edge_settles x", "fastpath edge heartbeats total: metric=edge_heartbeats x",
+        "fastpath.settle_differs x", "fastpath.heartbeat_differs x", "fastpath.settle_apart x",
+        "fastpath edge snapshot: expired x",
+    )] + [{"jsonPayload": {"UNIT": "fastpath.service", "MESSAGE": "Started fastpath.service"}}]
+    query = query.replace('labels."unit"', "labels.unit")
+    return [line["jsonPayload"]["MESSAGE"] for line in lines if matches(query, {
+        **line, "timestamp": at, "logName": "projects/quill-cloud-proxy/logs/fastpath_journal",
+        "resource": {"labels": {"zone": zone}},
+    })]
+
+
+def test_every_read_of_a_routes_steps_takes_its_own_regions_nodes_alone(tmp_path: Path) -> None:
+    """A node of another region, which the balancer does not send to, has to be
+    out of every read of the journal that the gate or the counted day is made
+    from: the counted day has no list of nodes that would refuse its lines. Each
+    read is taken as gcloud gets it from bash, and asked of a line of each node."""
+    doc = RUNBOOK.read_text(encoding="utf-8")
+    settles = doc[doc.index("### 5. Steps of the weight\n") : doc.index("\n## Raising the heartbeat route weight\n")]
+    nodes = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+    (region,) = re.findall(r'^  fastpath_region\s*= "([a-z0-9-]+)"$', nodes, flags=re.M)
+    for steps in (settles, _heartbeat_steps(tmp_path)):
+        asked = tmp_path / "asked"
+        asked.unlink(missing_ok=True)
+        gcloud = f"gcloud() {{ printf '%s\\0' \"$3\" >>'{asked}'; }}\n"
+        for block in re.findall(r"```bash\n(.*?)```", steps, flags=re.S):
+            if "fastpath_journal" in block:
+                ran = subprocess.run(  # noqa: S603
+                    ["bash", "-c", gcloud + textwrap.dedent(block)], cwd=tmp_path, capture_output=True, text=True,  # noqa: S607
+                    env={"HOME": str(tmp_path / "of-the-reads"), "PATH": os.environ["PATH"]})
+                assert ran.returncode == 0, ran.stderr
+        journals = asked.read_text(encoding="utf-8").split("\0")[:-1]
+        assert len(journals) == 5
+        for read in journals:
+            said = [_journal_filter_takes(read, zone) for zone in (f"{region}-a", f"{region}-b", f"{region}-f")]
+            assert said[0] and said[0] == said[1] == said[2], read
+            for zone in ("us-east4-a", "europe-west4-b", "southamerica-east1-c"):
+                assert not _journal_filter_takes(read, zone), read
+
 
 
 def test_the_heartbeat_routes_commands_run_end_to_end_into_the_script(tmp_path: Path) -> None:
@@ -17057,9 +17109,9 @@ def test_a_heartbeat_that_the_edge_fails_or_answers_apart_stops_the_step(
     elif fault == "differs_total":
         hour["compare"] = _as_heartbeats(_steady_compare(close_differs_n1=1))
     elif fault == "edge_502":
-        hour["edge_lb"] += _as_heartbeats([_lb(502, details="failed_to_connect_to_backend")])
+        hour["edge_lb"] += _as_heartbeats([_lb(502, details="response_sent_by_backend")])
     elif fault == "throttle":
-        hour["edge_lb"] += _as_heartbeats([_lb(429, details="denied_by_security_policy")])
+        hour["edge_lb"] += _as_heartbeats([_lb(429, details="response_sent_by_backend")])
     code, report, err = _run_gate(tmp_path, capsys, extra_args=["--route", "heartbeat"], **hour)
     assert code == 4 and report is not None, (code, err)
     assert report["gates"][gate_name]["state"] == "stop"
@@ -17085,6 +17137,25 @@ def test_each_route_reads_the_lines_that_the_edge_writes(name: str) -> None:
     assert route.compared_total.search(
         f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 totals={{}} held_back={{}}"
     )
+    with_ns = (
+        f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+        f'totals={{"arrived":2,"answered":1,"same":1}} held_back={{}} not_streaming={{"answered":1,"same":1}}'
+    )
+    match_ns = route.compared_total.search(with_ns)
+    if name == "settle":
+        assert match_ns is not None
+        parsed = gate._parse_settle_line("node-1", match_ns, "a" * 32)
+        assert parsed.totals == {"arrived": 2, "answered": 1, "same": 1}
+        bad_ns = (
+            f"2026/12/22 10:00:00 {total_prefix}process=a last=0 at_ms=2 "
+            f'totals={{"arrived":1,"same":1}} held_back={{}} not_streaming={{"same":-1}}'
+        )
+        bad_match = route.compared_total.search(bad_ns)
+        assert bad_match is not None
+        with pytest.raises(gate.Refused, match="not_streaming"):
+            gate._parse_settle_line("node-1", bad_match, "a" * 32)
+    else:
+        assert match_ns is None
     assert route.differs.search(f"{differs}gwa-1")
     # Another line can be given the name in an id.
     assert not route.differs.search(f"fastpath.other authorization_id=fastpath.{name}_differs")

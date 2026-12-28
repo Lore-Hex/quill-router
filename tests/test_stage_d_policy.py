@@ -7,10 +7,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpcore
 import httpx
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.patience import HANG, HOLD
 from trusted_router.config import Settings
 from trusted_router.stage_d_policy import (
     PolicyWatermark,
@@ -449,7 +451,7 @@ class EventJoin:
 
 class BlockingVerifier(FakeVerifier):
     """Verifies once ``gate`` is open: a Sigstore TUF refresh that hangs.
-    While the gate is closed only its own 30 s wait ends a verification, so
+    While the gate is closed only its own wait (HOLD) ends a verification, so
     a refresh that waited for one could return no sooner: hang detection
     around such a refresh is shorter than that (20 s)."""
 
@@ -465,7 +467,7 @@ class BlockingVerifier(FakeVerifier):
         super().verify(document, bundle, **kwargs)
         if not self.gate.is_set():
             self.waiting.set()
-        self.gate.wait(30)
+        self.gate.wait(HOLD)
 
 
 def _served_resolver(urls: list[str], watermark: PolicyWatermark,
@@ -505,6 +507,53 @@ def _network_thread(resolver: StageDPolicyResolver) -> Any:
     thread = getattr(run, "thread", run)  # a bare Thread before _NetworkRun
     assert thread is not None
     return thread
+
+
+@pytest.mark.parametrize(("counted", "late", "asked", "error"), [
+    # Two stops, of which the suite's clock counts 0.25 s each: it goes on.
+    ([0.25, 0.25], False, [5.0, 4.75, 4.5], None),
+    # One stop, then no answer in the rest of its limit either.
+    ([0.25, 4.75], False, [5.0, 4.75], "ReadTimeout"),
+    # The fetch's deadline passed during the stop.
+    ([0.25], True, [5.0], "ReadTimeout"),
+    # No stop.
+    ([5.0], False, [5.0], "ReadTimeout"),
+])
+def test_a_read_goes_on_for_what_a_stop_of_the_process_took_of_its_limit(
+    release_host: Any, counted: list[float], late: bool, asked: list[float], error: str | None,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The served tests' sockets have production's real limit, 5 s, and a busy
+    runner can stop the process for longer. A read that timed out goes on for
+    what is left of that limit on the suite's clock. With nothing left there,
+    or past the fetch's deadline, it ends as in production."""
+    import logging
+
+    from httpcore._backends.sync import SyncStream
+
+    import trusted_router.stage_d_policy as stage_d_policy
+    from tests.fakes import release_host as fake
+
+    caplog.set_level(logging.WARNING, logger="trusted_router.stage_d_policy")
+    monkeypatch.setattr(stage_d_policy, "_FETCH_TIMEOUT_SECONDS", 5.0)
+    suite_clock, fetch_clock = ManualClock(), ManualClock()
+    limits, read = [], SyncStream.read
+
+    def scripted(stream: Any, max_bytes: int, timeout: Any = None) -> bytes:
+        limits.append(timeout)
+        if len(limits) > len(counted):
+            return read(stream, max_bytes, timeout)
+        suite_clock.now += counted[len(limits) - 1]
+        fetch_clock.now += 5.0 if late else 0.0
+        raise httpcore.ReadTimeout("timed out")
+
+    monkeypatch.setattr(SyncStream, "read", scripted)
+    monkeypatch.setattr(fake, "time", types.SimpleNamespace(monotonic=suite_clock))
+    resolver = _served_resolver([release_host.release_url], FakeWatermark(), clock=fetch_clock)
+    assert resolver.refresh() is (error is None)
+    assert limits[:len(counted) + 1] == asked
+    assert [record.getMessage() for record in caplog.records] == (
+        [] if error is None else [f"stage_d.policy_refresh_failed error_class={error}"])
 
 
 HANGS = ["header-drip", "deflate-forever"]
@@ -557,14 +606,14 @@ def test_a_release_host_that_never_finishes_fails_the_refresh_within_its_timeout
         assert [record.getMessage() for record in caplog.records] == [
             "stage_d.policy_refresh_failed error_class=ReadTimeout"] * 2
         assert resolver.current_policy() is verified and watermark.highest == 1200
-        assert resolver._refresh_lock.acquire(timeout=1)
+        assert resolver._refresh_lock.acquire(timeout=HANG)
         resolver._refresh_lock.release()
     finally:
         release_host.end_drips()
     # Positive control: once the host stops, the next refresh accepts the new policy.
     release_host.mode = "ok"
     network = _network_thread(resolver)
-    network.join(10)
+    network.join(HANG)
     assert not network.is_alive()
     assert resolver.refresh() is True
     assert resolver.current_policy().sequence == 1201  # type: ignore[union-attr]
@@ -603,7 +652,7 @@ def test_a_primary_that_never_finishes_falls_back_within_one_refresh(
     finally:
         primary.end_drips()
     network = _network_thread(resolver)
-    network.join(10)
+    network.join(HANG)
     assert not network.is_alive()
 
 
@@ -661,7 +710,7 @@ def test_a_verification_that_hangs_fails_the_refresh_and_its_late_result_is_disc
     # The abandoned verification completes with a valid newer policy: it
     # changes nothing, neither the policy nor the watermark.
     network = _network_thread(resolver)
-    network.join(10)
+    network.join(HANG)
     assert not network.is_alive() and len(verifier.calls) == 2
     assert resolver.current_policy() is verified and watermark.highest == 1200
     # Positive control: the next refresh accepts it.
@@ -699,11 +748,11 @@ def test_no_second_fetch_starts_while_an_abandoned_one_runs(
         # with the refresh timeout longer than the test may run (pytest's is
         # 600 s), a refresh that waited on the abandoned thread could return
         # only once that thread ends, which takes the gate opening below or
-        # BlockingVerifier's own 30 s wait running out.
+        # BlockingVerifier's own wait (HOLD) running out.
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 3600.0)
             for _ in range(3):
-                # Hang detection: short of the verifier's 30 s, far past the
+                # Hang detection: short of the verifier's HOLD, far past the
                 # moment a skip takes.
                 assert _within(20, resolver.refresh) is False
                 # No join, no fetch, no verification, no thread.
@@ -712,7 +761,7 @@ def test_no_second_fetch_starts_while_an_abandoned_one_runs(
         assert len(join.timeouts) == 1
     finally:
         verifier.gate.set()
-    abandoned.join(10)
+    abandoned.join(HANG)
     assert not abandoned.is_alive()
     messages = [record.getMessage() for record in caplog.records]
     assert messages.count("stage_d.policy_refresh_failed error_class=PreviousFetchRunning") == 1
@@ -722,5 +771,5 @@ def test_no_second_fetch_starts_while_an_abandoned_one_runs(
     assert release_host.requests == requests + 2
     latest = _network_thread(resolver)
     assert latest is not abandoned
-    latest.join(10)
+    latest.join(HANG)
     assert not latest.is_alive()

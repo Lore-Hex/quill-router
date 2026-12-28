@@ -704,13 +704,15 @@ def _main(client: TestClient, path: str) -> Any:
 # wrong for the other, so a change here is a change of the promise.
 ENCRYPTED_ORDERS = [
     "Encrypted Pool orders",
-    "An encrypted Pool order is a sealed batch (preview) with a pool block. The Python SDK encrypts "
-    "each request on your machine to a key that only attested gateway releases hold. The answers "
-    "come back encrypted to you and signed.",
+    "An encrypted Pool order is a sealed batch with a pool block. It is end-to-end encrypted. The "
+    "Python SDK encrypts each request on your machine to a key that only attested gateway releases "
+    "hold. A confidential provider runs it, and the answers come back encrypted to you and signed. "
+    "The JavaScript (0.13.0 or later), Go (0.9.0 or later), Java (0.5.0 or later), Rust (0.6.0 or "
+    "later), and Swift (0.10.0 or later, on Apple platforms) SDKs take encrypted Pool orders as "
+    "well.",
     "Nobody can read a sealed batch without first publishing a release of the gateway that does it, "
-    "and every release is published and can be checked. This claim covers sealed batches only. The "
-    "orders in the examples above are not sealed. The claim also has limits, listed under Sealed "
-    "batches.",
+    "and every release is published and can be checked. The orders in the examples above are not "
+    "sealed.",
     "What the pool block takes for now. max_price is as for every order. finish_within is from 60 "
     'seconds to three days, and not "instant". on_deadline has to be written, as "cancel". '
     'min_privacy is "confidential", or left out. Everything else is refused with HTTP 400. What '
@@ -722,13 +724,14 @@ ENCRYPTED_ORDERS = [
     "The create does not check your credit or your key's spend limits. If the gateway records a "
     "refusal for too little credit, the batch ends as failed, with the error "
     "pool_insufficient_balance for every request. It ends the same way if the gateway records that "
-    "the hold is above what is left of the key's total limit, with key_limit_exceeded, or that Pool "
-    "cannot hold orders against the key's limits right now, with pool_key_capped. If the gateway "
-    "first records that the time to place the order is over (one hour from the create, or "
-    "finish_within if that is shorter), the batch ends as expired, with batch_item_not_run for "
-    "every request. A hold above what is left of a daily, weekly, or monthly limit usually ends it "
-    "that way too, even if it is above the total limit as well, and then no error names a limit. "
-    "None of this costs anything. To try again, encrypt the requests again as a new batch.",
+    "the hold is above what is left of the key's daily, weekly, or monthly limit, with "
+    "key_window_limit_exceeded, or of its total limit, with key_limit_exceeded, or that Pool "
+    "cannot hold orders against the key's limits right now, with pool_key_capped. The daily, "
+    "weekly, and monthly limits are checked first, so you get their code even if the hold is above "
+    "the total limit as well. If the gateway first records that the time to place the order is "
+    "over (one hour from the create, or finish_within if that is shorter), the batch ends as "
+    "expired, with batch_item_not_run for every request. None of this costs anything. To try "
+    "again, encrypt the requests again as a new batch.",
     "The wait starts when the order is placed. finish_within counts from then, which can be up to an "
     "hour after the create.",
     "Give a large order time. It can be matched in several rounds, and its requests run a few at a "
@@ -736,10 +739,10 @@ ENCRYPTED_ORDERS = [
     "finish_within that leaves room for this.",
     "Money works as for every Pool order. The hold, the price of the round, and the release when "
     "the order is final are described below.",
-    "Who sees what. The provider that runs a request sees that request and its answer. It is always "
-    "a confidential provider. The exchange, which matches the orders, never sees the requests. "
-    "Besides what stays visible for every sealed batch, it sees the grade, your max_price and "
-    "finish_within, and for each request the length of its body in bytes and its output cap.",
+    "Who sees what. Only confidential providers run the requests. The exchange, which matches the "
+    "orders, never sees them. Besides what stays visible for every sealed batch, it sees the grade, "
+    "your max_price and finish_within, and for each request the length of its body in bytes and its "
+    "output cap.",
     "Privatemode gets no encrypted request for now, although it is a confidential provider. If no "
     "other provider offers capacity in the time you give, nothing is run and nothing is charged.",
     "Disabling your API key does not cancel an order that was placed. That is so for every Pool "
@@ -772,9 +775,14 @@ def test_pool_docs_say_what_an_encrypted_order_is_and_promises(pool_client: Test
     assert links == [
         ("sealed batch", "/docs/batch#sealed-batches"),
         ("Python SDK", "https://github.com/Lore-Hex/trusted-router-py"),
+        ("JavaScript", "https://github.com/Lore-Hex/trusted-router-js#sealed-pool-orders"),
+        ("Go", "https://github.com/Lore-Hex/trusted-router-go#sealed-pool-orders"),
+        ("Java", "https://github.com/Lore-Hex/trusted-router-java#sealed-pool-orders"),
+        ("Rust", "https://github.com/Lore-Hex/trusted-router-rust#sealed-pool-orders"),
+        ("Swift", "https://github.com/Lore-Hex/trusted-router-swift#sealed-pool-orders"),
         ("can be checked", "https://trust.trustedrouter.com"),
-        ("Sealed batches", "/docs/batch#sealed-batches"),
         ("below", "#pool-money"),
+        ("what stays visible for every sealed batch", "/docs/batch#sealed-batches"),
         ("support", "/support"),
     ]
     assert _main(pool_client, "/docs/batch").find(id="sealed-batches") is not None
@@ -786,11 +794,11 @@ def test_pool_docs_claim_what_the_batch_page_claims(pool_client: TestClient) -> 
     claims = []
     for path in ("/docs/pool", "/docs/batch"):
         main = _main(pool_client, path)
-        # It stands once on each page, up to the sentence that says what it covers.
+        # It stands once on each page, with the sentence that every release can be checked.
         [paragraph] = [p for p in main.find_all("p") if "Nobody can read" in _words(p)]
         assert _words(main).count("Nobody can read") == 1
-        claim, covers, _ = _words(paragraph).partition("This claim covers sealed batches only.")
-        assert claim.startswith("Nobody can read a sealed batch without first publishing") and covers
+        claim, checkable, _ = _words(paragraph).partition("and every release is published and can be checked.")
+        assert claim.startswith("Nobody can read a sealed batch without first publishing") and checkable
         checked = paragraph.find("a")
         claims.append((claim, _words(checked), checked["href"]))
     assert claims[0] == claims[1]
@@ -879,7 +887,7 @@ def test_pool_docs_encrypted_example_creates_waits_and_reads(
     # The order can wait for its four hours, and what was matched by then can take up to 25 more.
     assert did == [
         "enter",
-        ("create", "summary.sealed.json"),
+        ("create", "pool-summary.sealed.json"),
         ("wait", 30 * 3600),
         "results",
         "exit",
@@ -887,7 +895,7 @@ def test_pool_docs_encrypted_example_creates_waits_and_reads(
     assert capsys.readouterr().out == printed
 
     example = main.find(id="sealed-pool").find("pre").get_text()
-    # The client seals a Pool order only from some version on, which is named here and nowhere else.
+    # The example asks for one version of the package or a later one, which is named only there.
     install, _, _ = example.partition("\n")
     version = re.fullmatch(r'# pip install "trustedrouter\[sealed\]>=([\w.]+)"', install)
     assert version is not None
@@ -956,10 +964,8 @@ def test_pool_docs_promise_no_run_and_say_which_price_is_charged(pool_client: Te
 
 def test_pool_docs_say_which_rules_are_not_for_an_encrypted_order(pool_client: TestClient) -> None:
     main = _main(pool_client, "/docs/pool")
-    [pointer] = [p for p in main.find_all("p") if _words(p).startswith("Want each request")]
-    assert _words(pointer) == (
-        "Want each request encrypted on your own machine? See Encrypted Pool orders."
-    )
+    [pointer] = [p for p in main.find_all("p") if _words(p).startswith("Want your batch")]
+    assert _words(pointer) == "Want your batch end-to-end encrypted? See Encrypted Pool orders."
     assert pointer.find("a", href="#sealed-pool") is not None
     assert _words(pointer.find_parent("section").find("h2")) == "What Pool is"
 
@@ -988,10 +994,11 @@ def test_pool_docs_say_which_rules_are_not_for_an_encrypted_order(pool_client: T
         "An encrypted order is placed only after the batch was accepted, so Pool's refusals 402, "
         "403, 429, and 503, as listed below, do not come back from its create. A hold that the exchange "
         "makes after the batch has ended is released without a charge. If you do not know whether "
-        "that create was accepted, call create(job_file=...) once more with the original file "
-        "alone. The SDK sends the saved encrypted requests again, which cannot make a second batch. "
-        "If this create is refused, open the job with client.batches.open(job_file) and call its "
-        "refresh(): the first one may still have been accepted. The job file stays with you.",
+        "that create was accepted, call it once more with the original job file alone, in Python as "
+        "create(job_file=...). Your SDK sends the saved encrypted requests again, which cannot make "
+        "a second batch. If this create is refused, open the job, in Python with "
+        "client.batches.open(job_file), and call its refresh(): the first one may still have been "
+        "accepted. The job file stays with you.",
     ]
     assert money.find("a", href="#sealed-pool") is not None
     assert [_words(entry) for entry in money.select("li")][:6] == [

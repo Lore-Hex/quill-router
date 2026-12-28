@@ -17,7 +17,7 @@ import pytest
 from scripts.pricing.providers import _system1models
 from scripts.pricing.providers._system1models import System1Catalog
 from tests.test_system1models_provider import catalog
-from trusted_router import catalog_ingest
+from trusted_router import catalog_ingest, refreshed_data
 from trusted_router.catalog_data import ModelEndpoint
 
 GENERATED = datetime(2026, 11, 11, 9, 42, 34, tzinfo=UTC)
@@ -57,7 +57,7 @@ def _endpoints(monkeypatch, tmp_path) -> dict[str, ModelEndpoint]:
     """Every endpoint kind for the manifests in tmp_path, after the final expiry pass."""
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
     # Pinned to the scenario's day: the post-cutover CI clock is past the
-    # scheduled retirement of s1-pro-2 and s1-pro-3, which would drop them.
+    # scheduled retirement of s1-pro-2, which would drop it.
     _, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints(at=GENERATED)
     assert endpoints and all(e.usage_type == "Credits" for e in endpoints.values())
     # Decision Models has no BYOK route today; a BYOK route of the same model
@@ -170,14 +170,14 @@ def test_the_routing_snapshot_honours_a_row_deadline(monkeypatch, tmp_path):
         assert entry.catalog_valid_until == int(PROVIDER_DEADLINE.timestamp())
 
 
+@pytest.mark.live_catalog
 def test_the_committed_decision_models_manifests_carry_no_provider_wide_deadline() -> None:
     # The s1-pro promotion ends per model. A top-level pricing_valid_until
     # (for instance restored by a rebase over an older price-bot commit) would
     # expire every Decision Models route with it.
     import json
-    from pathlib import Path
 
-    root = Path(__file__).resolve().parents[1] / "src/trusted_router/data/provider_models"
+    root = refreshed_data.PROVIDER_MODELS
     for slug in ("decisionmodelsio", "decisionmodelsio-eu"):
         raw = json.loads((root / f"{slug}.json").read_text())
         assert "pricing_valid_until" not in raw, slug

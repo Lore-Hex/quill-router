@@ -99,7 +99,11 @@ th[data-lb-key] .lb-sort-header:focus-visible { outline: 2px solid var(--text-ac
   .lb-search, .lb-sort-control { grid-column: 1 / -1; }
   .lb-sort-control { grid-row: 4; }
   .lb-table, .lb-table tbody { display: block; }
-  .lb-table thead, .lb-table .lb-rank { display: none; }
+  .lb-table thead { display: none; }
+  .lb-windows { flex-wrap: wrap; }
+  .lb-table .lb-rank { grid-area: 1 / 2; justify-self: end; font-variant-numeric: tabular-nums; }
+  .lb-table .lb-rank::before { content: "#"; }
+  .lb-table .lb-identity { grid-row: 1; padding-right: 60px; }
   .lb-table tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 12px 0; border-bottom: 1px solid var(--border-default); }
   .lb-table td { border: 0; padding: 8px 4px; }
   .lb-identity, .lb-detail-cell { grid-column: 1 / -1; }

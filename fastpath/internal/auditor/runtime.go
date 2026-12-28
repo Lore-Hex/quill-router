@@ -27,6 +27,7 @@ type Store interface {
 	LoadWinners(ctx context.Context, ref store.LeaseRef) ([]store.Pack, time.Time, error)
 	Commit(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error)
 	StopForGap(ctx context.Context, ref store.LeaseRef, readVersion, seq int64) (bool, time.Time, error)
+	StopForAge(ctx context.Context, ref store.LeaseRef, readVersion int64) (bool, time.Time, error)
 	ReadDrainSince(ctx context.Context, ref store.LeaseRef, cursor time.Time) ([]store.DrainRow, time.Time, error)
 	Reap(ctx context.Context, ref store.LeaseRef, readVersion int64, tick time.Time, r store.ReapRow) (store.Refusal, time.Time, error)
 	CloseLease(ctx context.Context, ref store.LeaseRef, readVersion int64, drainRead, now time.Time) (store.CloseResult, error)
@@ -57,6 +58,8 @@ type Delivery interface {
 	Data() []byte
 	Published() time.Time
 	Ack()
+	// Leave leaves the record to the log, which delivers it again.
+	Leave()
 }
 
 // Source delivers a region's settle log to the member: each lease's records
@@ -76,16 +79,20 @@ func (s subscription) Receive(ctx context.Context, handle func(context.Context, 
 	return s.s.Receive(ctx, func(ctx context.Context, d *settlelog.Delivery) { handle(ctx, delivered{d}) })
 }
 
-type delivered struct{ d *settlelog.Delivery }
+// delivered is the settle log's delivery, whose Ack and Leave are its own.
+type delivered struct{ *settlelog.Delivery }
 
-func (d delivered) Lease() string        { return d.d.Lease }
-func (d delivered) Data() []byte         { return d.d.Data }
-func (d delivered) Published() time.Time { return d.d.PublishTime }
-func (d delivered) Ack()                 { d.d.Ack() }
+func (d delivered) Lease() string        { return d.Delivery.Lease }
+func (d delivered) Data() []byte         { return d.Delivery.Data }
+func (d delivered) Published() time.Time { return d.PublishTime }
 
 // Config is a runtime's.
 type Config struct {
 	Store Store
+	// Region is the settle log's region. A lease of another region is its
+	// own auditors' alone: the runtime books none of its records, leaves each
+	// in the log, and tells a person (AlertOtherRegion).
+	Region string
 	// Skew is the skew allowance: a tick at or past a lease's fence F plus
 	// it is the fence tick (§4.8).
 	Skew time.Duration
@@ -247,7 +254,10 @@ type Runtime struct {
 // applied to it again, as Pub/Sub would deliver them again from the first
 // not acknowledged (AuditorCommit's Reread), so the runtime never asks for
 // a record again itself. A lease that is done (closed, stopped at a gap, or
-// none) has its records acknowledged as they come: none is booked.
+// none) has its records acknowledged as they come: none is booked. One of
+// another region is done too, and none of its records is acknowledged: which
+// of the two regions is wrong the runtime cannot tell, and if it is its own,
+// another member books them.
 type held struct {
 	mu         sync.Mutex
 	id         string
@@ -255,6 +265,7 @@ type held struct {
 	lease      *Lease
 	pending    []*handled
 	done       bool
+	elsewhere  bool
 	doneAt     time.Time
 	recovering bool
 	// A draining lease's drain log is read past cursor, the timestamp of
@@ -294,10 +305,10 @@ type handled struct {
 
 // New is a runtime with its configuration.
 func New(cfg Config) (*Runtime, error) {
-	if cfg.Store == nil || cfg.Skew < 0 || cfg.CommitEvery <= 0 || cfg.MaxBatch < 1 || cfg.Retry <= 0 ||
-		cfg.ForgetAfter < 0 || cfg.Grace < 0 || cfg.MaxLife <= 0 || cfg.DrainOverdue < 0 || cfg.Records == nil ||
+	if cfg.Store == nil || cfg.Region == "" || cfg.Skew < 0 || cfg.CommitEvery <= 0 || cfg.MaxBatch < 1 ||
+		cfg.Retry <= 0 || cfg.ForgetAfter < 0 || cfg.Grace < 0 || cfg.MaxLife <= 0 || cfg.DrainOverdue < 0 || cfg.Records == nil ||
 		cfg.Wait <= 0 || cfg.RetireEvery < 0 || cfg.RetireLimit < 0 {
-		return nil, errors.New("auditor: a runtime needs a store, a skew allowance, a commit interval, a batch size, " +
+		return nil, errors.New("auditor: a runtime needs a store, its region, a skew allowance, a commit interval, a batch size, " +
 			"a retry wait, a grace, a hold's maximum life, the record topic and a publish wait")
 	}
 	if cfg.Alert == nil {
@@ -484,7 +495,7 @@ func (rt *Runtime) handle(ctx context.Context, d Delivery) {
 	}
 	defer h.mu.Unlock()
 	if h.done {
-		d.Ack()
+		h.release(d)
 		return
 	}
 	r, err := record.Decode(d.Data())
@@ -622,14 +633,20 @@ func (rt *Runtime) apply(ctx context.Context, h *held, x *handled) (Outcome, boo
 }
 
 // load reads the lease's member: the row's key from the lease's ID, then the
-// lease as a member keeps it. A lease closed, stopped at a gap, or none is
-// done. It reports false if the lease is done or ctx ended first.
+// lease as a member keeps it. A lease closed, stopped at a gap, of another
+// region, or none is done. It reports false if the lease is done or ctx ended first.
 func (rt *Runtime) load(ctx context.Context, h *held) bool {
 	for {
 		loaded, err := rt.read(ctx, h)
 		switch {
 		case errors.Is(err, store.ErrNoLease):
 			rt.cfg.Alert(h.id, AlertNoSuchLease)
+			rt.finish(h)
+			return false
+		case err == nil && loaded.Lease.Region != rt.cfg.Region:
+			// The node that granted it or this one has a wrong region.
+			rt.cfg.Alert(h.id, AlertOtherRegion)
+			h.elsewhere = true
 			rt.finish(h)
 			return false
 		case err == nil && (loaded.Lease.State == "closed" || loaded.Lease.GapSeq.Valid):
@@ -926,11 +943,16 @@ func (rt *Runtime) commitSucceeded(h *held, got store.CommitResult, n int) {
 
 func isCommitRefusal(r store.Refusal) bool {
 	switch r {
-	case store.RefusedVersion, store.RefusedClosed, store.RefusedGap, store.RefusedBoundary:
+	case store.RefusedVersion, store.RefusedClosed, store.RefusedGap, store.RefusedBoundary, store.RefusedTooOld:
 		return true
 	default:
 		return false
 	}
+}
+
+type ageStop struct {
+	h       *held
+	version int64
 }
 
 type commitOutcome struct {
@@ -982,7 +1004,7 @@ func (rt *Runtime) runCommit(ctx context.Context, batch []*held, reqs []store.Co
 		})
 		return commitOutcome{err: err}
 	}
-	committed, refused, malformed, drainSeq := rt.acceptCommitResults(batch, reqs, results, commitTs, ackCount)
+	committed, refused, malformed, drainSeq, tooOld := rt.acceptCommitResults(batch, reqs, results, commitTs, ackCount)
 	statMu.Lock()
 	gotStat, gotCalls := stat, statsCalls
 	statMu.Unlock()
@@ -1037,16 +1059,19 @@ func (rt *Runtime) runCommit(ctx context.Context, batch []*held, reqs []store.Co
 		targetEnd = minuteEnd(commitTs)
 	}
 	rt.recordAttempt(targetEnd, rec)
+	for _, stop := range tooOld {
+		rt.stopForAge(ctx, stop.h, stop.version)
+	}
 	return commitOutcome{committed: committed, refused: refused, malformed: malformed}
 }
 
 func (rt *Runtime) acceptCommitResults(batch []*held, reqs []store.CommitRequest, results []store.CommitResult,
-	commitTs time.Time, ackCount func(*held) int) (committed, refused, malformed int, drainSeq drainSeqCounts) {
+	commitTs time.Time, ackCount func(*held) int) (committed, refused, malformed int, drainSeq drainSeqCounts, tooOld []ageStop) {
 	if len(results) != len(reqs) || commitTs.IsZero() {
 		for _, h := range batch {
 			rt.dropLease(h)
 		}
-		return 0, 0, len(reqs), drainSeqCounts{}
+		return 0, 0, len(reqs), drainSeqCounts{}, nil
 	}
 	for i, h := range batch {
 		res := results[i]
@@ -1061,6 +1086,9 @@ func (rt *Runtime) acceptCommitResults(batch []*held, reqs []store.CommitRequest
 			if isCommitRefusal(res.Refused) && res.NewVersion == 0 && res.State == "" &&
 				len(res.Faults) == 0 && res.AuditFault == nil {
 				refused++
+				if res.Refused == store.RefusedTooOld {
+					tooOld = append(tooOld, ageStop{h: h, version: req.ReadVersion})
+				}
 			} else {
 				malformed++
 			}
@@ -1080,7 +1108,27 @@ func (rt *Runtime) acceptCommitResults(batch []*held, reqs []store.CommitRequest
 		rt.commitSucceeded(h, res, ackCount(h))
 		committed++
 	}
-	return committed, refused, malformed, drainSeq
+	return committed, refused, malformed, drainSeq, tooOld
+}
+
+// stopForAge stops a lease whose commit was refused for age: it stores a gap at
+// the number after the last one applied, raises AlertGap, and finishes the
+// lease, so its deliveries are acknowledged only after the gap is stored. As
+// after a hole, the refill does not go by what a member held: it applies the
+// archive's records from there to the fence tick, once the archive has all that
+// was published before it. If StopForAge stops nothing or fails, nothing is
+// acknowledged: the lease was already dropped with h.pending left intact, and
+// the caller reloads it as after a refused version.
+func (rt *Runtime) stopForAge(ctx context.Context, h *held, readVersion int64) {
+	if ctx.Err() != nil {
+		return
+	}
+	stopped, _, err := rt.cfg.Store.StopForAge(ctx, h.ref, readVersion)
+	if err != nil || !stopped {
+		return
+	}
+	rt.cfg.Alert(h.id, AlertGap)
+	rt.finish(h)
 }
 
 func (rt *Runtime) claimRecovery(ctx context.Context, h *held) bool {
@@ -1139,8 +1187,10 @@ func (rt *Runtime) flushBatch(ctx context.Context, batch *[]*held, reqs *[]store
 // stopAtGap stops the lease at the gap before pending[i] (AuditorCommit's
 // Gap): what the member applied before the gap is committed first, and the
 // lease is stopped at the version it read, so nothing after the gap is
-// booked. It reports false if the lease must be read again: another member
-// wrote it meanwhile, or a write's outcome is unknown.
+// booked. A lease in which the auditor first sees a hole goes on being stopped
+// by StopForGap at the record after the hole, old or not. It reports false if
+// the lease must be read again: another member wrote it meanwhile, or a
+// write's outcome is unknown.
 func (rt *Runtime) stopAtGap(ctx context.Context, h *held, i int) bool {
 	if h.lease.Dirty() {
 		req := h.lease.Request()
@@ -1157,6 +1207,9 @@ func (rt *Runtime) stopAtGap(ctx context.Context, h *held, i int) bool {
 				rt.quarantine(h, errorClass(out.err))
 			}
 			return false
+		}
+		if h.done {
+			return true
 		}
 		if out.committed != 1 {
 			return false
@@ -1176,7 +1229,7 @@ func (rt *Runtime) stopAtGap(ctx context.Context, h *held, i int) bool {
 }
 
 // finish marks a lease done: none of its records is booked, so each is
-// acknowledged, those kept and those to come.
+// acknowledged, those kept and those to come, unless it is another region's.
 func (rt *Runtime) finish(h *held) {
 	h.done, h.lease, h.doneAt = true, nil, time.Now()
 	h.applied = 0
@@ -1188,7 +1241,18 @@ func (rt *Runtime) finish(h *held) {
 	rt.ack(h, len(h.pending))
 }
 
-// ack acknowledges the first n records kept.
+// release acknowledges a record, or leaves one of another region's lease to
+// the log.
+func (h *held) release(d Delivery) {
+	if h.elsewhere {
+		d.Leave()
+		return
+	}
+	d.Ack()
+}
+
+// ack acknowledges the first n records kept, and keeps them no more. Another
+// region's lease has them left to the log.
 func (rt *Runtime) ack(h *held, n int) {
 	if n <= 0 {
 		return
@@ -1196,7 +1260,7 @@ func (rt *Runtime) ack(h *held, n int) {
 	var removedBytes int64
 	for _, x := range h.pending[:n] {
 		removedBytes += int64(len(x.d.Data()))
-		x.d.Ack()
+		h.release(x.d)
 	}
 	h.pending = slices.Delete(h.pending, 0, n)
 	h.applied = max(0, h.applied-n)

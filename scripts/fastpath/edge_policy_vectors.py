@@ -38,7 +38,10 @@ optional fastpath_stream_ceiling member's vectors
 (docs/design/fast-admission-streams.md section 12.4, PR 4) to
 fastpath/testdata/edge_policy_stream_ceiling_v1.json: the publisher's body
 with the setting off and on, and the member's other spellings, each with
-whether both readers accept it and what the member says, and the settle
+whether both readers accept it and what the member says, the optional
+fastpath_strict_streams member's (docs/design/fast-admission-e2-strict-keys.md
+section 10) in the same shape to
+fastpath/testdata/edge_policy_strict_streams_v1.json, and the settle
 marks' (docs/design/fast-admission-terminals.md section 4.1) to
 fastpath/testdata/settle_marks_v1.json: the publisher's body for each of some
 settings with the workspaces that Python marks, the members' other spellings,
@@ -51,7 +54,8 @@ and answer controls with the workspaces Python answers, and every refused
 spelling for both readers. Workspace
 ids, digests and the monitor key are synthetic. Edge-ticket member cases
 are written to fastpath/testdata/edge_policy_tickets_v1.json, with expected
-Tickets coverage and refused spellings for both readers.
+Tickets coverage and refused spellings for both readers, and those of
+async_settle.image_input to fastpath/testdata/edge_policy_image_input_v1.json.
 tests/test_edge_policy_publish.py fails when the files are not what this
 script writes now.
 
@@ -100,6 +104,7 @@ from trusted_router.services.fastpath_shares import (  # noqa: E402
     STEP_ANSWERS,
     STEP_HEARTBEAT_ANSWERS,
     STEP_HEARTBEATS,
+    STEP_NOT_STREAMING,
     STEP_SETTLES,
     share,
 )
@@ -113,11 +118,14 @@ OUTPUT_ADMISSION = ROOT / "fastpath" / "testdata" / "edge_policy_admission_v1.js
 OUTPUT_ALL_BODY = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.body.json"
 OUTPUT_ALL_MANIFEST = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.manifest.json"
 OUTPUT_HOSTED = ROOT / "fastpath/testdata/edge_policy_hosted_decide_v1.json"
+OUTPUT_IMAGE_INPUT = ROOT / "fastpath" / "testdata" / "edge_policy_image_input_v1.json"
 OUTPUT_STREAM_CEILING = ROOT / "fastpath" / "testdata" / "edge_policy_stream_ceiling_v1.json"
+OUTPUT_STRICT_STREAMS = ROOT / "fastpath" / "testdata" / "edge_policy_strict_streams_v1.json"
 OUTPUT_SETTLE_MARKS = ROOT / "fastpath" / "testdata" / "settle_marks_v1.json"
 OUTPUT_HEARTBEAT_MARKS = ROOT / "fastpath" / "testdata" / "heartbeat_marks_v1.json"
 OUTPUT_SETTLES = ROOT / "fastpath" / "testdata" / "edge_policy_settles_v1.json"
 OUTPUT_HEARTBEATS = ROOT / "fastpath" / "testdata" / "edge_policy_heartbeats_v1.json"
+OUTPUT_NOT_STREAMING = ROOT / "fastpath" / "testdata" / "edge_policy_not_streaming_v1.json"
 GENERATOR = "scripts/fastpath/edge_policy_vectors.py"
 
 ISSUED_AT = calendar.timegm((2026, 10, 19, 0, 0, 0))  # 2026-10-19T00:00Z
@@ -197,14 +205,15 @@ def fixture_settings(**overrides: object) -> Settings:
         fastpath_marked_heartbeats=False,
         fastpath_heartbeat_mark_workspaces="",
         fastpath_heartbeat_mark_percent=0,
+        fastpath_not_streaming_percent=0,
         fastpath_edge_settles=False,
         fastpath_edge_settle_workspaces="",
         fastpath_edge_settle_percent=0,
+        fastpath_edge_settle_not_streaming=False,
         fastpath_edge_heartbeats=False,
         fastpath_edge_heartbeat_workspaces="",
         fastpath_edge_heartbeat_percent=0,
         read_only=False,
-        rate_limit_enabled=False,
         max_request_body_bytes=EDGE_HEARTBEAT_MAX_BODY_BYTES,
         request_body_read_timeout_seconds=EDGE_HEARTBEAT_BODY_READ_TIMEOUT_SECONDS,
         fastpath_full_record=False,
@@ -284,36 +293,46 @@ def render_streams() -> str:
     return json.dumps({"generator": GENERATOR, "cases": streams_cases()}, indent=1, sort_keys=True) + "\n"
 
 
-# fastpath_stream_ceiling's spellings the publisher never writes, each refused
-# by both readers: present only as true, as fastpath_edge_streams.
-STREAM_CEILING_REFUSED = STREAMS_REFUSED
+# The spellings of a member that is present only as true (fastpath_stream_ceiling,
+# fastpath_strict_streams) which the publisher never writes, each refused by
+# both readers, as fastpath_edge_streams.
+FLAG_REFUSED = STREAMS_REFUSED
 
 
-def stream_ceiling_cases() -> list[dict[str, object]]:
-    """The member's vectors (docs/design/fast-admission-streams.md section
-    12.4, PR 4): the publisher's body with the setting off (no member) and
-    on, then the on body with the member spelled every other way."""
+def flag_cases(member: str, says: str) -> list[dict[str, object]]:
+    """The vectors of such a member, whose setting has its name: the
+    publisher's body with the setting off (no member) and on, then the on body
+    with the member spelled every other way. `says` names what a reader must
+    read."""
     cases: list[dict[str, object]] = []
     bodies: dict[bool, str] = {}
     for on in (False, True):
-        settings = fixture_settings().model_copy(update={"fastpath_stream_ceiling": on})
+        settings = fixture_settings().model_copy(update={member: on})
         bodies[on] = canonical_edge_policy_bytes(policy(settings)).decode("ascii")
         cases.append({"name": f"publisher:{'on' if on else 'off'}", "setting": on, "body": bodies[on],
-                      "accept": True, "stream_ceiling": on})
-    member_text = '"fastpath_stream_ceiling":true'
-    if bodies[True].count(member_text) != 1 or "fastpath_stream_ceiling" in bodies[False]:
+                      "accept": True, says: on})
+    member_text = f'"{member}":true'
+    if bodies[True].count(member_text) != 1 or member in bodies[False]:
         raise AssertionError("the member is not in the on body once, or is in the off body")
     if bodies[False] != render_body().decode("ascii"):
         raise AssertionError("the off body is not the golden body")
-    for name, spelling in STREAM_CEILING_REFUSED:
+    for name, spelling in FLAG_REFUSED:
         cases.append({"name": f"refused:{name}", "setting": None,
-                      "body": bodies[True].replace(member_text, f'"fastpath_stream_ceiling":{spelling}'),
-                      "accept": False, "stream_ceiling": False})
+                      "body": bodies[True].replace(member_text, f'"{member}":{spelling}'),
+                      "accept": False, says: False})
     return cases
 
 
+def _render_flag(member: str, says: str) -> str:
+    return json.dumps({"generator": GENERATOR, "cases": flag_cases(member, says)}, indent=1, sort_keys=True) + "\n"
+
+
 def render_stream_ceiling() -> str:
-    return json.dumps({"generator": GENERATOR, "cases": stream_ceiling_cases()}, indent=1, sort_keys=True) + "\n"
+    return _render_flag("fastpath_stream_ceiling", "stream_ceiling")
+
+
+def render_strict_streams() -> str:
+    return _render_flag("fastpath_strict_streams", "strict_streams")
 
 
 # The settle marks' two members (docs/design/fast-admission-terminals.md section
@@ -795,6 +814,146 @@ def render_heartbeats() -> str:
     }, indent=1, sort_keys=True) + "\n"
 
 
+def not_streaming_cases() -> list[dict[str, object]]:
+    """The fastpath_not_streaming_percent and fastpath_edge_settle_not_streaming
+    members' vectors (docs/design/fast-admission-not-streaming.md section 4):
+    published bodies across percents, the answer flag, read_only and missing
+    ticket authority, then every refused spelling and broken precondition for
+    both readers."""
+    s1, _ = ticket_key_pair(1, "ticket-key-a")
+    rt1 = ticket_runtime(signer=s1)
+    cases: list[dict[str, object]] = []
+
+    def add_published(name: str, settings: Settings, runtime: Runtime | None = rt1) -> None:
+        body = canonical_edge_policy_bytes(policy(settings, runtime=runtime)).decode("ascii")
+        parsed = json.loads(body)
+        cases.append({
+            "name": name,
+            "body": body,
+            "accept": True,
+            "freezes": [w for w in MARKS_ASKED if settings.fastpath_freezes_not_streaming_of(w)],
+            "answers_not_streaming": bool(parsed.get("fastpath_edge_settle_not_streaming", False)),
+        })
+
+    dormant = fixture_settings()
+    if canonical_edge_policy_bytes(policy(dormant)) != render_body():
+        raise AssertionError("the dormant body with not-streaming off is not the golden body")
+    add_published("publisher:dormant", dormant, None)
+
+    mark_base: dict[str, object] = dict(
+        fastpath_full_record=True,
+        fastpath_marked_settles=True,
+        fastpath_settle_followups=True,
+        fastpath_settle_mark_percent=100,
+    )
+    for percent in (0, 1, 10, 50, 100):
+        cfg = fixture_settings(**mark_base, fastpath_not_streaming_percent=percent)
+        add_published(f"publisher:percent:{percent}", cfg, None)
+
+    answer_base: dict[str, object] = dict(
+        **mark_base,
+        async_settle_enabled=True,
+        async_settle_protection=True,
+        fastpath_edge_settles=True,
+        fastpath_edge_settle_percent=100,
+    )
+    add_published("publisher:answer_flag:off", fixture_settings(**answer_base), rt1)
+    add_published(
+        "publisher:answer_flag:on",
+        fixture_settings(**answer_base, fastpath_edge_settle_not_streaming=True),
+        rt1,
+    )
+    add_published(
+        "publisher:both:100",
+        fixture_settings(
+            **answer_base,
+            fastpath_not_streaming_percent=100,
+            fastpath_edge_settle_not_streaming=True,
+        ),
+        rt1,
+    )
+    # read_only omits answer_percent from fastpath_edge_settles, so the flag must
+    # also be omitted rather than produce an invalid policy.
+    add_published(
+        "publisher:answer_flag:read_only",
+        fixture_settings(
+            **answer_base,
+            fastpath_not_streaming_percent=100,
+            fastpath_edge_settle_not_streaming=True,
+            read_only=True,
+        ),
+        rt1,
+    )
+    # Missing ticket authority omits fastpath_edge_settles, so the flag is omitted too.
+    add_published(
+        "publisher:answer_flag:no_authority",
+        fixture_settings(
+            **answer_base,
+            fastpath_not_streaming_percent=100,
+            fastpath_edge_settle_not_streaming=True,
+        ),
+        None,
+    )
+
+    full = json.loads(canonical_edge_policy_bytes(policy(
+        fixture_settings(
+            **answer_base,
+            fastpath_not_streaming_percent=10,
+            fastpath_edge_settle_not_streaming=True,
+        ),
+        runtime=rt1,
+    )))
+    if full.get("fastpath_not_streaming_percent") != 10 or full.get("fastpath_edge_settle_not_streaming") is not True:
+        raise AssertionError("the refusal base body does not carry both not-streaming members")
+
+    def canonical_json(doc: dict[str, object]) -> str:
+        return json.dumps(doc, sort_keys=True, separators=(",", ":"))
+
+    def refused(name: str, doc: dict[str, object]) -> None:
+        cases.append({
+            "name": f"refused:{name}",
+            "body": canonical_json(doc),
+            "accept": False,
+            "freezes": [],
+            "answers_not_streaming": False,
+        })
+
+    value: object
+    for name, value in (
+        ("null", None), ("zero", 0), ("negative", -1), ("over_100", 101),
+        ("true", True), ("false", False), ("string", "10"), ("float", 10.0), ("array", []), ("object", {}),
+    ):
+        refused(f"percent:{name}", {**full, "fastpath_not_streaming_percent": value})
+    no_settle_mark = {k: v for k, v in full.items() if k != "fastpath_settle_mark_percent"}
+    refused("percent:without_settle_mark_percent", no_settle_mark)
+    refused("percent:settle_mark_percent_99", {**full, "fastpath_settle_mark_percent": 99})
+
+    for name, value in (
+        ("null", None), ("false", False), ("one", 1), ("string", "true"), ("array", []), ("object", {}),
+    ):
+        refused(f"answer_flag:{name}", {**full, "fastpath_edge_settle_not_streaming": value})
+    no_edge_settles = {k: v for k, v in full.items() if k != "fastpath_edge_settles"}
+    refused("answer_flag:without_edge_settles", no_edge_settles)
+    edge_settles_no_pct = {k: v for k, v in full["fastpath_edge_settles"].items() if k != "answer_percent"}
+    refused("answer_flag:without_answer_percent", {**full, "fastpath_edge_settles": edge_settles_no_pct})
+    edge_settles_99 = {**full["fastpath_edge_settles"], "answer_percent": 99}
+    refused("answer_flag:answer_percent_99", {**full, "fastpath_edge_settles": edge_settles_99})
+    return cases
+
+
+def render_not_streaming() -> str:
+    """The cases, with the shares that step 17's hundredth is taken from."""
+    shares = [{"id": f"gwa-{n:032x}", "step": STEP_NOT_STREAMING, "share": share(f"gwa-{n:032x}", STEP_NOT_STREAMING)}
+              for n in range(250)]
+    return json.dumps({
+        "generator": GENERATOR,
+        "asked": MARKS_ASKED,
+        "cases": not_streaming_cases(),
+        "shares": shares,
+        "steps": {"not_streaming": STEP_NOT_STREAMING},
+    }, indent=1, sort_keys=True) + "\n"
+
+
 def render_hosted() -> str:
     cases = []
     for edge in ("off", "shadow", "on"):
@@ -812,6 +971,19 @@ def render_hosted() -> str:
         for name, spelling in STREAMS_REFUSED:
             cases.append({"name": f"refused:{member}:{name}", "accept": False,
                           "body": enabled.replace(f'"{member}":true', f'"{member}":{spelling}')})
+    return json.dumps({"generator": GENERATOR, "cases": cases}, indent=1, sort_keys=True) + "\n"
+
+
+def render_image_input() -> str:
+    """async_settle.image_input, true only, as async_settle_image_input has it."""
+    off, on = (canonical_edge_policy_bytes(policy(fixture_settings(async_settle_image_input=value))).decode("ascii")
+               for value in (False, True))
+    if off != render_body().decode("ascii") or on.count('"image_input":true') != 1:
+        raise AssertionError("the policy without the setting changed, or the one with it does not say so once")
+    cases = [{"name": f"publisher:{name}", "body": body, "accept": True, "image_input": name == "on"}
+             for name, body in (("off", off), ("on", on))]
+    cases += [{"name": f"refused:{name}", "body": on.replace('"image_input":true', f'"image_input":{spelling}'),
+               "accept": False, "image_input": False} for name, spelling in STREAMS_REFUSED]
     return json.dumps({"generator": GENERATOR, "cases": cases}, indent=1, sort_keys=True) + "\n"
 
 
@@ -1106,6 +1278,7 @@ def _manifest(body: bytes) -> str:
 
 if __name__ == "__main__":
     OUTPUT_HOSTED.write_text(render_hosted())
+    OUTPUT_IMAGE_INPUT.write_text(render_image_input())
     OUTPUT_BODY.write_bytes(render_body())
     OUTPUT_MANIFEST.write_text(render_manifest())
     OUTPUT_STREAMS.write_text(render_streams())
@@ -1114,13 +1287,17 @@ if __name__ == "__main__":
     OUTPUT_ALL_BODY.write_bytes(render_all_body())
     OUTPUT_ALL_MANIFEST.write_text(render_all_manifest())
     OUTPUT_STREAM_CEILING.write_text(render_stream_ceiling())
+    OUTPUT_STRICT_STREAMS.write_text(render_strict_streams())
     OUTPUT_SETTLE_MARKS.write_text(render_settle_marks())
     OUTPUT_HEARTBEAT_MARKS.write_text(render_heartbeat_marks())
     OUTPUT_SETTLES.write_text(render_settles())
     OUTPUT_HEARTBEATS.write_text(render_heartbeats())
+    OUTPUT_NOT_STREAMING.write_text(render_not_streaming())
     print(f"wrote {OUTPUT_BODY.relative_to(ROOT)}, {OUTPUT_MANIFEST.relative_to(ROOT)}, "
           f"{OUTPUT_STREAMS.relative_to(ROOT)}, {OUTPUT_ADMISSION.relative_to(ROOT)}, "
           f"{OUTPUT_ALL_BODY.relative_to(ROOT)}, {OUTPUT_ALL_MANIFEST.relative_to(ROOT)}, "
-          f"{OUTPUT_STREAM_CEILING.relative_to(ROOT)}, {OUTPUT_TICKETS.relative_to(ROOT)}, "
+          f"{OUTPUT_STREAM_CEILING.relative_to(ROOT)}, {OUTPUT_STRICT_STREAMS.relative_to(ROOT)}, "
+          f"{OUTPUT_TICKETS.relative_to(ROOT)}, "
           f"{OUTPUT_SETTLE_MARKS.relative_to(ROOT)}, {OUTPUT_HEARTBEAT_MARKS.relative_to(ROOT)}, "
-          f"{OUTPUT_SETTLES.relative_to(ROOT)} and {OUTPUT_HEARTBEATS.relative_to(ROOT)}")
+          f"{OUTPUT_SETTLES.relative_to(ROOT)}, {OUTPUT_HEARTBEATS.relative_to(ROOT)} "
+          f"and {OUTPUT_NOT_STREAMING.relative_to(ROOT)}")

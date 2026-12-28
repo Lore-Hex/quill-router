@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"sort"
 	"strings"
 	"testing"
@@ -10,6 +12,7 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
+	"github.com/Lore-Hex/quill-router/fastpath/schema"
 )
 
 // TestSchemaIsAsWritten: the emulator holds fastpath.sql's tables, with their
@@ -49,7 +52,7 @@ func TestSchemaIsAsWritten(t *testing.T) {
 		"tr_lease_winners":                "tr_lease | CASCADE | ",
 		"tr_lease_drain":                  "tr_lease | CASCADE | ",
 		"tr_lease_handoff":                "tr_lease | CASCADE | ",
-		"tr_lease_record":                 " |  | ",
+		"tr_lease_record":                 " |  | OLDER_THAN(written_at, INTERVAL 30 DAY)",
 		"tr_lease_staged":                 " |  | ",
 		"tr_lease_quarantine":             " |  | ",
 		"tr_settle_followup":              " |  | OLDER_THAN(expires_at, INTERVAL 0 DAY)",
@@ -87,6 +90,7 @@ func TestSchemaIsAsWritten(t *testing.T) {
 	wantIndexes := "tr_gateway_authorization_by_lease ON tr_gateway_authorization IN  NULL_FILTERED, " +
 		"tr_gateway_authorization_by_mark ON tr_gateway_authorization IN  NULL_FILTERED, " +
 		"tr_gateway_authorization_by_zero_reap ON tr_gateway_authorization IN  NULL_FILTERED, " +
+		"tr_generation_by_end ON tr_generation IN , " +
 		"tr_lease_by_id ON tr_lease IN  UNIQUE, tr_lease_by_owner ON tr_lease IN , " +
 		"tr_lease_by_retirement ON tr_lease IN , tr_lease_by_state ON tr_lease IN , " +
 		"tr_lease_drain_by_commit ON tr_lease_drain IN tr_lease, " +
@@ -323,5 +327,200 @@ func TestTheEmulatorRunsTheStatementsTheStoreUses(t *testing.T) {
 	}
 	if strings.Join(order, " ") != "r-a r-b" {
 		t.Errorf("the drain rows read %v", order)
+	}
+}
+
+// TestGrantedAtDefaultAndMigration verifies that Store.Grant populates
+// granted_at via its column default within Spanner's clock window, that
+// GrantedAt returns ErrNoLease when the row is absent, and that applying the
+// two granted_at schema statements to an existing table leaves pre-existing rows
+// with NULL while filling rows granted afterward.
+func TestGrantedAtDefaultAndMigration(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	ws := seedWorkspace(t, 100)
+
+	if _, _, err := s.GrantedAt(ctx, LeaseRef{Workspace: ws, LeaseID: "missing"}); !errors.Is(err, ErrNoLease) {
+		t.Fatalf("GrantedAt on missing lease: got %v, want ErrNoLease", err)
+	}
+
+	before := readNow(t, shared)
+	req := grantOf(ws, 40)
+	got, err := s.Grant(ctx, req)
+	if err != nil || got.Refused != "" {
+		t.Fatalf("Grant: %+v %v", got, err)
+	}
+	grantedAt, ok, err := s.GrantedAt(ctx, LeaseRef{Workspace: ws, LeaseID: req.LeaseID})
+	if err != nil {
+		t.Fatalf("GrantedAt: %v", err)
+	}
+	if !ok {
+		t.Fatal("granted_at is NULL on a lease granted with the column default")
+	}
+	if grantedAt.Before(before) || grantedAt.After(got.CommitTS) {
+		t.Fatalf("granted_at %v is outside [%v, %v]", grantedAt, before, got.CommitTS)
+	}
+
+	// Build a database without the two granted_at statements, grant a lease,
+	// apply the two statements, and confirm the older row keeps NULL.
+	all, err := schema.Statements()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var without, added []string
+	for _, stmt := range all {
+		if strings.Contains(stmt, "granted_at") {
+			added = append(added, stmt)
+		} else {
+			without = append(without, stmt)
+		}
+	}
+	if len(added) == 0 {
+		t.Fatal("fastpath.sql has no granted_at statements")
+	}
+	dbName := storetest.UniqueID("pregrant")[:20]
+	db, err := emulator.Database(ctx, dbName, without)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	oldStore, err := New(db, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldWS := storetest.UniqueID("ws")
+	if _, err := db.Apply(ctx, []*spanner.Mutation{
+		storetest.Enabled(oldWS),
+		storetest.Member("node-a", 1),
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id": oldWS, "shard": int64(0), "total_credits": int64(200), "trust_tier": int64(3),
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	preReq := grantOf(oldWS, 50)
+	if res, err := oldStore.Grant(ctx, preReq); err != nil || res.Refused != "" {
+		t.Fatalf("Grant before granted_at statements: %+v %v", res, err)
+	}
+	preRef := LeaseRef{Workspace: oldWS, LeaseID: preReq.LeaseID}
+	if _, err := oldStore.Load(ctx, preRef); err != nil {
+		t.Fatalf("Load before granted_at column exists: %v", err)
+	}
+	for _, stmt := range added {
+		if err := emulator.ApplySchema(ctx, dbName, []string{stmt}); err != nil {
+			t.Fatalf("ApplySchema(%q): %v", stmt, err)
+		}
+	}
+	preGrantedAt, preOK, err := oldStore.GrantedAt(ctx, preRef)
+	if err != nil {
+		t.Fatalf("GrantedAt on pre-existing row: %v", err)
+	}
+	if preOK {
+		t.Fatalf("pre-existing row gained granted_at %v, want NULL", preGrantedAt)
+	}
+	beforePost := readNow(t, db)
+	postReq := grantOf(oldWS, 50)
+	postRes, err := oldStore.Grant(ctx, postReq)
+	if err != nil || postRes.Refused != "" {
+		t.Fatalf("Grant after granted_at statements: %+v %v", postRes, err)
+	}
+	postGrantedAt, postOK, err := oldStore.GrantedAt(ctx, LeaseRef{Workspace: oldWS, LeaseID: postReq.LeaseID})
+	if err != nil || !postOK {
+		t.Fatalf("GrantedAt on post-migration row: %v %v %v", postGrantedAt, postOK, err)
+	}
+	if postGrantedAt.Before(beforePost) || postGrantedAt.After(postRes.CommitTS) {
+		t.Fatalf("post-migration granted_at %v is outside [%v, %v]", postGrantedAt, beforePost, postRes.CommitTS)
+	}
+}
+
+// readNow is the database's own time.
+func readNow(t *testing.T, client *spanner.Client) time.Time {
+	t.Helper()
+	var now time.Time
+	if err := client.Single().Query(context.Background(), spanner.Statement{SQL: `SELECT CURRENT_TIMESTAMP()`}).
+		Do(func(r *spanner.Row) error { return r.Column(0, &now) }); err != nil {
+		t.Fatal(err)
+	}
+	return now
+}
+
+// TestARecordIsDatedWhoeverWroteIt: a lease's record has the time it was
+// written, though no writer states one, and a record from before the column has
+// a time as well, since a record without one is never deleted. Written again,
+// a record keeps its time.
+func TestARecordIsDatedWhoeverWroteIt(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	all, err := schema.Statements()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var without, added []string
+	for _, stmt := range all {
+		if at := strings.Fields(stmt); len(at) > 3 && strings.EqualFold(strings.Join(at[:3], " "), "ALTER TABLE tr_lease_record") {
+			added = append(added, stmt)
+		} else {
+			without = append(without, stmt)
+		}
+	}
+	if len(added) != 2 {
+		t.Fatalf("fastpath.sql changes tr_lease_record by %q, want a column and a policy", added)
+	}
+	dbName := storetest.UniqueID("undated")[:20]
+	db, err := emulator.Database(ctx, dbName, without)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	s, err := New(db, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(ids ...string) {
+		t.Helper()
+		var records []LeaseRecord
+		for _, id := range ids {
+			records = append(records, LeaseRecord{AuthorizationID: id, Kind: "generation", Outcome: "settled",
+				Ref: LeaseRef{Workspace: "ws", LeaseID: "l"}, Cost: spanner.NullInt64{Int64: 1, Valid: true}, Body: []byte("{}")})
+		}
+		if err := s.WriteRecords(ctx, records); err != nil {
+			t.Fatal(err)
+		}
+	}
+	times := func() map[string]time.Time {
+		t.Helper()
+		out := map[string]time.Time{}
+		if err := db.Single().Query(ctx, spanner.Statement{SQL: "SELECT authorization_id, written_at FROM tr_lease_record"}).
+			Do(func(row *spanner.Row) error {
+				var id string
+				var at spanner.NullTime
+				if err := row.Columns(&id, &at); err != nil {
+					return err
+				}
+				if !at.Valid {
+					t.Errorf("%s has no time, and would never be deleted", id)
+				}
+				out[id] = at.Time
+				return nil
+			}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	write("before-1", "before-2")
+	if err := emulator.ApplySchema(ctx, dbName, added); err != nil {
+		t.Fatal(err)
+	}
+	from := readNow(t, db)
+	write("after")
+	first := times()
+	if to := readNow(t, db); len(first) != 3 || first["after"].Before(from) || first["after"].After(to) {
+		t.Errorf("the times %v, want three, and the later one's in [%v, %v]", first, from, to)
+	}
+	write("before-1", "after")
+	if again := times(); !maps.EqualFunc(again, first, time.Time.Equal) {
+		t.Errorf("written again, the times %v, want them as they were, %v", again, first)
 	}
 }

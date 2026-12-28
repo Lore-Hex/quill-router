@@ -22,6 +22,7 @@ import pytest
 from fastapi import HTTPException
 
 from tests.fakes.spanner import make_fake_store
+from tests.test_fastpath_lists import code_of, env_vars_of
 from trusted_router import (
     catalog,
     config,
@@ -128,6 +129,7 @@ EXPECTED_VECTOR_SHAS = {
     "drain_of_a_fallback_model_alone": "68d01c23d70ac36cc2a53b8804c3f8fb323af563e9bc52d8a71b184ab6d38c18",
     "a_fallback_to_the_customers_key": "9487518bef422ff193476a6187756464b4903a793d6fa40991d0035aac671a68",  # gitleaks:allow (a test vector's digest)
     "drain_of_a_fallback_to_the_customers_key": "9487518bef422ff193476a6187756464b4903a793d6fa40991d0035aac671a68",  # gitleaks:allow (a test vector's digest)
+    "leased_not_streaming": "17493ab8fd8f9ea2183ec8e8264f3cf88f6801593adae8119bf36d0c2f4f71c7",
 }
 
 EXPECTED_OLDER_RECORD = {
@@ -661,10 +663,9 @@ def test_setting_defaults_false_and_rollout_turns_it_on(monkeypatch: pytest.Monk
     monkeypatch.setenv("TR_FASTPATH_FULL_RECORD", "true")
     assert Settings(_env_file=None, environment="test").fastpath_full_record is True
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
-    # A line of its own, no comment, of the variables that every region has.
-    [every_region] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", rollout, re.M | re.S)
-    assert re.findall(r'^ *"(TR_FASTPATH_FULL_RECORD=.*)"$', every_region, re.M) == ["TR_FASTPATH_FULL_RECORD=true"]
-    assert rollout.count("TR_FASTPATH_FULL_RECORD=") == 1
+    # One of the variables that every region has, and no comment.
+    assert [value for name, value in env_vars_of(rollout) if name == "TR_FASTPATH_FULL_RECORD"] == ["true"]
+    assert re.findall("TR_FASTPATH_FULL_RECORD", code_of(rollout), re.I) == ["TR_FASTPATH_FULL_RECORD"]
 
 
 def test_frontdoor_settle_sends_origin_only_when_given() -> None:
@@ -1752,6 +1753,10 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     negative = json.loads(by_name["cached_count_below_nought"]["record"])
     assert json.loads(negative["generation"]["payload"])["cached_input_tokens"] == -2
     assert json.loads(negative["authorization"]["payload"])["finalized_cached_input_tokens"] == 0
+    not_streaming = json.loads(by_name["leased_not_streaming"]["record"])
+    assert json.loads(not_streaming["authorization"]["payload"])["stage_d_reason"] == "leased_not_streaming"
+    assert json.loads(not_streaming["generation"]["payload"])["streamed"] is False
+    assert json.loads(not_streaming["benchmark"]["payload"])["streamed"] is False
     assert dt.datetime.fromisoformat(minimal["finished_at"].replace("Z", "+00:00")) == dt.datetime(
         2026, 10, 14, 12, 0, 0, tzinfo=dt.UTC,
     )
@@ -1759,7 +1764,7 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
 
 def test_each_golden_settle_is_made_again_from_the_inputs_beside_it() -> None:
     cases = [case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8")) if case["wire"] == "older"]
-    assert len(cases) == 17
+    assert len(cases) == 18
     for case in cases:
         body = dict(case["inputs"]["settle_body"])
         auth = GatewayAuthorization(**case["inputs"]["authorization"])

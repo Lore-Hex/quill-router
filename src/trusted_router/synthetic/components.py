@@ -35,6 +35,10 @@ MONITOR_CONFIGURATION_ERROR_TYPES = frozenset(
         "monitor_workspace_paused",
     }
 )
+# One paid request to one provider's image, speech or transcription route, taken
+# in turn (media_rotation.py). They have their own per-route alerts: samples in
+# a row come from different routes, so a streak of failures means nothing.
+MEDIA_ROUTE_PROBE_TYPES = frozenset({"image_route", "speech_route", "transcription_route", "music_route"})
 # Liveness/ops and internal-soak probe types. They ride the synthetic-sample
 # pipeline for storage and streak alerts but are NOT evidence for a published
 # service component, so they must stay out of every component, every SLO, and
@@ -46,7 +50,7 @@ OPS_PROBE_TYPES = frozenset(
         "peer_monitor",
         "remediation",
     }
-)
+) | MEDIA_ROUTE_PROBE_TYPES
 # Deep end-to-end model calls: a real OpenAI-SDK chat completion and a real
 # Responses round-trip, output-verified. These probes previously fed NO
 # component: they could fail 100% (as they did on AWS and Azure on
@@ -229,7 +233,7 @@ COMPONENT_DEFINITIONS: tuple[dict[str, str], ...] = (
     {
         "id": "image_generation",
         "name": "Image Generation",
-        "description": "Public attested Gemini image generation and binary image validation.",
+        "description": "Image generation through the attested gateway, one model at a time, with the picture checked.",
     },
     {
         "id": "model_inference",

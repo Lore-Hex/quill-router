@@ -18,9 +18,8 @@
 # Some rows (gpt-5.5-pro, gpt-5.4-pro) don't support caching and put "-" in
 # cached / cache-writes columns.
 #
-# We only extract the Standard tier (first flagship table on the page);
-# Batch/Flex/Priority variants come later in the doc and are skipped via
-# the `_live_seen` guard.
+# We only extract the Standard tier. The tables of the other tiers are dropped
+# by name (`_without_other_tiers`), wherever on the page they are.
 """OpenAI pricing parser for provider-owned HTML or normalized Markdown."""
 from __future__ import annotations
 
@@ -63,6 +62,7 @@ _LEGACY_PRICES: dict[str, tuple[float, float]] = {
 # model card ("prompts with >272K input tokens are priced at 2x input
 # and 1.5x output"). The gpt-5.6 family follows the same convention.
 _SHORT_CONTEXT_THRESHOLD = 272_000
+_OTHER_TIERS = frozenset({"batch", "flex", "priority", "fast", "ultrafast"})
 
 
 _DOLLAR_RE = re.compile(r"\$([\d.]+)")
@@ -171,19 +171,33 @@ def _tiered_row(short_in: int, short_out: int, short_cached: int | None,
     return {"tiers": [tier_low, tier_high]}
 
 
+def _without_other_tiers(md: str) -> str:
+    """The page without the table rows of any processing tier but Standard.
+
+    A tier starts at a line with nothing but its name, or at a heading or a bold
+    line that begins with it, and lasts until the next one. Which tier comes
+    first on the page says nothing about which is which."""
+    kept = []
+    standard = True
+    for line in md.splitlines():
+        label = line.strip()
+        text = label.strip("#* ").casefold()
+        heading = label.startswith("#") or (label.startswith("**") and label.endswith("**"))
+        name = text.split()[0] if heading and text else text
+        if name in _OTHER_TIERS:
+            standard = False
+        elif name == "standard":
+            standard = True
+        if standard or not line.startswith("|"):
+            kept.append(line)
+    return "\n".join(kept)
+
+
 def _image_generation_prices(md: str) -> dict:
     # The image table has separate Text and Image input rows. Text-to-image
     # uses Text input + Image output, never the Image input rate or Batch.
-    rows = []
-    standard = True
-    for line in md.splitlines():
-        heading = line.strip().strip("#* ").casefold()
-        if heading in {"batch", "flex", "priority"}:
-            standard = False
-        elif heading == "standard":
-            standard = True
-        if standard and line.startswith("|"):
-            rows.append([cell.strip() for cell in line.strip("|").split("|")])
+    rows = [[cell.strip() for cell in line.strip("|").split("|")]
+            for line in _without_other_tiers(md).splitlines() if line.startswith("|")]
     rows.extend(_embedded_standard_rows(md))
     embedded = []
     soup = BeautifulSoup(md, "html.parser")
@@ -270,6 +284,8 @@ def _standard_markdown_projection(md: str) -> str:
 def parse(md: str) -> dict:
     if re.search(r"^### [^\n]*pricing data\s*$", md, re.I | re.M):
         md = _standard_markdown_projection(md)
+    else:
+        md = _without_other_tiers(md)
     out: dict = {}
     _live_seen: set[str] = set()
 
@@ -284,8 +300,7 @@ def parse(md: str) -> dict:
         if or_id is None:
             continue
         if or_id in _live_seen:
-            # Ignore Batch/Flex/Priority tables that appear later in the
-            # page — Standard tier is canonical.
+            # The flagship table comes first and has every column.
             continue
 
         # New 8-column flagship layout (Short+Long context, each with

@@ -11,7 +11,7 @@ from scripts.axiom_growth import checkpoint_index as idx
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth.admin_api import api, query
 from scripts.axiom_growth.provision import BUCKET, run
-from scripts.axiom_growth.runtime import pack_checkpoint, unpack_checkpoint
+from scripts.axiom_growth.runtime import checkpoint_facts, pack_checkpoint, unpack_checkpoint
 
 FIELDS = ('account_fingerprint', 'marketing_workspace_fingerprint', 'workspace_fingerprint',
           'first_referrer_domain', 'customer_domain', 'customer_domain_verified',
@@ -105,7 +105,7 @@ def main():
             'account_linked_usage_rows': sum(bool(r['account_fingerprint']) for r in state['daily'])}))
         if args.apply:
             # Preserve hashes: next scheduled run exports only changed records.
-            save('state.json.gz', state, generation, compact=compact)
+            save('state.json.gz', checkpoint_facts(state), generation, compact=compact)
     finally:
         if lock_version:
             save('lock.json.gz', {'until': now.isoformat()}, lock_version)

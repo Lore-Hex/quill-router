@@ -173,3 +173,54 @@ func TestHeartbeatAnswerSharesArePythons(t *testing.T) {
 			len(file.Shares), held, differ8, differ11, differ12)
 	}
 }
+
+// Step 17's shares are those that Python gives the same ids
+// (scripts/fastpath/edge_policy_vectors.py).
+func TestNotStreamingSharesArePythons(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_policy_not_streaming_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Steps struct {
+			NotStreaming int `json:"not_streaming"`
+		} `json:"steps"`
+		Shares []struct {
+			ID    string `json:"id"`
+			Step  int    `json:"step"`
+			Share int    `json:"share"`
+		} `json:"shares"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if file.Steps.NotStreaming != StepNotStreaming || StepNotStreaming != 17 {
+		t.Fatalf("steps %+v, want not_streaming=%d (17)", file.Steps, StepNotStreaming)
+	}
+	held, differ8, differ11, differ12 := 0, 0, 0, 0
+	for _, s := range file.Shares {
+		if s.Step != StepNotStreaming {
+			t.Fatalf("%s: unexpected step %d, want %d", s.ID, s.Step, StepNotStreaming)
+		}
+		if got := Share(s.ID, s.Step); got != s.Share || HeldBack(s.ID, s.Step) != (s.Share == 0) {
+			t.Errorf("%s at step %d: share %d, held back %v, want share %d",
+				s.ID, s.Step, got, HeldBack(s.ID, s.Step), s.Share)
+		}
+		if s.Share == 0 {
+			held++
+		}
+		if Share(s.ID, StepSettles) != s.Share {
+			differ8++
+		}
+		if Share(s.ID, StepAnswers) != s.Share {
+			differ11++
+		}
+		if Share(s.ID, StepHeartbeats) != s.Share {
+			differ12++
+		}
+	}
+	if len(file.Shares) != 250 || held == 0 || differ8 == 0 || differ11 == 0 || differ12 == 0 {
+		t.Fatalf("%d shares, held back %d, differ(8=%d 11=%d 12=%d)",
+			len(file.Shares), held, differ8, differ11, differ12)
+	}
+}

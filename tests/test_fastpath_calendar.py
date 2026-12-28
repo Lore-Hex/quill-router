@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 from proofs.code_guards import ROOT, _test_exists
+from tests.conformance.spanner_schema_source import sql_words, without_comments
 
 CASES: dict[str, tuple[str, ...]] = {
     "Go settles admitted before a daily, weekly, or monthly turn and booked after it write usage to the booking time's window, turn stale counters without summing, and leave untouched shards in their old window.": (
@@ -162,3 +163,13 @@ def test_schema_deletion_policies_match_the_design() -> None:
         assert "key_hash = '' OR due_at IS NOT NULL" in followup_ddl
         assert "TIMESTAMP_ADD(window_start, INTERVAL 40 DAY)" in followup_ddl
         assert "ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))" in followup_ddl
+
+    # A lease's record goes with the authorization that it is of, and every one is dated:
+    # the column is added with its default, so the rows that are there get a time too.
+    # (The migration's own statements are held to these by fastpath/schema, which runs it.)
+    stated = [sql_words(statement) for statement in without_comments(fastpath_sql).split(";")]
+    of_records = [words for words in stated if words[:3] == ("ALTER", "TABLE", "tr_lease_record")]
+    assert of_records == [
+        sql_words("ALTER TABLE tr_lease_record ADD COLUMN written_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP())"),
+        sql_words("ALTER TABLE tr_lease_record ADD ROW DELETION POLICY (OLDER_THAN(written_at, INTERVAL 30 DAY))"),
+    ]

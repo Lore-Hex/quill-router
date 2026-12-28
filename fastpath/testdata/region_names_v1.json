@@ -1,0 +1,12 @@
+{
+  "about": "The topics and subscriptions that a region's nodes open (fastpath/internal/settlelog, Names), the auditor's that scripts/fastpath/close_off.py reads the age of, and the archive of its settle log (settlelog.Archive, in a project p), whose files' names begin with archive_prefix: a refill reads those (fastpath/cmd/fastpathctl), and infra/ makes them. Tests of each read it.",
+  "archive_prefix": "settle-log/",
+  "regions": [
+    {"region": "us-central1", "settle_topic": "settle-log", "record_topic": "records", "auditor": "auditor", "stager": "stager",
+     "archive": "settle-log-archive", "archive_bucket": "tr-fastpath-archive-settle-log-p"},
+    {"region": "us-east4", "settle_topic": "settle-log-us-east4", "record_topic": "records-us-east4", "auditor": "auditor-us-east4", "stager": "stager-us-east4",
+     "archive": "settle-log-archive-us-east4", "archive_bucket": "tr-fp-settle-log-us-east4-p"},
+    {"region": "europe-west4", "settle_topic": "settle-log-europe-west4", "record_topic": "records-europe-west4", "auditor": "auditor-europe-west4", "stager": "stager-europe-west4",
+     "archive": "settle-log-archive-europe-west4", "archive_bucket": "tr-fp-settle-log-europe-west4-p"}
+  ]
+}

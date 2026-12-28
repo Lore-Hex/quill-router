@@ -181,22 +181,43 @@ def test_nscale_retired_routes_keep_tombstones_and_manifest_renews(
         assert rows[model_id]["missing_since"] == "2026-11-07"
 
 
-def test_nscale_manifest_with_retired_rows_routable_stays_frozen(
+def test_nscale_manifest_with_retired_rows_routable_renews(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    # Positive control for the test above: the manifest as committed on 11-07
-    # trips the mass-prune guard on the same catalog and is never renewed.
-    frozen = _manifest_with_retired_rows_still_routable(
-        nscale.MANIFEST_PATH.read_text(encoding="utf-8")
-    )
+    # The manifest as committed on 11-07: the retired rows still routable. They
+    # counted as a mass removal, so no refresh renewed it until somebody took
+    # them out by hand. provider_lifecycle names them as retired.
     manifest = tmp_path / "nscale.json"
-    manifest.write_text(frozen, encoding="utf-8")
+    before = _manifest_with_retired_rows_still_routable(nscale.MANIFEST_PATH.read_text(encoding="utf-8"))
+    manifest.write_text(before, encoding="utf-8")
+
+    notes, failures = _refresh_from_post_cutover_catalog(monkeypatch, manifest)
+
+    assert failures == []
+    assert any(note.startswith("nscale: refreshed provider_models/nscale.json") for note in notes)
+    retired = [
+        row for row in json.loads(manifest.read_text(encoding="utf-8"))["models"]
+        if row.get("retirement_at") == _RETIRED_AT
+    ]
+    assert len(retired) == 22
+    assert {(row["routable"], row["routable_reason"]) for row in retired} == {(False, "delisted-upstream")}
+
+
+def test_nscale_models_that_vanish_unannounced_keep_the_old_manifest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # The same catalog and manifest, but nobody has reviewed a retirement: a
+    # catalog that lost most of the models is not believed.
+    monkeypatch.setattr("scripts.pricing.base.provider_model_retired", lambda *_: False)
+    manifest = tmp_path / "nscale.json"
+    before = _manifest_with_retired_rows_still_routable(nscale.MANIFEST_PATH.read_text(encoding="utf-8"))
+    manifest.write_text(before, encoding="utf-8")
 
     notes, failures = _refresh_from_post_cutover_catalog(monkeypatch, manifest)
 
     assert failures == []
     assert "nscale: kept old manifest (mass-prune guard)" in notes
-    assert manifest.read_text(encoding="utf-8") == frozen
+    assert manifest.read_text(encoding="utf-8") == before
 
 
 def test_nscale_catalog_below_the_floor_still_fails_closed() -> None:

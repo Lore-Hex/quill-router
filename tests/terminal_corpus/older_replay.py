@@ -78,7 +78,7 @@ DEFAULT_SECONDARY_ENDPOINT_ID = "openai/gpt-5.6-terra@openai/prepaid"
 DEFAULT_PRIMARY_BYOK_ENDPOINT_ID = "openai/gpt-5.6-luna@openai/byok"
 DEFAULT_SECONDARY_BYOK_ENDPOINT_ID = "openai/gpt-5.6-terra@openai/byok"
 VIDEO_METERED_ENDPOINT_ID = "bytedance/seedance-2.0@byteplus/prepaid"
-VIDEO_FIXED_ENDPOINT_ID = "openai/sora-2@openai/prepaid"
+VIDEO_FIXED_ENDPOINT_ID = "runway/gen-4.5@runway/prepaid"
 DEFAULT_DESIGN_PROMPT_TOKENS = 100
 DEFAULT_DESIGN_COMPLETION_TOKENS = 50
 DEFAULT_DESIGN_COST_MICRODOLLARS = (
@@ -580,6 +580,8 @@ class ReplayBundle:
     tool_id_used: int
     total_digest: str = ""
     named_calls: dict[str, tuple[dict[str, Any], ...]] = dataclasses.field(default_factory=dict)
+    # What each observed case's settle leaves on its authorization, by its tag.
+    left: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
 
     def hit(self, obs: CaseObservation, rel_path: str, line_number: int) -> bool:
         bit = self.line_bits[(rel_path, line_number)]
@@ -591,14 +593,13 @@ def default_replay_settings(
     service_surface: str = "combined",
     broadcast_inline_drain_enabled: bool = False,
 ) -> Settings:
-    """Isolated settings for older-wire replay (no shadow cohort, one-commit enabled)."""
+    """Isolated settings for older-wire replay (one-commit enabled)."""
     return Settings(
         environment="test",
         storage_backend="memory",
         service_surface=service_surface,
         settle_outbox_enabled=True,
         async_settle_enabled=False,
-        async_settle_shadow_workspace_ids="",
         broadcast_inline_drain_enabled=broadcast_inline_drain_enabled,
         sentry_dsn=None,
         internal_gateway_token=None,
@@ -660,7 +661,9 @@ def _resolve_endpoints(
     if req.video_pricing_snapshot:
         video_mode = getattr(req, "video_mode", None)
         ep1 = (
-            MODEL_ENDPOINTS[VIDEO_METERED_ENDPOINT_ID]
+            _catalog_endpoint(req.model_id, req.provider, req.usage_type)
+            if req.model_id is not None and req.provider is not None
+            else MODEL_ENDPOINTS[VIDEO_METERED_ENDPOINT_ID]
             if video_mode == "token" or req.pricing_fixture == "video_token_billed"
             else MODEL_ENDPOINTS[VIDEO_FIXED_ENDPOINT_ID]
         )
@@ -919,7 +922,10 @@ def build_fixture(case: older.OlderCase, case_index: int) -> BuiltFixture:
             doc["fetch_upstream_cost_microdollars"] = FETCH_UPSTREAM_COST_MICRODOLLARS
             stage_d_reason = stage_d.FETCH_SNAPSHOT_REASON
         else:
-            stage_d_reason = "ok"
+            stage_d_reason = {
+                "speech": stage_d.SPEECH_SNAPSHOT_REASON,
+                "transcription": stage_d.TRANSCRIPTION_SNAPSHOT_REASON,
+            }.get(req.route_kind, "ok")
         pricing_snapshot_str = stage_d.canonical_pricing_snapshot(doc)
 
     if req.partner_mode == "top_level":
@@ -973,6 +979,13 @@ def build_fixture(case: older.OlderCase, case_index: int) -> BuiltFixture:
     return BuiltFixture(authorization=auth, concrete_body=concrete_body, design_job=design_job)
 
 
+def _left_by_the_first(cases: Iterable[older.OlderCase], settings: Settings | None) -> dict[str, dict[str, Any]]:
+    """What the first settle of each observed retry left for it to answer with."""
+    firsts = [dataclasses.replace(case, again=False) for case in cases
+              if case.again and case.tag.startswith("observed:")]
+    return replay_cases(firsts, settings=settings).left if firsts else {}
+
+
 def _clone_authorization(auth: GatewayAuthorization) -> GatewayAuthorization:
     return dataclasses.replace(
         auth,
@@ -995,6 +1008,7 @@ class RecordingTypedStore:
         self.finalization: FinalizationRecord | None = None
         self.finalization_attempts: int = 0
         self.unexpected_calls: list[str] = []
+        self.left: dict[str, Any] = {}
 
     def begin_case(
         self,
@@ -1013,6 +1027,7 @@ class RecordingTypedStore:
         self.finalization = None
         self.finalization_attempts = 0
         self.unexpected_calls.clear()
+        self.left = {}
 
     def _unexpected(self, method: str, detail: Callable[[], str] | str | None = None) -> Any:
         idx = len(self.unexpected_calls)
@@ -1147,6 +1162,19 @@ class RecordingTypedStore:
             custom_model_markup_payout_present=bound_args["custom_model_markup_payout"] is not None,
             refund_benchmark=BenchmarkRecord.from_sample(refund_benchmark) if refund_benchmark is not None else None,
         )
+        settled = _clone_authorization(initial_auth)
+        settled.record_finalization(
+            success=bool(success), actual_microdollars=actual_microdollars,
+            selected_usage_type=bound_args["selected_usage_type"], generation=generation,
+        )
+        # Its generation's id is another in each run: a retry keeps its fixture's.
+        self.left = {
+            name: getattr(settled, name) for name in (
+                "finalization_outcome", "finalized_cost_microdollars", "finalized_usage_type",
+                "finalized_model_id", "finalized_provider", "finalized_region", "finalized_input_tokens",
+                "finalized_output_tokens", "finalized_reasoning_tokens", "finalized_cached_input_tokens",
+            )
+        }
         return TypedFinalizeResult(finalized=True, activity_indexed=True, request_record_typed=True, outbox_marked=True)
 
     # Remaining TypedBillingStore protocol methods must never be called during replay.
@@ -1350,6 +1378,8 @@ def replay_cases(
                 )
                 settings_by_flags[flag_key] = (built_settings, built_settings.model_copy(deep=True))
     targets = watched if watched is not None else default_watched_targets()
+    left_by_the_first = _left_by_the_first(case_list, settings)
+    left: dict[str, dict[str, Any]] = {}
 
     code_line_bits: dict[CodeType, dict[int, int]] = {}
     line_bits: dict[tuple[str, int], int] = {}
@@ -1611,6 +1641,9 @@ def replay_cases(
             route_word = sig_match.group("route")
 
             built = fixture_builder(case, idx)
+            if case.tag in left_by_the_first:
+                built = dataclasses.replace(built, authorization=dataclasses.replace(
+                    built.authorization, **left_by_the_first[case.tag]))
             pre_auth = _clone_authorization(built.authorization)
             current_pre_auth = pre_auth
             raw_json = json.dumps(built.concrete_body, separators=(",", ":"))
@@ -1815,6 +1848,8 @@ def replay_cases(
                 by_tag[case.tag] = obs
                 if case.tag.startswith("named:"):
                     named_calls[case.tag] = tuple(current_calls)
+                if case.tag.startswith("observed:") and store.left:
+                    left[case.tag] = store.left
 
     return ReplayBundle(
         observations=tuple(observations),
@@ -1823,6 +1858,7 @@ def replay_cases(
         tool_id_used=tool_id,
         total_digest=compute_total_digest(obs.digest for obs in observations),
         named_calls=named_calls,
+        left=left,
     )
 
 

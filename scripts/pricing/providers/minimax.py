@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from scripts.pricing.base import (
@@ -17,19 +16,13 @@ from scripts.pricing.base import (
 from scripts.pricing.base import (
     fetch_catalog_json as fetch_json,
 )
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "minimax"
 URL = "https://platform.minimax.io/docs/guides/pricing-paygo.md"
 MODELS_URL = "https://api.minimax.io/v1/models"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "minimax.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "minimax.json"
 
 EXPECTED_MODELS = [
     "minimax/minimax-m3",

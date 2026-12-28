@@ -357,6 +357,13 @@ func TestPythonsAffinityPromotesOneEndpointWithinItsModel(t *testing.T) {
 	h := goldenHeld(t)
 	cases := routingCases(t)
 	key := map[string]any{"cache_affinity_key": strings.Repeat("ab", 32)}
+	if hosts := len(pythonOf(cases["z-ai/glm-5.3+none"]).candidates); hosts < 3 {
+		t.Fatalf("GLM 5.3 has %d hosts; these orders need three", hosts)
+	}
+	move := func(c []string, from, to int) []string {
+		moved := c[from]
+		return slices.Insert(slices.Delete(c, from, from+1), to, moved)
+	}
 	for _, c := range []struct {
 		name    string
 		base    string
@@ -365,18 +372,18 @@ func TestPythonsAffinityPromotesOneEndpointWithinItsModel(t *testing.T) {
 		class   string
 		control bool
 	}{
-		// GLM 5.3's five hosts; fallback_list is V4 Flash, GLM 5.3's five
-		// hosts, then Gemini.
+		// GLM 5.3's hosts for a request that names no region, however many;
+		// fallback_list is V4 Flash, those hosts, then Gemini.
 		{name: "the last to the front", base: "z-ai/glm-5.3+none", key: true, class: ClassAffinity,
-			order: func(c []string) []string { return []string{c[4], c[0], c[1], c[2], c[3]} }},
+			order: func(c []string) []string { return move(c, len(c)-1, 0) }},
 		{name: "within the second model", base: "fallback_list", key: true, class: ClassAffinity,
-			order: func(c []string) []string { return []string{c[0], c[5], c[1], c[2], c[3], c[4], c[6]} }},
+			order: func(c []string) []string { return move(c, len(c)-2, 1) }},
 		{name: "without the key", base: "z-ai/glm-5.3+none", class: ClassDiffer,
-			order: func(c []string) []string { return []string{c[4], c[0], c[1], c[2], c[3]} }},
+			order: func(c []string) []string { return move(c, len(c)-1, 0) }},
 		{name: "two moved", base: "z-ai/glm-5.3+none", key: true, class: ClassDiffer,
-			order: func(c []string) []string { return []string{c[1], c[2], c[0], c[3], c[4]} }},
+			order: func(c []string) []string { return move(c, 0, 2) }},
 		{name: "into another model's run", base: "fallback_list", key: true, class: ClassDiffer,
-			order: func(c []string) []string { return []string{c[0], c[6], c[1], c[2], c[3], c[4], c[5]} }},
+			order: func(c []string) []string { return move(c, len(c)-1, 1) }},
 		{name: "unchanged", base: "z-ai/glm-5.3+none", key: true, class: ClassAgree,
 			order: func(c []string) []string { return c }},
 	} {

@@ -13,6 +13,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from tests.patience import HANG, HOLD
 from trusted_router import workspace_billing_gate as gate
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
@@ -59,7 +60,7 @@ def test_authorize_rejects_same_key_saturation_without_queueing(
 
     def blocking_authorize(*_args: object) -> dict[str, object]:
         started.set()
-        assert release.wait(timeout=5)
+        assert release.wait(timeout=HOLD)
         return {"data": {"authorization_id": "gwa-admitted"}}
 
     monkeypatch.setattr(gateway, "_authorize_gateway_sync", blocking_authorize)
@@ -70,7 +71,7 @@ def test_authorize_rejects_same_key_saturation_without_queueing(
 
     async def scenario() -> None:
         first = asyncio.create_task(gateway.authorize_gateway(_request(), _body(subject), settings))
-        assert await asyncio.to_thread(started.wait, 5)
+        assert await asyncio.to_thread(started.wait, HANG)
 
         with pytest.raises(HTTPException) as raised:
             await gateway.authorize_gateway(_request(), _body(subject), settings)
@@ -155,7 +156,7 @@ def test_spanner_bypass_backpressures_only_its_own_key_and_recovers(
                     if ordinal == 2:
                         both_started.set()
                 if ordinal <= 2:
-                    assert finish.wait(5)
+                    assert finish.wait(HOLD)
         return {"data": {"authorization_id": "ok"}}
 
     monkeypatch.setattr(gateway, "_authorize_gateway_sync", worker)
@@ -166,7 +167,7 @@ def test_spanner_bypass_backpressures_only_its_own_key_and_recovers(
     async def scenario() -> None:
         pending = [asyncio.create_task(call(subject)) for _ in range(2)]
         try:
-            assert await asyncio.to_thread(both_started.wait, 5)
+            assert await asyncio.to_thread(both_started.wait, HANG)
             if enabled:
                 with pytest.raises(HTTPException) as err:
                     await call(subject)
@@ -445,7 +446,7 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
                 if ordinal == limit:
                     all_started.set()
             if ordinal <= limit:
-                assert release.wait(timeout=5)
+                assert release.wait(timeout=HOLD)
             return {"data": {"authorization_id": f"gwa-admitted-{ordinal}"}}
 
         monkeypatch.setattr(gateway, "_authorize_gateway_sync", blocking_authorize)
@@ -456,7 +457,7 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
                 for _ in range(limit)
             ]
             try:
-                assert await asyncio.to_thread(all_started.wait, 5)
+                assert await asyncio.to_thread(all_started.wait, HANG)
                 assert gateway._AUTHORIZE_ADMISSION.count(subject) == limit
                 with pytest.raises(HTTPException) as raised:
                     await gateway.authorize_gateway(_request(), _body(subject), settings)
@@ -501,7 +502,7 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
                     if ordinal == admitted_count:
                         all_started.set()
                 if ordinal <= admitted_count:
-                    assert finish.wait(5)
+                    assert finish.wait(HOLD)
             return {"data": {"authorization_id": f"ok-{ordinal}"}}
 
         monkeypatch.setattr(gateway, "_authorize_gateway_sync", pressure_worker)
@@ -512,7 +513,7 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
                 for _ in range(admitted_count)
             ]
             try:
-                assert await asyncio.to_thread(all_started.wait, 5)
+                assert await asyncio.to_thread(all_started.wait, HANG)
                 assert gate.reserve_under_pressure(subject)
                 assert gateway._AUTHORIZE_ADMISSION.count(subject) == admitted_count
                 with pytest.raises(HTTPException) as raised:
@@ -553,15 +554,15 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
                     all_four_admitted.set()
             if ordinal > 4:
                 return {"data": {"authorization_id": f"unexpected-{ordinal}"}}
-            assert start_pressure.wait(5)
+            assert start_pressure.wait(HOLD)
             if ordinal == 1:
                 with gate.workspace_billing_gate(
                     "ws", width=1, max_waiters=8, wait_seconds=5, budget_seconds=20, kind="authorize",
                 ):
                     pressure_active.set()
-                    assert finish_above.wait(5)
+                    assert finish_above.wait(HOLD)
             else:
-                assert finish_above.wait(5)
+                assert finish_above.wait(HOLD)
             return {"data": {"authorization_id": f"ok-{ordinal}"}}
 
         monkeypatch.setattr(gateway, "_authorize_gateway_sync", late_pressure_worker)
@@ -572,11 +573,11 @@ def test_edge_full_shadow_reads_this_refusal_by_its_type_and_message(
                 for _ in range(4)
             ]
             try:
-                assert await asyncio.to_thread(all_four_admitted.wait, 5)
+                assert await asyncio.to_thread(all_four_admitted.wait, HANG)
                 assert gateway._AUTHORIZE_ADMISSION.count(subject) == 4
                 assert not gate.reserve_under_pressure(subject)
                 start_pressure.set()
-                assert await asyncio.to_thread(pressure_active.wait, 5)
+                assert await asyncio.to_thread(pressure_active.wait, HANG)
                 assert gate.reserve_under_pressure(subject)
                 assert gateway._AUTHORIZE_ADMISSION.count(subject) == 4
                 with pytest.raises(HTTPException) as raised:

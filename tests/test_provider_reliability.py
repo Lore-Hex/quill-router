@@ -125,6 +125,16 @@ def test_kimi_k3_has_reasoning_deadline_without_changing_other_models() -> None:
     assert model_deadlines("test/normal-model").first_token_seconds == 20
 
 
+def test_abliterate_clever_has_reasoning_deadline_without_changing_its_siblings() -> None:
+    clever = model_deadlines("abliterate/abliterate-0.3-clever", provider="abliterate")
+    assert clever.first_token_seconds == 45
+    assert clever.completion_seconds == 180
+    balanced = model_deadlines("abliterate/abliterate-0.3-balanced", provider="abliterate")
+    assert balanced.first_token_seconds == 20
+    fast = model_deadlines("abliterate/abliterate-0.3-fast", provider="abliterate")
+    assert fast.first_token_seconds == 15
+
+
 def test_model_deadline_rejects_invalid_default() -> None:
     try:
         model_deadlines("test/model", default_first_token_seconds=0)

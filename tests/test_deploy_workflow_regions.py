@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from scripts.smoke_all_providers import REGIONS as SMOKE_REGIONS
+from tests.patience import HANG
 from trusted_router.config import Settings
 from trusted_router.enclave_regions import (
     ENCLAVE_REGIONS,
@@ -110,7 +111,7 @@ gcloud() {
 """
     run = subprocess.run(  # noqa: S603 - local workflow fragment with fixed service stubs
         ["/bin/bash", "-c", 'BAD="$1"\n' + stubs + regional, "smoke", bad_region],
-        cwd=tmp_path, capture_output=True, text=True, timeout=15, check=False,
+        cwd=tmp_path, capture_output=True, text=True, timeout=HANG, check=False,
     )
     regions = {"us-central1", "us-east4", "europe-west4", "southamerica-east1"}
     assert {p.name.removeprefix("checked-") for p in tmp_path.glob("checked-*")} == regions - {bad_region}
@@ -298,7 +299,9 @@ def test_public_snapshot_worker_swap_is_verified_and_rollbackable() -> None:
     assert "tr-clickhouse-public-snapshots.service" in script
     assert "previous_builder=" in script
     assert "rollback()" in script
-    assert r"if [ \"\$count\" != 5 ]; then" in script
+    assert r"if [ \"\$count\" != 6 ]; then" in script
+    assert "leaderboard_month" in script
+    assert r"generated_at >= toDateTime(\$swap_epoch)" in script
     assert "leaderboard_evidence" in script
     assert r"mv \"\$previous_builder\" \"\$builder\"" in script
     # Upload first, then swap (#1080): the archive must not be streamed over
@@ -659,7 +662,8 @@ def test_settle_worker_follows_router_rollout_and_uses_the_regional_hold() -> No
         "TR_ASYNC_SETTLE_PILOT_WORKSPACES": "",
         "TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES": "45819281-0ce9-4811-a0cd-c660ab3a116d",
         "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES":
-            "84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8",
+            "84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8,"
+            "162e441a-5d13-414f-92bd-7c6cd805faa3",
     }
     for pin, value in expected.items():
         # Exactly one literal assignment per pin; no caller inheritance or later override.

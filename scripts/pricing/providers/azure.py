@@ -14,7 +14,6 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -31,6 +30,7 @@ from scripts.pricing.base import (
     validate,
 )
 from scripts.pricing.manifest import write_discovered_chat_manifest
+from trusted_router import refreshed_data
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "azure"
@@ -63,14 +63,7 @@ DISCOVERY_URL = (
     "https://management.azure.com/providers/Microsoft.CognitiveServices/"
     "locations/eastus2/models"
 )
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "src"
-    / "trusted_router"
-    / "data"
-    / "provider_models"
-    / "azure.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "azure.json"
 
 
 @dataclass(frozen=True)

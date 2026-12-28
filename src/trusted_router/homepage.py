@@ -17,8 +17,11 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from trusted_router.brand_theme import brand_theme
 from trusted_router.catalog import MODELS, PRIVACY_TIER_LABELS
+from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL
+from trusted_router.homepage_skyline import skyline_models
 from trusted_router.provider_branding import provider_logo_url
 
 if TYPE_CHECKING:
@@ -72,6 +75,10 @@ class NewModelCard:
 # People choose these models, their order and the one-line copy: the catalog has no
 # release dates, and most additions are variants or old models on a new provider.
 NEWEST_MODELS: tuple[NewModelCard, ...] = (
+    NewModelCard(
+        date(2026, 12, 25), "Moonshot AI's first Flash model, built for speed and low cost.",
+        "moonshotai/kimi-k3-2-flash",
+    ),
     NewModelCard(
         date(2026, 12, 14), "A popular open-weight model, now with computer use and parallel tool calls.",
         "deepseek/deepseek-v4.1-flash-1214",
@@ -247,13 +254,15 @@ def _hero_models(public_ids: set[str]) -> list[dict[str, str]]:
         models.append({
             "id": model_id,
             "lab": _BRAND_DISPLAY_NAMES.get(publisher, publisher),
-            "name": _hero_model_name(MODELS[model_id].name),
+            "name": _hero_model_name(model_display_name(MODELS[model_id])),
             "icon": icons.get(publisher, "/static/homepage/mark.svg"),
         })
     return models
 
 
-def homepage_context(api_base_url: str, *, show_newest_models: bool = True) -> dict[str, Any]:
+def homepage_context(
+    api_base_url: str, *, show_newest_models: bool = True, show_skyline: bool = False,
+) -> dict[str, Any]:
     # Lazy imports avoid the dashboard renderer's import cycle. Reuse its exact
     # Credits-only pricing/provider aggregation instead of duplicating it here.
     from trusted_router.dashboard import (
@@ -323,9 +332,16 @@ def homepage_context(api_base_url: str, *, show_newest_models: bool = True) -> d
     migration["agent_prompt"] = migration["agent_prompt"].replace(
         content["migration"]["base_url"], api_base_url,
     )
+    breadth = public_catalog_claim()
+    sentence_breadth = breadth[0].upper() + breadth[1:]
     return {
         "homepage_version": homepage_assets_version(),
-        "homepage_description": content["hero"]["subtitle"].format(breadth=public_catalog_claim()),
+        # Also the page's meta description, so it stays the same in both halves of the skyline test.
+        "homepage_description": content["hero"]["subtitle"].format(breadth=breadth),
+        # The skyline is drawn in the NYTE theme's colours.
+        "skyline_models": skyline_models() if show_skyline and brand_theme() == "nyte" else (),
+        "skyline_description": content["hero"]["skyline_subtitle"].format(breadth=sentence_breadth),
+        "skyline_description_phone": content["hero"]["skyline_subtitle_phone"].format(breadth=sentence_breadth),
         "newest_models": _newest_models(public_ids, datetime.now(UTC).date()) if show_newest_models else [],
         # The product's own name for this level, so a rename in the catalog reaches the badge.
         "verified_label": PRIVACY_TIER_LABELS[PRIVACY_TIER_CONFIDENTIAL],
@@ -358,7 +374,7 @@ def _pricing_comparison(public_ids: set[str]) -> dict[str, Any] | None:
     low, high = min(prices), max(prices)
     ratio = Decimal(high) / Decimal(low) if low > 0 and high > low else None
     return {
-        "name": MODELS[model_id].name,
+        "name": model_display_name(MODELS[model_id]),
         "href": f"/models/{model_id}",
         "low": _price(low, include_zero=True).replace("/1M", ""),
         "high": _price(high, include_zero=True).replace("/1M", ""),

@@ -175,7 +175,11 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
     window.ethereum = {
       request: async ({ method }) => {
         if (method === "eth_requestAccounts") return [walletAddress];
-        if (method === "personal_sign") return "0xsigned";
+        if (method === "personal_sign") {
+          // When, on the page's own clock. It outlives the page, which leaves for /signed-in.
+          sessionStorage.setItem("signature asked at", new Date().toISOString());
+          return "0xsigned";
+        }
         throw new Error(`unexpected ethereum method ${method}`);
       },
     };
@@ -228,8 +232,6 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
 // have run for a minute. Clicking MetaMask is the one thing that loads it, which
 // also proves the counter below would have seen a load.
 test("only choosing MetaMask contacts Cloudflare, even with the wallet check on", async ({ page }) => {
-  // Many pages and a minute of timers per step: give it room on a busy machine.
-  test.setTimeout(90_000);
   const address = "0x7777777777777777777777777777777777777777";
   const fakeTurnstile = `
     window.turnstile = {
@@ -288,9 +290,9 @@ test("only choosing MetaMask contacts Cloudflare, even with the wallet check on"
 
   await page.goto("/?reason=signin");
   await metamask.click();
-  await expect.poll(() => seen.scriptLoads.length, { timeout: 15_000 }).toBe(1);
+  await expect.poll(() => seen.scriptLoads.length).toBe(1);
   await page.clock.runFor(1_000);
-  await expect(page).toHaveURL(/\/signed-in$/, { timeout: 15_000 });
+  await expect(page).toHaveURL(/\/signed-in$/);
   expect(seen.scriptLoads).toEqual(["https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"]);
   expect(seen.challengeBodies).toEqual([{ address }]);
 });
@@ -348,16 +350,20 @@ test("a failed Turnstile check sends no token", async ({ page }) => {
 });
 
 test("a stalled Turnstile script holds a sign-in for at most ten seconds", async ({ page }) => {
-  test.setTimeout(30_000);
   const address = "0x6666666666666666666666666666666666666666";
+  await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
   const seen = await walletWithHumanCheck(page, address, "stall");
-  const started = Date.now();
-  await page.getByRole("button", { name: /MetaMask/ }).click();
+  const metamask = page.getByRole("button", { name: /MetaMask/ });
+  await expect(metamask).toBeVisible();
+  await page.clock.pauseAt(new Date("2026-01-01T01:00:00Z"));
+  await metamask.click();
+  // Its wait starts with the script's request; from here only this test moves the clock.
+  await expect.poll(() => seen.scriptLoads.length).toBe(1);
+  // Ten seconds, and no more after them: what is left of the sign-in waits for nothing.
+  await page.clock.runFor(10_000);
 
-  await expect(page).toHaveURL(/\/signed-in$/, { timeout: 20_000 });
-  const waited = Date.now() - started;
-  expect(waited).toBeGreaterThanOrEqual(9_000);
-  expect(waited).toBeLessThan(20_000);
+  await expect(page).toHaveURL(/\/signed-in$/);
+  expect(await page.evaluate(() => sessionStorage.getItem("signature asked at"))).toBe("2026-01-01T01:00:10.000Z");
   expect(seen.verifyBodies).toEqual([{ address, signature: "0xsigned", nonce: "wallet-nonce" }]);
 });
 
@@ -596,8 +602,14 @@ test("model picker copies the edited agent prompt and has a local clipboard fall
   expect(original).toContain("trustedrouter.com/choose");
   expect(original).toContain("50% more");
   expect(original).toContain("30% slower");
-  expect(original).toContain("representative evals");
-  expect(original).toContain("verified confidential and trusted privacy recommendations");
+  expect(original).toContain("representative tests using non-sensitive examples");
+  expect(original).toContain("Include Confidential and Trusted options");
+  expect(original).toContain("DeepSeek V4.1 Flash 1214");
+  expect(original).toContain("trustedrouter.com/leaderboard");
+  expect(original).not.toMatch(/peanut|walnut/i);
+  expect(original.split("\n\n").at(-1)).toContain("Make a PDF report I can share with my boss and coworkers");
+  await expect(page.getByRole("link", { name: "View sample recommendations (PDF)" }))
+    .toHaveAttribute("href", "/static/NYTE-TrustedRouter-Model-Review.pdf");
   await field.fill("  ");
   await expect(copy).toBeDisabled();
   const edited = original.replace("50%", "10%") + "\nFocus on summarization.";
@@ -615,13 +627,57 @@ test("model picker copies the edited agent prompt and has a local clipboard fall
   expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
 });
 
+test("model picker plots client tests at the bottom without inventing speed or recommending them", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    const baseline = payload.models[0];
+    const tests = ["peanut", "walnut"].map((name, i) => ({
+      ...baseline, id: "hixtube/" + name, name: "Hixtube " + name, client_test_only: true, quality: null,
+      endpoints: [{
+        ...baseline.endpoints[0], provider: "hixtube", provider_name: "Hixtube",
+        performance: { p50_ttft_ms: 100 + i, estimated_ttlt_ms: null },
+      }],
+    }));
+    payload.models = [baseline, ...tests];
+    for (const model of tests) payload.picker_grades[model.id] = 1;
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  const points = page.locator('#triangle [data-model-id^="hixtube/"]');
+  await expect(page.locator("#loadState")).toContainText("comparable models");
+  await expect(points).toHaveCount(2);
+  expect((await points.locator(".model-caption").allTextContents()).sort()).toEqual(["peanut", "walnut"]);
+  await expect(page.locator('#triangle [data-model-id^="hixtube/"][data-value]')).toHaveCount(0);
+  await expect(page.locator('#routeRows button[title^="hixtube/"]')).toHaveCount(0);
+  for (const point of await points.all()) {
+    expect(await point.evaluate((el) => el.transform.baseVal[0].matrix.f)).toBeGreaterThan(720);
+    await expect(point).toHaveAttribute("aria-label", /lowest assumed.*Task time unavailable/);
+  }
+  await page.locator('#triangle [data-model-id="hixtube/peanut"] circle').last().click();
+  await expect(page.locator(".model-id").first()).toHaveText("hixtube/peanut");
+  await expect(points).toHaveCount(2);
+  await page.getByRole("button", { name: /Quick/ }).click();
+  await expect(points).toHaveCount(0);
+  await page.getByRole("button", { name: /Any/ }).click();
+  await page.getByRole("button", { name: /First token/ }).click();
+  await expect(points).toHaveCount(2);
+  await expect(page.locator(".model-id")).toHaveCount(1);
+  await expect(page.locator(".model-id")).not.toContainText("hixtube/");
+  await page.locator('#routeRows button[title="hixtube/walnut"]').click();
+  await expect(page.locator(".model-id").first()).toHaveText("hixtube/walnut");
+  await expect(page.locator(".tier-label").first()).toContainText("Client test only");
+  await page.getByRole("button", { name: /Balanced/ }).click();
+  await expect(points).toHaveCount(0);
+  await expect(page.locator(".model-id")).not.toContainText("hixtube/");
+});
+
 test("model picker applies privacy to exact provider routes", async ({ page }) => {
   await page.goto("/choose");
   const picker = page.frameLocator("#tr-choose-frame");
 
   await expect(picker.locator("#loadState")).toContainText("comparable models");
   await expect(picker.locator("#providerCount")).not.toHaveText("...");
-  await expect(picker.locator(".route-recommendation")).toContainText("Verified Confidential or Trusted");
+  await expect(picker.locator(".route-recommendation")).toContainText("Confidential or Trusted");
   await picker.getByRole("button", { name: /All tiers/ }).click();
   await picker.getByRole("button", { name: /Any/ }).click();
   await picker.locator("#privacy").selectOption("3");
@@ -633,7 +689,7 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
   await expect(picker.locator(".model-card", { hasText: "DeepSeek V4 Pro" })).toHaveCount(0);
   const routeLabels = await picker.locator(".provider-route").allTextContents();
   expect(routeLabels.length).toBeGreaterThan(0);
-  expect(routeLabels.every((label) => /· (Verified Confidential|Trusted)$/.test(label))).toBe(true);
+  expect(routeLabels.every((label) => /· (Confidential|Trusted)$/.test(label))).toBe(true);
 
   await picker.locator("#privacy").selectOption("4");
   await expect(picker.locator(".route-recommendation code").first()).toHaveText(
@@ -676,9 +732,9 @@ test("model picker shows each provider once with the quoted offer's privacy, not
   await expect(page.locator("#tooltip")).toContainText("Open");
   await expect(page.locator("body")).not.toContainText(/\b(BYOK|Credits)\b/);
   await page.locator("#privacy").selectOption("3");
-  await expect(providers).toHaveText(["Example · Verified Confidential"]);
+  await expect(providers).toHaveText(["Example · Confidential"]);
   await expect(page.locator(".route-latency")).toContainText("500 ms TTFT");
-  await expect(page.locator(".privacy-badge")).toHaveText("Verified Confidential");
+  await expect(page.locator(".privacy-badge")).toHaveText("Confidential");
   await expect(page.locator("body")).not.toContainText(/\b(BYOK|Credits)\b/);
 });
 
@@ -743,7 +799,7 @@ test("model picker leaves ungraded models out without inventing tiers", async ({
   await expect(rows).toHaveCount(0);
   await page.getByRole("button", { name: /First token/ }).click();
   await expect(page.locator("#triangle [data-model-id]")).toHaveCount(0);
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(page.locator(".model-card")).toHaveCount(0);
   await expect(page.locator("#routeComparison")).toBeHidden();
   await expect(page.locator("#compareLink")).toBeHidden();
@@ -858,7 +914,7 @@ test("model picker spreads real tiers across the triangle and keeps unknown tier
   await page.locator("#qualitySegments").getByRole("button", { name: /Advanced/ }).click();
   await expect(rows).toHaveCount(3);
   await expect(rows.filter({ hasText: "A: Advanced" })).toHaveCount(2);
-  await expect(rows.filter({ hasText: "AAA: Frontier" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "AAA: SOTA" })).toHaveCount(1);
   await expect(page.locator('#triangle [data-class="estimated"]')).toHaveCount(0);
   await expect(page.locator('#triangle [data-class="unknown"]')).toHaveCount(0);
 });
@@ -1085,7 +1141,7 @@ test("model picker keeps latest Fusion task samples separate from chat and filte
   await expect(markers).toHaveCount(0);
   await page.getByRole("button", { name: /Full answer/ }).click();
   await expect(markers).toHaveCount(3);
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(markers).toHaveCount(0);
 });
 
@@ -1103,7 +1159,7 @@ test("model picker marks the highest displayed Decision Index, not the fastest c
   await expect(rows.getByRole("button", { name: /^decisionmodelsio\/s1-fast(?!-2)/ })).toHaveCount(0);
   await rows.getByRole("button", { name: /cloudflare\/clef-2/ }).press("Enter");
   await expect(page.locator("#tooltip")).toContainText("Decision Index 61.73");
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(page.locator("#triangle [data-decision-id]")).toHaveCount(1);
   await page.locator("#privacy").selectOption("2");
   await expect(leader).toHaveCount(0);
@@ -1150,7 +1206,7 @@ test("model picker keeps decisions separate from chat, privacy and tier claims",
   await expect(decision).toHaveCount(0);
   await page.getByRole("button", { name: /Full answer/ }).click();
   await expect(decision).toHaveCount(1);
-  await page.getByRole("button", { name: /Frontier only/ }).click();
+  await page.getByRole("button", { name: /SOTA only/ }).click();
   await expect(decision).toHaveCount(0);
 });
 
@@ -1175,7 +1231,8 @@ test("model picker keeps catalog claims stable and evaluated and matching counts
   await page.route("**/choose/catalog.json", async (route) => {
     const response = await route.fetch();
     const payload = await response.json();
-    matchingCount = payload.models.filter((m) => m.quality || payload.picker_grades[m.id]).length;
+    // Test markers are visible on the chart but are never automatic matches.
+    matchingCount = payload.models.filter((m) => !m.client_test_only && (m.quality || payload.picker_grades[m.id])).length;
     Object.assign(payload, {
       catalog_model_count: 466,
       catalog_provider_count: 84,
@@ -1254,6 +1311,40 @@ for (const width of [390, 1110]) {
     expect(await directory.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
   });
 
+  test(`model picker keeps Jev labeled in a crowded grade at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.route("**/choose/catalog.json", async (route) => {
+      const payload = await (await route.fetch()).json();
+      const jev = payload.decisions.find((d) => d.id === "typesafe-ai/jev");
+      payload.decisions = [jev, ...Array.from({ length: 20 }, (_, i) => ({
+        ...jev, id: `example/neighbor-${i}`, decision_index: null,
+      }))];
+      await route.fulfill({ json: payload });
+    });
+    await page.goto("/static/choose-app.html");
+    const marker = page.locator('#triangle [data-decision-id="typesafe-ai/jev"]');
+    await expect(marker).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const label = marker.locator(".model-caption");
+    await expect(label).toHaveText("Jev");
+    await expect(label).toBeVisible();
+    expect(await label.evaluate((node) => {
+      const chart = node.ownerSVGElement;
+      const a = node.getBoundingClientRect();
+      const bounds = chart.getBoundingClientRect();
+      const obstacles = chart.querySelectorAll(".model-caption, g[role=img] > [fill=transparent]");
+      return a.left >= bounds.left && a.right <= bounds.right && a.top >= bounds.top && a.bottom <= bounds.bottom
+        && [...obstacles].every((other) => {
+          const b = other.getBoundingClientRect();
+          return other === node || a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom;
+        });
+    })).toBe(true);
+    await page.locator("#includeDecisions").uncheck();
+    await expect(marker).toHaveCount(0);
+    await page.locator("#includeDecisions").check();
+    await expect(label).toBeVisible();
+  });
+
   test(`model picker has no horizontal overflow at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/static/choose-app.html");
@@ -1262,6 +1353,7 @@ for (const width of [390, 1110]) {
     await expect(page.locator("#triangle [data-decision-leader]")).toHaveCount(1);
     await page.evaluate(async () => { await document.fonts.ready; });
     const labels = page.locator("#triangle .model-caption");
+    await expect(page.locator('#triangle [data-decision-id="typesafe-ai/jev"] .model-caption')).toBeVisible();
     await expect(labels.first()).toBeVisible();
     const collisions = await labels.evaluateAll((nodes) => {
       const boxes = nodes.map((node) => node.getBoundingClientRect());

@@ -13,7 +13,9 @@ callback, scopes, state, and PKCE values come from the record. Stripe URLs
 carry only the consent id and checkout result—never callback or PKCE material.
 
 `/v1/oauth/token` and legacy `/v1/auth/keys` share a dedicated process-local
-per-IP 30/minute bucket. A limited request returns 429 with `Retry-After`.
+per-IP 30/minute bucket. A `/v1/auth/keys` request without `code` (an agent's
+program asking with its `code_verifier`) counts in a second bucket of the same
+size. A limited request returns 429 with `Retry-After`.
 Conformant token errors use RFC 6749 envelopes and no-store headers; the legacy
 endpoint preserves its historical envelope and statuses.
 

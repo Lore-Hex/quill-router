@@ -58,9 +58,12 @@ def test_maple_provider_page_explains_exact_scope(client):
     response = client.get("/providers/maple")
     assert response.status_code == 200
     for text in ("Maple", "Transport V2", "DeepSeek V4.1 Flash 1214 Uncensored", "Amazon Ergo",
-                 "Unexpected measurements fail closed",
+                 "Unexpected measurements fail closed", "signed for production",
                  "other models or BYOK", "https://maple.ai/pricing"):
         assert text in response.text
+    # The gateway trusts the front the way Maple's SDK clients do (signed
+    # history), not one pinned front per model, so the page must not say so.
+    assert "pins its dedicated" not in response.text
 
 
 @pytest.mark.parametrize("path", ["/providers/maple", f"/models/{MAPLE_UNCENSORED_1214_MODEL_ID}"])

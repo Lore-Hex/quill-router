@@ -19,6 +19,7 @@ import (
 // TestTransitionsMatchTLC holds every step of the shadow against TLC's state
 // graphs of the small instances.
 func TestTransitionsMatchTLC(t *testing.T) {
+	t.Parallel()
 	noAuths := moved
 	noAuths.Auths = nil
 	secondHolder := moved
@@ -33,20 +34,25 @@ func TestTransitionsMatchTLC(t *testing.T) {
 		"back again":     backAgain,
 		"gap and crash":  gapCrash,
 		"two by two":     twoByTwo,
+		"refill":         refill,
 	} {
-		if err := c.Validate(); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		got := compareWithTLC(t, c, c.Next)
-		if len(got.Diffs) > 0 {
-			t.Errorf("%s: differences from TLC, the first: %v", name, got.Diffs)
-		}
-		t.Logf("%s: %d states and %d steps, as TLC has them", name, got.States, got.Steps)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if err := c.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			got := compareWithTLC(t, c, c.Next)
+			if len(got.Diffs) > 0 {
+				t.Errorf("differences from TLC, the first: %v", got.Diffs)
+			}
+			t.Logf("%d states and %d steps, as TLC has them", got.States, got.Steps)
+		})
 	}
 }
 
 // TestComparisonSeesADifference shows the comparison is not vacuous.
 func TestComparisonSeesADifference(t *testing.T) {
+	t.Parallel()
 	c := moved
 	g := tlcGraph(t, c)
 	cases := map[string]func(State) []Transition{
@@ -94,11 +100,11 @@ func TestComparisonSeesADifference(t *testing.T) {
 	// What a review of this package found the first instances could not see:
 	// a step taken only once the lease has come back to a member, or after a
 	// gap and a crash. The instances added for it have such states.
-	for name, inst := range map[string]Config{"back again": backAgain, "gap and crash": gapCrash} {
+	for name, inst := range map[string]Config{"back again": backAgain, "gap and crash": gapCrash, "refill": refill} {
 		inst := inst
 		spurious := func(s State) []Transition {
 			out := inst.Next(s)
-			if s.St == Draining && (s.Assigns >= 2 || s.Gap && s.Crashes > 0) {
+			if s.St == Draining && (s.Assigns >= 2 || s.Gap && s.Crashes > 0 || s.RefillTop != NoS) {
 				out = append(out, Transition{"MarkDraining", s})
 			}
 			return out
@@ -117,22 +123,24 @@ func TestComparisonSeesADifference(t *testing.T) {
 // configuration TLC checks, the shadow is the spec: a spurious step in a state
 // only those configurations reach would show.
 func TestWholeConfigurationsMatchTLC(t *testing.T) {
-	files := make([]string, 0, len(cfgInstances))
-	for file := range cfgInstances {
-		files = append(files, file)
+	t.Parallel()
+	for file, c := range cfgInstances {
+		t.Run(file, func(t *testing.T) {
+			t.Parallel()
+			got := compareWithTLC(t, c, c.Next)
+			if len(got.Diffs) > 0 {
+				t.Errorf("differences from TLC, the first: %v", got.Diffs)
+			}
+			t.Logf("%d states and %d steps, as TLC has them", got.States, got.Steps)
+		})
 	}
-	sort.Strings(files)
-	for _, file := range files {
-		c := cfgInstances[file]
-		got := compareWithTLC(t, c, c.Next)
-		if len(got.Diffs) > 0 {
-			t.Errorf("%s: differences from TLC, the first: %v", file, got.Diffs)
-		}
-		t.Logf("%s: %d states and %d steps, as TLC has them", file, got.States, got.Steps)
-	}
-	// What a review of this package found the small instances could not
-	// see: a checkpoint issued while the lease drains, only where an owner
-	// may issue three records.
+}
+
+// TestAWholeConfigurationShowsACheckpointWhileDraining: what a review of this
+// package found the small instances could not see, a checkpoint issued while
+// the lease drains, only where an owner may issue three records.
+func TestAWholeConfigurationShowsACheckpointWhileDraining(t *testing.T) {
+	t.Parallel()
 	c := cfgInstances["AuditorCommit.two.cfg"]
 	spurious := func(s State) []Transition {
 		out := c.Next(s)
@@ -153,6 +161,7 @@ func TestWholeConfigurationsMatchTLC(t *testing.T) {
 // must reach as many distinct states as TLC does there, as the guard table
 // records. Every invariant and the step property are checked on the way.
 func TestStateCountMatchesTLC(t *testing.T) {
+	t.Parallel()
 	counts, err := tlc.GuardTableStates("AuditorCommit")
 	if err != nil {
 		t.Fatal(err)

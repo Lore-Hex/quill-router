@@ -4,22 +4,20 @@ import json
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
+from trusted_router import refreshed_data
 from trusted_router.provider_contracts import SOLAR_DECISIONS
 
 SLUG = "upstage"
 BASE_URL = "https://api.upstage.ai/v1"
 URL = f"{BASE_URL}/models"
 PRICING_URL = "https://www.upstage.ai/pricing/api"
-MANIFEST_PATH = (
-    Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/upstage.json"
-)
+MANIFEST_PATH = refreshed_data.PROVIDER_MODELS / "upstage.json"
 MANIFEST_STALE_FALLBACK = True
 _PINNED_SOLAR = {
     "solar-pro4-260806": "upstage/solar-pro4",
@@ -56,6 +54,8 @@ _PRICE_AXES = frozenset({"input", "cached", "output"})
 # that explains them) are shape-checked and never price the standard model.
 _CONTRIBUTOR_PRICE_KEYS = frozenset({"c-input", "c-cached", "c-output"})
 _CONTRIBUTOR_DOC_KEY = "c-doc"
+# When the contributor rates end (since 2026-12). It never ends a standard rate.
+_CONTRIBUTOR_UNTIL_KEY = "c-until"
 
 _Window = tuple[datetime, datetime | None, dict[str, int]]
 
@@ -86,6 +86,14 @@ def _promotion_window(line: str) -> _Window:
         if key in _CONTRIBUTOR_PRICE_KEYS:
             _micro_per_m(value)
             continue
+        if key == _CONTRIBUTOR_UNTIL_KEY:
+            try:
+                until = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise RuntimeError("upstage: invalid contributor-mode end") from exc
+            if until.tzinfo is None:
+                raise RuntimeError("upstage: invalid contributor-mode end")
+            continue
         if key == _CONTRIBUTOR_DOC_KEY:
             if not value.startswith("https://"):
                 raise RuntimeError("upstage: invalid contributor-mode link")
@@ -99,6 +107,18 @@ def _promotion_window(line: str) -> _Window:
     if axes["cached"] > axes["input"]:
         raise RuntimeError("upstage: cached price exceeds input price")
     return start, end, axes
+
+
+def _rates_open_at(windows: list[_Window], at: datetime) -> list[dict[str, int]]:
+    """The rates of the window that started last among those open then: none,
+    one, or several that disagree."""
+    open_then = [(start, axes) for start, end, axes in windows if start <= at and (end is None or at < end)]
+    latest = max((start for start, _ in open_then), default=None)
+    rates: list[dict[str, int]] = []
+    for start, axes in open_then:
+        if start == latest and axes not in rates:
+            rates.append(axes)
+    return rates
 
 
 def _promotion(
@@ -116,26 +136,22 @@ def _promotion(
     """
 
     windows = [_promotion_window(line) for line in source.splitlines() if line.strip()]
-    open_now = [
-        (start, axes) for start, end, axes in windows if start <= now and (end is None or now < end)
+    active = _rates_open_at(windows, now)
+    if len(active) > 1:
+        started = max(start for start, end, _ in windows if start <= now and (end is None or now < end))
+        raise RuntimeError(
+            f"upstage: promotion windows starting {started.isoformat()} "
+            f"disagree on price for {model_id}"
+        )
+    # A start or an end is a price change when the rates are others from then
+    # on; so is the start of a tie, whose rates nobody knows. The manifest
+    # stops selling at that moment. A window that repeats the rates in force
+    # (Solar Mini 4.5 from 2027-01-04, for new contributor rates) must not stop it.
+    changes = [
+        moment for start, end, _ in windows for moment in (start, end)
+        if moment is not None and moment > now and _rates_open_at(windows, moment) != active
     ]
-    active = None
-    if open_now:
-        latest = max(start for start, _ in open_now)
-        tied = [axes for start, axes in open_now if start == latest]
-        if any(axes != tied[0] for axes in tied[1:]):
-            raise RuntimeError(
-                f"upstage: promotion windows starting {latest.isoformat()} "
-                f"disagree on price for {model_id}"
-            )
-        active = tied[0]
-    # Every start or end is a possible price change, so a tie that has not
-    # begun yet still cuts the deadline to its start. An end that a later
-    # window already covers changes nothing, and only shortens the deadline.
-    transitions = [
-        moment for start, end, _ in windows for moment in (start, end) if moment is not None and moment > now
-    ]
-    return active, min(transitions, default=None)
+    return (active[0] if active else None), min(changes, default=None)
 
 
 def _parse_pricing_document(

@@ -849,6 +849,23 @@ ENV_VARS=(
   # list lives in fastpath_lists.sh, shared with the enabler job.
   "TR_FASTPATH_PILOT_ALL=true"
   "TR_FASTPATH_PILOT_EXCLUDE=${TR_FASTPATH_PILOT_EXCLUDE}"
+  # The regions whose own edge may admit, which each region's edge policy names
+  # (docs/design/fast-admission-regions.md section 5 rule 7). us-east4 is here
+  # before it has a node, and that lets nobody in by itself: no balancer leads to
+  # an edge there, and its routers admit only once it is in the list of cells
+  # below too. A literal, so no revision inherits it. The way back is
+  # us-central1 alone, with its test.
+  "TR_FASTPATH_PILOT_REGIONS=us-central1,us-east4"
+  # Whose nodes every region's routers ask, and the settle drain with them
+  # (docs/design/fast-admission-regions.md section 5 rule 7): each cell a region
+  # and the range of its nodes' addresses. A node of a region that is not here is
+  # asked by no router, from the day it is made. Without a list every serving node
+  # is. A region joins here first, and the balancer sends to it
+  # (local.fastpath_edge_regions, infra/fastpath_edge_backend.tf) once every
+  # router and the settle drain have it. A literal, so no revision inherits it. The
+  # way back is to revert the change that set it, with its test, and only while no
+  # other region has a node.
+  "TR_FASTPATH_CELLS=us-central1=10.128.0.0/20"
   # The 503 for headroom in leases (docs/design/fast-admission-widening.md
   # section 11, PR 7): a hold the balance covers but the headroom outside
   # the fast path's leases does not is answered 503 with Retry-After, not
@@ -1001,30 +1018,54 @@ ENV_VARS=(
   "TR_FASTPATH_MARKED_HEARTBEATS=true"
   "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES=${TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES}"
   "TR_FASTPATH_HEARTBEAT_MARK_PERCENT=${TR_FASTPATH_HEARTBEAT_MARK_PERCENT}"
+  # Step 17 (docs/design/fast-admission-not-streaming.md): leased non-streaming
+  # chat and responses requests of this share of workspaces freeze their
+  # candidates' prices on the row and take lease_mark="settle" (all but step
+  # 17's hundredth). Requires TR_FASTPATH_SETTLE_MARK_PERCENT=100; off at 0.
+  "TR_FASTPATH_NOT_STREAMING_PERCENT=${TR_FASTPATH_NOT_STREAMING_PERCENT}"
   # Step 10 of the same design: the routers publish fastpath_edge_settles in the
   # signed edge policy, so the edge prices a marked async-v1 settle beside Python
-  # and compares the two. It answers none: TR_FASTPATH_EDGE_SETTLE_WORKSPACES and
-  # TR_FASTPATH_EDGE_SETTLE_PERCENT stay unset until step 11. On once every node
-  # and the load generator run f2d71bb2e (#3802), whose policy reader knows the
-  # member: an older node refuses the whole policy. Way back, before any node
-  # goes back (docs/runbooks/fastpath-deploy.md, "Raising the settle route
-  # weight", step 6): the route at weight 0 first, then false here and in
-  # tests/test_fastpath_lists.py together, deployed in every region until no
-  # older revision is left.
+  # and compares the two. On once every node and the load generator run f2d71bb2e
+  # (#3802), whose policy reader knows the member: an older node refuses the
+  # whole policy. Way back, before any node goes back
+  # (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step
+  # 6): step 11's percent below at 0 first, then the route at weight 0, then
+  # false here and in tests/test_fastpath_lists.py together, deployed in every
+  # region until no older revision is left.
   "TR_FASTPATH_EDGE_SETTLES=true"
+  # Step 11: of this share of the workspaces the edge answers a marked settle by
+  # itself, once the lease's owner has given it the win. One in a hundred of
+  # those stays Python's, and is compared. A size is changed here and in
+  # tests/test_fastpath_lists.py together. The way back is "0", deployed to every
+  # region; should the edge's own 5xx roll that deploy back, the settle route goes
+  # to weight 0 first (docs/runbooks/fastpath-deploy.md, "Answering settles", "To
+  # stop").
+  "TR_FASTPATH_EDGE_SETTLE_PERCENT=100"
+  # Step 17 (docs/design/fast-admission-not-streaming.md): when true, the edge
+  # answers marked non-streaming settles where step 11 answers streams (requires
+  # TR_FASTPATH_EDGE_SETTLES=true and TR_FASTPATH_EDGE_SETTLE_PERCENT=100). Off
+  # while false, so the edge passes them to Python and compares.
+  "TR_FASTPATH_EDGE_SETTLE_NOT_STREAMING=false"
   # Step 13 of the same design: the routers publish fastpath_edge_heartbeats in
   # the signed edge policy, so the edge checks and prices a second-marked
-  # heartbeat beside Python and compares the two. It answers none:
-  # TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES and TR_FASTPATH_EDGE_HEARTBEAT_PERCENT
-  # stay unset until step 14, and it is sent none until the heartbeat route has
-  # a weight. Every node and the load generator run 867e92209 (#3884), whose
-  # policy reader knows the member and whose lines the gate reads; one from
-  # before 91fa09273 refuses the whole policy. Way back, before any node goes
-  # back past that one (docs/runbooks/fastpath-deploy.md, "Raising the heartbeat
-  # route weight", step 5): the route at weight 0 first, then false here and in
+  # heartbeat beside Python and compares the two. It is sent none until the
+  # heartbeat route has a weight. Every node and the load generator run
+  # 867e92209 (#3884), whose policy reader knows the member and whose lines the
+  # gate reads; one from before 91fa09273 refuses the whole policy. Way back,
+  # before any node goes back past that one (docs/runbooks/fastpath-deploy.md,
+  # "Raising the heartbeat route weight", step 5): step 14's percent below at 0
+  # first, then the route at weight 0, then false here and in
   # tests/test_fastpath_lists.py together, deployed in every region until no
   # older revision is left.
   "TR_FASTPATH_EDGE_HEARTBEATS=true"
+  # Step 14: of this share of the workspaces the edge answers a second-marked
+  # heartbeat by itself, once the lease's owner has given its verdict. The
+  # heartbeats of one stream in a hundred of those stay Python's, and are
+  # compared. A size is changed here and in tests/test_fastpath_lists.py
+  # together. The way back is "0", deployed to every region; should the edge's
+  # own 5xx roll that deploy back, the heartbeat route goes to weight 0 first
+  # (docs/runbooks/fastpath-deploy.md, "Answering heartbeats", "To stop").
+  "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT=10"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
   # the spend-lease pilot's removal (2026-09); Settings keeps it False so only
@@ -1038,49 +1079,11 @@ ENV_VARS=(
   "TR_SPEND_LEASE_ACCEPTED_GCP_IMAGE_DIGESTS="
   # Runbook step 8: the staged pins below govern admission and protection.
   # Keep these literals authoritative; never inherit them from an old revision.
-  # Shadow paused: v1 polls fleet-v1 while its publisher is disabled, so it
-  # cannot qualify evidence and generates cross-region read-deadline alerts.
-  # Re-enable only after independent shadow health and cohort prerequisites
-  # pass; start a new evidence window. Do not enable fast drain to seed health.
-  # See docs/incidents/2026-10-13-shadow-missing-health-alerts.md.
-  # October 24: canary 3 hit its API-failure stop gate (docs/incidents/
-  # 2026-10-24-shadow-canary-api-failures.md). The repairs it required landed
-  # afterwards: the publisher's microsecond-safe observation bound, renewal
-  # after failed cycles and spread takeover (#2054), the fleet-wide runtime stop
-  # marker, operator CLI and in-process API-failure breaker (#2053), and the
-  # permit-row allocation backoff (#2058). Shadow v2 canary 4: the v2 policy,
-  # the probe workspace and the primary health region, with the runtime
-  # expiry below as the canary's stop. Gates for the canary hour, measured from
-  # the moment the health region serves these pins: publications >= 80% after a
-  # 5-minute warm-up, unknown <= 5%, readers installed >= 80% per region,
-  # Spanner sessions bounded, no API-failure or session incident; otherwise opt
-  # out by emptying the policy, workspaces, health-region and expiry lines
-  # together (keep the bucket and regions; regions need not be emptied to
-  # disable shadow). Historical canary gates kept money and fast drain off;
-  # the staged protection/admission pins below now govern pilot enablement.
-  # October 28: scope shadow to us-central1, us-east4 and europe-west4 after
-  # client deadlines in southamerica-east1 falsely tripped the fleet stop
-  # while Spanner was healthy. Add the operator's pilot workspace to exercise
-  # real-traffic cached-input and reasoning-token billing shapes in shadow.
-  # October 29: canary 4 hit its API-failure stop gate twice (05:11Z, 06:28Z):
-  # every follower claims the one publish row at each takeover (spread 1,
-  # #2119), and lock waits past the 500 ms cycle became client cancellations.
-  # Opt out per the gate above; keep the bucket and regions. Re-enable only
-  # with a reviewed contention repair and another bounded canary. See
-  # docs/incidents/2026-10-29-shadow-canary-4-takeover-contention.md.
-  "TR_ASYNC_SETTLE_SHADOW_ATTACHMENT_BUCKET=tr-async-settle-shadow-attachments-quill-cloud-proxy"
+  # Reserved, always empty: the settlement shadow that read these two was
+  # removed on 2026-12-25, but both are members of the signed edge policy that
+  # every serving node reads strictly.
   "TR_ASYNC_SETTLE_SHADOW_POLICY="
-  "TR_ASYNC_SETTLE_SHADOW_HEALTH_REGION="
-  "TR_ASYNC_SETTLE_SHADOW_REGIONS=us-central1,us-east4,europe-west4"
   "TR_ASYNC_SETTLE_SHADOW_WORKSPACES="
-  # Runtime stop for any shadow canary: an ISO-8601 UTC instant at most 14 days
-  # ahead of start-up (e.g. 2026-10-24T15:00:00Z). Every request and owner tick
-  # checks it, so the canary turns itself off without a deploy. Deployed
-  # environments treat an empty or invalid value as expired: v2 pins without a
-  # valid one do nothing. It gates shadow v2 only; v1 still installs whenever
-  # the workspaces are set and the policy is empty. The activation tool's
-  # release shadow-opt-in requires --expires-at and opt-out clears it.
-  "TR_ASYNC_SETTLE_SHADOW_EXPIRES_AT="
   # R3: turned on for the customer pilot, after the probe drain measurement,
   # single crash trial and rollback rehearsal; every workspace since
   # 2026-11-10 (below). Apply on R1 protection, retain worker drain.
@@ -1097,8 +1100,10 @@ ENV_VARS=(
   # 2026-11-10: every workspace (the operator; docs/design/fast-admission-widening.md
   # section 9.1). The async pilot set is empty, which in all mode admits each
   # workspace but the reserved list below. The pilot cap stays per workspace.
-  # The way back is this one pin: name the R3 pilot set again (the operator
-  # workspace and the probe's, as this line read before 2026-11-10).
+  # The way back is this one pin: name the operator workspace here again. The
+  # R3 pilot set, as this line read before 2026-11-10, had the probe's too. That
+  # one is on the reserved list below since 2026-12-25, and the settings refuse
+  # to start with it here.
   "TR_ASYNC_SETTLE_PILOT_WORKSPACES="
   # Async settle takes no request the fast path takes (G15 section 4.5). With
   # the pilot set empty the rule is per request: Python's own answer to an
@@ -1120,7 +1125,7 @@ ENV_VARS=(
   # below), the edge answers a request it leases itself with no ticket,
   # but for the overlap list's, which pass to Python; with neither, every
   # such authorize passes to Python.
-  "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES=84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8"
+  "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES=84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8,162e441a-5d13-414f-92bd-7c6cd805faa3"
   # Edge tickets (docs/design/fast-admission-e2-g15-async.md, the edge
   # tickets section): for the workspaces named here the edge answers the
   # async-v1 authorize itself and asks Python's sign-only route for the
@@ -1432,6 +1437,7 @@ deploy_one_region() {
       --timeout "${TR_CLOUD_RUN_TIMEOUT_SECONDS:-300}" \
       --network "${TR_CLOUD_RUN_NETWORK:-default}" \
       --subnet "${TR_CLOUD_RUN_SUBNET:-default}" \
+      --network-tags tr-fastpath-client \
       --vpc-egress private-ranges-only \
       --set-env-vars "${SET_ENV_VARS}|TR_SERVING_REGION=${target}" \
       --update-secrets "$UPDATE_SECRETS" \

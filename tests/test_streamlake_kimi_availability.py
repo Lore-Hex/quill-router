@@ -44,6 +44,7 @@ def test_stale_positive_catalog_cannot_restore_missing_kimi(
     assert [e.provider for e in filtered.values()] == ["novita"]
 
 
+@pytest.mark.live_catalog
 def test_missing_kimi_is_not_a_public_route_or_synthetic_candidate() -> None:
     rows = json.loads(streamlake.MANIFEST_PATH.read_text())["models"]
     row = next(row for row in rows if row["id"] == MODEL)

@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"io/fs"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -24,6 +25,25 @@ func bodyOf(fields ...string) []byte {
 
 func bodyModel(model string, fields ...string) []byte {
 	return []byte("{" + strings.Join(append([]string{lookup, `"model":"` + model + `"`}, fields...), ",") + "}")
+}
+
+func TestPeanutOpeningIsNotRequestIdentity(t *testing.T) {
+	parse := func(extra ...string) (Request, Pass) {
+		return ParseRequestStreams(bodyModel("hixtube/peanut", append([]string{`"stream":true`}, extra...)...), jsonHeaders, true)
+	}
+	plain, p := parse()
+	if p.Passed() {
+		t.Fatal(p)
+	}
+	if _, p := parse(`"peanut_delivery_v1":true`); p.Reason != ReasonPricedExtra {
+		t.Fatalf("delivery must go to the control plane, got %v", p)
+	}
+	for _, value := range []string{"null", "1", "1797017328000", "9223372036854775807"} {
+		r, p := parse(`"peanut_open_ms":` + value)
+		if p.Passed() || r.Async.Undeclared || !reflect.DeepEqual(plain.Dump, r.Dump) {
+			t.Errorf("opening %s changed the authorization: %v", value, p)
+		}
+	}
 }
 
 // TestTheReasons pins one body per request reason that the vectors reach
@@ -66,6 +86,9 @@ func TestTheReasons(t *testing.T) {
 		{"int as string", ReasonLaxType, bodyOf(`"max_tokens":"64"`), jsonHeaders},
 		{"bool as int", ReasonLaxType, bodyOf(`"stream":0`), jsonHeaders},
 		{"strict int as string", ReasonRefused, bodyOf(`"transcription_duration_ms":"5"`), jsonHeaders},
+		{"opening as string", ReasonRefused, bodyOf(`"peanut_open_ms":"1"`), jsonHeaders},
+		{"opening zero", ReasonRefused, bodyOf(`"peanut_open_ms":0`), jsonHeaders},
+		{"opening overflow", ReasonRefused, bodyOf(`"peanut_open_ms":9223372036854775808`), jsonHeaders},
 		{"speech bytes as string", ReasonRefused, bodyOf(`"speech_input_bytes":"5"`), jsonHeaders},
 		{"speech bytes zero", ReasonRefused, bodyOf(`"speech_input_bytes":0`), jsonHeaders},
 		{"speech bytes too many", ReasonRefused, bodyOf(`"speech_input_bytes":1025`), jsonHeaders},
@@ -105,6 +128,7 @@ func TestTheReasons(t *testing.T) {
 		{"affinity explicit only", "", bodyOf(`"cache_affinity_explicit":true`), jsonHeaders},
 		{"receipt", ReasonPricedExtra, bodyOf(`"inference_receipt":true`), jsonHeaders},
 		{"scanned", ReasonPricedExtra, bodyOf(`"rampart_applied":true`), jsonHeaders},
+		{"aligned only", ReasonPricedExtra, bodyOf(`"aligned_only":true`), jsonHeaders},
 		{"zero cost", "", bodyOf(`"additional_cost_reservation_microdollars":0`), jsonHeaders},
 		{"cost", ReasonPricedExtra, bodyOf(`"additional_cost_reservation_microdollars":5`), jsonHeaders},
 		{"video", ReasonPricedExtra, bodyOf(`"video_resolution":"720p"`), jsonHeaders},
@@ -466,7 +490,10 @@ func without(keys ...string) func(pyjson.Object) pyjson.Object {
 func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	rows := map[string]bool{"AuthorizationRow": true, "ReservationRow": true}
-	written := map[string]bool{"ScopeOf": true, "EndOfLifeText": true, "StageDOK": true, "FrozenEndpoints": true}
+	written := map[string]bool{
+		"ScopeOf": true, "EndOfLifeText": true, "StageDOK": true,
+		"StageDLeasedNotStreaming": true, "FrozenEndpoints": true,
+	}
 	root := filepath.Join("..", "..")
 	edgeDir := filepath.Join(root, "internal", "edge")
 	auditorDir := filepath.Join(root, "internal", "auditor")

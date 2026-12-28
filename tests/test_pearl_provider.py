@@ -11,6 +11,7 @@ from scripts.check_price_coverage import _DISCOVERABLE_MANIFEST_PROVIDERS
 from scripts.pricing.base import ProviderPricingResult
 from scripts.pricing.providers import pearl
 from tests.pinned_manifests import PEARL_GLM_5_3, serve_manifest_rows
+from tests.provider_holds import assert_still_served
 from trusted_router.catalog import MODEL_ENDPOINTS, PROVIDERS
 
 
@@ -162,6 +163,7 @@ def test_pearl_fetch_discovers_models_and_fails_one_bad_canary_closed(
     )
 
 
+@pytest.mark.live_catalog
 def test_pearl_catalog_is_prepaid_only_and_standard_privacy() -> None:
     provider = PROVIDERS["pearl"]
     assert provider.name == "Pearl Research Labs"
@@ -208,7 +210,7 @@ def test_pearl_refresh_cannot_clear_confirmed_model_not_found(
 def test_pearl_serves_glm_5_3() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
-    assert "z-ai/glm-5.3@pearl/prepaid" in MODEL_ENDPOINTS
+    assert_still_served("z-ai/glm-5.3@pearl/prepaid")
 
 
 def test_pearl_refresh_tombstones_missing_legacy_route_without_rerouting(

@@ -410,6 +410,20 @@ def test_generator_refuses_partial_gateway_rule():
         URL_MAP.existing_gateway_backend(live)
 
 
+@pytest.mark.parametrize("rules", [
+    [{"paths": list(URL_MAP.GATEWAY_PATH_PATTERNS[:2]), "service": GATEWAY}],
+    [{"paths": [*URL_MAP.GATEWAY_PATH_PATTERNS, "/internal/gateway/other"], "service": GATEWAY}],
+    [{"paths": list(URL_MAP.GATEWAY_PATH_PATTERNS), "service": GATEWAY}] * 2,
+    [{"paths": list(URL_MAP.GATEWAY_PATH_PATTERNS),
+      "routeAction": {"weightedBackendServices": [{"backendService": GATEWAY, "weight": 100}]}}],
+], ids=["some-of-the-paths", "one-path-more", "two-rules", "no-service"])
+def test_generator_refuses_malformed_gateway_rule(rules):
+    live = live_map()
+    live["pathMatchers"][-1]["pathRules"].extend(rules)
+    with pytest.raises(ValueError, match="ambiguous gateway backend"):
+        URL_MAP.existing_gateway_backend(live)
+
+
 def test_failover_minimum_is_in_rollout_config(tmp_path):
     harness = DeployScriptHarness(tmp_path / "minimum")
     harness.write_script("scripts/deploy/read_gateway_min.sh", '''#!/usr/bin/env bash

@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 import requests
 
 from scripts.pricing import speech
+from scripts.pricing.hand_read import READ_AGAIN_BY, hand_read
 
 PREVIEW_PRICES = {
     "google/gemini-2.5-flash-tts": {"input": 500_000, "output": 10_000_000},
@@ -84,6 +85,9 @@ def _freeze_today(monkeypatch: pytest.MonkeyPatch, today: date) -> None:
 
 @pytest.fixture
 def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict[str, str]]:
+    # The day after the snapshot below was read, and the last of the prices in
+    # it: the pages also state those of 2027.
+    _freeze_today(monkeypatch, date(2026, 12, 31))
     snapshot = tmp_path / "speech.json"
     snapshot.write_text(json.dumps({
         "checked_on": "2026-12-30",
@@ -172,6 +176,11 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
     return snapshot, pages
 
 
+def _rates(snapshot: dict[str, object]) -> dict[str, object]:
+    """The snapshot without its times."""
+    return {key: value for key, value in snapshot.items() if key not in ("checked_on", "source_checked_at")}
+
+
 def _held_section(output: str) -> list[str]:
     """The lines refresh-prices.yml copies into the held-price issue."""
     lines = output.splitlines()
@@ -225,7 +234,7 @@ def test_unrecognized_mistral_unit_holds_only_mistral(
     assert after["prices"]["mistralai/voxtral-mini-tts-2603"] == previous["prices"]["mistralai/voxtral-mini-tts-2603"]
     assert after["prices"]["x-ai/grok-voice-tts-1.0"] == 20_000_000
     assert after["checked_on"] != previous["checked_on"]
-    assert {**after, "prices": previous["prices"], "checked_on": previous["checked_on"]} == previous
+    assert {**_rates(after), "prices": previous["prices"]} == _rates(previous)
     out = capsys.readouterr().out
     assert _held_section(out) == [
         "  mistral:",
@@ -307,11 +316,39 @@ def _assert_only_microsoft_held(
     assert {model: prices[model] for model in MICROSOFT_MODELS} == {
         model: previous["prices"][model] for model in MICROSOFT_MODELS  # type: ignore[index]
     }
-    assert {**after, "checked_on": previous["checked_on"]} == previous
+    assert _rates(after) == _rates(previous)
     assert _held_section(output) == ["  microsoft:", f"    refresh failed: {reason}"]
 
 
+@pytest.mark.parametrize(("today", "status"), [
+    (date(2026, 12, 31), 500),
+    # Refused, and nobody has read the page since the day it was due.
+    (READ_AGAIN_BY["microsoft"], 403),
+])
 def test_microsoft_fetch_failure_holds_only_microsoft(
+    refresh_sources: tuple[Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], today: date, status: int,
+) -> None:
+    snapshot, _ = refresh_sources
+    previous = json.loads(snapshot.read_text())
+    if today.year == 2027:
+        previous["token_prices"] = NEW_TOKEN_PRICES
+    get = speech.requests.get
+
+    def reject(url: str, **kwargs: object) -> requests.Response:
+        if url == speech.MICROSOFT_URL:
+            response = requests.Response()
+            response.status_code = status
+            return response
+        return get(url, **kwargs)
+
+    _freeze_today(monkeypatch, today)
+    monkeypatch.setattr(speech.requests, "get", reject)
+    assert speech.refresh() == 0
+    _assert_only_microsoft_held(snapshot, previous, capsys.readouterr().out, f"HTTPError status={status}")
+
+
+def test_a_page_that_refuses_the_runner_keeps_the_prices_a_person_read(
     refresh_sources: tuple[Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -320,15 +357,54 @@ def test_microsoft_fetch_failure_holds_only_microsoft(
     get = speech.requests.get
 
     def reject(url: str, **kwargs: object) -> requests.Response:
-        if url == speech.MICROSOFT_URL:
+        if url in (speech.MICROSOFT_URL, speech.ELEVENLABS_URL):
             response = requests.Response()
             response.status_code = 403
             return response
         return get(url, **kwargs)
 
+    today = min(READ_AGAIN_BY["microsoft"], READ_AGAIN_BY["elevenlabs"]) - timedelta(days=1)
+    _freeze_today(monkeypatch, today)
     monkeypatch.setattr(speech.requests, "get", reject)
     assert speech.refresh() == 0
-    _assert_only_microsoft_held(snapshot, previous, capsys.readouterr().out, "HTTPError status=403")
+    after = json.loads(snapshot.read_text())
+    assert _rates(after) == {**_rates(previous), "token_prices": NEW_TOKEN_PRICES}
+    # Counted as refreshed, so nothing reports them as stuck until that day.
+    assert set(after["source_checked_at"].values()) == {f"{today.isoformat()}T00:00:00+00:00"}
+    output = capsys.readouterr().out
+    assert speech.HELD_FOR_REVIEW_HEADING not in output
+    for source in ("elevenlabs", "microsoft"):
+        assert f"  {source}: kept committed prices (the page refuses our runner; read by hand)" in output
+
+
+def test_a_refused_page_that_nobody_reads_by_hand_is_held() -> None:
+    response = requests.Response()
+    response.status_code = 403
+    refused = requests.HTTPError(response=response)
+    assert hand_read("elevenlabs", refused, date(2026, 12, 27))
+    assert not hand_read("minimax", refused, date(2026, 12, 27))
+    assert not hand_read("elevenlabs", requests.ConnectionError(), date(2026, 12, 27))
+    assert not hand_read("elevenlabs", ValueError("changed page"), date(2026, 12, 27))
+
+
+def test_every_source_says_when_its_prices_were_last_confirmed(
+    refresh_sources: tuple[Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot, pages = refresh_sources
+    minimax = pages[speech.MINIMAX_URL]
+    pages[speech.MINIMAX_URL] = "moved"
+    sources = {slug for slug, _load in speech._sources(date(2026, 12, 31))}
+    # A held source has the snapshot's own day until its first refresh.
+    for day, expected in ((date(2026, 12, 31), "2026-12-30"), (date(2027, 1, 1), "2026-12-30"),
+                          (date(2027, 1, 2), "2027-01-02"), (date(2027, 1, 3), "2027-01-02")):
+        _freeze_today(monkeypatch, day)
+        pages[speech.MINIMAX_URL] = minimax if day == date(2027, 1, 2) else "moved"
+        assert speech.refresh() == 0
+        checked = json.loads(snapshot.read_text())["source_checked_at"]
+        assert checked == {
+            slug: f"{expected if slug == 'minimax' else day.isoformat()}T00:00:00+00:00" for slug in sources
+        }
+        assert all(datetime.fromisoformat(value).tzinfo is not None for value in checked.values())
 
 
 def test_microsoft_missing_price_holds_only_microsoft(
@@ -356,10 +432,9 @@ def test_refresh_publishes_dated_gemini_transition(
     for _ in range(2):
         speech.refresh()
         after = json.loads(snapshot.read_text())
-        assert after == {
-            **before,
-            "checked_on": today.isoformat(),
-            "token_prices": OLD_TOKEN_PRICES if today.year == 2026 else NEW_TOKEN_PRICES,
+        assert after["checked_on"] == today.isoformat()
+        assert _rates(after) == {
+            **_rates(before), "token_prices": OLD_TOKEN_PRICES if today.year == 2026 else NEW_TOKEN_PRICES,
         }
 
 
@@ -553,6 +628,9 @@ def test_gemini_tariff_manifest_spike_gate_and_publication(
 
 
 GEMINI_MARKDOC = Path(__file__).parent / "fixtures/pricing/gemini_aistudio_markdoc_2026-11-07.md"
+# 2026-12-26: AI Studio serves its app's page, and the document as escaped text
+# in it, with HTML tables (the sections of the audio models).
+GEMINI_PAGE = Path(__file__).parent / "fixtures/pricing/gemini_aistudio_page_2026-12-26.html"
 MISTRAL_AUDIO_PRICING = Path(__file__).parent / "fixtures/pricing/mistral_audio_pricing_2026-11-07.html"
 MISTRAL_DEPRECATED_MODELS = Path(__file__).parent / "fixtures/pricing/mistral_deprecated_models_2026-11-07.html"
 # Redesigned table (2026-11-28): Deprecation/Retirement header columns, "Oct 31,
@@ -572,6 +650,23 @@ def test_gemini_markdoc_pricing_page_parses_standard_tts_tariffs(
     # 2026-11-07: ai.google.dev 301s to aistudio.google.com, which serves the
     # Markdoc source as text/markdown; the HTML-only parser found no <h2>.
     assert speech.parse_gemini_token_prices(GEMINI_MARKDOC.read_text(), today=today, include_previews=True) == expected
+    page = GEMINI_PAGE.read_text()
+    # A heading of the app around the document does not make it the older HTML page.
+    for source in (page, page.replace("<noscript>", "<h2>Pricing</h2><noscript>")):
+        assert speech.parse_gemini_token_prices(source, today=today, include_previews=True) == expected
+
+
+@pytest.mark.parametrize("old, new", [
+    ("## Gemini 3.8 Flash TTS {", "## Gemini 3.8 Flash Voice {"),
+    ("$9.00 (audio) through December 31, 2026.", "$9.00 per hour through December 31, 2026."),
+    ("Paid Tier, per 1M tokens in USD", "Paid Tier, per 1M characters in USD"),
+    ("<noscript>", "<noscript><pre></pre>"),
+])
+def test_a_changed_gemini_page_is_not_read(old: str, new: str) -> None:
+    page = GEMINI_PAGE.read_text()
+    assert old in page
+    with pytest.raises(ValueError):
+        speech.parse_gemini_token_prices(page.replace(old, new), today=date(2026, 12, 26), include_previews=True)
 
 
 def test_fish_prices_fail_closed_on_unit_or_promo_change() -> None:

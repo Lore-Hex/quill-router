@@ -1,6 +1,7 @@
 package ring
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1036,5 +1037,58 @@ func TestTheFakeRefusesCancelledCalls(t *testing.T) {
 	}
 	if _, _, err := f.Members(ctx); err == nil {
 		t.Error("a cancelled read")
+	}
+}
+
+// TestRankOrdersTheServingMembersOfARole: Rank counts the live, serving members
+// with the role alone, puts the highest Score first and any other address after
+// the last, and names the member first that Owner names.
+func TestRankOrdersTheServingMembersOfARole(t *testing.T) {
+	both := []string{OwnerRole, AuditorRole}
+	v := View{Members: []store.Member{
+		{Address: "dead:1", Roles: both, State: store.Serving},
+		{Address: "leaving:1", Roles: both, State: store.Leaving, Live: true},
+		{Address: "withdrawn:1", Roles: both, State: store.Withdrawn, Live: true},
+		{Address: "owner:1", Roles: []string{OwnerRole}, State: store.Serving, Live: true},
+		{Address: "auditor:1", Roles: []string{AuditorRole}, State: store.Serving, Live: true},
+		{Address: "both-1:1", Roles: both, State: store.Serving, Live: true},
+		{Address: "both-2:1", Roles: both, State: store.Serving, Live: true},
+	}}
+	auditors := []string{"auditor:1", "both-1:1", "both-2:1"}
+	for _, k := range keys(200) {
+		slices.SortFunc(auditors, func(a, b string) int { return cmp.Compare(Score(b, k), Score(a, k)) })
+		for want, address := range auditors {
+			if got := v.Rank(AuditorRole, address, k); got != want {
+				t.Fatalf("key %s: %s has place %d, want %d", k, address, got, want)
+			}
+		}
+		for _, address := range []string{"dead:1", "leaving:1", "withdrawn:1", "owner:1", "absent:1"} {
+			if got := v.Rank(AuditorRole, address, k); got != 3 {
+				t.Fatalf("key %s: %s has place %d, want 3, after the last", k, address, got)
+			}
+		}
+		if owner, ok := v.Owner(k); !ok || v.Rank(OwnerRole, owner.Address, k) != 0 {
+			t.Fatalf("key %s: the owner %s is not first", k, owner.Address)
+		}
+	}
+	if got := (View{}).Rank(AuditorRole, "a:1", "k"); got != 0 {
+		t.Fatalf("with no auditor at all, place %d, want 0", got)
+	}
+}
+
+// TestRankBreaksATieByTheLowerAddress: members with one score still have a
+// place each.
+func TestRankBreaksATieByTheLowerAddress(t *testing.T) {
+	saved := score
+	defer func() { score = saved }()
+	score = func(string, string) uint64 { return 100 }
+	var v View
+	for _, address := range []string{"c:1", "a:1", "b:1"} {
+		v.Members = append(v.Members, store.Member{Address: address, Roles: []string{AuditorRole}, State: store.Serving, Live: true})
+	}
+	for want, address := range []string{"a:1", "b:1", "c:1"} {
+		if got := v.Rank(AuditorRole, address, "k"); got != want {
+			t.Fatalf("%s has place %d, want %d", address, got, want)
+		}
 	}
 }

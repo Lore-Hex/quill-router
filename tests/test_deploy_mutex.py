@@ -16,6 +16,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.patience import HANG
+
 ROOT = Path(__file__).resolve().parents[1]
 
 GCLOUD = r'''import fcntl, json, os, sys
@@ -74,7 +76,7 @@ def mutex(tmp_path):
     def run(command, cloud="gcp", fence=None, **extra):
         return subprocess.run(["bash", str(deploy / "deploy_mutex.sh"), command],  # noqa: S603,S607
                               env={**env, "TR_DEPLOY_MUTEX_CLOUD": cloud, **(fence or {}), **extra},
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, timeout=HANG)
     return run, env, deploy
 
 
@@ -127,7 +129,7 @@ test "$TR_DEPLOY_MUTEX_OPERATION" != "$first"
 deploy_mutex_finish 0
 '''
     result = subprocess.run(["bash", "-euc", script, "test", str(deploy / "deploy_mutex.sh")],  # noqa: S603,S607
-                            env=env, capture_output=True, text=True, timeout=30)
+                            env=env, capture_output=True, text=True, timeout=HANG)
     assert result.returncode == 0, result.stderr
     assert state(env)["leases"] == {}
 
@@ -138,7 +140,7 @@ def test_inherited_scope_does_not_release_workflow_owner(mutex):
     result = subprocess.run(["bash", "-euc",  # noqa: S603,S607
                              'source "$1"; deploy_mutex_acquire; deploy_mutex_finish 0',
                              "test", str(deploy / "deploy_mutex.sh")],
-                            env={**env, **fence}, capture_output=True, text=True, timeout=20)
+                            env={**env, **fence}, capture_output=True, text=True, timeout=HANG)
     assert result.returncode == 0, result.stderr
     assert "gcp" in state(env)["leases"]
 

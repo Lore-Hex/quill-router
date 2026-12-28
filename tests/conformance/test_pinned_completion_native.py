@@ -10,6 +10,7 @@ import pytest
 
 from tests import test_storage_batch_runs as cases
 from tests.conformance.spanner_emulator import emulator_store
+from tests.patience import HANG
 from trusted_router.services.batch_runs import RunRefused
 from trusted_router.storage_batch_runs import BatchRuns, PinnedAdmission
 
@@ -96,7 +97,7 @@ def test_pinned_completion_across_clients(native_emulator_resources, backend, un
                 )
                 return True
 
-            start.wait(timeout=10)
+            start.wait(timeout=HANG)
             try:
                 return finish(store, candidate, record)
             except RunRefused:

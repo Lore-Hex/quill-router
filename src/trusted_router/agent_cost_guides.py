@@ -10,10 +10,9 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
-from trusted_router import catalog_data, provider_lifecycle
+from trusted_router import catalog_data, provider_lifecycle, refreshed_data
 from trusted_router.catalog import (
     MODEL_ENDPOINTS,
     MODELS,
@@ -25,6 +24,7 @@ from trusted_router.catalog import (
     published_context_length,
     published_max_completion_tokens,
 )
+from trusted_router.catalog_aliases import model_display_name
 from trusted_router.pricing import (
     STANDARD_PRICE_MARKUP_BASIS_POINTS,
     PriceTier,
@@ -62,7 +62,7 @@ ALIAS_POLICIES = {
     "auto": "Broad model pool with provider fallback.",
     "cheap": "Paid model pool ordered by input plus output prices.",
     "e2e": "Routes requiring verified confidential compute, provider E2EE and explicit ZDR.",
-    "fast": "Explicit Cerebras model pool for speed-oriented routing.",
+    "fast": "A short list of fast models, ordered by measured output speed.",
     "synth": "Multiple model candidates combined into one synthesized answer.",
     "synth-code": "Code-tuned multi-model synthesis.",
     "zdr": "Routes restricted to zero data retention providers.",
@@ -74,7 +74,7 @@ def _money(value: Decimal) -> str:
 
 
 def _model_name(model: Model) -> str:
-    return model.name.split(": ", 1)[-1]
+    return model_display_name(model).split(": ", 1)[-1]
 
 
 def _price_date_label(stamp: str) -> str:
@@ -113,7 +113,7 @@ def _rate(value: Decimal) -> str:
 
 
 def _manifest(provider: str) -> dict[str, Any] | None:
-    path = Path(__file__).parent / "data" / "provider_models" / f"{provider}.json"
+    path = refreshed_data.PROVIDER_MODELS / f"{provider}.json"
     try:
         return json.loads(path.read_text())
     except FileNotFoundError:

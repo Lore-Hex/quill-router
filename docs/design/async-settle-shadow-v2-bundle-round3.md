@@ -1,5 +1,9 @@
 # Round 3 captured-source packaging
 
+> **Retired.** The settlement shadow finished its job in October 2026, and its
+> code, tests and tools were removed on 2026-12-25. This document is kept as a
+> record: the files and commands it names are in the git history only.
+
 This addition uses only local captured records. It adds no runtime imports, jobs,
 flags or release actions. The existing files from rounds 1 and 2 are unchanged.
 The new command module is `scripts.async_settle.round3.shadow_v2_window`.

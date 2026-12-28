@@ -8,6 +8,7 @@ import subprocess
 
 import pytest
 
+from tests.patience import HANG
 from trusted_router.content.blog import BLOG_POSTS_BY_SLUG
 
 OLD = "sha256:" + "a" * 64
@@ -41,7 +42,7 @@ def test_documented_digest_filter_fails_closed(record: dict, expected: str | Non
     assert jq is not None, "jq is required to exercise the published example"
     result = subprocess.run(  # noqa: S603 - fixed executable, filter from tracked blog source
         [jq, "-er", match.group(1)],
-        input=json.dumps(record), text=True, capture_output=True, check=False, timeout=5,
+        input=json.dumps(record), text=True, capture_output=True, check=False, timeout=HANG,
     )
     if expected is None:
         assert result.returncode != 0

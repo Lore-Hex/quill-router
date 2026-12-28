@@ -57,6 +57,7 @@ from fastapi import BackgroundTasks, HTTPException
 from google.api_core.exceptions import Aborted, DeadlineExceeded
 
 from tests.fakes.spanner import FakeSpannerDatabase
+from tests.patience import HOLD
 from tests.test_settle_one_commit import (  # noqa: F401  (fixtures)
     INTERNAL,
     _authorize_route,
@@ -695,7 +696,7 @@ def test_a_caller_past_the_wait_bound_runs_as_before_and_is_charged_once(
             slow_once[0] = False
             inside.set()
             # The first settle sits on the row until after the second returns.
-            assert release.wait(timeout=HANG_GUARD_SECONDS)
+            assert release.wait(timeout=HOLD)
         return original(database, fn, **kwargs)
 
     results: dict[str, dict[str, Any]] = {}

@@ -76,6 +76,31 @@ for (const width of [390, 1440]) {
   });
 }
 
+for (const width of [390, 1440]) {
+  test("rank follows the metric and survives filtering and reversing at " + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/leaderboard?view=models&sort=throughput");
+    const rows = page.locator("#lb-models [data-lb-row]:visible");
+    await expect(rows.first()).toContainText("model-59");
+    await expect(rows.first().locator(".lb-rank")).toBeVisible();
+    await expect(rows.first().locator(".lb-rank")).toHaveText("1");
+    await page.getByRole("button", { name: "Next page" }).click();
+    await expect(rows.first().locator(".lb-rank")).toHaveText("26");
+    await page.locator("[data-lb-search]").fill("model-00");
+    await expect(rows.first().locator(".lb-rank")).toHaveText("60");
+    await page.getByRole("button", { name: "Sort ascending" }).click();
+    await expect(rows.first().locator(".lb-rank")).toHaveText("60");
+    await expect(page.locator("[data-lb-window]").first()).toHaveAttribute("aria-current", "page");
+    await expect(page.getByRole("link", { name: "24 hours", exact: true })).toHaveAttribute("href", /window=24h/);
+    await page.locator("[data-lb-sort]").selectOption("ttft");
+    await expect(rows.first().locator(".lb-rank")).toHaveText("1");
+    await page.locator("[data-lb-search]").fill("model-60");
+    await page.locator("[data-lb-sort]").selectOption("throughput");
+    await expect(rows.first().locator(".lb-rank")).toHaveText("—");
+    await expect(rows.first().locator("[data-lb-limited]")).toBeVisible();
+  });
+}
+
 test("phone users can reverse the selected sort without a table header", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 850 });
   await page.goto("/leaderboard?view=models&sort=ttft");

@@ -79,7 +79,12 @@ func TestTheStoreReadsPendingWorkAndBookings(t *testing.T) {
 			t.Fatalf("the grant: %+v %v", got, err)
 		}
 		ref := store.LeaseRef{Workspace: ws, LeaseID: req.LeaseID}
-		got, _, err := s.Commit(ctx, []store.CommitRequest{{Ref: ref, AppliedSeq: 1}})
+		auth, err := store.NewAuthorizationID(req.LeaseID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := s.Commit(ctx, []store.CommitRequest{{Ref: ref, AppliedSeq: 1,
+			Winners: []store.Winner{{AuthorizationID: auth, Kind: "refund", RecordID: "o1"}}}})
 		if err != nil || len(got) != 1 || got[0].Refused != "" {
 			t.Fatalf("the commit: %+v %v", got, err)
 		}
