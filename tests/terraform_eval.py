@@ -501,6 +501,8 @@ class Infra:
                     self._locals |= body.given
                 elif names[0] == "resource":
                     self._resources[".".join(names[1:])] = body
+                elif names[0] == "data":
+                    self._resources[".".join(names)] = body
                 elif names[0] == "variable":
                     self._variables[names[1]] = body
         self._known: dict[str, Any] = {}
@@ -544,6 +546,8 @@ class Infra:
             return _Named(self.variable)
         if name == "path":
             return {"module": str(self.folder)}
+        if name == "data":
+            return _Named(lambda kind: self.root(f"data.{kind}"))
         assert any(of.startswith(f"{name}.") for of in self._resources), f"{name} is not read here"
         return _Named(lambda one: self.of(f"{name}.{one}"))
 

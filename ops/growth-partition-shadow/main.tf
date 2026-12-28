@@ -81,14 +81,14 @@ resource "google_cloud_run_v2_job" "shadow" {
     task_count  = 1
     template {
       service_account = google_service_account.worker.email
-      timeout         = "240s"
+      timeout         = "540s"
       max_retries     = 0
       containers {
         image   = local.image
         command = ["python"]
         args    = ["-m", "scripts.axiom_growth.partition_shadow"]
         resources {
-          limits = { cpu = "1", memory = "4Gi" }
+          limits = { cpu = "2", memory = "8Gi" }
         }
         env {
           name  = "GROWTH_STATE_BUCKET"

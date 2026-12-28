@@ -6,6 +6,7 @@ import datetime as dt
 import gzip
 import io as streams
 import json
+import math
 import os
 import time
 import traceback
@@ -25,6 +26,24 @@ from scripts.axiom_growth import source_windows as windows
 # them all and has the runs at them.
 MAX_EVENTS = 500_000
 MAX_DAILY = 150_000
+MAX_BILLING_OWNERS = 50_000
+# clickhouse/tr-clickhouse-workspace-directory.timer runs every 30 minutes with up to
+# 5 minutes of randomized delay and a 5-minute service timeout (40 minutes worst case).
+# One hour leaves 20 minutes of margin for a healthy cycle and marks a missed refresh stale.
+MAX_BILLING_DIRECTORY_AGE = dt.timedelta(hours=1)
+# A run may read the directory up to its 540-second task timeout after startup,
+# plus 5 minutes for clock skew between hosts.
+MAX_BILLING_DIRECTORY_FUTURE = dt.timedelta(seconds=540) + dt.timedelta(minutes=5)
+LIMIT_RESOURCES = (
+    'state_bytes',
+    'compressed_bytes',
+    'events',
+    'usage',
+    'hashes',
+    'gateway_milestones',
+    'gateway_audits',
+    'billing_owners',
+)
 LEASE = dt.timedelta(minutes=10)  # Longer than the job's own limit: a run that was stopped holds it to its end.
 MAX_GATEWAY_WINDOWS = 12
 MAX_GATEWAY_PAGES = 20
@@ -164,6 +183,45 @@ def content_hash(row):
     return m.digest(json.dumps(body, sort_keys=True, separators=(',', ':')))
 
 
+def _billing_directory_observed_at(owners):
+    stamps = [m.date(row['billing_owner_observed_at']) for row in owners if row.get('billing_owner_observed_at')]
+    return max(stamps) if stamps else None
+
+
+def _billing_directory_stale_since(value):
+    """When what a saved state has of the directory was too old, or None if it cannot say.
+
+    That is an hour after its rows' own time, or after its last healthy read if
+    that was earlier: rows that are old whenever they come are not newer for
+    coming again. So a read that fails, one that gives old rows, and a run that
+    reads nothing all count from the same moment."""
+    known = [_billing_directory_observed_at(value.get('billing_owners', ()))]
+    if value.get('billing_directory_read_at'):
+        known.append(m.date(value['billing_directory_read_at']))
+    known = [at for at in known if at is not None]
+    return min(known) + MAX_BILLING_DIRECTORY_AGE if known else None
+
+
+def _billing_directory_log(value, run_at):
+    """Logged billing-directory freshness for all statuses; never mutates the saved state."""
+    status = value.get('billing_owner_status')
+    if not status:
+        return {}
+    if os.environ.get('GROWTH_BILLING_OWNERS_ENABLED') != 'true':
+        # A run that only replans saves the state of the last one that read it.
+        return {'billing_owner_status': 'disabled'}
+    stale_since = _billing_directory_stale_since(value)
+    if status == 'current':
+        # As saved. A run that only replans may come when it no longer is.
+        if stale_since is None or run_at <= stale_since:
+            return {'billing_owner_status': 'current', 'billing_directory_stale_seconds': 0}
+        status = 'stale'
+    fields = {'billing_owner_status': status}
+    if status in {'stale', 'unavailable'} and stale_since is not None:
+        fields['billing_directory_stale_seconds'] = max(0, int((run_at - stale_since).total_seconds()))
+    return fields
+
+
 def collect_gateway(state, io, now, end, journeys, daily, owners):
     """Replay complete windows only, within the original per-run source budget."""
     candidates = {}
@@ -215,7 +273,8 @@ def collect_gateway(state, io, now, end, journeys, daily, owners):
         if not isinstance(exc, gateway_attempts.AuditBudgetExceeded):
             status = 'unavailable'
         print(json.dumps({'event': 'growth.gateway_collection_failed',
-                          'error_class': type(exc).__name__}), flush=True)
+                          'error_class': type(exc).__name__,
+                          'failed_at': failed_at(exc)}), flush=True)
     return list(candidates.values()), status
 
 
@@ -273,16 +332,21 @@ def prepare_cycle(state, io, now):
     if os.environ.get('GROWTH_BILLING_OWNERS_ENABLED') == 'true':
         try:
             owners = io.billing_owners()
+            observed = _billing_directory_observed_at(owners)
             m.link_billing_accounts(daily_rows, owners, journeys)
             state['billing_owners'] = owners
-            state['billing_directory_read_at'] = now.isoformat()
-            billing_status = 'current'
+            if observed is not None and -MAX_BILLING_DIRECTORY_FUTURE <= now - observed <= MAX_BILLING_DIRECTORY_AGE:
+                state['billing_directory_read_at'] = now.isoformat()
+                billing_status = 'current'
+            else:
+                billing_status = 'stale' if owners else 'unavailable'
         except Exception as exc:  # noqa: BLE001 - a directory outage must not stop conversion export.
             owners = state.get('billing_owners', [])
             m.link_billing_accounts(daily_rows, owners, journeys)
             billing_status = 'stale' if owners else 'unavailable'
             print(json.dumps({'event': 'growth.billing_directory_failed',
-                              'error_class': type(exc).__name__}), flush=True)
+                              'error_class': type(exc).__name__,
+                              'failed_at': failed_at(exc)}), flush=True)
     gateway_status = 'disabled'
     attempts = []
     if os.environ.get('GROWTH_GATEWAY_ATTEMPTS_ENABLED') == 'true':
@@ -330,13 +394,13 @@ def cycle(state, io, now, *, generation):
     except windows.Capacity as exc:
         updated = {**state, 'source_windows': windows.narrower(state.get('source_windows'),
                                                                m.date(state['watermark']), exc)}
-        io.save('state.json.gz', updated, generation)
+        io.save('state.json.gz', updated, generation, now=now, replanned=True)
         print(json.dumps({'event': 'growth.source_replanned', 'source': exc.source,
                           'observed_through': state['watermark']}), flush=True)
         return updated, 0
     if heartbeat is None:
         return updated, 0
-    io.save('state.json.gz', updated, generation)
+    io.save('state.json.gz', updated, generation, now=now)
     io.ingest([heartbeat])
     return updated, heartbeat['changed_rows']
 
@@ -485,16 +549,16 @@ class Sources:
         raise gateway_attempts.AuditBudgetExceeded('Gateway audit pagination budget exceeded')
 
     def billing_owners(self):
-        sql = """SELECT workspace_fingerprint, billing_account_fingerprint,
+        sql = f"""SELECT workspace_fingerprint, billing_account_fingerprint,
             toString(billing_owner_observed_at, 'UTC') AS billing_owner_observed_at
-            FROM tr.growth_billing_owners LIMIT 50001 FORMAT JSONEachRow"""
+            FROM tr.growth_billing_owners LIMIT {MAX_BILLING_OWNERS + 1} FORMAT JSONEachRow"""  # noqa: S608 - constant cap.
         # readonly=1 locks settings. Keep the role's server-enforced resource
         # caps instead of trying to override them through HTTP query parameters.
         result = self.checked(self.http.post('http://10.128.0.96:8123', content=sql,
             auth=('tr_growth_read', os.environ['GROWTH_CH_PASSWORD']),
             params={'readonly': 1})).text
         rows = [json.loads(line) for line in result.splitlines() if line]
-        if len(rows) > 50_000:
+        if len(rows) > MAX_BILLING_OWNERS:
             raise ValueError('Billing owner row cap exceeded')
         for row in rows:
             row['billing_owner_observed_at'] = row['billing_owner_observed_at'].replace(' ', 'T') + 'Z'
@@ -554,7 +618,7 @@ class Sources:
         pack_ms = round(1000 * (time.monotonic() - started))
         self._prepared = (value, data, raw_size, pack_ms)
 
-    def save(self, name, value, generation):
+    def save(self, name, value, generation, *, now=None, replanned=False):
         if name == 'state.json.gz':
             pending = getattr(self, '_prepared', None)
             if pending is None or pending[0] is not value:
@@ -566,18 +630,40 @@ class Sources:
         version = self.write_wire(name, data, generation)
         if name == 'state.json.gz':
             events, daily = len(value['events']), len(value['daily'])
-            utilization = max(raw_size / MAX_STATE_BYTES, len(data) / MAX_COMPRESSED_BYTES,
-                              events / MAX_EVENTS, daily / MAX_DAILY,
-                              len(value.get('hashes', ())) / checkpoint_index.MAX_HASHES,
-                              len(value.get('gateway_milestones', ())) / gateway_attempts.MAX_MILESTONES)
-            print(json.dumps({'event': 'growth.checkpoint_committed',
-                              'severity': 'WARNING' if utilization >= 0.7 else 'INFO',
-                              'observed_through': value['watermark'], 'state_bytes': raw_size,
-                              'checkpoint_format': 'compact_rows_v3' if self.compact_index else 'inline',
-                              'checkpoint_pack_ms': pack_ms,
-                              'compressed_bytes': len(data), 'event_rows': events,
-                              'usage_rows': daily, 'max_limit_pct': round(100 * utilization, 1)}),
-                  flush=True)
+            # Track every state and collector ceiling; limiting_resource names the nearest one.
+            ratios = {
+                'state_bytes': raw_size / MAX_STATE_BYTES,
+                'compressed_bytes': len(data) / MAX_COMPRESSED_BYTES,
+                'events': events / MAX_EVENTS,
+                'usage': daily / MAX_DAILY,
+                'hashes': len(value.get('hashes', ())) / checkpoint_index.MAX_HASHES,
+                'gateway_milestones': len(value.get('gateway_milestones', ())) / gateway_attempts.MAX_MILESTONES,
+                'gateway_audits': len(value.get('gateway_audits', ())) / gateway_attempts.MAX_AUDITS,
+                'billing_owners': len(value.get('billing_owners', ())) / MAX_BILLING_OWNERS,
+            }
+            limiting, utilization = max(ratios.items(), key=lambda item: item[1])
+            watermark = m.date(value['watermark'])
+            run_at = dt.datetime.now(dt.UTC) if now is None else now
+            record = {
+                'event': 'growth.checkpoint_committed',
+                'severity': 'WARNING' if utilization >= 0.7 else 'INFO',
+                'observed_through': value['watermark'], 'state_bytes': raw_size,
+                'checkpoint_format': 'compact_rows_v3' if self.compact_index else 'inline',
+                'checkpoint_pack_ms': pack_ms,
+                'compressed_bytes': len(data), 'event_rows': events,
+                'usage_rows': daily, 'max_limit_pct': math.floor(1000 * utilization) / 10,
+                'limiting_resource': limiting,
+            }
+            if replanned:
+                record['replanned'] = True
+            if os.environ.get('GROWTH_GATEWAY_ATTEMPTS_ENABLED') == 'true' and value.get('gateway_watermark'):
+                gateway_mark = m.date(value['gateway_watermark'])
+                record['gateway_lag_seconds'] = (
+                    max(0, int((run_at - gateway_mark).total_seconds()))
+                    if gateway_mark < watermark else 0
+                )
+            record.update(_billing_directory_log(value, run_at))
+            print(json.dumps(record), flush=True)
         return version
 
 
@@ -589,10 +675,10 @@ def failed_at(exc):
     return [f'{os.path.basename(code.co_filename)}:{line} {code.co_name}' for code, line in ours[-3:]]
 
 
-def main():
+def main(*, utcnow=lambda: dt.datetime.now(dt.UTC)):
     started = time.monotonic()
     io = Sources()
-    now = dt.datetime.now(dt.UTC)
+    now = utcnow()
     lock, version = io.load('lock.json.gz')
     if m.date(lock['until']) > now:
         print(json.dumps({'event': 'growth.sync_skipped', 'reason': 'lease_active'}))
