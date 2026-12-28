@@ -206,18 +206,14 @@ def enroll(db, a, now):
         )
 
 
-def discover(db, reader, ses, run, now, until=math.inf):
+def discover(db, reader, ses, run, now):
     # The end is exclusive. Advance only after the whole window is durably assigned.
-    # A window that takes longer than the run has goes on in the next one, which
-    # does not look up those who are enrolled by then.
     lo = run["cursor"]
     hi = min(now - 600, lo + HOUR)
     if lo >= hi:
         return
     workspaces = reader.recent(lo, hi)
     for a in reader.accounts(workspaces):
-        if time.monotonic() >= until:
-            return
         if (
             lo <= a.signup < hi
             and a.signup >= run["start"]
@@ -307,8 +303,8 @@ def verify_reply_route(db, now):
 def tick(
     db, reader, ses, run, batch, now, reply_check=has_reply, *, checkpoint=None, until=math.inf
 ):
-    """Enroll and send. Neither starts anything once time.monotonic() has reached `until`."""
-    discover(db, reader, ses, run, now, until)
+    """Enroll and send. No member's turn begins once time.monotonic() has reached `until`."""
+    discover(db, reader, ses, run, now)
     # No unbounded history walk. Keep the identifiers only while the account is active.
     with db:
         db.execute(
@@ -394,8 +390,6 @@ def tick(
             or not eligible(ses, a.address, allow_new=bool(run["allow_new"]))
         ):
             continue
-        if time.monotonic() >= until:
-            break
         count += int(
             send_once(db, ses, aid, step, a.address, batch[step], now, checkpoint=checkpoint)
         )

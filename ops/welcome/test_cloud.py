@@ -209,23 +209,30 @@ def test_verify_does_not_send_or_enroll(monkeypatch, mode):
     assert store.checkpoint.call_args.args[0].serialize() == db.serialize()
 
 
-def test_a_live_run_starts_no_send_two_minutes_after_it_began(monkeypatch):
+def test_a_live_run_begins_no_turn_two_minutes_after_it_began(monkeypatch):
     db = worker.ledger(":memory:")
     db.commit()
     store = Mock(generation=17)
     store.load.side_effect = lambda target: target.deserialize(db.serialize())
-    now = [1000]
+    now, tick = [1000], Mock(return_value=3)
+
+    def slow(answer=None):
+        """What comes before the first turn takes some of the two minutes, whatever it is."""
+
+        def call(*_args, **_kw):
+            now[0] += 10
+            return answer
+
+        return call
+
     monkeypatch.setenv("CLOUD_RUN_JOB", "trusted-router-welcome")
     monkeypatch.setenv("WELCOME_LIVE", "welcome-v1")
     monkeypatch.setattr(cloud, "time", SimpleNamespace(time=lambda: T, monotonic=lambda: now[0]))
-    monkeypatch.setattr(cloud, "CloudReader", MagicMock())
-    monkeypatch.setattr(cloud, "LedgerStore", lambda key: store)
-    for name in ["session", "connect", "reputation_gate", "refresh", "validate"]:
-        monkeypatch.setattr(cloud, name, Mock())
-    # What comes before the first send takes some of the two minutes.
-    monkeypatch.setattr(cloud, "preflight", lambda ses: now.__setitem__(0, 1050))
+    monkeypatch.setattr(cloud, "CloudReader", slow(MagicMock()))
+    monkeypatch.setattr(cloud, "LedgerStore", slow(store))
+    for name in ["session", "connect", "preflight", "reputation_gate", "refresh", "validate"]:
+        monkeypatch.setattr(cloud, name, slow())
     monkeypatch.setattr(cloud, "counts", lambda db: {})
-    tick = Mock(return_value=3)
     monkeypatch.setattr(cloud, "tick", tick)
     cloud.run_job("live")
     assert tick.call_count == 1 and tick.call_args.kwargs["until"] == 1120
