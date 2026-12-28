@@ -73,7 +73,8 @@ def _hours(reads: dict[int, int], *, of: str = OLD, there: int = 8) -> list[list
 
 def _run(tmp_path: Path, *, indexes: dict[str, str] | None = None, hours: list[list[Any]] | None = None,
          fails: int = 0, said: str = "", command: str = SCRIPT, env: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
-    """How the script ends, and what is there then. `fails`: which call to gcloud does."""
+    """How the script ends, and what is there then. `fails`: which call to gcloud does.
+    It stops at a command that fails, as a workflow's step does."""
     state = tmp_path / "state.json"
     indexes = {OLD: "READ_WRITE", NEW: "READ_WRITE"} if indexes is None else indexes
     # Another table's indexes and counts tell nothing of this one.
@@ -88,7 +89,7 @@ def _run(tmp_path: Path, *, indexes: dict[str, str] | None = None, hours: list[l
     gcloud.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -IS {shlex.quote(str(tmp_path / "gcloud.py"))} "$@"\n')
     gcloud.chmod(0o755)
     done = subprocess.run(  # noqa: S603 - the repository's own script with a local stand-in
-        ["/bin/bash", "-c", command], cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=HANG, check=False,
+        ["/bin/bash", "-ec", command], cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=HANG, check=False,
         env={"PATH": f"{tmp_path}:/usr/bin:/bin", "FAKE_STATE": str(state), **(WHERE if env is None else env)})
     assert "Traceback" not in done.stderr, done.stderr
     return done.returncode, json.loads(state.read_text())
