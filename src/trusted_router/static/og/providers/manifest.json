@@ -703,10 +703,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 50,
+    "model_count": 51,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 100,
+    "route_count": 102,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
