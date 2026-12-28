@@ -872,6 +872,14 @@ the edge release that reads the member is pinned on every node: a node on an
 earlier release refuses a policy that carries it and passes everything
 (`cache.policy`).
 
+The gate was met on 2026-12-28 (design §6), and the setting is `enforce` from
+2027-01-06. After the deploy, read on each node: `key_cap.untracked` on every
+capped key for five minutes after the edge's last start and hardly any later,
+`key.key_cap` left to strict keys, `key_cap.near` on keys close to their cap,
+and `edge_would_admit_python_refused` silent. Read a few capped keys that
+finished a burst too: their usage may stand over the cap (design §4.5), and
+the next request must be refused with 402.
+
 ## The way back, fastest first
 
 As §9 and decision 17 give it. Each step leaves the ones after it

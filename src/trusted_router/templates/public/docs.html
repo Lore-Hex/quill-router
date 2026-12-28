@@ -436,7 +436,7 @@ HTTP 200
         <li><code>RateLimit-Reset</code> — whole seconds until the fixed UTC window resets</li>
         <li><code>Retry-After</code> — also present on <code>429</code>; the reset delay rounded up, with a minimum of one second</li>
       </ul>
-      <p>By default, window checks are approximate: in-flight holds are not included. Use <code>RateLimit-Remaining</code> to slow down before rejection, and treat <code>Retry-After</code> as authoritative after a <code>429</code>.</p>
+      <p>By default, window checks are approximate: in-flight holds are not included. An ordinary key's total <code>limit</code> is checked in a similar way while the key is far from it, so requests that run at the same time can take the key past its limit before new ones are refused with <code>402</code>. How far depends on how many run at once. Use <code>RateLimit-Remaining</code> to slow down before rejection, and treat <code>Retry-After</code> as authoritative after a <code>429</code>.</p>
       <h3 id="strict-budgets">{{ topic("strict-budgets", "Strict budget admission") }}</h3>
       <p><a href="/docs/spend-controls">Full spend-controls guide</a>: key creation, mode selection, and retry handling. Strict mode is off by default.</p>
       <p>Set <code>budget_strict: true</code> when creating an API key to count outstanding reservations against daily, weekly, and monthly limits atomically. This mode is fixed at creation; create a new key to switch. It can be much slower because authorization uses a shared database counter instead of approximate snapshots or local spend leases (a strict key with no limit may skip the counter).</p>

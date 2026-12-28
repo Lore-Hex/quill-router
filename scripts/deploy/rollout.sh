@@ -902,9 +902,12 @@ ENV_VARS=(
   # (docs/design/fast-admission-e2-soft-caps.md section 5): off, shadow,
   # enforce. Shadow from 2026-12-04, once every node ran an edge release
   # that reads the member (98a89d9e, each node's running binary checked
-  # against the pin); enforce waits for section 6's gate. A literal, so no
+  # against the pin). Enforce on the operator's decision of 2026-12-28, the
+  # day section 6's gate was met, and from 2027-01-06 on: by then every chat
+  # key made before python_admission_only existed has expired
+  # (tests/test_fastpath_python_admission_only.py). A literal, so no
   # revision inherits it; off is the way back.
-  "TR_FASTPATH_PILOT_SOFT_CAPS=shadow"
+  "TR_FASTPATH_PILOT_SOFT_CAPS=enforce"
   # Streams on the lease (docs/design/fast-admission-streams.md section
   # 5.4): the pilot's switch, which moves only once increment 2b is pinned on
   # every owner and front door (docs/runbooks/fastpath-streams.md), and the

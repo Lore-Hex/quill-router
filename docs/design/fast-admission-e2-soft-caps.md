@@ -1,6 +1,7 @@
 # E2 soft caps: the edge answers a capped key that is far from its cap
 
-Status: built, shadow from 2026-12-04 (`TR_FASTPATH_PILOT_SOFT_CAPS=shadow`).
+Status: built, shadow from 2026-12-04. The gate of §6 was met on 2026-12-28,
+and `enforce` goes on from 2027-01-06 (§8).
 Amends
 [`fast-admission-e2-decide.md`](fast-admission-e2-decide.md) §3 and §8.1,
 [`fast-admission-e2-key-windows.md`](fast-admission-e2-key-windows.md) §9
@@ -422,7 +423,8 @@ the outbox drain and the reaper over a capped key.
 
 A Python setting, `fastpath_pilot_soft_caps` (`off`, `shadow`, `enforce`;
 default `off`; `TR_FASTPATH_PILOT_SOFT_CAPS` in `rollout.sh`, a literal,
-`off` until 2026-12-04 and `shadow` since). It is published in the edge policy as the optional member
+`off` until 2026-12-04, `shadow` until 2027-01, then `enforce`). It is
+published in the edge policy as the optional member
 `fastpath_pilot_soft_caps`, as `fastpath_pilot_strict_keys` is:
 
 - the publisher writes the member only when the setting is not off, so the
@@ -562,6 +564,15 @@ under `enforce`. `fastpathwatch edge` reads them as:
 `soft_cap_near` over `soft_cap_reads` is not a condition. It says how much
 of the capped traffic `enforce` will leave to Python.
 
+**Met on 2026-12-28**, over the span from 2026-12-24 00:00 to 2026-12-28
+07:32 UTC. No request was admitted that Python refused, and there was no cap
+race of any kind. The refusals near a cap came from ten keys made for this in
+the operator's own test workspace, since customers' keys gave too few. Each
+`differ` was in the routes offered, their prices or their place, which a cap
+does not touch, and all but one came within ten minutes of a new revision of
+the routers, when the two sides stand on two catalogs. The rows, the drift
+and the overflow counts were zero.
+
 **What the gate cannot see.** Under `shadow` Python holds every request, so
 the rows carry everything in flight and no request goes unseen. The gate
 therefore observes nothing of §4.5's overshoot, neither a burst nor what
@@ -622,7 +633,10 @@ member is published only once every node reads it:
    new release decides what the old one decides (§5).
 3. Set `TR_FASTPATH_PILOT_SOFT_CAPS=shadow` and deploy the control plane.
 4. Watch the gate (§6).
-5. Then `enforce`.
+5. Then `enforce`, on the operator's decision of 2026-12-28. It waits until
+   2027-01-06: a chat key made before `python_admission_only` existed does not
+   say that Python alone admits it, and the last of them expires on 2027-01-05
+   (`tests/test_fastpath_python_admission_only.py` refuses the setting before).
 
 ## 9. The way back
 
@@ -661,8 +675,10 @@ e2-decide §9's levers.
    it,** is outside that bound
    (§4.5). One window for every request is the choice here. A longer window
    for streams alone would close most of that gap at the cost of passing
-   more of a streaming key's traffic; it is left for the operator to decide
-   before `enforce` on a key population that streams.
+   more of a streaming key's traffic. `enforce` goes on with the one window:
+   once settled, the spend stops the key in any case, and until then such
+   streams can add one more fill of the room on each node for each window
+   that they outlive.
 3. **After a restart a node passes every capped key for five minutes**
    (`key_cap.untracked`), and so does a deploy of the edge, node by node.
    The pass mix shows it.

@@ -78,6 +78,8 @@ def test_feature_docs_keep_guarantees_scoped(client: TestClient) -> None:
     assert "management key" in budgets
     assert '"https://trustedrouter.com/v1/keys"' in budgets
     assert "429" in budgets and "503" in budgets
+    # What a total limit answers, and that requests that run at once can pass it.
+    assert "402" in budgets
     precision = client.get("/docs/model-precision").text
     assert "published_serving_config" in precision
     assert "not per-request proof" in precision
