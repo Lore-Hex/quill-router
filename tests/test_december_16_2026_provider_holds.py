@@ -63,6 +63,26 @@ def test_fireworks_listed_but_missing_glm_53_spot_stays_out_of_the_catalog() -> 
     assert ordinary in MODEL_ENDPOINTS or committed_route_taken_down(ordinary)
 
 
+@pytest.mark.catalog_as_built
+@pytest.mark.live_catalog
+@pytest.mark.parametrize("model", [
+    "z-ai/glm-5.3-flash",
+    "qwen/qwen4-35b-a3b",
+    "thinkingmachines/inkling-2-mini",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+])
+def test_nvidia_placeholder_price_does_not_set_the_hold_of_a_priced_model(model: str) -> None:
+    assert not [key for key in MODEL_ENDPOINTS if key.startswith(f"{model}@nvidia-nim/")]
+    assert provider_route_reviewed_hold("nvidia-nim", model)
+    assert model not in rotation_candidates().get("nvidia-nim", [])
+
+
+def test_nvidia_keeps_the_models_that_no_other_host_sells() -> None:
+    for model in ("poolside/laguna-xs-2.1", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"):
+        assert not provider_route_reviewed_hold("nvidia-nim", model)
+
+
 @pytest.mark.live_catalog
 def test_nebius_listed_but_missing_minimax_stays_out_of_the_catalog() -> None:
     for usage in ("prepaid", "byok"):
