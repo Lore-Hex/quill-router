@@ -1449,6 +1449,16 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
                 "input_tokens": prompt, "output_tokens": 10, "cache_read_input_tokens": 60, "cache_creation_input_tokens": 20,
             }),
         ))
+    # Cached counts above the input: the uncached part is 0, not less, so the tier is that of the
+    # 110 cached tokens. A negative one would leave 50 and the lower tier.
+    cases.append(_run_handler_case(
+        name="accept_tiered_cached_exceeds_input_clamps_uncached",
+        catalog_endpoints=[TIERED_CLAUDE_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=ANTHROPIC_ENDPOINT, usage={
+            "input_tokens": 50, "output_tokens": 10, "cache_read_input_tokens": 80, "cache_creation_input_tokens": 30,
+        }),
+    ))
     a = _auth("gwa-v-fugu", endpoints=[FUGU_EP], estimated_microdollars=10_000, prompt_tokens=500, max_output_tokens=100)
     cases.append(_run_handler_case(
         name="accept_fugu_honors_price_tier_basis_in_catalog",

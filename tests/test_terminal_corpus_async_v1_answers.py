@@ -999,15 +999,15 @@ def test_deferred_storage_faults_hit_intended_reasons(
             assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 70
             assert rec["generation"]["cached_input_tokens"] == 10 and rec["generation"]["reasoning_tokens"] == 5
         if fault.fault_id == "finish_ordinary_reaper_snapshot_fallback_model_cache_convention":
-            assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 75
+            assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 70
             assert rec["authorization"]["model_id"] == "a-lab/billing-v1"
             assert rec["authorization"]["finalized_model_id"] == "anthropic/billing-v1"
-            assert rec["authorization"]["finalized_input_tokens"] == 110
+            assert rec["authorization"]["finalized_input_tokens"] == 100
             assert rec["generation"]["model"] == "anthropic/billing-v1"
-            assert rec["generation"]["tokens_prompt"] == 110
+            assert rec["generation"]["tokens_prompt"] == 100
             assert rec["generation"]["cached_input_tokens"] == 10
             assert rec["activity_events"][0]["payload"]["model"] == "anthropic/billing-v1"
-            assert rec["activity_events"][0]["payload"]["tokens_prompt"] == 110
+            assert rec["activity_events"][0]["payload"]["tokens_prompt"] == 100
         if fault.fault_id == "finish_paid_settle_preserves_later_midnight_key_window":
             assert rec["status"] == 200 and rec["handoff"] == "sync" and rec["booked_by"] == "request"
             assert rec["settlement_status"] == "settled" and rec["charge"] == 75

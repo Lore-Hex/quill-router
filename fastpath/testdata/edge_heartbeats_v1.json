@@ -16587,6 +16587,104 @@
    },
    "catalog_endpoints": [
     {
+     "id": "anthropic/claude-made-up@anthropic/prepaid",
+     "model_id": "anthropic/claude-made-up",
+     "provider": "anthropic"
+    }
+   ],
+   "expect": {
+    "accepted": true,
+    "canonical_hash": "c096b88e75720d5e346551e72450c201ef345d3840de4f0974888207df9f1537",
+    "cap_micro": 10000,
+    "clamped_running": 390,
+    "expires_at_ms": 1791979500123,
+    "owner_ask": {
+     "basis": "{\"app_markup_basis_points\":0,\"authorization_id\":\"gwa-v-tiered-claude\",\"boot\":\"Ym9vdC1tYWRlLXVw\",\"endpoint_id\":\"anthropic/claude-made-up@anthropic/prepaid\",\"estimate\":10000,\"key_hash\":\"key-made-up\",\"model_id\":\"anthropic/claude-made-up\",\"price\":{\"endpoint_id\":\"anthropic/claude-made-up@anthropic/prepaid\",\"price_history_version\":1,\"rates\":{\"cache_creation_micro_per_million\":1250000,\"cached_input_micro_per_million\":100000,\"input_micro_per_million\":1000000,\"output_micro_per_million\":2000000},\"request_fee_micro\":0,\"rounding\":\"half_up_per_million\",\"tiers\":[{\"max_prompt_tokens\":100,\"rates\":{\"cache_creation_micro_per_million\":1250000,\"cached_input_micro_per_million\":500000,\"input_micro_per_million\":1000000,\"output_micro_per_million\":2000000}},{\"max_prompt_tokens\":null,\"rates\":{\"cache_creation_micro_per_million\":5000000,\"cached_input_micro_per_million\":2000000,\"input_micro_per_million\":4000000,\"output_micro_per_million\":8000000}}]},\"pricing_snapshot_sha256\":\"0aef22b71f14e5c9b14a792a4b7c68f5f8a7c90c4fb7450cc7bc9cd13be85863\",\"provider\":\"anthropic\",\"receipt_fee_basis_points\":0,\"stage_d_max_output_tokens\":100,\"stage_d_prompt_tokens\":500,\"v\":1,\"workspace_id\":\"ws-made-up\"}",
+     "counts": {
+      "cache_creation_input_tokens": 30,
+      "cache_read_input_tokens": 80,
+      "input_tokens": 50,
+      "output_tokens": 10,
+      "price_tier_input_tokens": 0,
+      "reasoning_tokens": 0
+     },
+     "echo_granted": false,
+     "endpoint": "anthropic/claude-made-up@anthropic/prepaid",
+     "envelope": "ENVELOPE|hb-vectors",
+     "gateway_seq": 1,
+     "hash_hex": "c096b88e75720d5e346551e72450c201ef345d3840de4f0974888207df9f1537",
+     "row": {
+      "Admission": "c9f235f2588feb8c148a70d0da83b9aa9a727a68b1dfd6c963bb23cb41aef796",
+      "EndOfLife": "2026-10-14T14:00:00Z",
+      "Lease": "lease-made-up"
+     },
+     "running": 390,
+     "tell": true,
+     "usage": 60
+    },
+    "reason": "",
+    "refusal_by": "",
+    "response_body": "{\"accepted\":true,\"seq\":1,\"expires_at_ms\":1791979500123,\"cap_micro\":10000,\"running_micro\":390}",
+    "response_headers": {
+     "content-length": "93",
+     "content-type": "application/json",
+     "referrer-policy": "strict-origin-when-cross-origin",
+     "strict-transport-security": "max-age=63072000; includeSubDomains",
+     "x-content-type-options": "nosniff",
+     "x-frame-options": "SAMEORIGIN",
+     "x-trustedrouter-request-id": "hb-accept_tiered_cached_exceeds_input_clamps_uncached"
+    },
+    "running_micro": 390,
+    "seq": 1,
+    "status": 200
+   },
+   "heartbeat_enabled": true,
+   "name": "accept_tiered_cached_exceeds_input_clamps_uncached",
+   "owner_deadline": "2026-10-14T12:05:00.123456789Z",
+   "request_body": "{\"authorization_id\":\"gwa-v-tiered-claude\",\"seq\":1,\"started_at_ms\":1791979200000,\"selected_endpoint_id\":\"anthropic/claude-made-up@anthropic/prepaid\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":30},\"elapsed_ms\":1000,\"stream\":true}",
+   "request_headers": {
+    "X-Request-Id": "hb-accept_tiered_cached_exceeds_input_clamps_uncached"
+   },
+   "row": {
+    "authorization_id": "gwa-v-tiered-claude",
+    "created_at": "2026-10-14T12:00:00Z",
+    "delivered_usage": null,
+    "estimated_microdollars": 10000,
+    "finalization_outcome": null,
+    "finalized_cost_microdollars": null,
+    "finalized_generation_id": null,
+    "gateway_request_id": null,
+    "heartbeat_at": null,
+    "heartbeat_hash": null,
+    "heartbeat_seq": 0,
+    "idempotency_fingerprint": "e1e46d60eac31356b57b7ded1113d7a621cb3870b35f03c4154d35497040c310",
+    "invocation_nonce": "nonce-gwa-v-tiered-claude",
+    "key_hash": "key-made-up",
+    "lease_id": "lease-made-up",
+    "lease_mark": "settle,hb",
+    "model_id": "anthropic/claude-made-up",
+    "payload": "{\"additional_cost_reservation_microdollars\":0,\"app_id\":\"\",\"app_markup_basis_points\":0,\"app_owner_user_id\":\"\",\"candidate_endpoint_ids\":[\"anthropic/claude-made-up@anthropic/prepaid\"],\"candidate_model_ids\":[\"anthropic/claude-made-up\"],\"created_at\":\"2026-10-14T12:00:00Z\",\"credit_reservation_id\":\"res-gwa-v-tiered-claude\",\"custom_model_markup_basis_points\":0,\"custom_model_owner_user_id\":\"\",\"endpoint_id\":\"anthropic/claude-made-up@anthropic/prepaid\",\"estimated_microdollars\":10000,\"fastpath_end_of_life\":\"2026-10-14T14:00:00Z\",\"fastpath_envelope\":\"ENVELOPE|hb-vectors\",\"heartbeat_seq\":0,\"id\":\"gwa-v-tiered-claude\",\"idempotency_fingerprint\":\"e1e46d60eac31356b57b7ded1113d7a621cb3870b35f03c4154d35497040c310\",\"idempotency_key\":\"idem-gwa-v-tiered-claude\",\"invocation_nonce\":\"nonce-gwa-v-tiered-claude\",\"key_hash\":\"key-made-up\",\"lease_mark\":\"settle,hb\",\"model_id\":\"anthropic/claude-made-up\",\"native_batch_eligible\":false,\"pricing_snapshot\":\"{\\\"candidates\\\":[{\\\"endpoint_id\\\":\\\"anthropic/claude-made-up@anthropic/prepaid\\\",\\\"price_history_version\\\":1,\\\"rates\\\":{\\\"cache_creation_micro_per_million\\\":1250000,\\\"cached_input_micro_per_million\\\":100000,\\\"input_micro_per_million\\\":1000000,\\\"output_micro_per_million\\\":2000000},\\\"request_fee_micro\\\":0,\\\"rounding\\\":\\\"half_up_per_million\\\",\\\"tiers\\\":[{\\\"max_prompt_tokens\\\":100,\\\"rates\\\":{\\\"cache_creation_micro_per_million\\\":1250000,\\\"cached_input_micro_per_million\\\":500000,\\\"input_micro_per_million\\\":1000000,\\\"output_micro_per_million\\\":2000000}},{\\\"max_prompt_tokens\\\":null,\\\"rates\\\":{\\\"cache_creation_micro_per_million\\\":5000000,\\\"cached_input_micro_per_million\\\":2000000,\\\"input_micro_per_million\\\":4000000,\\\"output_micro_per_million\\\":8000000}}]}],\\\"kind\\\":\\\"endpoint\\\",\\\"v\\\":1}\",\"provider\":\"anthropic\",\"receipt_fee_basis_points\":0,\"settled\":false,\"settlement\":\"local\",\"stage_d_boot_kid\":\"boot-made-up\",\"stage_d_max_output_tokens\":100,\"stage_d_prompt_tokens\":500,\"stage_d_reason\":\"ok\",\"usage_type\":\"Credits\",\"workspace_id\":\"ws-made-up\"}",
+    "pricing_snapshot": "{\"candidates\":[{\"endpoint_id\":\"anthropic/claude-made-up@anthropic/prepaid\",\"price_history_version\":1,\"rates\":{\"cache_creation_micro_per_million\":1250000,\"cached_input_micro_per_million\":100000,\"input_micro_per_million\":1000000,\"output_micro_per_million\":2000000},\"request_fee_micro\":0,\"rounding\":\"half_up_per_million\",\"tiers\":[{\"max_prompt_tokens\":100,\"rates\":{\"cache_creation_micro_per_million\":1250000,\"cached_input_micro_per_million\":500000,\"input_micro_per_million\":1000000,\"output_micro_per_million\":2000000}},{\"max_prompt_tokens\":null,\"rates\":{\"cache_creation_micro_per_million\":5000000,\"cached_input_micro_per_million\":2000000,\"input_micro_per_million\":4000000,\"output_micro_per_million\":8000000}}]}],\"kind\":\"endpoint\",\"v\":1}",
+    "provider": "anthropic",
+    "reservation_id": "res-gwa-v-tiered-claude",
+    "selected_endpoint_id": null,
+    "settled": false,
+    "stage_d_boot_kid": "boot-made-up",
+    "started_at": null,
+    "usage_type": "Credits",
+    "workspace_id": "ws-made-up",
+    "zero_reap_at": null
+   },
+   "row_found": true,
+   "typed_records": true
+  },
+  {
+   "boot": {
+    "kid": "boot-made-up",
+    "state": "verified"
+   },
+   "catalog_endpoints": [
+    {
      "id": "sakana-ai/fugu-ultra-v1.1@sakana/prepaid",
      "model_id": "sakana-ai/fugu-ultra-v1.1",
      "provider": "sakana"

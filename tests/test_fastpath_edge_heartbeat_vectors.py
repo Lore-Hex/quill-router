@@ -148,6 +148,7 @@ REQUIRED_VERDICT_CASES: frozenset[str] = frozenset({
     "accept_tiered_above_boundary_101_ignores_price_tier_basis",
     "accept_tiered_claude_cached_input_at_boundary_100",
     "accept_tiered_claude_cached_input_above_boundary_101",
+    "accept_tiered_cached_exceeds_input_clamps_uncached",
     "accept_fugu_honors_price_tier_basis_in_catalog",
     "accept_fugu_honors_price_tier_basis_retired_id_fallback",
     "accept_fugu_ignores_price_tier_basis_above_total_prompt",

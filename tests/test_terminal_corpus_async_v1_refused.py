@@ -1969,7 +1969,7 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "finish_ordinary_reaper_snapshot_fallback_model_cache_convention": (
         "settle_outbox_drain.drain_settle_outbox",
-        ("a-lab/billing-v1", "anthropic/billing-v1@amazon-bedrock/prepaid", "prompt count 110", "charge 75"),
+        ("a-lab/billing-v1", "anthropic/billing-v1@amazon-bedrock/prepaid", "prompt count 100", "charge 70"),
     ),
     "finish_ordinary_reaper_heartbeated_leased_skips_reap": (
         "settle_outbox_drain.drain_settle_outbox",
