@@ -145,20 +145,23 @@ def test_two_free_slots_admit_two_earliest_clouds_in_any_poll_order(system):
     pytest.param(lambda tickets: tickets[::-1], id="the last to come first"),
     pytest.param(lambda tickets: tickets[1::2] + tickets[::2], id="every other one first"),
 ])
-@pytest.mark.parametrize("each", [
-    pytest.param(1, id="control planes alone, cloud by cloud"),
-    pytest.param(2, id="a control plane and a gateway of each cloud"),
+@pytest.mark.parametrize("components", [
+    pytest.param(("control-plane",), id="control planes alone"),
+    pytest.param(("gateway",), id="gateways alone"),
+    pytest.param(("control-plane", "gateway"), id="a control plane and a gateway of each cloud"),
 ])
-def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(system, first_to_ask, between, each):
+def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(
+    system, first_to_ask, between, components
+):
     """Nine deploys or twelve, each a process of its own, take turns: one that waits asks,
     and one that has its lease gives it back. `between` others take theirs after
     one has read the journal and before it writes, each inside the one before it,
     so that it loses the journal to them. The turns are in a fixed order, with no
     thread and no clock in it."""
+    each = len(components)
     arrivals = [cloud for cloud in rollout.CLOUDS for _ in range(each)] * (4 - each)
     order = {cloud: [QR.format(i) for i, c in enumerate(arrivals) if c == cloud] for cloud in rollout.CLOUDS}
-    tickets = [enqueue(system, cloud, QR.format(i), ("control-plane", "gateway")[i % each])
-               for i, cloud in enumerate(arrivals)]
+    tickets = [enqueue(system, cloud, QR.format(i), components[i % each]) for i, cloud in enumerate(arrivals)]
     # Whose turn it is, and what each does in it.
     turns, inside, lost, busy = deque(first_to_ask(tickets)), [], [], []
     taken = itertools.count(1)
@@ -195,11 +198,13 @@ def test_concurrent_waiters_keep_per_cloud_arrival_order_and_never_exceed_two(sy
                 assert (lease["operation_id"], lease["owner"]) == (ticket, QR.format(tickets.index(ticket)))
             except rollout.Busy:
                 busy.append(ticket)
-        except rollout.Refused as refusal:
+        except Exception as error:
             # The journal was lost each time that it was tried, and nothing was
-            # written. A lease that is held is never refused for being busy.
-            if isinstance(refusal, rollout.Busy) or "contention" not in str(refusal):
-                raise
+            # written. Anything else ends the test: as a failure of its own kind,
+            # since the coordinator of the turn around this one takes a Busy or a
+            # Conflict for its own.
+            if not str(error).startswith("release journal contention") or isinstance(error, rollout.Busy):
+                raise AssertionError(f"the turn of {ticket} failed") from error
         finally:
             inside.pop()
         turns.append(ticket)
